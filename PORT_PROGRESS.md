@@ -98,6 +98,16 @@
 - [x] veripbtracer
 - [x] vivify
 - [x] walk
+- [x] analyze
+- [x] decide
+- [x] external_propagate
+- [x] extend
+- [x] propagate
+- [x] restart
+- [x] solution
+- [x] tier
+- [x] version
+- [x] walk_full_occs
 - [x] warmup
 - [x] checker
 - [x] parse
