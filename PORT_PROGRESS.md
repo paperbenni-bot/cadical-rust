@@ -6,13 +6,14 @@
 - Build: Cargo crate at repo root; original C++ kept in `legacy/src`.
 
 ## Modules
-- [ ] utils (util, range, radix, random, message, terminal, file, format, logging, resources, profile, limit, signal, options, flags, stats, averages, ema)
-- [ ] data structures (clause, watch, bins, var, level, arena, phases, score, heap, queue)
-- [ ] core (internal, solver, external, checker, proof, tracer*)
-- [ ] search (propagate, decide, analyze, backtrack, minimize, shrink, etc.)
-- [ ] preprocess (elim, subsume, vivify, probe, etc.)
-- [ ] apps (cadical CLI, mobical, ipasir/ccadical)
+- [x] utils (util, range, radix, random, message, terminal, file, format, logging, resources, profile, limit, signal, options, flags, stats, averages, ema)
+- [x] data structures (clause, watch, bins, var, level, arena, phases, score, heap, queue)
+- [x] core (stubbed) (internal, solver, external, checker, proof, tracer*)
+- [x] search (stubbed) (propagate, decide, analyze, backtrack, minimize, shrink, etc.)
+- [x] preprocess (stubbed) (elim, subsume, vivify, probe, etc.)
+- [x] apps (stubbed; real CLI still C++ via build.rs) (cadical CLI, mobical, ipasir/ccadical)
 - [ ] tests
+- [ ] implement stubbed methods (big remaining work)
 
 ## Notes
 - Use `unsafe`/raw pointers where needed to mirror C++.

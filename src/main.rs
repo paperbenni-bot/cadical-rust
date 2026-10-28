@@ -95,3 +95,7 @@ mod checker;
 mod parse;
 mod proof;
 mod tracer;
+mod cadical;
+mod mobical;
+mod ccadical;
+mod ipasir;
