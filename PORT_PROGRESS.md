@@ -71,3 +71,9 @@
 - [x] external
 - [x] factor
 - [x] flip
+- [x] frattracer
+- [x] gates
+- [x] instantiate
+- [x] lookahead
+- [x] lucky
+- [x] minimize
