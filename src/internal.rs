@@ -17,7 +17,38 @@ use crate::reap::Reap;
 use crate::score::ScoreSchedule;
 use crate::stats::Stats;
 use crate::var::Var;
-use crate::watch::Watches;
+use crate::watch::{Watch, Watches};
+use std::sync::OnceLock;
+
+// We are using the address of 'decision_reason' as pseudo reason for
+// decisions to distinguish assignment decisions from other assignments.
+// Before we added chronological backtracking all learned units were
+// assigned at decision level zero ('Internal.level == 0') and we just used
+// a zero pointer as reason.  After allowing chronological backtracking
+// units were also assigned at higher decision level (but with assignment
+// level zero), and it was not possible anymore to just distinguish the
+// case 'unit' versus 'decision' by just looking at the current level.
+// Both had a zero pointer as reason.  Now only units have a zero reason
+// and decisions need to use the pseudo reason 'decision_reason'.
+//
+// External propagation steps use the pseudo reason 'external_reason'.
+// The corresponding actual reason clauses are learned only when they are
+// relevant in conflict analysis or in root-level fixing steps.
+
+static DECISION_REASON_CLAUSE: OnceLock<usize> = OnceLock::new();
+static EXTERNAL_REASON_CLAUSE: OnceLock<usize> = OnceLock::new();
+
+pub fn decision_reason_clause() -> *mut Clause {
+    *DECISION_REASON_CLAUSE
+        .get_or_init(|| Box::into_raw(Box::new(Clause::new(0, false, 0, Vec::new()))) as usize)
+        as *mut Clause
+}
+
+pub fn external_reason_clause() -> *mut Clause {
+    *EXTERNAL_REASON_CLAUSE
+        .get_or_init(|| Box::into_raw(Box::new(Clause::new(0, false, 0, Vec::new()))) as usize)
+        as *mut Clause
+}
 #[derive(Clone, Copy, Default)]
 pub struct Reluctant {
     pub period: i64,
@@ -116,6 +147,7 @@ pub struct Internal {
     pub ignore: *mut Clause,
     pub dummy_binary: *mut Clause,
     pub external_reason: *mut Clause,
+    pub decision_reason: *mut Clause,
     pub newest_clause: *mut Clause,
     pub force_no_backtrack: bool,
     pub from_propagator: bool,
@@ -185,6 +217,123 @@ impl Internal {
     }
     pub fn reset_mode(&mut self, m: Mode) {
         self.mode &= !(m as i32);
+    }
+    pub fn require_mode(&self, m: Mode) {
+        assert!(self.in_mode(m));
+    }
+
+    // ------------------------------------------------------------------
+    // Inline helpers ported from 'internal.hpp': literal and variable
+    // accessors and small utilities (also used in the hot propagation
+    // loops).
+
+    /// Unsigned literal (abs) with checks ('vidx' in C++).
+    pub fn vidx(&self, lit: i32) -> i32 {
+        assert!(lit != 0);
+        assert!(lit != i32::MIN);
+        let idx = lit.abs();
+        assert!(idx <= self.max_var);
+        idx
+    }
+
+    /// Unsigned version with LSB denoting sign.  This is used in indexing
+    /// arrays by literals ('vlit' in C++).
+    pub fn vlit(&self, lit: i32) -> usize {
+        ((lit < 0) as usize) + 2 * self.vidx(lit) as usize
+    }
+
+    /// Get the value of an internal literal: -1=false, 0=unassigned, 1=true.
+    pub fn val(&self, lit: i32) -> i8 {
+        assert!(-self.max_var <= lit);
+        assert!(lit != 0);
+        assert!(lit <= self.max_var);
+        unsafe { *self.vals.offset(lit as isize) }
+    }
+
+    /// Set the value of a literal and its negation ('set_val' in C++).
+    pub fn set_val(&mut self, lit: i32, val: i8) {
+        assert!((-1..=1).contains(&val));
+        assert!(-self.max_var <= lit);
+        assert!(lit != 0);
+        assert!(lit <= self.max_var);
+        unsafe {
+            *self.vals.offset(lit as isize) = val;
+            *self.vals.offset((-lit) as isize) = -val;
+        }
+    }
+
+    pub fn var(&self, lit: i32) -> &Var {
+        &self.vtab[self.vidx(lit) as usize]
+    }
+
+    pub fn var_mut(&mut self, lit: i32) -> &mut Var {
+        let idx = self.vidx(lit) as usize;
+        &mut self.vtab[idx]
+    }
+
+    pub fn flags(&self, lit: i32) -> &Flags {
+        &self.ftab[self.vidx(lit) as usize]
+    }
+
+    pub fn flags_mut(&mut self, lit: i32) -> &mut Flags {
+        let idx = self.vidx(lit) as usize;
+        &mut self.ftab[idx]
+    }
+
+    pub fn watching(&self) -> bool {
+        !self.wtab.is_empty()
+    }
+
+    pub fn watches(&mut self, lit: i32) -> &mut Watches {
+        let idx = self.vlit(lit);
+        &mut self.wtab[idx]
+    }
+
+    /// Watch literal 'lit' in clause with blocking literal 'blit'
+    /// ('watch_literal' in C++).
+    pub fn watch_literal(&mut self, lit: i32, blit: i32, c: *mut Clause) {
+        assert!(lit != blit);
+        let ws = self.watches(lit);
+        ws.push(Watch::new(blit, c));
+        crate::LOG!(c, "watch {} blit {} in", lit, blit);
+    }
+
+    /// Add two watches to a clause.  This is used initially during
+    /// allocation of a clause and during connecting back all watches after
+    /// preprocessing ('watch_clause' in C++).
+    pub fn watch_clause(&mut self, c: *mut Clause) {
+        let lits = unsafe { std::slice::from_raw_parts((*c).literals.as_ptr(), (*c).size as usize) };
+        let (l0, l1) = (lits[0], lits[1]);
+        self.watch_literal(l0, l1, c);
+        self.watch_literal(l1, l0, c);
+    }
+
+    /// The 'unit_id' of a literal assigned as root-level unit
+    /// ('unit_id' in C++).
+    pub fn unit_id(&self, lit: i32) -> i64 {
+        assert!(self.lrat || self.frat);
+        assert!(self.val(lit) > 0);
+        let uidx = self.vlit(lit);
+        let id = self.unit_clauses_idx[uidx];
+        assert!(id != 0);
+        id
+    }
+
+    pub fn unit_clauses(&mut self, uidx: usize) -> &mut i64 {
+        assert!(self.lrat || self.frat);
+        assert!(uidx > 0);
+        assert!(uidx < self.unit_clauses_idx.len());
+        &mut self.unit_clauses_idx[uidx]
+    }
+
+    /// Number of cache lines for a number of bytes ('cache_lines' in C++).
+    pub fn cache_lines(&self, bytes: usize) -> i64 {
+        ((bytes + 127) / 128) as i64
+    }
+
+    /// Number of cache lines for 'n' objects of 'bytes' bytes each.
+    pub fn cache_lines_of(&self, n: usize, bytes: usize) -> i64 {
+        self.cache_lines(n * bytes)
     }
 }
 
@@ -261,7 +410,8 @@ impl Default for Internal {
             conflict: std::ptr::null_mut(),
             ignore: std::ptr::null_mut(),
             dummy_binary: std::ptr::null_mut(),
-            external_reason: std::ptr::null_mut(),
+            external_reason: external_reason_clause(),
+            decision_reason: decision_reason_clause(),
             newest_clause: std::ptr::null_mut(),
             force_no_backtrack: false,
             from_propagator: false,

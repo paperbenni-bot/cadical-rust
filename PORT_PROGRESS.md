@@ -19,6 +19,11 @@
 - Use `unsafe`/raw pointers where needed to mirror C++.
 - Track compile errors per module.
 
+## Implemented (non-stubbed) implementations
+- [x] propagate (search_assign/assignment_level/build_chain_for_*/propagate/propergate; needs `learn_unit_clause` (analyze), `notify_decision`/`notify_assignments` (external_propagate) still stubbed)
+- helper inline methods in internal.rs (val/set_val/vidx/vlit/var/flags/watches/watch_literal/unit_id/cache_lines, pseudo reasons `decision_reason`/`external_reason`)
+- decide.rs: new_trail_level
+
 ## Ported modules (this pass)
 - [x] random
 - [x] range
@@ -103,7 +108,7 @@
 - [x] decide
 - [x] external_propagate
 - [x] extend
-- [x] propagate
+- [x] propagate (implemented)
 - [x] restart
 - [x] solution
 - [x] tier

@@ -1,6 +1,7 @@
 // Ported from legacy/src/decide.cpp and legacy/src/decide.hpp
 
 use crate::internal::Internal;
+use crate::level::Level;
 
 impl Internal {
     pub fn better_decision(&mut self, _lit: i32, _other: i32) -> bool {
@@ -19,8 +20,10 @@ impl Internal {
         unimplemented!()
     }
 
-    pub fn new_trail_level(&mut self, _lit: i32) {
-        unimplemented!()
+    // adds new level to control and trail
+    pub fn new_trail_level(&mut self, lit: i32) {
+        self.level += 1;
+        self.control.push(Level::new(lit, self.trail.len() as i32));
     }
 
     pub fn next_decision_variable(&mut self) -> i32 {
