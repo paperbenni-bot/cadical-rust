@@ -23,6 +23,8 @@
 - [x] propagate (search_assign/assignment_level/build_chain_for_*/propagate/propergate; needs `notify_decision`/`notify_assignments` (external_propagate) still stubbed)
 - [x] decide (next_decision_variable_on_queue/next_decision_variable_with_best_score/start_random_sequence/next_random_decision/next_decision_variable/decide_phase/likely_phase/new_trail_level/satisfied/better_decision/decide; needs `notify_decision`/`ask_decision` (external_propagate) still stubbed; START/STOP profiling not ported)
 - [x] analyze (learn_empty_clause/learn_unit_clause/bump_queue/bump_*variable*/bump_variables/recompute_glue/bump_clause/analyze_literal/analyze_reason/bump_also_reason_*/clear_*/new_driving_clause/otfs_find_backtrack_level/find_conflict_level/determine_actual_backtrack_level/eagerly_subsume_recently_learned_clauses/on_the_fly_strengthen/otfs_subsume_clause/otfs_strengthen_clause/update_decision_rate_average/fix_trail_levels/analyze/lazy_external_propagator_out_of_order_clause/iterate; calls still-stubbed `minimize_clause`/`shrink_and_minimize_clause` (minimize/shrink), `backtrack`, `report`, `learn_external_reason_clause`, `recompute_tier`, `explain_external_propagations`; proof/external hooks left as guarded TODOs)
+- [x] backtrack (unassign/update_target_and_best/backtrack/backtrack_without_updating_phases; chronological backtracking keeps out-of-order assigned literals on the trail and fixes their `v.trail`; resets `propagated`/`propagated2`/`no_conflict_until`/`propergated`, notifies external propagator, handles ILB `changed_val`; calls still-stubbed `notify_backtrack`/`notify_assignments` (external_propagate) and `report` (only right after a rephase); unassigned-literal count only computed for LOG (macro args are unevaluated))
+- [x] phases: `copy_phases` from phases.cpp (needed by backtrack; `save_assigned_phases`/`clear_phases`/`phase`/`unphase` still missing or stubbed)
 - helper inline methods in internal.rs (val/set_val/vidx/vlit/var/flags/watches/watch_literal/unit_id/cache_lines, pseudo reasons `decision_reason`/`external_reason`, link/bumped/score/set_score/use_scores/assumed/update_queue_unassigned, mark/marked/unmark of literals, mark_subsume/mark_ternary/mark_factor/mark_elim/mark_block/mark_removed/mark_fixed)
 - clause.rs helpers from clause.cpp (mark/unmark clause literals, likely_to_be_kept_clause, mark_added, new_clause, new_learned_redundant_clause, promote_clause, promote_clause_glue_only, shrink_clause, mark_removed, mark_garbage)
 - internal.rs: full `Reluctant` (reluctant.hpp) with enable/disable/tick/triggered
@@ -62,7 +64,7 @@
 - [x] solver
 - [x] assume
 - [x] backbone
-- [x] backtrack
+- [x] backtrack (implemented)
 - [x] backward
 - [x] block
 - [x] collect

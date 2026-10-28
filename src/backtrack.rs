@@ -1,21 +1,215 @@
 // Ported from legacy/src/backtrack.cpp
 
 use crate::internal::Internal;
+use crate::level::Level;
 
 impl Internal {
-    pub fn unassign(&mut self, _lit: i32) {
-        unimplemented!()
+    // The global assignment stack can only be (partially) reset through
+    // 'backtrack' which is the only function using 'unassign' (inlined and
+    // thus local to this file).  It turns out that 'unassign' does not need a
+    // specialization for 'probe' nor 'vivify' and thus it is shared.
+
+    fn unassign(&mut self, lit: i32) {
+        assert!(self.val(lit) > 0);
+        self.set_val(lit, 0);
+
+        let idx = self.vidx(lit);
+        crate::LOG!("unassign {} @ {}", lit, self.var(lit).level);
+        self.num_assigned -= 1;
+
+        // In the standard EVSIDS variable decision heuristic of MiniSAT, we need
+        // to push variables which become unassigned back to the heap.
+        //
+        if !self.scores.contains(idx as u32) {
+            self.scores.push_back(idx as u32);
+        }
+
+        // For VMTF we need to update the 'queue.unassigned' pointer in case this
+        // variable sits after the variable to which 'queue.unassigned' currently
+        // points.  See our SAT'15 paper for more details on this aspect.
+        //
+        if self.queue.bumped < self.btab[idx as usize] {
+            self.update_queue_unassigned(idx);
+        }
     }
+
+    // ------------------------------------------------------------------
+
+    // Update the current target maximum assignment and also the very best
+    // assignment.  Whether a trail produces a conflict is determined during
+    // propagation.  Thus that all functions in the 'search' loop after
+    // propagation can assume that 'no_conflict_until' is valid.  If a conflict
+    // is found then the trail before the last decision is used (see the end of
+    // 'propagate').  During backtracking we can then save this largest
+    // propagation conflict free assignment.  It is saved as both 'target'
+    // assignment for picking decisions in 'stable' mode and if it is the
+    // largest ever such assignment also as 'best' assignment. This 'best'
+    // assignment can then be used in future stable decisions after the next
+    // 'rephase_best' overwrites saved phases with it.
 
     pub fn update_target_and_best(&mut self) {
-        unimplemented!()
+        if self.opts.rephase == 2 && !self.stable {
+            return;
+        }
+
+        let reset = self.rephased != 0 && self.stats.conflicts > self.last.rephase.conflicts;
+
+        if reset {
+            self.target_assigned = 0;
+            if self.rephased == b'B' as i8 {
+                self.best_assigned = 0; // update it again
+            }
+        }
+
+        if self.no_conflict_until > self.target_assigned {
+            let mut target = std::mem::take(&mut self.phases.target);
+            self.copy_phases(&mut target);
+            self.phases.target = target;
+            self.target_assigned = self.no_conflict_until;
+            crate::LOG!("new target trail level {}", self.target_assigned);
+        }
+
+        if self.no_conflict_until > self.best_assigned {
+            let mut best = std::mem::take(&mut self.phases.best);
+            self.copy_phases(&mut best);
+            self.phases.best = best;
+            self.best_assigned = self.no_conflict_until;
+            crate::LOG!("new best trail level {}", self.best_assigned);
+        }
+
+        if reset {
+            let typ = self.rephased as u8 as char;
+            self.report(typ, 0);
+            self.rephased = 0;
+        }
     }
 
-    pub fn backtrack(&mut self, _new_level: i32) {
-        unimplemented!()
+    // ------------------------------------------------------------------
+
+    pub fn backtrack(&mut self, new_level: i32) {
+        assert!(new_level <= self.level);
+        if new_level == self.level {
+            return;
+        }
+
+        self.update_target_and_best();
+        self.backtrack_without_updating_phases(new_level);
     }
 
-    pub fn backtrack_without_updating_phases(&mut self, _new_level: i32) {
-        unimplemented!()
+    pub fn backtrack_without_updating_phases(&mut self, new_level: i32) {
+        assert!(new_level <= self.level);
+        if new_level == self.level {
+            return;
+        }
+
+        self.stats.backtracks += 1;
+
+        assert_eq!(self.num_assigned, self.trail.len());
+
+        let assigned = self.control[(new_level + 1) as usize].trail as usize;
+
+        crate::LOG!(
+            "backtracking to decision level {} with decision {} and trail {}",
+            new_level,
+            self.control[new_level as usize].decision,
+            assigned
+        );
+
+        let end_of_trail = self.trail.len();
+        let mut i = assigned;
+        let mut j = i;
+
+        let mut reassigned: i32 = 0;
+
+        self.notify_backtrack(new_level as usize);
+        if self.external_prop
+            && !self.external_prop_is_lazy
+            && !self.private_steps
+            && self.notified > assigned
+        {
+            crate::LOG!(
+                "external propagator is notified about some unassignments (trail: {}, notified: {}).",
+                self.trail.len(),
+                self.notified
+            );
+            self.notified = assigned;
+        }
+
+        while i < end_of_trail {
+            let lit = self.trail[i];
+            i += 1;
+            let lit_level = self.var(lit).level;
+            if lit_level > new_level {
+                self.unassign(lit);
+            } else {
+                // This is the essence of the SAT'18 paper on chronological
+                // backtracking.  It is possible to just keep out-of-order assigned
+                // literals on the trail without breaking the solver (after some
+                // modifications to 'analyze' - see 'opts.chrono' guarded code there).
+                // assert ((in_mode (BACKBONE)) || opts.chrono || external_prop ||
+                //       did_external_prop);
+                if lit_level == 0 {
+                    crate::LOG!("reassign {} @ 0 unit clause {}", lit, lit);
+                } else {
+                    crate::LOG!(
+                        self.var(lit).reason as *mut crate::clause::Clause,
+                        "reassign {} @ {}",
+                        lit,
+                        lit_level
+                    );
+                }
+                self.trail[j] = lit;
+                self.var_mut(lit).trail = j as i32;
+                j += 1;
+                reassigned += 1;
+            }
+        }
+        self.trail.resize(j, 0);
+
+        // The number of unassigned literals is only used for logging (as in
+        // the C++ version where the counter is guarded by 'LOGGING').
+        crate::LOG!(
+            "unassigned {} literals {:.0}%",
+            end_of_trail - j,
+            crate::util::percent(
+                (end_of_trail - j) as f64,
+                (end_of_trail - j + reassigned as usize) as f64
+            )
+        );
+        crate::LOG!(
+            "reassigned {} literals {:.0}%",
+            reassigned,
+            crate::util::percent(
+                reassigned as f64,
+                (end_of_trail - j + reassigned as usize) as f64
+            )
+        );
+
+        if self.propagated > assigned {
+            self.propagated = assigned;
+        }
+        if self.propagated2 > assigned {
+            self.propagated2 = assigned;
+        }
+        if self.no_conflict_until > assigned {
+            self.no_conflict_until = assigned;
+        }
+
+        self.propergated = 0; // Always go back to root-level.
+
+        assert!(self.notified <= assigned + reassigned as usize);
+        if reassigned != 0 {
+            self.notify_assignments();
+        }
+
+        self.control.resize((new_level + 1) as usize, Level::default());
+        self.level = new_level;
+        if self.changed_val != 0 {
+            assert!(self.opts.ilb != 0);
+            if self.val(self.changed_val) == 0 {
+                self.changed_val = 0;
+            }
+        }
+        assert_eq!(self.num_assigned, self.trail.len());
     }
 }
