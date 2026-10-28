@@ -71,3 +71,53 @@ impl Queue {
         links[idx as usize].prev = 0;
     }
 }
+
+// Ported from legacy/src/queue.cpp ('shuffle_queue').
+use crate::internal::Internal;
+use crate::random::Random;
+
+impl Internal {
+    // Shuffle the VMTF queue.
+
+    pub fn shuffle_queue(&mut self) {
+        if self.opts.shuffle == 0 {
+            return;
+        }
+        if self.opts.shufflequeue == 0 {
+            return;
+        }
+        self.stats.shuffled += 1;
+        crate::LOG!("shuffling queue");
+        let mut shuffle: Vec<i32> = Vec::new();
+        if self.opts.shufflerandom != 0 {
+            for idx in (1..=self.max_var).rev() {
+                shuffle.push(idx);
+            }
+            let mut random = Random::from_seed(self.opts.seed as u64); // global seed
+            random.add(self.stats.shuffled as u64); // different every time
+            for i in 0..=(self.max_var - 2) {
+                let j = random.pick_int(i, self.max_var - 1);
+                shuffle.swap(i as usize, j as usize);
+            }
+        } else {
+            let mut idx = self.queue.last;
+            while idx != 0 {
+                shuffle.push(idx);
+                idx = self.links[idx as usize].prev;
+            }
+        }
+        self.queue.first = 0;
+        self.queue.last = 0;
+        for &idx in &shuffle {
+            self.queue.enqueue(&mut self.links, idx);
+        }
+        let mut bumped = self.queue.bumped;
+        let mut idx = self.queue.last;
+        while idx != 0 {
+            self.btab[idx as usize] = bumped;
+            bumped -= 1;
+            idx = self.links[idx as usize].prev;
+        }
+        self.queue.unassigned = self.queue.last;
+    }
+}
