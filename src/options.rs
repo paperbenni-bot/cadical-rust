@@ -1,6 +1,6 @@
 // Ported from legacy/src/options.hpp and options.cpp
 
-pub struct Internal;
+pub type Internal = crate::internal::Internal;
 
 #[derive(Clone, Copy)]
 pub struct Option {
