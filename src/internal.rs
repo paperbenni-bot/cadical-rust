@@ -12,7 +12,7 @@ use crate::occs::Occs;
 use crate::options::Options;
 use crate::phases::Phases;
 use crate::profile::Profiles;
-use crate::queue::{Links, Queue};
+use crate::queue::{Link, Links, Queue};
 use crate::reap::Reap;
 use crate::score::ScoreSchedule;
 use crate::stats::Stats;
@@ -334,6 +334,52 @@ impl Internal {
     /// Number of cache lines for 'n' objects of 'bytes' bytes each.
     pub fn cache_lines_of(&self, n: usize, bytes: usize) -> i64 {
         self.cache_lines(n * bytes)
+    }
+
+    /// The 'link' of a variable in the VMTF queue ('link' in C++).
+    pub fn link(&self, lit: i32) -> &Link {
+        &self.links[self.vidx(lit) as usize]
+    }
+
+    pub fn link_mut(&mut self, lit: i32) -> &mut Link {
+        let idx = self.vidx(lit) as usize;
+        &mut self.links[idx]
+    }
+
+    /// Last time the variable was bumped ('bumped' in C++).
+    pub fn bumped(&self, lit: i32) -> i64 {
+        self.btab[self.vidx(lit) as usize]
+    }
+
+    /// The EVSIDS score of a variable ('score' in C++).
+    pub fn score(&self, lit: i32) -> f64 {
+        self.stab[self.vidx(lit) as usize]
+    }
+
+    /// Variable bumping through exponential VSIDS (EVSIDS) as in MiniSAT
+    /// ('use_scores' in C++).
+    pub fn use_scores(&self) -> bool {
+        self.opts.score != 0 && self.stable
+    }
+
+    /// Marked as assumption ('assumed' in C++).
+    pub fn assumed(&self, lit: i32) -> bool {
+        let f = self.flags(lit);
+        let bit = crate::util::bign(lit);
+        (f.assumed as u32 & bit) != 0
+    }
+
+    /// Update queue to point to last potentially still unassigned variable.
+    /// All variables after 'queue.unassigned' in bump order are assumed to be
+    /// assigned.  Then update the 'queue.bumped' field and log it.  This is
+    /// inlined here since it occurs in several inner loops
+    /// ('update_queue_unassigned' in C++).
+    pub fn update_queue_unassigned(&mut self, idx: i32) {
+        assert!(0 < idx);
+        assert!(idx <= self.max_var);
+        self.queue.unassigned = idx;
+        self.queue.bumped = self.btab[idx as usize];
+        crate::LOG!("queue unassigned now {} bumped {}", idx, self.btab[idx as usize]);
     }
 }
 

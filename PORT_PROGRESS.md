@@ -21,7 +21,8 @@
 
 ## Implemented (non-stubbed) implementations
 - [x] propagate (search_assign/assignment_level/build_chain_for_*/propagate/propergate; needs `learn_unit_clause` (analyze), `notify_decision`/`notify_assignments` (external_propagate) still stubbed)
-- helper inline methods in internal.rs (val/set_val/vidx/vlit/var/flags/watches/watch_literal/unit_id/cache_lines, pseudo reasons `decision_reason`/`external_reason`)
+- [x] decide (next_decision_variable_on_queue/next_decision_variable_with_best_score/start_random_sequence/next_random_decision/next_decision_variable/decide_phase/likely_phase/new_trail_level/satisfied/better_decision/decide; needs `notify_decision`/`ask_decision` (external_propagate) still stubbed; START/STOP profiling not ported)
+- helper inline methods in internal.rs (val/set_val/vidx/vlit/var/flags/watches/watch_literal/unit_id/cache_lines, pseudo reasons `decision_reason`/`external_reason`, link/bumped/score/use_scores/assumed/update_queue_unassigned)
 - decide.rs: new_trail_level
 
 ## Ported modules (this pass)
