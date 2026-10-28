@@ -405,6 +405,19 @@ impl Internal {
         self.watch_literal(l1, l0, c);
     }
 
+    // Map back an internal literal to an external one ('externalize' in C++).
+    pub fn externalize(&self, lit: i32) -> i32 {
+        assert!(lit != i32::MIN);
+        let idx = lit.unsigned_abs() as usize;
+        assert!(idx != 0);
+        assert!(idx <= self.max_var as usize);
+        let mut res = self.i2e[idx];
+        if lit < 0 {
+            res = -res;
+        }
+        res
+    }
+
     /// The 'unit_id' of a literal assigned as root-level unit
     /// ('unit_id' in C++).
     pub fn unit_id(&self, lit: i32) -> i64 {
