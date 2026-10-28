@@ -80,3 +80,8 @@ mod veripbtracer;
 mod vivify;
 mod walk;
 mod warmup;
+
+mod checker;
+mod parse;
+mod proof;
+mod tracer;

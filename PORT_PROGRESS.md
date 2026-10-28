@@ -99,3 +99,7 @@
 - [x] vivify
 - [x] walk
 - [x] warmup
+- [x] checker
+- [x] parse
+- [x] proof
+- [x] tracer
