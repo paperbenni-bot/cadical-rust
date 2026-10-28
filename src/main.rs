@@ -1,5 +1,9 @@
 #![no_main]
 mod util;
+mod options;
+mod flags;
+mod stats;
+mod config;
 mod random;
 mod range;
 mod radix;
@@ -10,3 +14,17 @@ mod heap;
 mod bins;
 mod var;
 mod level;
+mod clause;
+mod watch;
+mod phases;
+mod score;
+mod arena;
+mod message;
+mod terminal;
+mod file;
+mod format;
+mod logging;
+mod resources;
+mod profile;
+mod limit;
+mod signal;
