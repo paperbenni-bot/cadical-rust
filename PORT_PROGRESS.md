@@ -77,3 +77,10 @@
 - [x] lookahead
 - [x] lucky
 - [x] minimize
+- [x] occs
+- [x] probe
+- [x] reap
+- [x] reduce
+- [x] rephase
+- [x] report
+- [x] restore

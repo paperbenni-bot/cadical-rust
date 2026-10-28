@@ -8,26 +8,20 @@ use crate::flags::Flags;
 use crate::format::Format;
 use crate::level::Level;
 use crate::limit::{Delay, Inc, Last, Limit};
+use crate::occs::Occs;
 use crate::options::Options;
 use crate::phases::Phases;
 use crate::profile::Profiles;
 use crate::queue::{Links, Queue};
+use crate::reap::Reap;
 use crate::score::ScoreSchedule;
 use crate::stats::Stats;
 use crate::var::Var;
 use crate::watch::Watches;
-
-pub type Occs = Vec<*mut Clause>;
-
 #[derive(Clone, Copy, Default)]
 pub struct Reluctant {
     pub period: i64,
     pub trigger: bool,
-}
-
-#[derive(Clone, Default)]
-pub struct Reap {
-    pub num_elements: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
