@@ -49,10 +49,78 @@ pub fn external_reason_clause() -> *mut Clause {
         .get_or_init(|| Box::into_raw(Box::new(Clause::new(0, false, 0, Vec::new()))) as usize)
         as *mut Clause
 }
+// Donald Knuth's reluctant doubling sequence ('Reluctant' in
+// legacy/src/reluctant.hpp).
 #[derive(Clone, Copy, Default)]
 pub struct Reluctant {
-    pub period: i64,
+    pub u: u64,
+    pub v: u64,
+    pub limit: u64,
+    pub period: u64,
+    pub countdown: u64,
     pub trigger: bool,
+    pub limited: bool,
+}
+
+impl Reluctant {
+    pub fn enable(&mut self, p: i32, l: i64) {
+        assert!(p > 0);
+        self.u = 1;
+        self.v = 1;
+        self.period = p as u64;
+        self.countdown = p as u64;
+        self.trigger = false;
+        if l <= 0 {
+            self.limited = false;
+        } else {
+            self.limited = true;
+            self.limit = l as u64;
+        }
+    }
+
+    pub fn disable(&mut self) {
+        self.period = 0;
+        self.trigger = false;
+    }
+
+    // Increments the count until the 'period' is hit.  Then it performs the
+    // actual increment of reluctant doubling.  This gives the common 'Luby'
+    // sequence with the specified base interval period.  As soon the limit
+    // is reached (countdown goes to zero) we remember this event and then
+    // disable updating the reluctant sequence until the signal is delivered.
+    pub fn tick(&mut self) {
+        if self.period == 0 {
+            return; // disabled
+        }
+        if self.trigger {
+            return; // already triggered
+        }
+        self.countdown -= 1;
+        if self.countdown != 0 {
+            return; // not there yet
+        }
+        if (self.u & self.u.wrapping_neg()) == self.v {
+            self.u += 1;
+            self.v = 1;
+        } else {
+            self.v = 2 * self.v; // (DK)
+        }
+        if self.limited && self.v >= self.limit {
+            self.u = 1;
+            self.v = 1;
+        }
+        self.countdown = self.v * self.period;
+        self.trigger = true;
+    }
+
+    // The 'operator bool ()' of the C++ version.
+    pub fn triggered(&mut self) -> bool {
+        if !self.trigger {
+            return false;
+        }
+        self.trigger = false;
+        true
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -356,6 +424,135 @@ impl Internal {
         self.stab[self.vidx(lit) as usize]
     }
 
+    /// Set the EVSIDS score of a variable (the 'score (idx) = ...' lvalue
+    /// use in C++).
+    pub fn set_score(&mut self, lit: i32, s: f64) {
+        let idx = self.vidx(lit) as usize;
+        self.stab[idx] = s;
+    }
+
+    /// Variable is active, i.e., not fixed, eliminated or substituted
+    /// ('active' in C++).
+    pub fn active(&self, lit: i32) -> bool {
+        self.flags(lit).active()
+    }
+
+    // Signed marking of single literals ('mark'/'marked'/'unmark' in C++).
+    //
+    /// ('marked' in C++)
+    pub fn marked_lit(&self, lit: i32) -> i8 {
+        let mut res = self.marks[self.vidx(lit) as usize];
+        if lit < 0 {
+            res = -res;
+        }
+        res
+    }
+
+    /// ('mark' in C++)
+    pub fn mark_lit(&mut self, lit: i32) {
+        assert!(self.marked_lit(lit) == 0);
+        let idx = self.vidx(lit) as usize;
+        self.marks[idx] = crate::util::sign(lit) as i8;
+        assert!(self.marked_lit(lit) > 0);
+        assert!(self.marked_lit(-lit) < 0);
+    }
+
+    /// ('unmark' in C++)
+    pub fn unmark_lit(&mut self, lit: i32) {
+        let idx = self.vidx(lit) as usize;
+        self.marks[idx] = 0;
+        assert!(self.marked_lit(lit) == 0);
+    }
+
+    // Marking of individual literals as 'subsumption' or 'ternary'
+    // resolution candidates ('mark_subsume'/'mark_ternary' in C++).
+    pub fn mark_subsume(&mut self, lit: i32) {
+        if self.flags(lit).subsume {
+            return;
+        }
+        crate::LOG!("marking {} as subsuming literal candidate", lit.abs());
+        self.stats.mark.subsume += 1;
+        self.flags_mut(lit).subsume = true;
+    }
+
+    pub fn mark_ternary(&mut self, lit: i32) {
+        if self.flags(lit).ternary {
+            return;
+        }
+        crate::LOG!("marking {} as ternary resolution literal candidate", lit.abs());
+        self.stats.mark.ternary += 1;
+        self.flags_mut(lit).ternary = true;
+    }
+
+    pub fn mark_factor(&mut self, lit: i32) {
+        let bit = crate::util::bign(lit);
+        if (self.flags(lit).factor as u32 & bit) != 0 {
+            return;
+        }
+        crate::LOG!("marking {} as factor literal candidate", lit);
+        self.stats.mark.factor += 1;
+        self.flags_mut(lit).factor |= bit as u8;
+    }
+
+    /// Mark a variable to be reconsidered in the next variable elimination
+    /// phase ('mark_elim' in C++).
+    pub fn mark_elim(&mut self, lit: i32) {
+        if self.flags(lit).elim {
+            return;
+        }
+        crate::LOG!("marking {} as elimination literal candidate", lit);
+        self.stats.mark.elim += 1;
+        self.flags_mut(lit).elim = true;
+    }
+
+    /// Mark a literal as a blocking clause candidate ('mark_block' in C++).
+    pub fn mark_block(&mut self, lit: i32) {
+        let bit = crate::util::bign(lit);
+        if (self.flags(lit).block as u32 & bit) != 0 {
+            return;
+        }
+        crate::LOG!("marking {} as blocking literal candidate", lit);
+        self.stats.mark.block += 1;
+        self.flags_mut(lit).block |= bit as u8;
+    }
+
+    /// Mark the variable of 'lit' as removed (of an irredundant clause) and
+    /// reconsider blocking clauses on the negated literal
+    /// ('mark_removed (int)' in C++).
+    pub fn mark_removed(&mut self, lit: i32) {
+        self.mark_elim(lit);
+        self.mark_block(-lit);
+    }
+
+    /// Mark a variable as fixed ('mark_fixed' in legacy/src/flags.cpp).
+    pub fn mark_fixed(&mut self, lit: i32) {
+        if self.external != 0 {
+            // TODO: notify 'external->fixed_listener' through
+            // 'externalize'/'ervars' (not ported yet).
+        }
+        {
+            let f = self.flags_mut(lit);
+            assert!(f.status == Flags::ACTIVE);
+            f.status = Flags::FIXED;
+        }
+        crate::LOG!("fixed {}", lit.abs());
+        self.stats.all.fixed += 1;
+        self.stats.now.fixed += 1;
+        self.stats.inactive += 1;
+        assert!(self.stats.active > 0);
+        self.stats.active -= 1;
+        assert!(!self.active(lit));
+        assert!(self.flags(lit).fixed());
+
+        if self.external_prop && self.private_steps {
+            // If pre/inprocessing found a fixed assignment, we want the
+            // propagator to know about it.  But at that point it is not
+            // guaranteed to be already on the trail, so notification will
+            // happen only later.
+            assert!(self.level == 0 || self.in_mode(Mode::Backbone));
+        }
+    }
+
     /// Variable bumping through exponential VSIDS (EVSIDS) as in MiniSAT
     /// ('use_scores' in C++).
     pub fn use_scores(&self) -> bool {
@@ -508,7 +705,7 @@ impl Default for Internal {
             file_tracers: Vec::new(),
             stat_tracers: Vec::new(),
             opts: Options::new(std::ptr::null_mut()),
-            stats: Stats::default(),
+            stats: Stats::new(),
             profiles: Profiles::new(0),
             arena: Arena::new(0),
             error_message: Format::new(),

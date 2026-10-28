@@ -438,5 +438,13 @@ pub struct Stats {
 }
 
 impl Stats {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        let mut stats = Self::default();
+        // Constructor initialization from legacy/src/stats.cpp.
+        stats.time.process = crate::resources::absolute_process_time();
+        stats.walk.minimum = i64::MAX;
+        stats.used = vec![vec![0; 127], vec![0; 127]];
+        stats.bump_used = vec![0, 0];
+        stats
+    }
 }
