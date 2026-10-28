@@ -357,6 +357,35 @@ impl Internal {
         &mut self.wtab[idx]
     }
 
+    /// The solver currently uses occurrence lists ('occurring' in C++).
+    pub fn occurring(&self) -> bool {
+        !self.otab.is_empty()
+    }
+
+    /// Occurrence lists of a literal ('occs' in C++).
+    pub fn occs(&mut self, lit: i32) -> &mut Occs {
+        let idx = self.vlit(lit);
+        &mut self.otab[idx]
+    }
+
+    /// As 'val' but restricted to the root-level value of a literal.  It is
+    /// not that time critical and also needs to check the decision level of
+    /// the variable anyhow ('fixed' in C++).
+    pub fn fixed(&self, lit: i32) -> i32 {
+        assert!(-self.max_var <= lit);
+        assert!(lit != 0);
+        assert!(lit <= self.max_var);
+        let idx = self.vidx(lit);
+        let mut res = unsafe { *self.vals.offset(idx as isize) } as i32;
+        if res != 0 && self.vtab[idx as usize].level != 0 {
+            res = 0;
+        }
+        if lit < 0 {
+            res = -res;
+        }
+        res
+    }
+
     /// Watch literal 'lit' in clause with blocking literal 'blit'
     /// ('watch_literal' in C++).
     pub fn watch_literal(&mut self, lit: i32, blit: i32, c: *mut Clause) {

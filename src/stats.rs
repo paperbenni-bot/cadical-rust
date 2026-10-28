@@ -67,6 +67,7 @@ pub struct StatsAnon4 {
 #[derive(Clone, Copy, Default)]
 pub struct StatsAnon5 {
     pub process: f64,
+    pub real: f64,
 }
 
 
@@ -442,6 +443,7 @@ impl Stats {
         let mut stats = Self::default();
         // Constructor initialization from legacy/src/stats.cpp.
         stats.time.process = crate::resources::absolute_process_time();
+        stats.time.real = crate::resources::absolute_real_time();
         stats.walk.minimum = i64::MAX;
         stats.used = vec![vec![0; 127], vec![0; 127]];
         stats.bump_used = vec![0, 0];

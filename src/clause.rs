@@ -424,4 +424,50 @@ impl Internal {
 
         crate::LOG!(c, "marked garbage");
     }
+
+    /// This is the 'raw' deallocation of a clause.  If the clause is in the
+    /// arena nothing happens (its memory is reclaimed in bulk when the arena
+    /// space is swapped); only the owned literal buffer is released here,
+    /// which in C++ is part of the clause memory itself.  If the clause is
+    /// not in the arena its memory is reclaimed immediately
+    /// ('deallocate_clause' in C++).
+    pub fn deallocate_clause(&mut self, c: *mut Clause) {
+        crate::LOG!(c, "deallocate pointer {:p}", c);
+        if self.arena.contains(c as *const std::ffi::c_void) {
+            unsafe { std::ptr::drop_in_place(c) };
+            return;
+        }
+        unsafe { drop(Box::from_raw(c)) };
+    }
+
+    /// Free the memory of a (usually garbage) clause and update the
+    /// statistics accordingly ('delete_clause' in C++).
+    pub fn delete_clause(&mut self, c: *mut Clause) {
+        crate::LOG!(c, "delete pointer {:p}", c);
+        let bytes = unsafe { (*c).bytes_instance() } as i64;
+        self.stats.collected += bytes;
+        if unsafe { (*c).garbage } {
+            assert!(self.stats.garbage.bytes >= bytes);
+            self.stats.garbage.bytes -= bytes;
+            assert!(self.stats.garbage.clauses > 0);
+            self.stats.garbage.clauses -= 1;
+            let size = unsafe { (*c).size } as i64;
+            assert!(self.stats.garbage.literals >= size);
+            self.stats.garbage.literals -= size;
+
+            // See the discussion in 'propagate' on avoiding to eagerly trace
+            // binary clauses as deleted (produce 'd ...' lines) as soon they
+            // are marked garbage.  We avoid this and only trace them as
+            // deleted when they are actually deleted here.  This allows the
+            // solver to propagate binary garbage clauses without producing
+            // incorrect 'd' lines.  The effect from the proof perspective is
+            // that the deletion of these binary clauses occurs later in the
+            // proof file.
+            //
+            if self.proof != 0 && unsafe { (*c).size == 2 && !(*c).flushed } {
+                // TODO: self.proof.delete_clause (c);
+            }
+        }
+        self.deallocate_clause(c);
+    }
 }

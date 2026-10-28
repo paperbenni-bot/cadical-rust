@@ -58,3 +58,29 @@ extern "C" {
     fn getrusage(who: i32, usage: *mut u8) -> i32;
     fn sysconf(name: i32) -> i64;
 }
+
+// Ported from legacy/src/resources.cpp ('Internal::real_time' and
+// 'Internal::process_time') and legacy/src/internal.hpp ('Internal::time').
+use crate::internal::Internal;
+
+impl Internal {
+    /// Real time passed since the solver was initialized ('real_time').
+    pub fn real_time(&self) -> f64 {
+        absolute_real_time() - self.stats.time.real
+    }
+
+    /// Process time passed since the solver was initialized ('process_time').
+    pub fn process_time(&self) -> f64 {
+        absolute_process_time() - self.stats.time.process
+    }
+
+    /// Either real or process time depending on the 'realtime' option
+    /// ('time' in C++).
+    pub fn time(&self) -> f64 {
+        if self.opts.realtime != 0 {
+            self.real_time()
+        } else {
+            self.process_time()
+        }
+    }
+}

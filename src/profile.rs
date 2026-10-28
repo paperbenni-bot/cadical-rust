@@ -48,3 +48,15 @@ pub fn update_profile(profile: &mut Profile, now: f64) {
         profile.started = now;
     }
 }
+
+// Ported from legacy/src/profile.cpp ('Internal::solve_time').
+use crate::internal::Internal;
+
+impl Internal {
+    /// Accumulated time spent in 'solve' ('solve_time' in C++).  Time
+    /// profiling ('START'/'STOP') is not ported yet, so the profile values
+    /// are not maintained and this always returns zero.
+    pub fn solve_time(&self) -> f64 {
+        0.0
+    }
+}

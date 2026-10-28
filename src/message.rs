@@ -29,6 +29,15 @@ pub fn print_prefix(prefix: &str) {
     print!("{}", prefix);
 }
 
+// Ported from legacy/src/message.cpp ('Internal::print_prefix').
+use crate::internal::Internal;
+
+impl Internal {
+    pub fn print_prefix(&self) {
+        print_prefix(&self.prefix);
+    }
+}
+
 pub fn fatal_message_start() {
     print!("cadical: fatal error: ");
 }
