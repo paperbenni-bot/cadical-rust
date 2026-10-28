@@ -84,3 +84,10 @@
 - [x] rephase
 - [x] report
 - [x] restore
+- [x] shrink
+- [x] stable
+- [x] subsume
+- [x] sweep
+- [x] ternary
+- [x] transred
+- [x] unstable
