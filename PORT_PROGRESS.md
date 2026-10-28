@@ -20,6 +20,7 @@
 - Track compile errors per module.
 
 ## Implemented (non-stubbed) implementations
+- [x] walk.rs and warmup.rs fully implemented (this pass)
 - [x] propagate (search_assign/assignment_level/build_chain_for_*/propagate/propergate; needs `notify_decision`/`notify_assignments` (external_propagate) still stubbed)
 - [x] decide (next_decision_variable_on_queue/next_decision_variable_with_best_score/start_random_sequence/next_random_decision/next_decision_variable/decide_phase/likely_phase/new_trail_level/satisfied/better_decision/decide; needs `notify_decision`/`ask_decision` (external_propagate) still stubbed; START/STOP profiling not ported)
 - [x] analyze (learn_empty_clause/learn_unit_clause/bump_queue/bump_*variable*/bump_variables/recompute_glue/bump_clause/analyze_literal/analyze_reason/bump_also_reason_*/clear_*/new_driving_clause/otfs_find_backtrack_level/find_conflict_level/determine_actual_backtrack_level/eagerly_subsume_recently_learned_clauses/on_the_fly_strengthen/otfs_subsume_clause/otfs_strengthen_clause/update_decision_rate_average/fix_trail_levels/analyze/lazy_external_propagator_out_of_order_clause/iterate; calls `minimize_clause`/`shrink_and_minimize_clause` (implemented, see below), `backtrack`, `report`, `learn_external_reason_clause`, `recompute_tier`, `explain_external_propagations`; proof/external hooks left as guarded TODOs)
