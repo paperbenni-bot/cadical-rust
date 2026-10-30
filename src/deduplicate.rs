@@ -1,13 +1,393 @@
 // Ported from legacy/src/deduplicate.cpp
 
+use crate::clause::Clause;
 use crate::internal::Internal;
 
-impl Internal {
-    pub fn mark_duplicated_binary_clauses_as_garbage(&mut self) {
-        unimplemented!()
+/// Comparison used to order clauses for the duplicate detection below
+/// ('deduplicate_flush_smaller' in C++).
+///
+/// The clauses are compared lexicographically over their (already sorted)
+/// literals.  If one clause is a proper prefix of the other one then the
+/// *longer* clause comes first (this is the opposite of the usual
+/// lexicographic order and is required to make the subsumption check below
+/// work).  If both clauses have exactly the same literals then irredundant
+/// clauses come first and clauses are further ordered by increasing id.
+///
+/// The resulting order is a total order (clause ids are unique), thus the
+/// result of the stable sort does not depend on the order in which the
+/// clauses were stored before.
+fn deduplicate_flush_smaller(a: *mut Clause, b: *mut Clause) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let asize = unsafe { (*a).size } as usize;
+    let bsize = unsafe { (*b).size } as usize;
+    let common = std::cmp::min(asize, bsize);
+
+    for i in 0..common {
+        let al = unsafe { (&(*a).literals)[i] };
+        let bl = unsafe { (&(*b).literals)[i] };
+        if al != bl {
+            return if al < bl { Ordering::Less } else { Ordering::Greater };
+        }
     }
 
+    if asize != bsize {
+        // The shorter clause is a prefix of the longer one and therefore the
+        // longer clause has to come first.
+        return if asize > bsize {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+
+    let (aredundant, bredundant) = unsafe { ((*a).redundant, (*b).redundant) };
+    if aredundant != bredundant {
+        // Irredundant clauses come first.
+        return if aredundant {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+    }
+
+    let (aid, bid) = unsafe { ((*a).id, (*b).id) };
+    if aid != bid {
+        return if aid < bid {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+
+    Ordering::Equal
+}
+
+impl Internal {
+    /// Equivalent literal substitution in 'decompose' and shrinking in
+    /// 'subsume' or 'vivify' might produce duplicated binary clauses.  They
+    /// can not be found in 'subsume' nor 'vivify' since we explicitly do not
+    /// consider binary clauses as candidates to be shrunken or subsumed.
+    /// They are detected here by a simple scan of watch lists and then
+    /// marked as garbage.  This is actually also quite fast.
+    ///
+    /// Further it might also be possible that two binary clauses can be
+    /// resolved to produce a unit (we call it 'hyper unary resolution').  For
+    /// example resolving the binary clauses '1 -2' and '1 2' produces the unit
+    /// '1'.  This could be found by probing in 'probe' unless '-1' also
+    /// occurs in a binary clause (add the clause '-1 2' to those two clauses)
+    /// in which case '1' as well as '2' both occur positively as well as
+    /// negatively and none of them nor their negation is considered as probe.
+    pub fn mark_duplicated_binary_clauses_as_garbage(&mut self) {
+        if self.opts.deduplicate == 0 {
+            return;
+        }
+        if self.unsat {
+            return;
+        }
+        if self.terminated_asynchronously() {
+            return;
+        }
+
+        // START (deduplicate): time profiling is not ported yet.
+        self.stats.deduplications += 1;
+
+        assert!(self.level == 0);
+        assert!(self.watching());
+
+        // To save marked literals and unmark them later.
+        let mut stack: Vec<i32> = Vec::new();
+
+        let mut subsumed: i64 = 0;
+        let mut units: i64 = 0;
+
+        for idx in 1..=self.max_var {
+            if self.unsat {
+                break;
+            }
+            if !self.active(idx) {
+                continue;
+            }
+            let mut unit: i32 = 0;
+
+            for sign in [-1i32, 1i32] {
+                if unit != 0 {
+                    break;
+                }
+
+                let lit = sign * idx; // Consider all literals.
+
+                assert!(stack.is_empty());
+
+                // We are removing references to garbage clauses.  Thus the
+                // watch list is taken out of the watch table and processed
+                // locally (which also avoids borrow conflicts with the
+                // methods called below).
+                let widx = self.vlit(lit);
+                let mut ws = std::mem::take(&mut self.wtab[widx]);
+
+                let end = ws.len();
+                let mut j: usize = 0;
+                let mut i: usize = 0;
+
+                while unit == 0 && i != end {
+                    let current = i;
+                    let w = ws[i];
+                    i += 1;
+                    ws[j] = w;
+                    j += 1;
+
+                    if !w.binary() {
+                        continue;
+                    }
+                    let other = w.blit;
+                    let tmp = self.marked_lit(other);
+                    let mut c = w.clause;
+
+                    if tmp > 0 {
+                        // Found duplicated binary clause.
+
+                        if unsafe { (*c).garbage } {
+                            j -= 1;
+                            continue;
+                        }
+                        crate::LOG!(c, "found duplicated");
+
+                        // The previous identical clause 'd' might be redundant
+                        // and if the second clause 'c' is not (so
+                        // irredundant), then we have to keep 'c' instead of
+                        // 'd', thus we search for it and replace it.
+
+                        if !unsafe { (*c).redundant } {
+                            // Search for the previously seen identical binary
+                            // clause in the already compacted part of the
+                            // watch list.
+                            let mut k: usize = 0;
+                            let mut found: Option<(usize, *mut Clause)> = None;
+                            while k < j {
+                                let wk = ws[k];
+                                if wk.binary() && wk.blit == other {
+                                    let d = wk.clause;
+                                    if !unsafe { (*d).garbage } {
+                                        found = Some((k, d));
+                                        break;
+                                    }
+                                }
+                                k += 1;
+                            }
+                            if let Some((k, d)) = found {
+                                debug_assert!(k != current);
+                                c = d;
+                                // Replace the previous watch by this one.
+                                ws[k] = w;
+                            }
+                        }
+
+                        crate::LOG!(c, "mark garbage duplicated");
+                        self.stats.subsumed += 1;
+                        self.stats.deduplicated += 1;
+                        subsumed += 1;
+                        self.mark_garbage(c);
+                        j -= 1;
+                    } else if tmp < 0 {
+                        // Hyper unary resolution.
+
+                        crate::LOG!(
+                            "found {} {} and {} {} which produces unit {}",
+                            lit,
+                            -other,
+                            lit,
+                            other,
+                            lit
+                        );
+                        unit = lit;
+                        if self.lrat {
+                            // Taken from fradical.
+                            assert!(self.lrat_chain.is_empty());
+                            self.lrat_chain.push(unsafe { (*c).id });
+                            // We've forgotten where the other binary clause
+                            // is, so go find it again.
+                            let mut k: usize = 0;
+                            while k < j {
+                                let wk = ws[k];
+                                if wk.binary() && wk.blit == -other {
+                                    self.lrat_chain.push(unsafe { (*wk.clause).id });
+                                    break;
+                                }
+                                k += 1;
+                            }
+                        }
+                        j = 0; // Flush 'ws'.
+                        units += 1;
+                    } else {
+                        if unsafe { (*c).garbage } {
+                            j -= 1;
+                            continue;
+                        }
+                        self.mark_lit(other);
+                        stack.push(other);
+                    }
+                }
+
+                if j == 0 {
+                    crate::util::erase_vector(&mut ws);
+                } else if j != end {
+                    ws.truncate(j); // Shrink watchers.
+                }
+
+                self.wtab[widx] = ws;
+
+                for &other in stack.iter() {
+                    self.unmark_lit(other);
+                }
+
+                stack.clear();
+            }
+
+            // Propagation potentially messes up the watches and thus we can
+            // not propagate the unit immediately after finding it.  Instead we
+            // break out of both loops and assign and propagate the unit here.
+
+            if unit != 0 {
+                self.stats.failed += 1;
+                self.stats.hyperunary += 1;
+                self.assign_unit(unit);
+                // lrat_chain.clear ();   done in search_assign
+
+                if !self.propagate() {
+                    crate::LOG!("empty clause after propagating unit");
+                    self.learn_empty_clause();
+                }
+            }
+        }
+        // STOP (deduplicate): time profiling is not ported yet.
+
+        let verbose = (self.opts.reportall == 0 && subsumed + units == 0) as i32;
+        self.report('2', verbose);
+    }
+
+    /// We discovered in a bug report
+    /// (https://github.com/arminbiere/cadical/issues/147) that some problems
+    /// contain clauses several times.  This was handled properly before (as a
+    /// side effect of vivifyflush), but the proper ticks scheduling limitation
+    /// makes this impossible since 2.2.  Therefore, we have implemented this
+    /// detection as a proper inprocessing technique that is off by default and
+    /// run only once during preprocess quickly.  As we do not want to assume
+    /// anything on the input clauses, we also remove the true/false literals.
+    ///
+    /// In essence, the code is simply taken from vivifyflush (without all the
+    /// rest of the code around obviously).
     pub fn deduplicate_all_clauses(&mut self) {
-        unimplemented!()
+        assert!(self.level == 0);
+        self.clear_watches();
+
+        self.mark_satisfied_clauses_as_garbage();
+        self.garbage_collection();
+
+        // In order to do the inprocessing inplace, we remove the deleted
+        // clauses, put the binary deleted clauses first.  Then we work on the
+        // non-deleted clauses by sorting them and sorting the clause w.r.t
+        // each other.
+        //
+        // Partition the clauses into non-garbage clauses (front) and garbage
+        // clauses (back).  Every clause has to be kept exactly once, since
+        // the garbage clauses are deleted below.
+        let mut non_garbage: Vec<*mut Clause> = Vec::with_capacity(self.clauses.len());
+        let mut garbage: Vec<*mut Clause> = Vec::with_capacity(self.clauses.len());
+        for &c in self.clauses.iter() {
+            if unsafe { (*c).garbage } {
+                garbage.push(c);
+            } else {
+                non_garbage.push(c);
+            }
+        }
+        let mid = non_garbage.len();
+        non_garbage.extend(garbage);
+        self.clauses = non_garbage;
+        let n = self.clauses.len();
+
+        // Sort the literals of all non-garbage clauses.
+        for i in 0..mid {
+            let c = self.clauses[i];
+            let size = unsafe { (*c).size } as usize;
+            let len = unsafe { (*c).literals.len() };
+            let k = std::cmp::min(size, len);
+            unsafe { (&mut (*c).literals)[..k].sort_unstable() };
+        }
+
+        // Sort the non-garbage clauses ('stable_sort' in C++).
+        self.clauses[..mid].sort_by(|&a, &b| deduplicate_flush_smaller(a, b));
+
+        let mut j: usize = 0;
+        let mut prev: *mut Clause = std::ptr::null_mut();
+        let mut subsumed: i64 = 0;
+
+        for i in 0..mid {
+            let c = self.clauses[i];
+            self.clauses[j] = c;
+            j += 1;
+
+            let csize = unsafe { (*c).size };
+            let psize = if prev.is_null() {
+                0
+            } else {
+                unsafe { (*prev).size }
+            };
+
+            if prev.is_null() || csize < psize {
+                prev = c;
+                continue;
+            }
+
+            // Check whether the literals of 'prev' are a prefix of the
+            // literals of 'c', in which case 'prev' subsumes 'c'.
+            let mut k: usize = 0;
+            while k < psize as usize {
+                let pl = unsafe { (&(*prev).literals)[k] };
+                let cl = unsafe { (&(*c).literals)[k] };
+                if pl != cl {
+                    break;
+                }
+                k += 1;
+            }
+
+            if k == psize as usize {
+                crate::LOG!(c, "found subsumed");
+                crate::LOG!(prev, "subsuming");
+                debug_assert!(!unsafe { (*c).garbage });
+                debug_assert!(!unsafe { (*prev).garbage });
+                debug_assert!(unsafe { (*c).redundant } || !unsafe { (*prev).redundant });
+                self.mark_garbage(c);
+                self.delete_clause(c);
+                subsumed += 1;
+                j -= 1;
+            } else {
+                prev = c;
+            }
+        }
+
+        // Delete the remaining garbage clauses.
+        for i in mid..n {
+            let c = self.clauses[i];
+            debug_assert!(unsafe { (*c).garbage });
+            self.delete_clause(c);
+        }
+
+        self.clauses.truncate(j);
+
+        self.stats.deduplicatedinitrounds += 1;
+        crate::PHASE!(
+            "deduplicate-all",
+            self.stats.deduplicatedinitrounds,
+            "flushed {} subsumed clauses out of {}",
+            subsumed,
+            self.clauses.len()
+        );
+        self.stats.subsumed += subsumed;
+        self.stats.deduplicatedinit += subsumed;
+        self.check_clause_stats();
+        self.connect_watches(false);
+        let verbose = (self.opts.reportall == 0 && subsumed == 0) as i32;
+        self.report('d', verbose);
     }
 }

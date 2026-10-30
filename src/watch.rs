@@ -66,6 +66,119 @@ pub fn update_watch_size(ws: &mut Watches, blit: i32, conflict: *mut Clause) {
 }
 
 impl crate::internal::Internal {
+    /// Initialize the watch table ('init_watches' in C++).
+    pub fn init_watches(&mut self) {
+        assert!(self.wtab.is_empty());
+        let vsize = 2 * (self.max_var as usize + 1);
+        if self.wtab.len() < 2 * vsize {
+            self.wtab.resize(2 * vsize, Vec::new());
+        }
+        crate::LOG!("initialized watcher tables");
+    }
+
+    /// Remove all watches from the watch table ('clear_watches' in C++).
+    pub fn clear_watches(&mut self) {
+        for idx in 1..=self.max_var {
+            let i = 2 * idx as usize;
+            if i + 1 >= self.wtab.len() {
+                break;
+            }
+            self.wtab[i].clear();
+            self.wtab[i + 1].clear();
+        }
+    }
+
+    /// Reset the watch table ('reset_watches' in C++).
+    pub fn reset_watches(&mut self) {
+        assert!(!self.wtab.is_empty());
+        self.wtab.clear();
+        crate::LOG!("reset watcher tables");
+    }
+
+    /// Connect binary watches for all non-garbage binary clauses
+    /// ('connect_binary_watches' in C++).
+    pub fn connect_binary_watches(&mut self) {
+        // START (connect): time profiling is not ported yet.
+        assert!(self.watching());
+        crate::LOG!("watching binary clauses");
+
+        let clauses = self.clauses.clone();
+
+        for &c in clauses.iter() {
+            if unsafe { (*c).garbage } || unsafe { (*c).size } > 2 {
+                continue;
+            }
+            self.watch_clause(c);
+        }
+        // STOP (connect): time profiling is not ported yet.
+    }
+
+    /// Connect watches for all non-garbage clauses ('connect_watches' in C++).
+    ///
+    /// This can be quite costly since lots of memory is accessed in a rather
+    /// random fashion, and thus we optionally profile it.
+    pub fn connect_watches(&mut self, irredundant_only: bool) {
+        // START (connect): time profiling is not ported yet.
+        assert!(self.watching());
+        crate::LOG!(
+            "watching all {}clauses",
+            if irredundant_only { "irredundant " } else { "" }
+        );
+
+        let clauses = self.clauses.clone();
+
+        // First connect binary clauses.
+        //
+        for &c in clauses.iter() {
+            if irredundant_only && unsafe { (*c).redundant } {
+                continue;
+            }
+            if unsafe { (*c).garbage } || unsafe { (*c).size } > 2 {
+                continue;
+            }
+            self.watch_clause(c);
+        }
+
+        // Then connect non-binary clauses.
+        //
+        for &c in clauses.iter() {
+            if irredundant_only && unsafe { (*c).redundant } {
+                continue;
+            }
+            if unsafe { (*c).garbage } || unsafe { (*c).size } == 2 {
+                continue;
+            }
+            self.watch_clause(c);
+            if self.level == 0 {
+                let lit0 = unsafe { (&(*c).literals)[0] };
+                let lit1 = unsafe { (&(*c).literals)[1] };
+                let tmp0 = self.val(lit0);
+                let tmp1 = self.val(lit1);
+                if tmp0 > 0 {
+                    continue;
+                }
+                if tmp1 > 0 {
+                    continue;
+                }
+                if tmp0 < 0 {
+                    let pos0 = self.var(lit0).trail;
+                    if (pos0 as usize) < self.propagated {
+                        self.propagated = pos0 as usize;
+                        crate::LOG!("literal {} resets propagated to {}", lit0, pos0);
+                    }
+                }
+                if tmp1 < 0 {
+                    let pos1 = self.var(lit1).trail;
+                    if (pos1 as usize) < self.propagated {
+                        self.propagated = pos1 as usize;
+                        crate::LOG!("literal {} resets propagated to {}", lit1, pos1);
+                    }
+                }
+            }
+        }
+        // STOP (connect): time profiling is not ported yet.
+    }
+
     /// Move watches of binary clauses to the front ('sort_watches' in C++).
     ///
     /// This way we can stop iterating watches as soon as a long clause is
