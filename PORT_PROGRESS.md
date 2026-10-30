@@ -20,6 +20,10 @@
 - Track compile errors per module.
 
 ## Implemented (non-stubbed) implementations
+- [x] transred (transred.cpp): transitive reduction of the binary implication graph (`transred`): candidate scan over binary non-hyper clauses, `sort_watches` (moved to `watch.rs`), BFS over the binary implication graph with mark/unmark based failed-literal detection, LRAT chain bookkeeping, unit assignment plus propagation on failed literals, `stats.transitive`/`stats.transredunits`, `report('t')`
+- [x] restore (restore.cpp): `restore_clauses` (extension stack compaction, tainted witness detection, satisfied-clause flushing, restored clause re-internalization) plus helpers `restore_clause`, `internalize`, `mark_ext`/`unmark_ext`/`marked_ext`, `add_original_lit`, `finish_added_clause_with_id`; extension state (`extension`, `tainted`, `witness`, `ext_units`, `ext_flags`, `eclause`) added to `Internal`
+- [x] flip (flip.cpp): `flip` (binary watch check, replacement watch search, trail/value update, ILB `changed_val` handling) and `flippable` (no replacement watch modification, blocking literal update)
+- [x] stable/unstable (stable.cpp/unstable.cpp): profiling-mode wrappers delegating to `propagate`/`analyze`/`decide`
 - [x] walk.rs and warmup.rs fully implemented (this pass)
 - [x] external.rs and external_propagate.rs fully implemented (this pass)
 - [x] propagate (search_assign/assignment_level/build_chain_for_*/propagate/propergate; needs `notify_decision`/`notify_assignments` (external_propagate) implemented)
@@ -43,6 +47,7 @@
 - internal.rs: full `Reluctant` (reluctant.hpp) with enable/disable/tick/triggered
 - stats.rs: `Stats::new` mirrors C++ constructor (used/bump_used sizing)
 - decide.rs: new_trail_level
+- internal.rs: `terminated_asynchronously`/`terminate` (async termination checks used by the simplifier modules)
 
 ## Ported modules (this pass)
 - [x] random

@@ -237,6 +237,14 @@ pub struct Internal {
     pub no_conflict_until: usize,
     pub trail: Vec<i32>,
     pub clause: Vec<i32>,
+    pub extension: Vec<i32>,
+    pub tainted: Vec<bool>,
+    pub witness: Vec<bool>,
+    pub ext_units: Vec<i64>,
+    pub ext_flags: Vec<bool>,
+    pub eclause: Vec<i32>,
+    pub ext_max_var: i32,
+    pub extended: bool,
     pub assumptions: Vec<i32>,
     pub constraint: Vec<i32>,
     pub unsat_constraint: bool,
@@ -293,6 +301,41 @@ impl Internal {
     }
     pub fn require_mode(&self, m: Mode) {
         assert!(self.in_mode(m));
+    }
+
+    /// Asynchronous terminating check ('terminated_asynchronously' in C++).
+    ///
+    /// The first way of asynchronous termination is through 'terminate' or
+    /// 'catch_signal' which sets the 'termination_forced' flag directly.
+    /// The second way is through the internal forced termination limit,
+    /// which is only used for testing and debugging.
+    pub fn terminated_asynchronously(&mut self) -> bool {
+        if self.termination_forced {
+            crate::LOG!("termination asynchronously forced");
+            return true;
+        }
+
+        if self.lim.terminate.forced > 0 {
+            if self.lim.terminate.forced == 1 {
+                self.lim.terminate.forced -= 1;
+                crate::LOG!("internally forcing termination");
+                self.termination_forced = true;
+                return true;
+            }
+            self.lim.terminate.forced -= 1;
+            crate::LOG!(
+                "decremented internal forced termination limit to {}",
+                self.lim.terminate.forced
+            );
+        }
+
+        false
+    }
+
+    /// Force asynchronous termination ('terminate' in C++).
+    pub fn terminate(&mut self) {
+        crate::LOG!("forcing asynchronous termination");
+        self.termination_forced = true;
     }
 
     // ------------------------------------------------------------------
@@ -723,6 +766,14 @@ impl Default for Internal {
             no_conflict_until: 0,
             trail: Vec::new(),
             clause: Vec::new(),
+            extension: Vec::new(),
+            tainted: Vec::new(),
+            witness: Vec::new(),
+            ext_units: Vec::new(),
+            ext_flags: Vec::new(),
+            eclause: Vec::new(),
+            ext_max_var: 0,
+            extended: false,
             assumptions: Vec::new(),
             constraint: Vec::new(),
             unsat_constraint: false,

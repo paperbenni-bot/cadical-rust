@@ -64,3 +64,30 @@ pub fn update_watch_size(ws: &mut Watches, blit: i32, conflict: *mut Clause) {
     debug_assert!(found);
     let _ = found;
 }
+
+impl crate::internal::Internal {
+    /// Move watches of binary clauses to the front ('sort_watches' in C++).
+    ///
+    /// This way we can stop iterating watches as soon as a long clause is
+    /// found during watch traversal.
+    pub fn sort_watches(&mut self) {
+        crate::LOG!("sorting watches");
+        for lit in 1..=self.max_var {
+            for &lit in &[lit, -lit] {
+                let idx = self.vlit(lit);
+                let ws = &mut self.wtab[idx];
+                let mut saved: Vec<Watch> = Vec::new();
+                let mut binary: Vec<Watch> = Vec::with_capacity(ws.len());
+                for w in ws.iter() {
+                    if w.binary() {
+                        binary.push(*w);
+                    } else {
+                        saved.push(*w);
+                    }
+                }
+                binary.extend(saved);
+                *ws = binary;
+            }
+        }
+    }
+}

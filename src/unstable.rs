@@ -4,15 +4,14 @@ use crate::internal::Internal;
 
 impl Internal {
     pub fn propagate_unstable(&mut self) -> bool {
-        unimplemented!()
+        self.propagate()
     }
 
     pub fn analyze_unstable(&mut self) {
-        unimplemented!()
+        self.analyze()
     }
 
     pub fn decide_unstable(&mut self) -> i32 {
-        unimplemented!()
+        self.decide()
     }
-
 }
