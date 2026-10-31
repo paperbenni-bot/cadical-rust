@@ -245,6 +245,9 @@ pub struct Internal {
     pub eclause: Vec<i32>,
     pub ext_max_var: i32,
     pub extended: bool,
+    /// Given solution used for checking the solver's result (debugging only).
+    pub solution: Vec<i8>,
+    pub solution_size: i32,
     pub assumptions: Vec<i32>,
     pub constraint: Vec<i32>,
     pub unsat_constraint: bool,
@@ -774,6 +777,8 @@ impl Default for Internal {
             eclause: Vec::new(),
             ext_max_var: 0,
             extended: false,
+            solution: Vec::new(),
+            solution_size: 0,
             assumptions: Vec::new(),
             constraint: Vec::new(),
             unsat_constraint: false,

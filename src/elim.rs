@@ -3,6 +3,7 @@
 use crate::clause::Clause;
 use crate::internal::Internal;
 
+/// The 'Eliminator' of 'elim.hpp' (shared by 'elim.cpp' and 'backward.cpp').
 pub struct Eliminator {
     pub internal: *mut Internal,
     pub backward: Vec<*mut Clause>,
@@ -24,18 +25,43 @@ impl Eliminator {
         }
     }
 
+    /// Enqueue a clause for backward reasoning ('enqueue' in 'backward.cpp').
     pub fn enqueue(&mut self, c: *mut Clause) {
         if c.is_null() {
             return;
         }
+        unsafe {
+            if (*c).enqueued {
+                return;
+            }
+            (*c).enqueued = true;
+        }
+        crate::LOG!(c, "backward enqueue");
         self.backward.push(c);
     }
 
+    /// Dequeue the next clause for backward reasoning ('dequeue' in
+    /// 'backward.cpp').
     pub fn dequeue(&mut self) -> *mut Clause {
         if self.backward.is_empty() {
             return std::ptr::null_mut();
         }
-        self.backward.remove(0)
+        let res = self.backward.remove(0);
+        assert!(!res.is_null());
+        unsafe {
+            assert!((*res).enqueued);
+            (*res).enqueued = false;
+        }
+        crate::LOG!(res, "backward dequeue");
+        res
+    }
+}
+
+impl Drop for Eliminator {
+    fn drop(&mut self) {
+        while !self.backward.is_empty() {
+            self.dequeue();
+        }
     }
 }
 
