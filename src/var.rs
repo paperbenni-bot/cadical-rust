@@ -13,6 +13,15 @@ pub struct Var {
 use crate::internal::Internal;
 
 impl Internal {
+    /// Reset the 'subsume' flags of all variables ('reset_subsume_bits' in
+    /// legacy/src/var.cpp).
+    pub fn reset_subsume_bits(&mut self) {
+        crate::LOG!("marking all variables as not subsume");
+        for idx in 1..=self.max_var {
+            self.flags_mut(idx).subsume = false;
+        }
+    }
+
     /// Check that the variable status statistics are correctly maintained
     /// ('check_var_stats' in C++, only enabled in debug builds).
     pub fn check_var_stats(&mut self) {

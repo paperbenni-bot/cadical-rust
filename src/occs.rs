@@ -76,6 +76,18 @@ impl Internal {
         crate::LOG!("initialized two-sided occurrence counters");
     }
 
+    /// One-sided occurrence counter of a literal ('noccs' in C++).
+    pub fn noccs(&mut self, lit: i32) -> &mut i64 {
+        let idx = self.vlit(lit);
+        &mut self.ntab[idx]
+    }
+
+    /// Read-only variant of 'noccs'.
+    pub fn noccs_of(&self, lit: i32) -> i64 {
+        let idx = self.vlit(lit);
+        self.ntab[idx]
+    }
+
     /// Clear the one-sided occurrence counters ('clear_noccs' in C++).
     pub fn clear_noccs(&mut self) {
         assert!(!self.ntab.is_empty());
