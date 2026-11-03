@@ -3,42 +3,973 @@
 use crate::clause::Clause;
 use crate::elim::Eliminator;
 use crate::internal::Internal;
+use std::cmp::Ordering;
 
 impl Internal {
-    pub fn flush_elimfast_occs(&mut self, _lit: i32) -> i64 {
-        unimplemented!()
+    /*------------------------------------------------------------------------*/
+
+    // Flush garbage clause, check fast elimination limits and return number of
+    // remaining occurrences (or 'fastelimbound + 1' if some limit was hit).
+
+    pub fn flush_elimfast_occs(&mut self, lit: i32) -> i64 {
+        let occslim = self.opts.fastelimocclim as i64;
+        let clslim = self.opts.fastelimclslim as i64;
+        let fastelimbound = self.opts.fastelimbound;
+        let failed = occslim + 1;
+
+        let os = self.occs(lit);
+        let len = os.len();
+        let mut i = 0usize;
+        let mut j = 0usize;
+        let mut res: i64 = 0;
+
+        while i < len {
+            let c = os[i];
+            i += 1;
+            if unsafe { (*c).collect() } {
+                continue;
+            }
+            os[j] = c;
+            j += 1;
+            if unsafe { (*c).size } as i64 > clslim {
+                res = failed;
+                break;
+            }
+            res += 1;
+            if res > occslim {
+                assert!(fastelimbound < 0 || res == failed);
+                break;
+            }
+        }
+
+        if i != j {
+            while i < len {
+                os[j] = os[i];
+                j += 1;
+                i += 1;
+            }
+            os.truncate(j);
+            crate::occs::shrink_occs(os);
+        }
+
+        res
     }
+
+    /*------------------------------------------------------------------------*/
+
+    // Check whether the number of non-tautological resolvents on 'pivot' is
+    // smaller or equal to the number of clauses with 'pivot' or '-pivot'.  This
+    // is the main criteria of bounded variable elimination.  As a side effect
+    // it flushes garbage clauses with that variable, sorts its occurrence lists
+    // (smallest clauses first) and also negates pivot if it has more positive
+    // than negative occurrences.
 
     pub fn elimfast_resolvents_are_bounded(
         &mut self,
-        _eliminator: &mut Eliminator,
-        _pivot: i32,
+        eliminator: &mut Eliminator,
+        pivot: i32,
     ) -> bool {
-        unimplemented!()
+        assert!(eliminator.gates.is_empty());
+        assert!(eliminator.definition_unit == 0);
+
+        self.stats.elimtried += 1;
+
+        assert!(!self.unsat);
+        assert!(self.active(pivot));
+
+        let ps: Vec<*mut Clause> = self.occs(pivot).clone();
+        let ns: Vec<*mut Clause> = self.occs(-pivot).clone();
+
+        let pos = ps.len() as i64;
+        let neg = ns.len() as i64;
+
+        let mut bound = self.opts.fastelimbound as i64;
+
+        if pos == 0 || neg == 0 {
+            return bound >= 0;
+        }
+
+        let sum = pos + neg;
+        let product = pos * neg;
+        if bound > sum {
+            bound = sum;
+        }
+
+        crate::LOG!(
+            "checking number resolvents on {} bounded by {} = {} + {} + {}",
+            pivot,
+            bound,
+            pos,
+            neg,
+            self.opts.fastelimbound
+        );
+
+        if product <= bound {
+            crate::LOG!("fast elimination occurrence limits sufficiently small enough");
+            return true;
+        }
+
+        // Try all resolutions between a positive occurrence (outer loop) of
+        // 'pivot' and a negative occurrence of 'pivot' (inner loop) as long the
+        // bound on non-tautological resolvents is not hit and the size of the
+        // generated resolvents does not exceed the resolvent clause size limit.
+
+        let mut resolvents: i64 = 0; // Non-tautological resolvents.
+
+        for &c in ps.iter() {
+            if self.terminated_asynchronously() {
+                return false;
+            }
+            assert!(!unsafe { (*c).redundant });
+            if unsafe { (*c).garbage } {
+                continue;
+            }
+            for &d in ns.iter() {
+                assert!(!unsafe { (*d).redundant });
+                if unsafe { (*d).garbage } {
+                    continue;
+                }
+                if self.resolve_clauses(eliminator, c, pivot, d, true) {
+                    resolvents += 1;
+                    let size = self.clause.len();
+                    self.clause.clear();
+                    crate::LOG!(
+                        "now at least {} non-tautological resolvents on pivot {}",
+                        resolvents,
+                        pivot
+                    );
+                    if size as i64 > self.opts.fastelimclslim as i64 {
+                        crate::LOG!(
+                            "resolvent size {} too big after {} resolvents on {}",
+                            size,
+                            resolvents,
+                            pivot
+                        );
+                        return false;
+                    }
+                    if resolvents > bound {
+                        crate::LOG!("too many non-tautological resolvents on {}", pivot);
+                        return false;
+                    }
+                } else if self.unsat {
+                    return false;
+                } else if self.val(pivot) != 0 {
+                    return false;
+                } else if self.terminated_asynchronously() {
+                    return false;
+                }
+            }
+        }
+
+        crate::LOG!(
+            "need {} <= {} non-tautological resolvents",
+            resolvents,
+            bound
+        );
+
+        // The number of resolvents is only used in the log message above.
+        //
+        let _ = resolvents;
+
+        true
     }
 
-    pub fn elimfast_add_resolvents(&mut self, _eliminator: &mut Eliminator, _pivot: i32) {
-        unimplemented!()
+    /*------------------------------------------------------------------------*/
+
+    // Add all resolvents on 'pivot' and connect them.
+
+    pub fn elimfast_add_resolvents(&mut self, eliminator: &mut Eliminator, pivot: i32) {
+        assert!(eliminator.gates.is_empty());
+        assert!(eliminator.definition_unit == 0);
+
+        crate::LOG!("adding all resolvents on {}", pivot);
+
+        assert!(self.val(pivot) == 0);
+        assert!(!self.flags(pivot).eliminated());
+
+        let ps: Vec<*mut Clause> = self.occs(pivot).clone();
+        let ns: Vec<*mut Clause> = self.occs(-pivot).clone();
+
+        let mut resolvents: i64 = 0;
+
+        for &c in ps.iter() {
+            if self.unsat {
+                break;
+            }
+            if unsafe { (*c).garbage } {
+                continue;
+            }
+            for &d in ns.iter() {
+                if self.unsat {
+                    break;
+                }
+                if unsafe { (*d).garbage } {
+                    continue;
+                }
+                if !self.resolve_clauses(eliminator, c, pivot, d, false) {
+                    continue;
+                }
+                assert!(!self.lrat || !self.lrat_chain.is_empty());
+                let r = self.elimfast_new_resolved_irredundant_clause();
+                self.elim_update_added_clause(eliminator, r);
+                eliminator.enqueue(r);
+                self.lrat_chain.clear();
+                self.clause.clear();
+                resolvents += 1;
+            }
+        }
+
+        crate::LOG!("added {} resolvents to eliminate {}", resolvents, pivot);
+
+        // The number of resolvents is only used in the log message above.
+        //
+        let _ = resolvents;
     }
+
+    /*------------------------------------------------------------------------*/
+
+    // Add a resolved clause during resolution, e.g., bounded variable
+    // elimination, but do not connect its occurrences here
+    // ('new_resolved_irredundant_clause' in C++).
+
+    fn elimfast_new_resolved_irredundant_clause(&mut self) -> *mut Clause {
+        // TODO: proof->add_derived_clause (clause_id + 1, false, clause,
+        // lrat_chain) as in the C++ version.
+        let res = self.new_clause(false, 0);
+        assert!(!self.watching());
+        res
+    }
+
+    /*------------------------------------------------------------------------*/
+
+    // Mark a variable as eliminated ('mark_eliminated' in 'flags.cpp').
+    //
+    // Note that this helper is a local copy, since the 'flags.cpp' part of the
+    // port does not provide it yet.
+
+    fn elimfast_mark_eliminated(&mut self, lit: i32) {
+        {
+            let f = self.flags_mut(lit);
+            assert!(f.active());
+            f.status = crate::flags::Flags::ELIMINATED;
+        }
+        crate::LOG!("eliminated {}", lit.abs());
+        self.stats.all.eliminated += 1;
+        self.stats.now.eliminated += 1;
+        self.stats.inactive += 1;
+        assert!(self.stats.active > 0);
+        self.stats.active -= 1;
+        assert!(!self.active(lit));
+        assert!(self.flags(lit).eliminated());
+    }
+
+    /*------------------------------------------------------------------------*/
+
+    // Mark all redundant clauses with eliminated (or pure) variables as garbage
+    // ('mark_redundant_clauses_with_eliminated_variables_as_garbage' in
+    // 'elim.cpp').
+    //
+    // Note that this helper is a local copy, since the 'elim.cpp' part of the
+    // port does not provide it yet.
+
+    fn elimfast_mark_redundant_clauses_with_eliminated_variables_as_garbage(&mut self) {
+        let clauses = self.clauses.clone();
+        for &c in clauses.iter() {
+            if unsafe { (*c).garbage } || !unsafe { (*c).redundant } {
+                continue;
+            }
+            let mut clean = true;
+            for &lit in unsafe { (*c).literals.clone() }.iter() {
+                let f = self.flags(lit);
+                if f.eliminated() {
+                    clean = false;
+                    break;
+                }
+                if f.pure() {
+                    clean = false;
+                    break;
+                }
+            }
+            if !clean {
+                self.mark_garbage(c);
+            }
+        }
+    }
+
+    /*------------------------------------------------------------------------*/
+
+    // Try to eliminate 'pivot' by bounded variable elimination.
 
     pub fn try_to_fasteliminate_variable(
         &mut self,
-        _eliminator: &mut Eliminator,
-        _pivot: i32,
-        _deleted_binary_clause: &mut bool,
+        eliminator: &mut Eliminator,
+        pivot: i32,
+        deleted_binary_clause: &mut bool,
     ) {
-        unimplemented!()
+        let mut pivot = pivot;
+
+        if !self.active(pivot) {
+            return;
+        }
+        assert!(!self.frozen(pivot));
+
+        // First flush garbage clauses and check limits.
+
+        let occ_bound = self.opts.fastelimocclim as i64;
+        let mut bound = self.opts.fastelimbound as i64;
+
+        let mut pos = self.flush_elimfast_occs(pivot);
+        let mut neg = self.flush_elimfast_occs(-pivot);
+
+        if neg != 0 && pos > occ_bound {
+            crate::LOG!("too many occurrences thus not eliminated {}", pivot);
+            assert!(!eliminator.schedule.contains(pivot.unsigned_abs()));
+            return;
+        }
+
+        if pos != 0 && neg > occ_bound {
+            crate::LOG!("too many occurrences thus not eliminated {}", -pivot);
+            assert!(!eliminator.schedule.contains(pivot.unsigned_abs()));
+            return;
+        }
+
+        let product = pos * neg;
+        let sum = pos + neg;
+        if bound > sum {
+            bound = sum;
+        }
+
+        if pos > neg {
+            pivot = -pivot;
+            std::mem::swap(&mut pos, &mut neg);
+        }
+
+        crate::LOG!(
+            "pivot {} occurs positively {} times and negatively {} times",
+            pivot,
+            pos,
+            neg
+        );
+
+        assert!(!eliminator.schedule.contains(pivot.unsigned_abs()));
+        assert!(pos <= neg);
+
+        crate::LOG!("trying to eliminate {}", pivot);
+        assert!(!self.flags(pivot).eliminated());
+
+        // Sort occurrence lists, such that shorter clauses come first.
+        {
+            let ps = self.occs(pivot);
+            ps.sort_by(|a, b| {
+                let (a, b) = unsafe { (&**a, &**b) };
+                if crate::clause::clause_smaller_size(a, b) {
+                    Ordering::Less
+                } else if crate::clause::clause_smaller_size(b, a) {
+                    Ordering::Greater
+                } else {
+                    Ordering::Equal
+                }
+            });
+        }
+        {
+            let ns = self.occs(-pivot);
+            ns.sort_by(|a, b| {
+                let (a, b) = unsafe { (&**a, &**b) };
+                if crate::clause::clause_smaller_size(a, b) {
+                    Ordering::Less
+                } else if crate::clause::clause_smaller_size(b, a) {
+                    Ordering::Greater
+                } else {
+                    Ordering::Equal
+                }
+            });
+        }
+
+        if !self.unsat && self.val(pivot) == 0 {
+            if product <= bound || self.elimfast_resolvents_are_bounded(eliminator, pivot) {
+                crate::LOG!("number of resolvents on {} are bounded", pivot);
+                self.elimfast_add_resolvents(eliminator, pivot);
+                if !self.unsat {
+                    self.mark_eliminated_clauses_as_garbage(eliminator, pivot, deleted_binary_clause);
+                }
+                if self.active(pivot) {
+                    self.elimfast_mark_eliminated(pivot);
+                }
+            } else {
+                crate::LOG!("too many resolvents on {} so not eliminated", pivot);
+            }
+        }
+
+        self.unmark_gate_clauses(eliminator);
+        self.elim_backward_clauses(eliminator);
     }
 
-    pub fn elimfast_round(
-        &mut self,
-        _completed: &mut bool,
-        _deleted_binary_clause: &mut bool,
-    ) -> i32 {
-        unimplemented!()
+    /*------------------------------------------------------------------------*/
+
+    // This function performs one round of bounded variable elimination and
+    // returns the number of eliminated variables. The additional result
+    // 'completed' is true if this elimination round ran to completion (all
+    // variables have been tried).  Otherwise it was asynchronously terminated
+    // or the resolution limit was hit.
+
+    pub fn elimfast_round(&mut self, completed: &mut bool, deleted_binary_clause: &mut bool) -> i32 {
+        assert!(self.opts.fastelim != 0);
+        assert!(!self.unsat);
+        if self.terminated_asynchronously() {
+            return 0;
+        }
+
+        // START_SIMPLIFIER (fastelim, ELIM);
+
+        self.stats.elimfastrounds += 1;
+
+        assert!(self.level == 0);
+
+        let resolution_limit: i64;
+
+        if self.opts.elimlimited != 0 {
+            let mut delta = self.stats.propagations.search;
+            delta = (delta as f64 * (1e-3 * self.opts.elimeffort as f64)) as i64;
+            if delta < self.opts.elimmineff as i64 {
+                delta = self.opts.elimmineff as i64;
+            }
+            if delta > self.opts.elimmaxeff as i64 {
+                delta = self.opts.elimmaxeff as i64;
+            }
+
+            crate::PHASE!(
+                "fastelim-round",
+                self.stats.elimfastrounds,
+                "limit of {} resolutions",
+                delta
+            );
+
+            resolution_limit = self.stats.elimres + delta;
+        } else {
+            crate::PHASE!(
+                "fastelim-round",
+                self.stats.elimfastrounds,
+                "resolutions unlimited"
+            );
+            resolution_limit = i64::MAX;
+        }
+
+        self.init_noccs();
+
+        // First compute the number of occurrences of each literal and at the same
+        // time mark satisfied clauses and update 'elim' flags of variables in
+        // clauses with root level assigned literals (both false and true).
+
+        let clauses = self.clauses.clone();
+
+        for &c in clauses.iter() {
+            if self.terminated_asynchronously() {
+                break;
+            }
+            if unsafe { (*c).garbage } || unsafe { (*c).redundant } {
+                continue;
+            }
+            let mut satisfied = false;
+            let mut falsified = false;
+            for &lit in unsafe { (*c).literals.clone() }.iter() {
+                let tmp = self.val(lit);
+                if tmp > 0 {
+                    satisfied = true;
+                } else if tmp < 0 {
+                    falsified = true;
+                } else {
+                    assert!(self.active(lit));
+                }
+            }
+            if satisfied {
+                self.mark_garbage(c); // forces more precise counts
+            } else {
+                for &lit in unsafe { (*c).literals.clone() }.iter() {
+                    if !self.active(lit) {
+                        continue;
+                    }
+                    if falsified {
+                        self.mark_elim(lit); // simulate unit propagation
+                    }
+                    *self.noccs(lit) += 1;
+                }
+            }
+        }
+
+        self.init_occs();
+
+        let mut eliminator = Eliminator::new(&mut *self as *mut Internal);
+
+        // The 'ElimSchedule' of 'elim.hpp' is a heap which is ordered by the
+        // elimination score of the variables (the 'elim_more' comparator of
+        // 'elim.cpp').  It is shared with the elimination code in 'elim.cpp'
+        // which updates the schedule when clauses are added or removed.
+
+        // Now find elimination candidates which occurred in clauses removed since
+        // the last time we ran bounded variable elimination, which in turned
+        // triggered their 'elim' bit to be set.
+
+        for idx in 1..=self.max_var {
+            if !self.active(idx) {
+                continue;
+            }
+            if self.frozen(idx) {
+                continue;
+            }
+            if !self.flags(idx).elim {
+                continue;
+            }
+            crate::LOG!("scheduling {} for elimination initially", idx);
+            eliminator.schedule.push_back(idx as u32);
+        }
+
+        eliminator.schedule.shrink();
+
+        let scheduled = eliminator.schedule.size() as i64;
+
+        crate::PHASE!(
+            "fastelim-round",
+            self.stats.elimfastrounds,
+            "scheduled {} variables {:.0}% for elimination",
+            scheduled,
+            crate::util::percent(scheduled as f64, self.stats.active as f64)
+        );
+
+        // Connect irredundant clauses.
+
+        for &c in clauses.iter() {
+            if self.terminated_asynchronously() {
+                break;
+            }
+            if !unsafe { (*c).garbage } && !unsafe { (*c).redundant } {
+                for &lit in unsafe { (*c).literals.clone() }.iter() {
+                    if self.active(lit) {
+                        self.occs(lit).push(c);
+                    }
+                }
+            }
+        }
+
+        let old_resolutions = self.stats.elimres;
+        let old_eliminated = self.stats.all.eliminated;
+        let old_fixed = self.stats.all.fixed;
+
+        // Limit on garbage literals during variable elimination. If the limit is
+        // hit a garbage collection is performed.
+
+        let garbage_limit = (2 * self.stats.irrlits / 3) + (1 << 20);
+
+        // Main loops tries to eliminate variables according to the schedule. The
+        // schedule is updated dynamically and variables are potentially
+        // rescheduled to be tried again if they occur in a removed clause.
+
+        let mut tried: i64 = 0;
+
+        while !self.unsat
+            && !self.terminated_asynchronously()
+            && self.stats.elimres <= resolution_limit
+            && !eliminator.schedule.empty()
+        {
+            let idx = eliminator.schedule.front() as i32;
+            eliminator.schedule.pop_front();
+            self.flags_mut(idx).elim = false;
+            self.try_to_fasteliminate_variable(&mut eliminator, idx, deleted_binary_clause);
+            tried += 1;
+            if self.stats.garbage.literals <= garbage_limit {
+                continue;
+            }
+            self.elimfast_mark_redundant_clauses_with_eliminated_variables_as_garbage();
+            self.garbage_collection();
+        }
+
+        // If the schedule is empty all variables have been tried (even
+        // rescheduled ones).  Otherwise asynchronous termination happened or we
+        // ran into the resolution limit (or derived unsatisfiability).
+
+        *completed = eliminator.schedule.size() == 0;
+
+        crate::PHASE!(
+            "fastelim-round",
+            self.stats.elimfastrounds,
+            "tried to eliminate {} variables {:.0}% ({} remain)",
+            tried,
+            crate::util::percent(tried as f64, scheduled as f64),
+            eliminator.schedule.size()
+        );
+
+        eliminator.schedule.erase();
+
+        self.reset_occs();
+        self.reset_noccs();
+
+        // Mark all redundant clauses with eliminated variables as garbage.
+
+        if !self.unsat {
+            self.elimfast_mark_redundant_clauses_with_eliminated_variables_as_garbage();
+        }
+
+        let eliminated = self.stats.all.eliminated - old_eliminated;
+        self.stats.all.fasteliminated += eliminated;
+
+        let resolutions = self.stats.elimres - old_resolutions;
+
+        crate::PHASE!(
+            "fastelim-round",
+            self.stats.elimfastrounds,
+            "eliminated {} variables {:.0}% in {} resolutions",
+            eliminated,
+            crate::util::percent(eliminated as f64, scheduled as f64),
+            resolutions
+        );
+
+        let units = self.stats.all.fixed - old_fixed;
+
+        self.report(
+            'e',
+            if self.opts.reportall == 0 && (eliminated + units) == 0 {
+                1
+            } else {
+                0
+            },
+        );
+
+        // STOP_SIMPLIFIER (fastelim, ELIM);
+
+        // The values above are only used in the phase messages, which are
+        // currently not printed.
+        //
+        let _ = (eliminated, units, tried, scheduled, resolutions);
+
+        eliminated as i32 // non-zero if successful
     }
+
+    /*------------------------------------------------------------------------*/
 
     pub fn elimfast(&mut self) {
-        unimplemented!()
+        if self.unsat {
+            return;
+        }
+        if self.terminated_asynchronously() {
+            return;
+        }
+        if self.level != 0 {
+            self.backtrack(0);
+        }
+        if !self.propagate() {
+            self.learn_empty_clause();
+            return;
+        }
+
+        self.stats.elimfastphases += 1;
+
+        crate::PHASE!(
+            "fastelim-phase",
+            self.stats.elimfastphases,
+            "starting at most {} elimination rounds",
+            self.opts.fastelimrounds
+        );
+
+        if self.external_prop {
+            assert!(self.level == 0);
+            self.private_steps = true;
+        }
+
+        let old_active_variables = self.stats.active;
+        let old_eliminated = self.stats.all.eliminated;
+
+        self.reset_watches(); // saves lots of memory
+
+        // Alternate one round of bounded variable elimination ('elim_round') and
+        // subsumption ('subsume_round'), blocked ('block') and covered clause
+        // elimination ('cover') until nothing changes, or the round limit is hit.
+        // The loop also aborts early if no variable could be eliminated, the
+        // empty clause is resolved, it is asynchronously terminated or a
+        // resolution limit is hit.
+
+        // This variable determines whether the whole loop of this bounded
+        // variable elimination phase ('elim') ran until completion.  This
+        // potentially triggers an incremental increase of the elimination bound.
+
+        let mut phase_complete = false;
+        let mut deleted_binary_clause = false;
+
+        let mut round = 1;
+
+        let mut round_complete = false;
+
+        while !self.unsat && !phase_complete && !self.terminated_asynchronously() {
+            let eliminated = self.elimfast_round(&mut round_complete, &mut deleted_binary_clause) as i64;
+
+            // The number of eliminated variables is only used in the phase
+            // messages below, which are currently not printed.
+            //
+            let _ = eliminated;
+
+            if !round_complete {
+                crate::PHASE!(
+                    "fastelim-phase",
+                    self.stats.elimphases,
+                    "last round {} incomplete {}",
+                    round,
+                    if eliminated != 0 {
+                        "but successful"
+                    } else {
+                        "and unsuccessful"
+                    }
+                );
+                assert!(!phase_complete);
+                break;
+            }
+
+            if round >= self.opts.fastelimrounds {
+                crate::PHASE!(
+                    "fastelim-phase",
+                    self.stats.elimphases,
+                    "round limit {} hit ({})",
+                    round,
+                    if eliminated != 0 {
+                        "though last round successful"
+                    } else {
+                        "last round unsuccessful anyhow"
+                    }
+                );
+                assert!(!phase_complete);
+                break;
+            }
+            round += 1;
+
+            // Prioritize 'subsumption' over blocked and covered clause elimination.
+
+            if self.subsume_round() {
+                continue;
+            }
+
+            // Was not able to generate new variable elimination candidates after
+            // variable elimination round, neither through subsumption, nor blocked,
+            // nor covered clause elimination.
+
+            crate::PHASE!(
+                "fastelim-phase",
+                self.stats.elimphases,
+                "no new variable elimination candidates"
+            );
+
+            assert!(round_complete);
+            phase_complete = true;
+        }
+
+        for idx in 1..=self.max_var {
+            if self.active(idx) {
+                self.flags_mut(idx).elim = true;
+            }
+        }
+
+        if phase_complete {
+            self.stats.elimcompleted += 1;
+            crate::PHASE!(
+                "fastelim-phase",
+                self.stats.elimphases,
+                "fully completed elimination {} at elimination bound {}",
+                self.stats.elimcompleted,
+                self.lim.elimbound
+            );
+        } else {
+            crate::PHASE!(
+                "fastelim-phase",
+                self.stats.elimphases,
+                "incomplete elimination {} at elimination bound {}",
+                self.stats.elimcompleted + 1,
+                self.lim.elimbound
+            );
+        }
+
+        if deleted_binary_clause {
+            self.delete_garbage_clauses();
+        }
+        self.init_watches();
+        self.connect_watches(false);
+
+        if self.unsat {
+            crate::LOG!("elimination derived empty clause");
+        } else if self.propagated < self.trail.len() {
+            crate::LOG!(
+                "elimination produced {} units",
+                self.trail.len() - self.propagated
+            );
+            if !self.propagate() {
+                crate::LOG!("propagating units after elimination results in empty clause");
+                self.learn_empty_clause();
+            }
+        }
+
+        let eliminated = self.stats.all.eliminated - old_eliminated;
+
+        crate::PHASE!(
+            "fastelim-phase",
+            self.stats.elimphases,
+            "eliminated {} variables {:.2}%",
+            eliminated,
+            crate::util::percent(eliminated as f64, old_active_variables as f64)
+        );
+
+        // The values above are only used in the phase messages, which are
+        // currently not printed.
+        //
+        let _ = (eliminated, old_active_variables);
+
+        if self.external_prop {
+            assert!(self.level == 0);
+            self.private_steps = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flags::Flags;
+    use crate::var::Var;
+
+    /// Minimal 'Internal' setup which is sufficient for testing the
+    /// occurrence list handling of the fast elimination (no assignments, all
+    /// variables active).
+    fn new_internal(max_var: i32) -> Internal {
+        let mut internal = Internal::default();
+        let nvars = (max_var + 1) as usize;
+        internal.max_var = max_var;
+        internal.vals = Box::into_raw(vec![0i8; 2 * nvars].into_boxed_slice()) as *mut i8;
+        internal.marks = vec![0i8; nvars];
+        internal.ftab = vec![Flags::default(); nvars];
+        internal.vtab = vec![Var::default(); nvars];
+        internal.stats.active = max_var as i64;
+        internal
+    }
+
+    fn new_clause(literals: Vec<i32>) -> *mut Clause {
+        Box::into_raw(Box::new(Clause::new(0, false, 0, literals)))
+    }
+
+    #[test]
+    fn test_flush_elimfast_occs_flushed_garbage_clauses() {
+        let mut internal = new_internal(3);
+        internal.init_occs();
+
+        let c1 = new_clause(vec![1, 2]);
+        let c2 = new_clause(vec![1, 3]);
+        let c3 = new_clause(vec![1, 2, 3]);
+
+        internal.occs(1).push(c1);
+        internal.occs(1).push(c2);
+        internal.occs(1).push(c3);
+
+        // The second clause is garbage and thus flushed from the list.
+        unsafe { (*c2).garbage = true };
+
+        assert_eq!(internal.flush_elimfast_occs(1), 2);
+        assert_eq!(internal.occs(1).len(), 2);
+        assert_eq!(internal.occs(1)[0], c1);
+        assert_eq!(internal.occs(1)[1], c3);
+
+        unsafe {
+            drop(Box::from_raw(c1));
+            drop(Box::from_raw(c2));
+            drop(Box::from_raw(c3));
+        }
+    }
+
+    #[test]
+    fn test_flush_elimfast_occs_hits_occurrence_limit() {
+        let mut internal = new_internal(3);
+        internal.init_occs();
+        internal.opts.fastelimocclim = 2;
+
+        let c1 = new_clause(vec![1, 2]);
+        let c2 = new_clause(vec![1, 3]);
+        let c3 = new_clause(vec![1, 2]);
+
+        internal.occs(1).push(c1);
+        internal.occs(1).push(c2);
+        internal.occs(1).push(c3);
+
+        // The third occurrence exceeds the limit and thus the limit plus one
+        // is returned.
+        assert_eq!(internal.flush_elimfast_occs(1), 3);
+        assert_eq!(internal.occs(1).len(), 3);
+
+        unsafe {
+            drop(Box::from_raw(c1));
+            drop(Box::from_raw(c2));
+            drop(Box::from_raw(c3));
+        }
+    }
+
+    #[test]
+    fn test_flush_elimfast_occs_hits_clause_size_limit() {
+        let mut internal = new_internal(3);
+        internal.init_occs();
+        internal.opts.fastelimclslim = 2;
+
+        let c1 = new_clause(vec![1, 2]);
+        let c2 = new_clause(vec![1, 2, 3]);
+
+        internal.occs(1).push(c1);
+        internal.occs(1).push(c2);
+
+        // The second clause is too large and thus the occurrence limit plus
+        // one is returned.
+        assert_eq!(internal.flush_elimfast_occs(1), internal.opts.fastelimocclim as i64 + 1);
+
+        unsafe {
+            drop(Box::from_raw(c1));
+            drop(Box::from_raw(c2));
+        }
+    }
+
+    #[test]
+    fn test_elim_schedule_is_ordered_by_elimination_score() {
+        let mut internal = new_internal(3);
+        internal.init_noccs();
+
+        // The variable '1' occurs in both phases and thus has a much higher
+        // elimination score than the variable '2' which only occurs
+        // positively.
+        *internal.noccs(1) = 1;
+        *internal.noccs(-1) = 1;
+        *internal.noccs(2) = 2;
+
+        let mut eliminator = Eliminator::new(&mut internal as *mut Internal);
+        eliminator.schedule.push_back(1);
+        eliminator.schedule.push_back(2);
+
+        // The schedule is a heap which is ordered by the 'elim_more'
+        // comparator of 'elim.cpp'.  As this comparator is inverted with
+        // respect to the elimination score, the variable with the *lowest*
+        // score is popped first.
+        assert_eq!(eliminator.schedule.front(), 2);
+        assert_eq!(eliminator.schedule.pop_front(), 2);
+        assert_eq!(eliminator.schedule.front(), 1);
+        assert_eq!(eliminator.schedule.pop_front(), 1);
+        assert!(eliminator.schedule.empty());
+    }
+
+    #[test]
+    fn test_elim_schedule_breaks_ties_with_smaller_variable_first() {
+        let mut internal = new_internal(3);
+        internal.init_noccs();
+
+        *internal.noccs(1) = 1;
+        *internal.noccs(-1) = 1;
+        *internal.noccs(2) = 1;
+        *internal.noccs(-2) = 1;
+
+        let mut eliminator = Eliminator::new(&mut internal as *mut Internal);
+        eliminator.schedule.push_back(1);
+        eliminator.schedule.push_back(2);
+
+        // Both variables have the same score and thus the smaller one is
+        // eliminated first.
+        assert_eq!(eliminator.schedule.front(), 1);
+        assert_eq!(eliminator.schedule.pop_front(), 1);
+        assert_eq!(eliminator.schedule.front(), 2);
     }
 }

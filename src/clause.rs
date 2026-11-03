@@ -228,6 +228,25 @@ impl Internal {
         ptr
     }
 
+    /// Add a new clause with same glue and redundancy as 'orig' but literals
+    /// are assumed to be in the global 'clause' buffer ('new_clause_as' in
+    /// legacy/src/clause.cpp).
+    pub fn new_clause_as(&mut self, orig: *const Clause) -> *mut Clause {
+        if self.external != 0 {
+            // TODO: external->check_learned_clause ();
+        }
+        let (new_glue, redundant) = unsafe { ((*orig).glue, (*orig).redundant) };
+        let res = self.new_clause(redundant, new_glue);
+        if self.proof != 0 {
+            let proof = self.proof as *mut crate::proof::Proof;
+            let chain = self.lrat_chain.clone();
+            unsafe { (*proof).add_derived_clause_clause(res, &chain) };
+        }
+        assert!(self.watching());
+        self.watch_clause(res);
+        res
+    }
+
     /// Add learned new clause during conflict analysis and watch it.
     /// Requires that the clause is at least of size 2, and the first two
     /// literals are assigned at the highest decision level

@@ -1,6 +1,7 @@
 // Ported from legacy/src/elim.cpp and legacy/src/elim.hpp
 
 use crate::clause::Clause;
+use crate::heap::Heap;
 use crate::internal::Internal;
 
 /// The 'Eliminator' of 'elim.hpp' (shared by 'elim.cpp' and 'backward.cpp').
@@ -11,10 +12,73 @@ pub struct Eliminator {
     pub marked: Vec<i32>,
     pub definition_unit: i32,
     pub gatetype: i32,
+    /// The schedule of the variables to eliminate ('ElimSchedule' in
+    /// 'elim.hpp').
+    ///
+    /// This is a heap of the variables which are ordered by their elimination
+    /// score (the 'elim_more' comparator of 'elim.cpp').  It is shared with
+    /// the elimination code in 'elim.cpp' which updates the schedule whenever
+    /// clauses are added or removed.
+    pub schedule: Heap<Box<dyn Fn(u32, u32) -> bool>>,
+}
+
+/// The elimination score of a variable, which is used to order the variables
+/// in the schedule of an elimination round ('compute_elim_score' and
+/// 'elim_more' in 'elim.cpp').
+///
+/// The score is computed from the number of occurrences of the two literals of
+/// the variable, which are stored in the 'noccs' table.  Since the number of
+/// occurrences changes while an elimination round is running, the score is
+/// always read from the current state of that table.
+fn elim_score(internal: *mut Internal, lit: u32) -> f64 {
+    unsafe {
+        let vidx = lit as usize;
+        if vidx > (*internal).max_var as usize {
+            return 0.0;
+        }
+        let ntab = (*internal).ntab.as_ptr();
+        if 2 * vidx + 1 >= (*internal).ntab.len() {
+            return 0.0;
+        }
+        let pos = *ntab.add(2 * vidx) as f64;
+        let neg = *ntab.add(2 * vidx + 1) as f64;
+        if pos == 0.0 {
+            return -neg;
+        }
+        if neg == 0.0 {
+            return -pos;
+        }
+        let elimsum = (*internal).opts.elimsum as f64;
+        let elimprod = (*internal).opts.elimprod as f64;
+        let mut sum = 0.0;
+        let mut prod = 0.0;
+        if elimsum != 0.0 {
+            sum = elimsum * (pos + neg);
+        }
+        if elimprod != 0.0 {
+            prod = elimprod * (pos * neg);
+        }
+        prod + sum
+    }
 }
 
 impl Eliminator {
     pub fn new(internal: *mut Internal) -> Self {
+        // The comparator of the schedule is the 'elim_more' functor of
+        // 'elim.cpp', which orders the variables by their elimination score.
+        let ptr = internal;
+        let less: Box<dyn Fn(u32, u32) -> bool> = Box::new(move |a: u32, b: u32| -> bool {
+            let s = elim_score(ptr, a);
+            let t = elim_score(ptr, b);
+            if s > t {
+                return true;
+            }
+            if s < t {
+                return false;
+            }
+            a > b
+        });
+        let schedule = Heap::new(less);
         Eliminator {
             internal,
             backward: Vec::new(),
@@ -22,6 +86,7 @@ impl Eliminator {
             marked: Vec::new(),
             definition_unit: 0,
             gatetype: 0,
+            schedule,
         }
     }
 

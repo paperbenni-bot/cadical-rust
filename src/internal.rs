@@ -659,6 +659,25 @@ impl Internal {
         (f.assumed as u32 & bit) != 0
     }
 
+    /// Mark a variable as substituted, i.e., it has been replaced by its
+    /// representative during 'decompose' ('mark_substituted' in
+    /// legacy/src/flags.cpp).
+    pub fn mark_substituted(&mut self, lit: i32) {
+        {
+            let f = self.flags_mut(lit);
+            assert!(f.status == Flags::ACTIVE);
+            f.status = Flags::SUBSTITUTED;
+        }
+        crate::LOG!("substituted {}", lit.abs());
+        self.stats.all.substituted += 1;
+        self.stats.now.substituted += 1;
+        self.stats.inactive += 1;
+        assert!(self.stats.active > 0);
+        self.stats.active -= 1;
+        assert!(!self.active(lit));
+        assert!(self.flags(lit).substituted());
+    }
+
     /// Update queue to point to last potentially still unassigned variable.
     /// All variables after 'queue.unassigned' in bump order are assumed to be
     /// assigned.  Then update the 'queue.bumped' field and log it.  This is
