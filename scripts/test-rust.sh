@@ -6,6 +6,11 @@
 # instead of the Rust test harness.  This script creates a temporary library
 # crate from the sources (without the C++ build script) and runs the tests
 # there.
+#
+# The 'kitten' sub-solver (used by the sweeping phase) is a C library which is
+# compiled by the main 'build.rs'.  Since the temporary crate has no build
+# script we compile 'legacy/src/kitten.c' here as well, so that the tests can
+# exercise the sweeping code paths.
 set -e
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -36,11 +41,44 @@ with open(lib, 'w') as f:
 os.remove(main)
 EOF
 
+# Build the 'kitten' C library used by the sweeping phase.
+cat > "$WORK/build.rs" <<'EOF'
+use std::process::Command;
+
+fn main () {
+    let root = std::env::var ("CADICAL_ROOT").expect ("CADICAL_ROOT not set");
+    let out = std::env::var ("OUT_DIR").unwrap ();
+    let obj = format!("{}/kitten.o", out);
+    let lib = format!("{}/libkitten.a", out);
+    let source = format!("{}/legacy/src/kitten.c", root);
+    println!("cargo:rerun-if-changed={}", source);
+    let status = Command::new ("cc")
+        .args (["-c", "-O2", "-DNDEBUG", "-I"])
+        .arg (format!("{}/legacy/src", root))
+        .arg (&source)
+        .arg ("-o")
+        .arg (&obj)
+        .status ()
+        .expect ("failed to run the C compiler");
+    assert! (status.success ());
+    let status = Command::new ("ar")
+        .args (["rcs"])
+        .arg (&lib)
+        .arg (&obj)
+        .status ()
+        .expect ("failed to run 'ar'");
+    assert! (status.success ());
+    println!("cargo:rustc-link-search=native={}", out);
+    println!("cargo:rustc-link-lib=static=kitten");
+}
+EOF
+
 cat > "$WORK/Cargo.toml" <<'EOF'
 [package]
 name = "cadical"
 version = "3.0.1"
 edition = "2021"
+build = "build.rs"
 
 [lib]
 name = "cadical"
@@ -48,4 +86,4 @@ path = "src/lib.rs"
 EOF
 
 cd "$WORK"
-cargo test --lib "$@"
+CADICAL_ROOT="$ROOT" cargo test --lib "$@"

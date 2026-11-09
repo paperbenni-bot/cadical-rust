@@ -59,6 +59,7 @@ mod flip;
 mod frattracer;
 mod gates;
 mod instantiate;
+mod kitten;
 mod lookahead;
 mod lucky;
 mod minimize;
