@@ -2,8 +2,66 @@
 
 use crate::clause::Clause;
 use crate::internal::Internal;
+use crate::solver::ExternalPropagator;
 
 impl Internal {
+    /*------------------------------------------------------------------*/
+    // Callback plumbing for the connected external propagator
+    // ('external->propagator' in C++): the boxed trait object is
+    // taken out while one of its methods is invoked (so the
+    // '&mut self' of the propagator does not alias the '&mut
+    // Internal' borrow) and put back afterwards.  The 'propagator'
+    // flag stays set throughout, so presence checks and re-entrant
+    // 'Solver' calls from inside a callback still see a connected
+    // propagator.  Invocations are guarded by the caller the way
+    // upstream guards the dereference of 'external->propagator'.
+
+    fn take_external_propagator(&mut self) -> Option<Box<dyn ExternalPropagator>> {
+        self.external_propagator.take()
+    }
+
+    fn put_external_propagator(
+        &mut self,
+        propagator: Option<Box<dyn ExternalPropagator>>,
+    ) {
+        if self.external_propagator.is_none() {
+            self.external_propagator = propagator;
+        }
+    }
+
+    /// Whether 'elit' is currently an observed external variable
+    /// ('External::observed' in C++, on the merged 'is_observed').
+    fn external_observed_elit(&self, elit: i32) -> bool {
+        let eidx = elit.unsigned_abs() as i32;
+        eidx <= self.ext_max_var
+            && (eidx as usize) < self.is_observed.len()
+            && self.is_observed[eidx as usize]
+    }
+
+    /// The internal literal of an external literal via the 'e2i'
+    /// mapping (0 if there is no mapping yet).
+    fn internal_lit_of_elit(&self, elit: i32) -> i32 {
+        let eidx = elit.unsigned_abs() as usize;
+        if eidx == 0 || eidx >= self.e2i.len() {
+            return 0;
+        }
+        let ilit = self.e2i[eidx];
+        if elit < 0 {
+            -ilit
+        } else {
+            ilit
+        }
+    }
+
+    /// The current value of an external literal
+    /// ('External::current_val' in C++).
+    fn external_current_val(&self, elit: i32) -> i8 {
+        let ilit = self.internal_lit_of_elit(elit);
+        if ilit == 0 {
+            return 0;
+        }
+        self.val(ilit)
+    }
     pub fn add_observed_var(&mut self, ilit: i32) {
         let idx = self.vidx(ilit) as usize;
         if idx >= self.relevanttab.len() {
@@ -96,8 +154,19 @@ impl Internal {
         start_new_level: bool,
     ) {
         if start_new_level {
+            if !assigned.is_empty() {
+                let batch = std::mem::take(assigned);
+                if let Some(mut propagator) = self.take_external_propagator() {
+                    propagator.notify_assignment(&batch);
+                    self.put_external_propagator(Some(propagator));
+                }
+            }
             assigned.clear();
             self.notified_level += 1;
+            if let Some(mut propagator) = self.take_external_propagator() {
+                propagator.notify_new_decision_level();
+                self.put_external_propagator(Some(propagator));
+            }
         }
         let mut j = start_level as usize;
         while j < end_level as usize && j < self.trail.len() {
@@ -107,12 +176,19 @@ impl Internal {
                 if elit != 0 {
                     let eidx = elit.unsigned_abs() as usize;
                     let is_evar = if eidx < self.ervars.len() { self.ervars[eidx] } else { false };
-                    if !is_evar {
+                    if !is_evar && self.external_observed_elit(elit) {
                         assigned.push(elit);
                     }
                 }
             }
             j += 1;
+        }
+        if !assigned.is_empty() {
+            let batch = std::mem::take(assigned);
+            if let Some(mut propagator) = self.take_external_propagator() {
+                propagator.notify_assignment(&batch);
+                self.put_external_propagator(Some(propagator));
+            }
         }
         assigned.clear();
     }
@@ -169,21 +245,157 @@ impl Internal {
         self.backtrack(new_level);
     }
 
+    /// ('Internal::external_propagate' in legacy/src/extprop.cpp.)
     pub fn external_propagate(&mut self) -> bool {
         if self.unsat {
             return self.conflict.is_null();
         }
+        let before = self.num_assigned;
         let mut cb_repropagate_needed = true;
-        while cb_repropagate_needed && self.conflict.is_null() && self.external_prop && !self.external_prop_is_lazy && !self.private_steps {
+        while cb_repropagate_needed
+            && self.conflict.is_null()
+            && self.external_prop
+            && !self.external_prop_is_lazy
+            && !self.private_steps
+        {
             cb_repropagate_needed = false;
             self.notify_assignments();
+
+            // Ask for external propagations (possibly several).
+            let mut elit = match self.take_external_propagator() {
+                Some(mut propagator) => {
+                    let elit = propagator.cb_propagate();
+                    self.put_external_propagator(Some(propagator));
+                    elit
+                }
+                None => 0,
+            };
+            self.stats.up_cb += 1;
+            self.stats.up_cb_prop += 1;
+            while elit != 0 {
+                assert!(
+                    self.external_observed_elit(elit),
+                    "external propagations are only allowed over observed variables."
+                );
+                let ilit = self.internal_lit_of_elit(elit);
+                assert!(ilit != 0);
+                let tmp = self.val(ilit);
+                if tmp == 0 {
+                    // Not assigned yet: it can be propagated.
+                    if self.level == 0 {
+                        self.learn_external_reason_clause(ilit, elit, false);
+                    } else {
+                        self.search_assign_external(ilit);
+                    }
+                    self.stats.up_cb_prop_assign += 1;
+                    if self.unsat || !self.conflict.is_null() {
+                        break;
+                    }
+                    self.propagate();
+                    if self.unsat || !self.conflict.is_null() {
+                        break;
+                    }
+                    self.notify_assignments();
+                } else if tmp < 0 {
+                    // Falsified under the current assignment: learn
+                    // the reason clause (which conflicts).
+                    self.stats.up_cb_prop_clash += 1;
+                    let level_before = self.level;
+                    let assigned = self.num_assigned;
+                    self.learn_external_reason_clause(ilit, elit, false);
+                    let trail_changed = self.num_assigned != assigned
+                        || self.level != level_before
+                        || self.propagated < self.trail.len();
+                    if self.unsat || !self.conflict.is_null() {
+                        break;
+                    }
+                    if trail_changed {
+                        self.propagate();
+                        if self.unsat || !self.conflict.is_null() {
+                            break;
+                        }
+                        self.notify_assignments();
+                    }
+                }
+                // else (tmp > 0): satisfied, nothing happens.
+                elit = match self.take_external_propagator() {
+                    Some(mut propagator) => {
+                        let elit = propagator.cb_propagate();
+                        self.put_external_propagator(Some(propagator));
+                        elit
+                    }
+                    None => 0,
+                };
+                self.stats.up_cb += 1;
+                self.stats.up_cb_prop += 1;
+            }
+
+            if !self.unsat && self.conflict.is_null() {
+                let mut level_before = self.level;
+                let mut assigned = self.num_assigned;
+                let mut has_external_clause = self.ask_external_clause();
+                self.stats.up_cb += 1;
+                self.stats.up_cb_add += 1;
+
+                // A new observed variable may have triggered a
+                // backtrack during the ask, so propagate first.
+                let trail_changed = self.num_assigned != assigned
+                    || self.level != level_before
+                    || self.propagated < self.trail.len();
+                if trail_changed {
+                    self.propagate();
+                    // Upstream: `if (!unsat || !conflict) notify...`.
+                    if !self.unsat || self.conflict.is_null() {
+                        self.notify_assignments();
+                    }
+                }
+
+                while has_external_clause {
+                    level_before = self.level;
+                    assigned = self.num_assigned;
+                    self.add_external_clause(0, false);
+                    let trail_changed = self.num_assigned != assigned
+                        || self.level != level_before
+                        || self.propagated < self.trail.len();
+                    cb_repropagate_needed = true;
+                    if self.unsat || !self.conflict.is_null() {
+                        cb_repropagate_needed = false;
+                        break;
+                    }
+                    if trail_changed {
+                        self.propagate();
+                        if self.unsat || !self.conflict.is_null() {
+                            cb_repropagate_needed = false;
+                            break;
+                        }
+                        self.notify_assignments();
+                    }
+                    has_external_clause = self.ask_external_clause();
+                    self.stats.up_cb += 1;
+                    self.stats.up_cb_add += 1;
+                }
+            }
+        }
+        if before < self.num_assigned {
+            self.did_external_prop = true;
         }
         self.conflict.is_null()
     }
 
+    /// ('Internal::ask_external_clause' in legacy/src/extprop.cpp.)
     pub fn ask_external_clause(&mut self) -> bool {
         self.ext_clause_forgettable = false;
-        false
+        let mut forgettable = false;
+        let res = match self.take_external_propagator() {
+            Some(mut propagator) => {
+                let res = propagator.cb_has_external_clause(&mut forgettable);
+                self.put_external_propagator(Some(propagator));
+                res
+            }
+            None => false,
+        };
+        self.ext_clause_forgettable = forgettable;
+        res
     }
 
     pub fn best_literal_to_watch(&mut self, ignore: i32, trail_over_level: bool) -> usize {
@@ -249,17 +461,153 @@ impl Internal {
         }
     }
 
-    pub fn add_external_clause(&mut self, _propagated_elit: i32, no_backtrack: bool) {
-        self.ext_clause_forgettable = false;
-        let lrat_tmp = std::mem::take(&mut self.lrat_chain);
-        self.lrat_chain.clear();
-        self.clause.clear();
-        self.original.clear();
+    /// ('Internal::add_external_clause' in legacy/src/extprop.cpp:
+    /// read the clause literal by literal from the propagator --
+    /// 'cb_add_reason_clause_lit' if 'propagated_elit' is non-zero,
+    /// else 'cb_add_external_clause_lit' -- then replay it through
+    /// the clause-adding machinery of 'solver.rs', with the
+    /// clause/original/eclause/lrat state swapped out and restored,
+    /// exactly as upstream.)
+    pub fn add_external_clause(&mut self, propagated_elit: i32, no_backtrack: bool) {
+        assert!(!self.force_no_backtrack);
+        assert!(!self.from_propagator);
+        if self.propagator == 0 && self.external_propagator.is_none() {
+            // No propagator connected (can only be reached from
+            // explanation paths after a disconnect in this port):
+            // keep the previous stub behavior of this function.
+            let lrat_tmp = std::mem::take(&mut self.lrat_chain);
+            self.lrat_chain.clear();
+            self.clause.clear();
+            self.original.clear();
+            self.force_no_backtrack = no_backtrack;
+            self.from_propagator = true;
+            self.force_no_backtrack = false;
+            self.from_propagator = false;
+            self.lrat_chain = lrat_tmp;
+            return;
+        }
+
+        // Read out the external literals.
+        let mut tmp_elits: Vec<i32> = Vec::new();
+        let mut propagated_lit_found = false;
+        {
+            let mut propagator = match self.take_external_propagator() {
+                Some(propagator) => propagator,
+                None => return,
+            };
+            loop {
+                let elit = if propagated_elit != 0 {
+                    propagator.cb_add_reason_clause_lit(propagated_elit)
+                } else {
+                    propagator.cb_add_external_clause_lit()
+                };
+                tmp_elits.push(elit);
+                if elit == 0 {
+                    break;
+                }
+                assert!(
+                    self.external_observed_elit(elit),
+                    "external clause must contain only observed variables."
+                );
+                if elit == propagated_elit {
+                    propagated_lit_found = true;
+                }
+                if propagated_elit != 0 {
+                    assert!(
+                        elit == propagated_elit
+                            || self.external_current_val(elit) < 0,
+                        "external reason clause must only contain falsified literals"
+                    );
+                    let propagated_ilit =
+                        self.internal_lit_of_elit(propagated_elit);
+                    let other_ilit = self.internal_lit_of_elit(elit);
+                    assert!(
+                        elit == propagated_elit
+                            || self.external_current_val(propagated_elit) < 0
+                            || self.level == 0
+                            || (propagated_ilit != 0
+                                && other_ilit != 0
+                                && self.var(other_ilit).trail
+                                    < self.var(propagated_ilit).trail),
+                        "external reason clause must respect the trail order"
+                    );
+                }
+            }
+            self.put_external_propagator(Some(propagator));
+        }
+        assert!(
+            propagated_elit == 0 || propagated_lit_found,
+            "external reason clause must contain the propagated literal."
+        );
+
+        // Copy the state from adding clauses to enable adding
+        // external clauses everywhere (as upstream).
+        let tmp_lrat_chain = std::mem::take(&mut self.lrat_chain);
+        let tmp_clause = std::mem::take(&mut self.clause);
+        let tmp_original = std::mem::take(&mut self.original);
+        let tmp_eclause = std::mem::take(&mut self.eclause);
+        assert!(self.lrat_chain.is_empty());
+        assert!(self.clause.is_empty());
+        assert!(self.original.is_empty());
+        assert!(self.eclause.is_empty());
+
         self.force_no_backtrack = no_backtrack;
         self.from_propagator = true;
+
+        // Replay 'External::add' for every literal: observed
+        // variables are already internalized and frozen, so this is
+        // the 'e2i' lookup plus collecting into 'original'/'eclause'
+        // (the 'Solver' layer's 'solver_add_original_lit' path,
+        // finished by 'solver_add_new_original_clause' below).
+        for &elit in &tmp_elits {
+            if elit == 0 {
+                continue;
+            }
+            self.eclause.push(elit);
+            let ilit = self.internal_lit_of_elit(elit);
+            assert!(ilit != 0, "external clause over unmapped variable");
+            self.original.push(ilit);
+        }
+
+        let id = if self.original_id < self.reserved_ids {
+            self.original_id += 1;
+            self.original_id
+        } else {
+            self.clause_id += 1;
+            self.clause_id
+        };
+        if self.proof != 0 {
+            let proof = self.proof as *mut crate::proof::Proof;
+            let eclause = self.eclause.clone();
+            unsafe {
+                (*proof).add_external_original_clause(id, false, &eclause, false);
+            }
+        }
+        if self.opts.check != 0
+            && (self.opts.checkwitness != 0 || self.opts.checkfailed != 0)
+            && self.ext_clause_forgettable
+        {
+            assert!(!self.original.is_empty() || !self.eclause.is_empty());
+            let mut saved: Vec<i32> = vec![1];
+            saved.extend(self.eclause.iter().copied());
+            self.forgettable_original.insert(id, saved);
+        }
+        crate::solver::solver_add_new_original_clause(self, id);
+        self.original.clear();
+        self.eclause.clear();
+        assert!(self.lrat_chain.is_empty());
+        assert!(self.clause.is_empty());
+        assert!(self.original.is_empty());
+        assert!(self.eclause.is_empty());
+
+        // Copy the old state back.
+        self.lrat_chain = tmp_lrat_chain;
+        self.clause = tmp_clause;
+        self.original = tmp_original;
+        self.eclause = tmp_eclause;
+
         self.force_no_backtrack = false;
         self.from_propagator = false;
-        self.lrat_chain = lrat_tmp;
     }
 
     pub fn explain_reason(&mut self, ilit: i32, reason: *mut Clause, open: &mut i32) {
@@ -477,14 +825,101 @@ impl Internal {
         self.search_assign_driving(pos0, res);
     }
 
+    /// ('Internal::external_check_solution' in
+    /// legacy/src/extprop.cpp.)
     pub fn external_check_solution(&mut self) -> bool {
         if !self.external_prop {
             return true;
         }
-        self.notify_assignments();
-        true
+        let mut trail_changed = true;
+        let mut added_new_clauses = false;
+        let mut notify_model_trail: Vec<i32> = Vec::new();
+        while trail_changed || added_new_clauses {
+            self.notify_assignments();
+            if !self.satisfied() {
+                break;
+            }
+            self.stats.up_cb_check_model += 1;
+            self.extended = false;
+            self.extend();
+            assert!(notify_model_trail.is_empty());
+            if trail_changed {
+                self.extended = false;
+                self.extend();
+                let upper = std::cmp::min(
+                    self.is_observed.len().saturating_sub(1) as i32,
+                    self.ext_max_var,
+                );
+                for idx in 1..=upper {
+                    if self.is_observed[idx as usize] {
+                        notify_model_trail.push(self.ext_ival(idx));
+                    }
+                }
+            }
+            trail_changed = false;
+            added_new_clauses = false;
+            self.forced_backt_allowed = true;
+            let assigned_before = self.num_assigned;
+            let level_before = self.level;
+            let is_consistent = match self.take_external_propagator() {
+                Some(mut propagator) => {
+                    let res = propagator.cb_check_found_model(&notify_model_trail);
+                    self.put_external_propagator(Some(propagator));
+                    res
+                }
+                None => true,
+            };
+            notify_model_trail.clear();
+            self.stats.up_cb += 1;
+            self.forced_backt_allowed = false;
+            if self.num_assigned != assigned_before
+                || self.level != level_before
+                || self.propagated < self.trail.len()
+            {
+                // Forced backtrack: continue in the CDCL loop
+                // without further model checks.
+                trail_changed = true;
+                return self.conflict.is_null();
+            }
+            if is_consistent {
+                return true;
+            }
+            let mut has_external_clause = self.ask_external_clause();
+            self.stats.up_cb += 1;
+            self.stats.up_cb_add += 1;
+            while has_external_clause {
+                let level_before = self.level;
+                let assigned = self.num_assigned;
+                self.add_external_clause(0, false);
+                let clause_trail_changed = self.num_assigned != assigned
+                    || self.level != level_before
+                    || self.propagated < self.trail.len();
+                added_new_clauses = true;
+                if self.unsat || !self.conflict.is_null() || clause_trail_changed {
+                    break;
+                }
+                has_external_clause = self.ask_external_clause();
+                self.stats.up_cb += 1;
+                self.stats.up_cb_add += 1;
+            }
+            if self.unsat || !self.conflict.is_null() {
+                break;
+            }
+        }
+        if !self.unsat && !self.conflict.is_null() {
+            let conflict_lits =
+                unsafe { (*self.conflict).literals.clone() };
+            if !conflict_lits.is_empty() {
+                let conflict_level = self.var(conflict_lits[0]).level;
+                if conflict_level != self.level {
+                    self.backtrack_without_updating_phases(conflict_level);
+                }
+            }
+        }
+        self.conflict.is_null()
     }
 
+    /// ('Internal::notify_assignments' in legacy/src/extprop.cpp.)
     pub fn notify_assignments(&mut self) {
         if !self.external_prop || self.external_prop_is_lazy || self.private_steps {
             return;
@@ -497,7 +932,7 @@ impl Internal {
         while self.notified < end_of_trail {
             let ilit = self.trail[self.notified];
             self.notified += 1;
-            if !self.observed(ilit) {
+            if ilit == 0 || !self.observed(ilit) {
                 continue;
             }
             let elit = self.externalize(ilit);
@@ -506,12 +941,17 @@ impl Internal {
             }
             let eidx = elit.unsigned_abs() as usize;
             let is_evar = if eidx < self.ervars.len() { self.ervars[eidx] } else { false };
-            if is_evar {
+            if is_evar || !self.external_observed_elit(elit) {
                 continue;
             }
             assigned.push(elit);
         }
-        let _ = assigned;
+        if !assigned.is_empty() {
+            if let Some(mut propagator) = self.take_external_propagator() {
+                propagator.notify_assignment(&assigned);
+                self.put_external_propagator(Some(propagator));
+            }
+        }
     }
 
     pub fn connect_propagator(&mut self) {
@@ -520,22 +960,33 @@ impl Internal {
         }
     }
 
+    /// ('Internal::notify_decision' in legacy/src/extprop.cpp.)
     pub fn notify_decision(&mut self) {
         if !self.external_prop || self.external_prop_is_lazy || self.private_steps {
             return;
         }
         self.notify_assignments();
         self.notified_level = self.level;
+        if let Some(mut propagator) = self.take_external_propagator() {
+            propagator.notify_new_decision_level();
+            self.put_external_propagator(Some(propagator));
+        }
     }
 
+    /// ('Internal::notify_backtrack' in legacy/src/extprop.cpp.)
     pub fn notify_backtrack(&mut self, new_level: usize) {
         if !self.external_prop || self.external_prop_is_lazy || self.private_steps {
             return;
         }
         assert!(self.notified_level as usize > new_level);
+        if let Some(mut propagator) = self.take_external_propagator() {
+            propagator.notify_backtrack(new_level);
+            self.put_external_propagator(Some(propagator));
+        }
         self.notified_level = new_level as i32;
     }
 
+    /// ('Internal::ask_decision' in legacy/src/extprop.cpp.)
     pub fn ask_decision(&mut self) -> i32 {
         if !self.external_prop || self.external_prop_is_lazy || self.private_steps {
             return 0;
@@ -544,7 +995,52 @@ impl Internal {
             return 0;
         }
         self.notify_assignments();
-        0
+        let level_before = self.level;
+        self.forced_backt_allowed = true;
+        let elit = match self.take_external_propagator() {
+            Some(mut propagator) => {
+                let elit = propagator.cb_decide();
+                self.put_external_propagator(Some(propagator));
+                elit
+            }
+            None => 0,
+        };
+        self.forced_backt_allowed = false;
+        self.stats.up_cb += 1;
+        self.stats.up_cb_decide += 1;
+        if elit != 0 {
+            self.stats.up_cb_decided += 1;
+        }
+        if level_before != self.level {
+            self.stats.up_cb_decide_force_bt += 1;
+            self.propagate();
+            assert!(!self.unsat);
+            assert!(self.conflict.is_null());
+            self.notify_assignments();
+            // Forced backtrack below the pseudo decision levels:
+            // let 'decide' handle it.
+            if (self.level as usize) < self.assumptions.len()
+                || ((self.level as usize) == self.assumptions.len()
+                    && !self.constraint.is_empty())
+            {
+                return 0;
+            }
+            return self.ask_decision();
+        }
+        if elit == 0 {
+            return 0;
+        }
+        assert!(
+            self.external_observed_elit(elit),
+            "external decisions are only allowed over observed variables."
+        );
+        let ilit = self.internal_lit_of_elit(elit);
+        assert!(ilit != 0 && self.observed(ilit));
+        assert!(
+            self.fixed(ilit) == 0 && self.val(ilit) == 0,
+            "external decisions are only allowed over unassigned variables."
+        );
+        ilit
     }
 
     pub fn is_external_forgettable(&mut self, id: i64) -> bool {
@@ -618,6 +1114,13 @@ impl Internal {
         } else {
             falsified_elit
         };
+        // Reason clauses are by default forgettable iff the
+        // propagator says so ('are_reasons_forgettable').
+        let forgettable = match &self.external_propagator {
+            Some(propagator) => propagator.are_reasons_forgettable(),
+            None => false,
+        };
+        self.ext_clause_forgettable = forgettable;
         self.add_external_clause(elit, no_backtrack);
         self.clause = clause_tmp;
         self.newest_clause

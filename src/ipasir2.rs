@@ -13,14 +13,18 @@
 // 'void *' solver handles.
 //
 // Deviations from the C++ code:
-//  * The external-propagator connection API ('connect_terminator'/
-//    'connect_learner'/'connect_fixed_listener', or disconnect) is
-//    not ported in 'Solver' yet, so the terminate/export/fixed
-//    callbacks are only *stored* in the wrapper (with the
-//    'ccadical.cpp' 'Wrapper' helper methods 'terminate_requested'/
-//    'learning'/'learn_lit'/'notify_fixed' ported here) instead of
-//    being connected to the 'Solver'.  They become effective once
-//    the 'Solver' port adds the connect methods.
+//  * The terminate/export/fixed callbacks are both *stored* in the
+//    wrapper (with the 'ccadical.cpp' 'Wrapper' helper methods
+//    'terminate_requested'/'learning'/'learn_lit'/'notify_fixed'
+//    ported here, as in 'ccadical.cpp') and connected to the
+//    'Solver' through the 'connect_terminator'/'connect_learner'/
+//    'connect_fixed_listener' methods of 'solver.rs' (or
+//    disconnected for a null callback), exactly as
+//    'ccadical_set_terminate'/'ccadical_set_learn2'/
+//    'ccadical_set_fixed_listener' do upstream.  The connected
+//    objects are the small owned adapter structs below (holding
+//    copies of the state/callback pointers), mirroring the C++
+//    'Wrapper' object that implements the three callback traits.
 //  * The C++ 'ipasir2_options' returns a pointer to a local
 //    'std::vector' that is destroyed on return (dangling pointer),
 //    preceded by two zero-initialized 'extra' slots and with a count
@@ -64,7 +68,7 @@
 //    would reject everything for -1).
 
 use crate::options::TABLE;
-use crate::solver::Solver;
+use crate::solver::{FixedAssignmentListener, Learner, Solver, Terminator};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::OnceLock;
 
@@ -296,6 +300,61 @@ impl Ipasir2Solver {
 impl Default for Ipasir2Solver {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/*========================================================================*/
+// Owned adapter objects implementing the 'solver.rs' callback
+// traits for the C callbacks stored in the wrapper (the role of
+// the C++ 'Wrapper' struct in 'ccadical.cpp', which implements
+// 'Terminator', 'Learner' and 'FixedAssignmentListener' and is
+// itself passed to the connect methods).
+
+struct Ipasir2Terminator {
+    state: *mut c_void,
+    callback: Ipasir2TerminateCallback,
+}
+
+impl Terminator for Ipasir2Terminator {
+    fn terminate(&mut self) -> bool {
+        (self.callback)(self.state) != 0
+    }
+}
+
+struct Ipasir2Learner {
+    state: *mut c_void,
+    max_length: c_int,
+    callback: Ipasir2ExportCallback,
+    buffer: Vec<i32>,
+}
+
+impl Learner for Ipasir2Learner {
+    fn learning(&mut self, size: i32) -> bool {
+        // '-1' exports clauses of every size (see the header comment).
+        self.max_length < 0 || size <= self.max_length
+    }
+
+    fn learn(&mut self, lit: i32) {
+        self.buffer.push(lit);
+        if lit == 0 {
+            let len = (self.buffer.len() - 1) as i32;
+            let clause = self.buffer.as_ptr();
+            let state = self.state;
+            let callback = self.callback;
+            callback(state, clause, len, std::ptr::null_mut());
+            self.buffer.clear();
+        }
+    }
+}
+
+struct Ipasir2FixedListener {
+    state: *mut c_void,
+    callback: Ipasir2FixedCallback,
+}
+
+impl FixedAssignmentListener for Ipasir2FixedListener {
+    fn notify_fixed_assignment(&mut self, lit: i32) {
+        (self.callback)(self.state, lit);
     }
 }
 
@@ -644,9 +703,9 @@ pub extern "C" fn ipasir2_failed(
 }
 
 /// 'ipasir2_set_terminate': install (or, with a null callback,
-/// disable) the termination callback.  Only stored in the wrapper
-/// for now (see the header comment on the missing
-/// 'Solver::connect_terminator').
+/// disable) the termination callback, via 'ccadical_set_terminate'
+/// in C++ (store the callback in the wrapper and connect/disconnect
+/// it on the solver; a null callback disconnects).
 #[no_mangle]
 pub extern "C" fn ipasir2_set_terminate(
     solver: *mut c_void,
@@ -659,13 +718,21 @@ pub extern "C" fn ipasir2_set_terminate(
     };
     wrapper.terminator_state = data;
     wrapper.terminator = callback;
+    match callback {
+        Some(callback) => {
+            wrapper.solver.connect_terminator(Box::new(Ipasir2Terminator {
+                state: data,
+                callback,
+            }));
+        }
+        None => wrapper.solver.disconnect_terminator(),
+    }
     IPASIR2_E_OK
 }
 
 /// 'ipasir2_set_export': install (or disable, with a null callback)
 /// the learned-clause export callback with its maximum clause
-/// length, via 'ccadical_set_learn2' in C++.  Only stored in the
-/// wrapper for now (see the header comment).
+/// length, via 'ccadical_set_learn2' in C++.
 #[no_mangle]
 pub extern "C" fn ipasir2_set_export(
     solver: *mut c_void,
@@ -681,6 +748,17 @@ pub extern "C" fn ipasir2_set_export(
     wrapper.learner_max_length = max_length;
     wrapper.learner = callback;
     wrapper.learner_buffer.clear();
+    match callback {
+        Some(callback) => {
+            wrapper.solver.connect_learner(Box::new(Ipasir2Learner {
+                state: data,
+                max_length,
+                callback,
+                buffer: Vec::new(),
+            }));
+        }
+        None => wrapper.solver.disconnect_learner(),
+    }
     IPASIR2_E_OK
 }
 
@@ -716,8 +794,7 @@ pub extern "C" fn ipasir2_set_import(
 
 /// 'ipasir2_set_fixed': install (or disable, with a null callback)
 /// the fixed-assignment callback, via 'ccadical_set_fixed_listener'
-/// in C++.  Only stored in the wrapper for now (see the header
-/// comment).
+/// in C++.
 #[no_mangle]
 pub extern "C" fn ipasir2_set_fixed(
     solver: *mut c_void,
@@ -730,6 +807,17 @@ pub extern "C" fn ipasir2_set_fixed(
     };
     wrapper.fixed_state = data;
     wrapper.fixed_listener = callback;
+    match callback {
+        Some(callback) => {
+            wrapper
+                .solver
+                .connect_fixed_listener(Box::new(Ipasir2FixedListener {
+                    state: data,
+                    callback,
+                }));
+        }
+        None => wrapper.solver.disconnect_fixed_listener(),
+    }
     IPASIR2_E_OK
 }
 
@@ -1048,6 +1136,67 @@ mod tests {
             IPASIR2_E_OK
         );
 
+        release(solver);
+    }
+
+    extern "C" fn always_terminate(_data: *mut c_void) -> c_int {
+        1
+    }
+
+    #[test]
+    fn test_terminate_callback_is_effective() {
+        // Pigeonhole 4 pigeons / 3 holes (UNSAT), via the C API.
+        let mut solver: *mut c_void = std::ptr::null_mut();
+        assert_eq!(ipasir2_init(&mut solver), IPASIR2_E_OK);
+        let npigeons = 4i32;
+        let nholes = 3i32;
+        let var = |p: i32, h: i32| p * nholes + h + 1;
+        let mut clauses: Vec<Vec<i32>> = Vec::new();
+        for p in 0..npigeons {
+            clauses.push((0..nholes).map(|h| var(p, h)).collect());
+        }
+        for h in 0..nholes {
+            for p in 0..npigeons {
+                for q in (p + 1)..npigeons {
+                    clauses.push(vec![-var(p, h), -var(q, h)]);
+                }
+            }
+        }
+        for clause in &clauses {
+            assert_eq!(
+                ipasir2_add(
+                    solver,
+                    clause.as_ptr(),
+                    clause.len() as i32,
+                    0,
+                    std::ptr::null_mut(),
+                ),
+                IPASIR2_E_OK
+            );
+        }
+        // With an always-true terminate callback connected through
+        // the solver, the solve is interrupted (result 0).
+        assert_eq!(
+            ipasir2_set_terminate(solver, std::ptr::null_mut(), Some(always_terminate)),
+            IPASIR2_E_OK
+        );
+        let mut result: c_int = -1;
+        assert_eq!(
+            ipasir2_solve(solver, &mut result, std::ptr::null(), 0),
+            IPASIR2_E_OK
+        );
+        assert_eq!(result, 0, "terminate callback was not effective");
+        // With the callback disconnected (null), the same formula
+        // is UNSAT (20).
+        assert_eq!(
+            ipasir2_set_terminate(solver, std::ptr::null_mut(), None),
+            IPASIR2_E_OK
+        );
+        assert_eq!(
+            ipasir2_solve(solver, &mut result, std::ptr::null(), 0),
+            IPASIR2_E_OK
+        );
+        assert_eq!(result, 20);
         release(solver);
     }
 }

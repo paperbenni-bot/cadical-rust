@@ -12,11 +12,28 @@
 // style of the other ported modules.
 //
 // Deviations from the C++ version:
-//  * Tracing of API calls ('CADICAL_API_TRACE'), the
-//    terminator/learner/fixed-listener/external-propagator connection
-//    API and the DIMACS/extension file IO ('read_dimacs',
-//    'write_dimacs', 'write_extension', 'read_solution') are not part
-//    of the stubbed Rust API of this file and are not ported here.
+//  * Tracing of API calls ('CADICAL_API_TRACE') and the DIMACS/
+//    extension file IO ('read_dimacs', 'write_dimacs',
+//    'write_extension', 'read_solution') are not part of the stubbed
+//    Rust API of this file and are not ported here.
+//  * The external-interface connection APIs are ported below
+//    ('Terminator'/'Learner'/'FixedAssignmentListener'/
+//    'ExternalPropagator' traits, the 'connect_*'/'disconnect_*'
+//    methods, 'add_observed_var'/'remove_observed_var'/
+//    'reset_observed_vars', 'observed', 'is_decision',
+//    'force_backtrack', 'force_unassign' and 'get_propagator'), with
+//    these adaptations: callbacks are owned 'Box<dyn Trait>' trait
+//    objects stored on 'Internal' (upstream stores raw pointers to
+//    user-owned objects), the upstream public fields 'is_lazy' and
+//    'are_reasons_forgettable' of 'ExternalPropagator' become
+//    accessor methods with 'false' defaults, and a propagator that
+//    needs to call back into the solver during a callback must keep
+//    a raw solver pointer itself (as C++ users do), because the
+//    trait methods receive no solver argument.  Learned-clause
+//    export to a connected 'Learner' is reconstructed in
+//    'Internal::analyze_wrapper' ('internal.rs') instead of at the
+//    upstream call sites in 'analyze.cpp'/'backbone.cpp' (outside
+//    this task's editable files); see the note there.
 //  * Proof tracing ('trace_proof'/'flush_proof_trace'/
 //    'close_proof_trace'/'reserve_ids') is ported below (see the
 //    proof-tracing section).  Known gaps, inherited from call sites
@@ -122,6 +139,100 @@ impl State {
 /// this port (see the header comment); this empty struct is kept for
 /// parity with the previous stub.
 pub struct External;
+
+/*========================================================================*/
+// External-interface callback traits ('cadical.hpp': 'Terminator',
+// 'Learner', 'FixedAssignmentListener' and 'ExternalPropagator').
+// Method names and argument patterns mirror upstream; the objects
+// are owned by the solver (see the header comment).
+
+/// Connected terminators are checked for termination regularly.  If
+/// 'terminate' returns true the solver is terminated as soon as it
+/// next calls the terminator (see 'Internal::terminated_asynchronously'
+/// in 'internal.rs').
+pub trait Terminator {
+    fn terminate(&mut self) -> bool;
+}
+
+/// Connected learners export learned clauses: 'learning' checks the
+/// size of a learned clause and only if it returns true are its
+/// literals given to 'learn' one by one, terminated by a zero literal.
+pub trait Learner {
+    fn learning(&mut self, size: i32) -> bool;
+    fn learn(&mut self, lit: i32);
+}
+
+/// Connected listeners get notified whenever the truth value of a
+/// variable is fixed (for example during inprocessing or due to
+/// derived unit clauses).  The argument is the external literal that
+/// became true.
+pub trait FixedAssignmentListener {
+    fn notify_fixed_assignment(&mut self, lit: i32);
+}
+
+/// Allows to connect an external propagator to propagate values to
+/// variables with an external clause as a reason or to learn new
+/// clauses during the CDCL loop (without restart).  Only one
+/// propagator can be connected; after connection every related
+/// variable must be 'observed' (see 'Solver::add_observed_var').
+pub trait ExternalPropagator {
+    /// Lazy propagators only check complete assignments
+    /// (upstream public field 'is_lazy'; adaptation as a method,
+    /// see the header comment).
+    fn is_lazy(&self) -> bool {
+        false
+    }
+
+    /// Whether reason external clauses can be deleted (upstream
+    /// public field 'are_reasons_forgettable').
+    fn are_reasons_forgettable(&self) -> bool {
+        false
+    }
+
+    /// Notify about assignments to observed variables (the literals
+    /// that became true, as external literals).
+    fn notify_assignment(&mut self, lits: &[i32]);
+
+    /// Notify that a new decision level has started.
+    fn notify_new_decision_level(&mut self);
+
+    /// Notify a backtrack: keep this many decision levels (see the
+    /// upstream comment on the trail/stack view).
+    fn notify_backtrack(&mut self, new_level: usize);
+
+    /// Check the found complete solution (after reconstruction).
+    /// Returning false requires explaining why, either by providing
+    /// an external clause in the following callbacks or by
+    /// introducing new observed variables during this call.
+    fn cb_check_found_model(&mut self, model: &[i32]) -> bool;
+
+    /// Ask for the next decision literal; 0 lets the solver choose.
+    fn cb_decide(&mut self) -> i32 {
+        0
+    }
+
+    /// Ask whether there is an external propagation to make under
+    /// the current assignment; 0 means none.
+    fn cb_propagate(&mut self) -> i32 {
+        0
+    }
+
+    /// Ask for the reason clause of a previous external propagation,
+    /// literal by literal, terminated by 0.  The clause must contain
+    /// the propagated literal.
+    fn cb_add_reason_clause_lit(&mut self, _propagated_lit: i32) -> i32 {
+        0
+    }
+
+    /// Whether an external clause is available to add (literal by
+    /// literal via 'cb_add_external_clause_lit', terminated by 0).
+    /// '*is_forgettable' indicates whether the clause may be removed
+    /// by the solver during clause database reduction.
+    fn cb_has_external_clause(&mut self, is_forgettable: &mut bool) -> bool;
+
+    /// The next literal of the external clause to add, or 0 at the end.
+    fn cb_add_external_clause_lit(&mut self) -> i32;
+}
 
 pub struct Solver {
     pub internal: *mut Internal,
@@ -1827,6 +1938,467 @@ impl Solver {
         self.internal_mut().terminate();
     }
 
+    /*------------------------------------------------------------------*/
+    // External-interface connection APIs ('Solver::connect_*' /
+    // 'disconnect_*' in legacy/src/solver.cpp, with the state
+    // requirements documented in 'cadical.hpp').  Deviation (see the
+    // header comment): the connected object is an owned
+    // 'Box<dyn Trait>', so the upstream "can not connect zero ..."
+    // requirements are enforced by the type; connecting a second
+    // terminator/learner/fixed listener implicitly disconnects the
+    // previous one, as upstream.
+
+    /// Whether an external propagator is currently connected.  Uses
+    /// the 'propagator' flag on 'Internal', which (unlike the boxed
+    /// trait object) also stays set while a propagator callback is
+    /// being invoked.
+    pub fn propagator_connected(&self) -> bool {
+        if self.internal.is_null() {
+            return false;
+        }
+        let internal = self.internal_ref();
+        internal.propagator != 0 || internal.external_propagator.is_some()
+    }
+
+    fn require_propagator(&self) {
+        assert!(
+            self.propagator_connected(),
+            "can not observe variables without a connected propagator"
+        );
+    }
+
+    /// Add a callback which is checked regularly for termination.
+    ///
+    ///   require (VALID)
+    ///   ensure (VALID)  -- upstream does not transition the state
+    ///   here (the 'cadical.hpp' ensure states the usual post-state,
+    ///   but 'solver.cpp' only stores the pointer)
+    pub fn connect_terminator(&mut self, terminator: Box<dyn Terminator>) {
+        self.require_valid();
+        if self.internal_ref().terminator.is_some() {
+            crate::LOG!("connecting new terminator (disconnecting previous one)");
+        }
+        self.internal_mut().terminator = Some(terminator);
+    }
+
+    pub fn disconnect_terminator(&mut self) {
+        self.require_valid();
+        self.internal_mut().terminator = None;
+    }
+
+    /// Add a callback which allows to export learned clauses.
+    ///
+    ///   require (VALID)
+    ///   ensure (VALID)
+    pub fn connect_learner(&mut self, learner: Box<dyn Learner>) {
+        self.require_valid();
+        self.internal_mut().learner = Some(learner);
+    }
+
+    pub fn disconnect_learner(&mut self) {
+        self.require_valid();
+        self.internal_mut().learner = None;
+    }
+
+    /// Add a callback which allows to observe when a variable is fixed.
+    /// Listeners are real-time: previously found fixed assignments
+    /// are not sent out on connection (as upstream).
+    ///
+    ///   require (VALID)
+    ///   ensure (VALID)
+    pub fn connect_fixed_listener(
+        &mut self,
+        fixed_listener: Box<dyn FixedAssignmentListener>,
+    ) {
+        self.require_valid();
+        // Upstream explicitly disconnects a previous listener first;
+        // replacing the boxed object has the same effect.
+        self.internal_mut().fixed_listener = Some(fixed_listener);
+    }
+
+    pub fn disconnect_fixed_listener(&mut self) {
+        self.require_valid();
+        self.internal_mut().fixed_listener = None;
+    }
+
+    /// Add a callback which allows to learn, propagate and
+    /// backtrack based on external constraints.  Only one external
+    /// propagator can be connected, and after connection every
+    /// related variable must be 'observed' (see 'add_observed_var').
+    ///
+    ///   require (READY)
+    ///   ensure (STEADY)
+    pub fn connect_external_propagator(
+        &mut self,
+        propagator: Box<dyn ExternalPropagator>,
+    ) {
+        self.require_ready();
+        assert!(
+            !self.propagator_connected(),
+            "can not connect more than one propagator"
+        );
+        self.transition_to_steady_state();
+        let is_lazy = propagator.is_lazy();
+        let internal = self.internal_mut();
+        internal.external_propagator = Some(propagator);
+        internal.propagator = 1;
+        internal.connect_propagator();
+        internal.external_prop = true;
+        internal.external_prop_is_lazy = is_lazy;
+        assert_eq!(self.state, State::Steady);
+    }
+
+    /// Disconnect the external propagator; this resets all observed
+    /// variables (see 'reset_observed_vars').
+    ///
+    ///   require (READY)
+    ///   ensure (STEADY)
+    pub fn disconnect_external_propagator(&mut self) {
+        self.require_ready();
+        assert!(
+            self.propagator_connected(),
+            "can not disconnect propagator without a connected propagator"
+        );
+        self.transition_to_steady_state();
+        self.external_reset_observed_vars();
+        let internal = self.internal_mut();
+        internal.external_propagator = None;
+        internal.propagator = 0;
+        internal.set_changed_val();
+        internal.external_prop = false;
+        internal.external_prop_is_lazy = true;
+        internal.notified = 0;
+        assert_eq!(self.state, State::Steady);
+    }
+
+    /// ('External::add_observed_var' in legacy/src/external.cpp, on
+    /// the merged 'Internal': internalize, freeze, mark in
+    /// 'is_observed', internal observed-counter/backtrack, and the
+    /// eager fixed-assignment notification for eager propagators.)
+    fn external_add_observed_var(&mut self, elit: i32) {
+        let eidx = elit.unsigned_abs() as usize;
+        {
+            let internal = self.internal_mut();
+            if eidx >= internal.is_observed.len() {
+                internal.is_observed.resize(eidx + 1, false);
+            } else if internal.is_observed[eidx] {
+                return;
+            }
+        }
+        self.reset_extended_external();
+        let ptr = self.internal;
+        let (ilit, is_lazy, fixed_tmp) = {
+            let internal = unsafe { &mut *ptr };
+            let ilit = solver_internalize(
+                internal,
+                &mut self.moltentab,
+                self.checkfrozen,
+                elit,
+                false,
+            );
+            internal.freeze(ilit);
+            if eidx >= internal.is_observed.len() {
+                internal.is_observed.resize(eidx + 1, false);
+            }
+            internal.is_observed[eidx] = true;
+            let is_lazy = internal.external_prop_is_lazy;
+            internal.add_observed_var(ilit);
+            let fixed_tmp = solver_fixed_elit(internal, elit);
+            (ilit, is_lazy, fixed_tmp)
+        };
+        let _ = ilit;
+        if is_lazy || fixed_tmp == 0 {
+            return;
+        }
+        // The internal add had to backtrack to the root level already
+        // (asserted upstream).
+        assert_eq!(self.internal_ref().level, 0);
+        let unit = if fixed_tmp < 0 { -elit } else { elit };
+        let assigned = [unit];
+        let internal = self.internal_mut();
+        if let Some(mut propagator) = internal.external_propagator.take() {
+            propagator.notify_assignment(&assigned);
+            if internal.external_propagator.is_none() {
+                internal.external_propagator = Some(propagator);
+            }
+        }
+    }
+
+    /// ('External::remove_observed_var' in legacy/src/external.cpp:
+    /// internal counter first, then unmark and melt.)
+    fn external_remove_observed_var(&mut self, elit: i32) {
+        let eidx = elit.unsigned_abs() as i32;
+        let ilit_unsigned = {
+            let internal = self.internal_ref();
+            if eidx > internal.ext_max_var
+                || (eidx as usize) >= internal.is_observed.len()
+                || !internal.is_observed[eidx as usize]
+            {
+                return;
+            }
+            solver_internal_lit_unsigned(internal, eidx)
+        };
+        if ilit_unsigned == 0 {
+            self.internal_mut().is_observed[eidx as usize] = false;
+            return;
+        }
+        let ilit = if elit < 0 {
+            -ilit_unsigned
+        } else {
+            ilit_unsigned
+        };
+        let internal = self.internal_mut();
+        internal.remove_observed_var(ilit);
+        internal.is_observed[eidx as usize] = false;
+        internal.melt(ilit);
+    }
+
+    /// ('External::reset_observed_vars' in legacy/src/external.cpp.)
+    fn external_reset_observed_vars(&mut self) {
+        self.reset_extended_external();
+        self.internal_mut().notified = 0;
+        let ext_max_var = self.internal_ref().ext_max_var;
+        for eidx in 1..=ext_max_var {
+            if self.internal_ref().is_observed.get(eidx as usize).copied().unwrap_or(false) {
+                let ilit_unsigned =
+                    solver_internal_lit_unsigned(self.internal_ref(), eidx);
+                if ilit_unsigned != 0 {
+                    let internal = self.internal_mut();
+                    internal.remove_observed_var(ilit_unsigned);
+                    internal.is_observed[eidx as usize] = false;
+                    internal.melt(ilit_unsigned);
+                } else {
+                    self.internal_mut().is_observed[eidx as usize] = false;
+                }
+            }
+        }
+    }
+
+    /// Mark a variable as 'observed' (relevant to the external
+    /// propagator).  Observed variables are "frozen" internally, so
+    /// inprocessing will not consider them as candidates for
+    /// elimination.  Adds a fresh variable if needed; may also be
+    /// called during solving (from a propagator callback).
+    ///
+    ///   require (VALID || SOLVING)
+    ///   ensure (STEADY || ADDING || ADDING_CONSTRAINT || SOLVING)
+    pub fn add_observed_var(&mut self, elit: i32) {
+        self.require_valid_or_solving();
+        self.require_valid_molten_lit(elit);
+        assert!(
+            self.propagator_connected(),
+            "can not observe variables without a connected propagator"
+        );
+        let eidx = elit.unsigned_abs() as i32;
+        {
+            let internal = self.internal_ref();
+            assert!(
+                eidx > internal.ext_max_var
+                    || (!solver_marked_ext(&internal.witness, eidx)
+                        && !solver_marked_ext(&internal.witness, -eidx)),
+                "Only clean variables are allowed to be observed."
+            );
+        }
+        if self.state != State::Solving {
+            self.transition_to_steady_state();
+        }
+        self.external_add_observed_var(elit);
+    }
+
+    /// Remove the 'observed' flag from a variable.  Only possible
+    /// for unassigned variables (see the upstream requirement).
+    ///
+    ///   require (VALID || SOLVING)
+    ///   ensure (STEADY || ADDING || ADDING_CONSTRAINT || SOLVING)
+    pub fn remove_observed_var(&mut self, elit: i32) {
+        self.require_valid_or_solving();
+        self.require_valid_lit(elit);
+        assert!(
+            self.propagator_connected(),
+            "can not unobserve variables without a connected propagator"
+        );
+        {
+            let internal = self.internal_ref();
+            let eidx = elit.unsigned_abs() as i32;
+            let ilit_unsigned = if eidx <= internal.ext_max_var {
+                solver_internal_lit_unsigned(internal, eidx)
+            } else {
+                0
+            };
+            let ilit = if elit < 0 {
+                -ilit_unsigned
+            } else {
+                ilit_unsigned
+            };
+            let assigned = ilit_unsigned != 0 && internal.val(ilit) != 0;
+            let observed = eidx <= internal.ext_max_var
+                && (eidx as usize) < internal.is_observed.len()
+                && internal.is_observed[eidx as usize];
+            assert!(
+                internal.level == 0
+                    || solver_fixed_elit(internal, elit) != 0
+                    || !observed
+                    || !assigned
+                    || internal.conflict.is_null(),
+                "can not unobserve assigned variable during conflict analysis"
+            );
+        }
+        if self.state != State::Solving {
+            self.transition_to_steady_state();
+        }
+        self.external_remove_observed_var(elit);
+    }
+
+    /// Remove all 'observed' flags from the variables.
+    ///
+    ///   require (VALID || SOLVING)
+    ///   ensure (STEADY || ADDING || ADDING_CONSTRAINT || SOLVING)
+    pub fn reset_observed_vars(&mut self) {
+        self.require_valid_or_solving();
+        assert!(
+            self.propagator_connected(),
+            "can not reset observed variables without a connected propagator"
+        );
+        if self.state != State::Solving {
+            self.transition_to_steady_state();
+        }
+        self.external_reset_observed_vars();
+    }
+
+    /// ('Solver::observed' in legacy/src/solver.cpp: whether the
+    /// external variable is currently observed.)
+    pub fn observed(&self, elit: i32) -> bool {
+        self.require_valid_or_solving();
+        self.require_valid_lit(elit);
+        let internal = self.internal_ref();
+        let eidx = elit.unsigned_abs() as i32;
+        eidx <= internal.ext_max_var
+            && (eidx as usize) < internal.is_observed.len()
+            && internal.is_observed[eidx as usize]
+    }
+
+    /// ('Solver::get_propagator' in legacy/src/solver.cpp.)  Note
+    /// that this returns 'None' while a propagator callback is
+    /// being invoked (the trait object is taken out then); use
+    /// 'propagator_connected' for the during-callback presence test.
+    pub fn get_propagator(&self) -> Option<&dyn ExternalPropagator> {
+        if self.internal.is_null() {
+            return None;
+        }
+        self.internal_ref().external_propagator.as_deref()
+    }
+
+    /// Whether the literal is a decision ('External::is_decision'
+    /// in legacy/src/external.cpp).
+    ///
+    ///   require (VALID || SOLVING)
+    ///   ensure (VALID || SOLVING)
+    pub fn is_decision(&self, elit: i32) -> bool {
+        self.require_valid_or_solving();
+        self.require_valid_lit(elit);
+        let internal = self.internal_ref();
+        let eidx = elit.unsigned_abs() as i32;
+        if eidx > internal.ext_max_var {
+            return false;
+        }
+        let ilit_unsigned = solver_internal_lit_unsigned(internal, eidx);
+        if ilit_unsigned == 0 {
+            return false;
+        }
+        let ilit = if elit < 0 {
+            -ilit_unsigned
+        } else {
+            ilit_unsigned
+        };
+        internal.is_decision(ilit)
+    }
+
+    /// Force the solver to backtrack to the given decision level.
+    /// Only callable during 'cb_decide' and 'cb_check_found_model'
+    /// (guarded by 'forced_backt_allowed' on 'Internal').
+    ///
+    ///   require (SOLVING)
+    ///   ensure (SOLVING)
+    pub fn force_backtrack(&mut self, new_level: i32) {
+        assert!(
+            self.state == State::Solving,
+            "can not force backtrack outside of solving"
+        );
+        assert!(
+            self.propagator_connected(),
+            "can not force backtrack without a connected propagator"
+        );
+        let internal = self.internal_ref();
+        assert!(
+            internal.forced_backt_allowed,
+            "not allowed to force backtrack in that state of the solver."
+        );
+        assert!(
+            new_level >= 0,
+            "the target level of a forced backtrack must be non-negative."
+        );
+        assert!(
+            new_level < internal.level,
+            "the target level of a forced backtrack must be smaller than \
+             the current decision level."
+        );
+        self.internal_mut().force_backtrack(new_level);
+    }
+
+    /// Force the solver to unassign the given observed literal by
+    /// repeated backtracking.  Returns true if it was already
+    /// unassigned, false otherwise (faithful to upstream
+    /// 'External::force_unassign', which returns false after having
+    /// backtracked, and false if the literal is fixed).
+    ///
+    ///   require (SOLVING)
+    ///   ensure (SOLVING)
+    pub fn force_unassign(&mut self, elit: i32) -> bool {
+        assert!(
+            self.state == State::Solving,
+            "can not force unassign outside of solving"
+        );
+        assert!(
+            self.propagator_connected(),
+            "can not force unassign without a connected propagator"
+        );
+        self.require_valid_lit(elit);
+        assert!(self.observed(elit), "can only force unassign observed variables");
+        assert!(
+            !self.internal_ref().force_no_backtrack,
+            "can not force unassign during conflict analysis"
+        );
+        // 'External::force_unassign' in legacy/src/external.cpp.
+        let ilit = {
+            let internal = self.internal_ref();
+            let eidx = elit.unsigned_abs() as i32;
+            let ilit_unsigned = solver_internal_lit_unsigned(internal, eidx);
+            assert!(ilit_unsigned != 0);
+            if elit < 0 {
+                -ilit_unsigned
+            } else {
+                ilit_unsigned
+            }
+        };
+        if self.internal_ref().val(ilit) == 0 {
+            return true;
+        }
+        loop {
+            if self.internal_ref().val(ilit) == 0 {
+                break;
+            }
+            let level = self.internal_ref().var(ilit).level;
+            if level == 0 {
+                return false;
+            }
+            self.force_backtrack(level - 1);
+            self.internal_mut().propagate();
+            assert!(self.internal_ref().conflict.is_null());
+        }
+        self.internal_mut().notify_assignments();
+        false
+    }
+
     /// Add literal to the constraint clause ('Solver::constrain' in
     /// legacy/src/solver.cpp; 'External::constrain' in
     /// legacy/src/external.cpp).
@@ -3281,5 +3853,350 @@ mod tests {
         assert_eq!(solver.val(2, true), -2);
         // 1 can no longer be flipped because (1 2) would be falsified.
         assert!(!solver.flippable(1));
+    }
+
+    /*------------------------------------------------------------------*/
+    // External-interface (connect_*) tests.
+
+    struct CountingTerminator {
+        calls: std::rc::Rc<std::cell::Cell<usize>>,
+        fire: bool,
+    }
+
+    impl Terminator for CountingTerminator {
+        fn terminate(&mut self) -> bool {
+            self.calls.set(self.calls.get() + 1);
+            self.fire
+        }
+    }
+
+    fn pigeonhole_clauses(npigeons: i32, nholes: i32) -> Vec<Vec<i32>> {
+        let var = |p: i32, h: i32| p * nholes + h + 1;
+        let mut clauses = Vec::new();
+        for p in 0..npigeons {
+            clauses.push((0..nholes).map(|h| var(p, h)).collect());
+        }
+        for h in 0..nholes {
+            for p in 0..npigeons {
+                for q in (p + 1)..npigeons {
+                    clauses.push(vec![-var(p, h), -var(q, h)]);
+                }
+            }
+        }
+        clauses
+    }
+
+    #[test]
+    fn test_terminator_forces_unknown() {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let mut solver = Solver::new();
+        assert!(solver.configure("plain"));
+        solver.connect_terminator(Box::new(CountingTerminator {
+            calls: calls.clone(),
+            fire: true,
+        }));
+        for clause in pigeonhole_clauses(4, 3) {
+            solver.clause(&clause);
+        }
+        // The always-firing terminator must interrupt the search.
+        assert_eq!(solver.solve(), 0);
+        assert_eq!(solver.state(), State::Inconclusive);
+        assert!(calls.get() > 0, "terminator was never consulted");
+        // After disconnecting, the same (UNSAT) formula solves.
+        solver.disconnect_terminator();
+        assert_eq!(solver.solve(), 20);
+    }
+
+    #[derive(Default)]
+    struct LearnerRecord {
+        sizes: Vec<i32>,
+        clauses: Vec<Vec<i32>>,
+        current: Vec<i32>,
+    }
+
+    struct RecordingLearner {
+        rec: std::rc::Rc<std::cell::RefCell<LearnerRecord>>,
+    }
+
+    impl Learner for RecordingLearner {
+        fn learning(&mut self, size: i32) -> bool {
+            self.rec.borrow_mut().sizes.push(size);
+            true
+        }
+
+        fn learn(&mut self, lit: i32) {
+            let mut rec = self.rec.borrow_mut();
+            if lit == 0 {
+                let clause = std::mem::take(&mut rec.current);
+                rec.clauses.push(clause);
+            } else {
+                rec.current.push(lit);
+            }
+        }
+    }
+
+    #[test]
+    fn test_learner_receives_learned_clauses_on_unsat() {
+        let rec = std::rc::Rc::new(std::cell::RefCell::new(LearnerRecord::default()));
+        let mut solver = Solver::new();
+        assert!(solver.configure("plain"));
+        // Keep lucky phases/local search out: they call 'analyze'
+        // directly (in 'lucky.rs'/'walk.rs', outside this task's
+        // files), bypassing the wrapper-based export in
+        // 'Internal::analyze_wrapper'.
+        assert!(solver.set("lucky", 0));
+        assert!(solver.set("walk", 0));
+        solver.connect_learner(Box::new(RecordingLearner { rec: rec.clone() }));
+        solver.clause(&[1, 2]);
+        solver.clause(&[-1, 2]);
+        solver.clause(&[1, -2]);
+        solver.clause(&[-1, -2]);
+        assert_eq!(solver.solve(), 20);
+        // Learned clauses (at least the final empty clause, whose
+        // upstream export is 'export_learned_empty_clause') must
+        // have been exported.
+        {
+            let rec = rec.borrow();
+            assert!(!rec.clauses.is_empty(), "no learned clauses exported");
+            assert!(
+                rec.clauses.iter().any(|c| c.is_empty()),
+                "learned empty clause not exported: {:?}",
+                rec.clauses
+            );
+            assert!(rec.sizes.contains(&0));
+        }
+        // Disconnecting stops further exports.
+        solver.disconnect_learner();
+        let exported = rec.borrow().clauses.len();
+        assert_eq!(solver.solve(), 20);
+        assert_eq!(rec.borrow().clauses.len(), exported);
+    }
+
+    struct RecordingFixedListener {
+        rec: std::rc::Rc<std::cell::RefCell<Vec<i32>>>,
+    }
+
+    impl FixedAssignmentListener for RecordingFixedListener {
+        fn notify_fixed_assignment(&mut self, lit: i32) {
+            self.rec.borrow_mut().push(lit);
+        }
+    }
+
+    #[test]
+    fn test_fixed_listener_notified_on_root_units() {
+        let rec = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut solver = Solver::new();
+        solver.connect_fixed_listener(Box::new(RecordingFixedListener {
+            rec: rec.clone(),
+        }));
+        // Root units (1) and then (-1 2) fix 1 and 2 at clause-add
+        // time; both must be notified, in this order.
+        solver.clause(&[1]);
+        solver.clause(&[-1, 2]);
+        assert_eq!(*rec.borrow(), vec![1, 2]);
+        solver.disconnect_fixed_listener();
+        solver.clause(&[3]);
+        assert_eq!(*rec.borrow(), vec![1, 2], "notified after disconnect");
+        assert_eq!(solver.solve(), 10);
+        assert_eq!(solver.val(3, true), 3);
+    }
+
+    #[derive(Default)]
+    struct PropagatorRecord {
+        batches: Vec<Vec<i32>>,
+        propagated: Vec<i32>,
+        reason_calls: usize,
+        backtracks: Vec<usize>,
+        new_levels: usize,
+        model_checks: Vec<Vec<i32>>,
+    }
+
+    /// Toy propagator for the rule "1 true propagates 2" with
+    /// reason clause [-1, 2], tracking the observed trail per
+    /// decision level like the mobical mock propagator.
+    struct ToyPropagator {
+        rec: std::rc::Rc<std::cell::RefCell<PropagatorRecord>>,
+        trail: Vec<Vec<i32>>,
+        reason_idx: usize,
+    }
+
+    impl ToyPropagator {
+        fn value(&self, elit: i32) -> Option<bool> {
+            for level in &self.trail {
+                for &lit in level {
+                    if lit == elit {
+                        return Some(true);
+                    }
+                    if lit == -elit {
+                        return Some(false);
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    impl ExternalPropagator for ToyPropagator {
+        fn notify_assignment(&mut self, lits: &[i32]) {
+            self.rec.borrow_mut().batches.push(lits.to_vec());
+            self.trail.last_mut().unwrap().extend_from_slice(lits);
+        }
+
+        fn notify_new_decision_level(&mut self) {
+            self.rec.borrow_mut().new_levels += 1;
+            self.trail.push(Vec::new());
+        }
+
+        fn notify_backtrack(&mut self, new_level: usize) {
+            self.rec.borrow_mut().backtracks.push(new_level);
+            while self.trail.len() > new_level + 1 {
+                self.trail.pop();
+            }
+        }
+
+        fn cb_check_found_model(&mut self, model: &[i32]) -> bool {
+            self.rec.borrow_mut().model_checks.push(model.to_vec());
+            // Approve everything except 1=true with 2=false.
+            !(model.contains(&1) && !model.contains(&2))
+        }
+
+        fn cb_propagate(&mut self) -> i32 {
+            if self.value(1) == Some(true) && self.value(2) != Some(true) {
+                self.rec.borrow_mut().propagated.push(2);
+                2
+            } else {
+                0
+            }
+        }
+
+        fn cb_add_reason_clause_lit(&mut self, propagated_lit: i32) -> i32 {
+            self.rec.borrow_mut().reason_calls += 1;
+            if propagated_lit != 2 {
+                return 0;
+            }
+            let reason = [-1, 2];
+            let lit = if self.reason_idx < reason.len() {
+                let lit = reason[self.reason_idx];
+                self.reason_idx += 1;
+                lit
+            } else {
+                self.reason_idx = 0;
+                0
+            };
+            lit
+        }
+
+        fn cb_has_external_clause(&mut self, is_forgettable: &mut bool) -> bool {
+            *is_forgettable = false;
+            false
+        }
+
+        fn cb_add_external_clause_lit(&mut self) -> i32 {
+            0
+        }
+    }
+
+    fn toy_propagator(
+        rec: &std::rc::Rc<std::cell::RefCell<PropagatorRecord>>,
+    ) -> ToyPropagator {
+        ToyPropagator {
+            rec: rec.clone(),
+            trail: vec![Vec::new()],
+            reason_idx: 0,
+        }
+    }
+
+    #[test]
+    fn test_external_propagator_propagates_unit() {
+        // Control without a propagator: under assumption 1 and
+        // forced phase -2, variable 2 stays false.
+        let mut control = Solver::new();
+        assert!(control.configure("plain"));
+        assert!(control.set("lucky", 0));
+        assert!(control.set("walk", 0));
+        control.clause(&[-1, 2, 3]);
+        control.phase(-2);
+        control.assume(1);
+        assert_eq!(control.solve(), 10);
+        assert_eq!(control.val(2, true), -2);
+
+        let rec =
+            std::rc::Rc::new(std::cell::RefCell::new(PropagatorRecord::default()));
+        let mut solver = Solver::new();
+        assert!(solver.configure("plain"));
+        assert!(solver.set("lucky", 0));
+        assert!(solver.set("walk", 0));
+        solver.connect_external_propagator(Box::new(toy_propagator(&rec)));
+        assert!(solver.propagator_connected());
+        assert!(solver.get_propagator().is_some());
+        solver.add_observed_var(1);
+        solver.add_observed_var(2);
+        assert!(solver.observed(1));
+        assert!(solver.observed(-2));
+        assert!(solver.frozen(1), "observed variables are frozen");
+        solver.clause(&[-1, 2, 3]);
+        solver.phase(-2);
+        solver.assume(1);
+        assert_eq!(solver.solve(), 10);
+        // The propagator forced 2 (against its phase), and the
+        // assignment of the assumption literal 1 was notified.
+        assert_eq!(solver.val(1, true), 1);
+        assert_eq!(solver.val(2, true), 2);
+        {
+            let rec = rec.borrow();
+            assert!(rec.propagated.contains(&2), "no external propagation: {:?}", rec.propagated);
+            assert!(
+                rec.batches.iter().any(|b| b.contains(&1)),
+                "assignment of 1 was not notified: {:?}",
+                rec.batches
+            );
+            assert!(
+                rec.batches.iter().any(|b| b.contains(&2)),
+                "external propagation of 2 was not notified: {:?}",
+                rec.batches
+            );
+        }
+
+        // Disconnecting resets the observed variables (and melts).
+        solver.disconnect_external_propagator();
+        assert!(!solver.propagator_connected());
+        assert!(solver.get_propagator().is_none());
+        assert!(!solver.observed(1));
+        assert!(!solver.frozen(1));
+    }
+
+    #[test]
+    fn test_external_propagator_clash_is_unsat() {
+        // Control without a propagator is SAT.
+        let mut control = Solver::new();
+        control.clause(&[1]);
+        control.clause(&[-2]);
+        assert_eq!(control.solve(), 10);
+
+        let rec =
+            std::rc::Rc::new(std::cell::RefCell::new(PropagatorRecord::default()));
+        let mut solver = Solver::new();
+        assert!(solver.configure("plain"));
+        solver.connect_external_propagator(Box::new(toy_propagator(&rec)));
+        solver.add_observed_var(1);
+        solver.add_observed_var(2);
+        solver.clause(&[1]);
+        solver.clause(&[-2]);
+        // The propagator propagates 2 at the root; its reason
+        // clause [-1, 2] clashes with the fixed assignments, so
+        // the formula becomes unsatisfiable.
+        assert_eq!(solver.solve(), 20);
+        let rec = rec.borrow();
+        assert!(rec.propagated.contains(&2));
+        assert!(
+            rec.batches.iter().any(|b| b.contains(&1)),
+            "root assignment of 1 was not notified: {:?}",
+            rec.batches
+        );
+        assert!(
+            rec.reason_calls >= 3,
+            "reason clause [-1, 2, 0] was not read ({} calls)",
+            rec.reason_calls
+        );
     }
 }

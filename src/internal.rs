@@ -199,6 +199,17 @@ pub struct Internal {
     pub ervars: Vec<bool>,
     pub is_observed: Vec<bool>,
     pub propagator: usize,
+    /// Connected external callbacks ('External::{terminator, learner,
+    /// fixed_listener, propagator}' in C++), owned trait objects set
+    /// through the 'Solver' connect/disconnect API in 'solver.rs'.
+    /// A callback object is temporarily taken out ('None') while it is
+    /// invoked from an 'Internal' method, so presence checks that must
+    /// also succeed during a callback use the 'propagator' flag above
+    /// (for the external propagator) rather than the 'Option'.
+    pub terminator: Option<Box<dyn crate::solver::Terminator>>,
+    pub learner: Option<Box<dyn crate::solver::Learner>>,
+    pub fixed_listener: Option<Box<dyn crate::solver::FixedAssignmentListener>>,
+    pub external_propagator: Option<Box<dyn crate::solver::ExternalPropagator>>,
     pub forgettable_original: std::collections::HashMap<i64, Vec<i32>>,
     pub queue: Queue,
     pub links: Links,
@@ -306,12 +317,19 @@ impl Internal {
         assert!(self.in_mode(m));
     }
 
-    /// Asynchronous terminating check ('terminated_asynchronously' in C++).
+    /// Asynchronous terminating check ('terminated_asynchronously' in
+    /// C++, with the upstream default 'factor = 1'; the factored
+    /// variants used by 'lucky.rs' go through this default call in
+    /// this port, as before).
     ///
     /// The first way of asynchronous termination is through 'terminate' or
     /// 'catch_signal' which sets the 'termination_forced' flag directly.
     /// The second way is through the internal forced termination limit,
-    /// which is only used for testing and debugging.
+    /// which is only used for testing and debugging.  The third way is
+    /// through a connected external 'Terminator' (see 'solver.rs'),
+    /// which is only consulted every 'opts.terminateint' checks (the
+    /// 'lim.terminate.check' countdown of 'internal.hpp'); a positive
+    /// answer is cached in 'termination_forced'.
     pub fn terminated_asynchronously(&mut self) -> bool {
         if self.termination_forced {
             crate::LOG!("termination asynchronously forced");
@@ -330,6 +348,28 @@ impl Internal {
                 "decremented internal forced termination limit to {}",
                 self.lim.terminate.forced
             );
+        }
+
+        // Connected terminator ('internal.hpp': `if
+        // (external->terminator && !lim.terminate.check--)`, with
+        // factor 1 here).  The countdown is only decremented while a
+        // terminator is connected (short-circuit evaluation upstream).
+        if self.terminator.is_some() {
+            let check = self.lim.terminate.check;
+            self.lim.terminate.check -= 1;
+            if check == 0 {
+                self.lim.terminate.check = self.opts.terminateint;
+                let mut terminator = self.terminator.take().unwrap();
+                let terminate = terminator.terminate();
+                if self.terminator.is_none() {
+                    self.terminator = Some(terminator);
+                }
+                if terminate {
+                    self.termination_forced = true; // Cache it.
+                    crate::LOG!("connected terminator forces termination");
+                    return true;
+                }
+            }
         }
 
         false
@@ -649,11 +689,106 @@ impl Internal {
         assert!(self.active(lit));
     }
 
+    /// Externalize 'lit' for a callback, returning 0 for variables
+    /// without an external name (extension variables, or internal-only
+    /// variables of an 'Internal' used without the 'Solver' layer).
+    /// Upstream asserts 'elit != 0' at the call sites; here the
+    /// notification/export is simply skipped for unmapped literals.
+    fn externalize_for_callback(&self, lit: i32) -> i32 {
+        let idx = lit.unsigned_abs() as usize;
+        if idx == 0 || idx >= self.i2e.len() {
+            return 0;
+        }
+        let elit = self.i2e[idx];
+        if elit == 0 {
+            0
+        } else if lit < 0 {
+            -elit
+        } else {
+            elit
+        }
+    }
+
+    /// ('External::export_learned_empty_clause' in
+    /// legacy/src/external.cpp.)
+    pub fn export_learned_empty_clause(&mut self) {
+        let mut learner = match self.learner.take() {
+            Some(learner) => learner,
+            None => return,
+        };
+        if learner.learning(0) {
+            crate::LOG!("exporting learned empty clause");
+            learner.learn(0);
+        } else {
+            crate::LOG!("not exporting learned empty clause");
+        }
+        if self.learner.is_none() {
+            self.learner = Some(learner);
+        }
+    }
+
+    /// ('External::export_learned_unit_clause' in
+    /// legacy/src/external.cpp, for an internal literal.)
+    pub fn export_learned_unit_clause(&mut self, ilit: i32) {
+        let mut learner = match self.learner.take() {
+            Some(learner) => learner,
+            None => return,
+        };
+        if learner.learning(1) {
+            let elit = self.externalize_for_callback(ilit);
+            assert!(elit != 0, "learned unit clause over unmapped literal");
+            crate::LOG!("exporting learned unit clause");
+            learner.learn(elit);
+            learner.learn(0);
+        } else {
+            crate::LOG!("not exporting learned unit clause");
+        }
+        if self.learner.is_none() {
+            self.learner = Some(learner);
+        }
+    }
+
+    /// ('External::export_learned_large_clause' in
+    /// legacy/src/external.cpp, for internal literals.)
+    pub fn export_learned_large_clause(&mut self, clause: &[i32]) {
+        let mut learner = match self.learner.take() {
+            Some(learner) => learner,
+            None => return,
+        };
+        let size = clause.len();
+        if learner.learning(size as i32) {
+            crate::LOG!("exporting learned clause of size {}", size);
+            for &ilit in clause {
+                let elit = self.externalize_for_callback(ilit);
+                assert!(elit != 0, "learned clause over unmapped literal");
+                learner.learn(elit);
+            }
+            learner.learn(0);
+        } else {
+            crate::LOG!("not exporting learned clause of size {}", size);
+        }
+        if self.learner.is_none() {
+            self.learner = Some(learner);
+        }
+    }
+
     /// Mark a variable as fixed ('mark_fixed' in legacy/src/flags.cpp).
     pub fn mark_fixed(&mut self, lit: i32) {
-        if self.external != 0 {
-            // TODO: notify 'external->fixed_listener' through
-            // 'externalize'/'ervars' (not ported yet).
+        if self.fixed_listener.is_some() {
+            // 'flags.cpp': notify before changing the status, unless
+            // the external variable is an extension variable.
+            let elit = self.externalize_for_callback(lit);
+            if elit != 0 {
+                let eidx = elit.unsigned_abs() as usize;
+                let is_evar = eidx < self.ervars.len() && self.ervars[eidx];
+                if !is_evar {
+                    let mut listener = self.fixed_listener.take().unwrap();
+                    listener.notify_fixed_assignment(elit);
+                    if self.fixed_listener.is_none() {
+                        self.fixed_listener = Some(listener);
+                    }
+                }
+            }
         }
         if self.flags(lit).declared() {
             self.mark_active(lit);
@@ -785,6 +920,10 @@ impl Default for Internal {
             ervars: Vec::new(),
             is_observed: Vec::new(),
             propagator: 0,
+            terminator: None,
+            learner: None,
+            fixed_listener: None,
+            external_propagator: None,
             forgettable_original: std::collections::HashMap::new(),
             queue: Queue::default(),
             links: Links::default(),
@@ -978,10 +1117,84 @@ impl Internal {
     }
 
     pub fn analyze_wrapper(&mut self) {
+        if self.learner.is_none() {
+            if self.stable {
+                self.analyze_stable()
+            } else {
+                self.analyze_unstable()
+            }
+            return;
+        }
+        // Mirror of the learner export points in upstream
+        // 'analyze.cpp' (learned empty clause at the root-level
+        // conflict and in 'lazy_external_up_out_of_order_clause',
+        // learned large/unit clause after minimization/shrinking of
+        // the 1st UIP clause).  Deviation: 'analyze.rs' is outside
+        // the files editable for this task, so the export is
+        // reconstructed post-hoc here from the clauses created by
+        // this 'analyze' call (new redundant clauses with a fresh
+        // clause id, a 1st-UIP learned unit detected via the fixed
+        // flags, and the empty clause via the 'unsat' transition).
+        // Downsides versus upstream: the learner observes the
+        // post-analysis state (after backjumping/assignment and
+        // eager subsumption) instead of the minimized clause at
+        // export time, learned units from 'backbone.rs' are not
+        // exported (that file is likewise outside this task's
+        // scope), and the direct 'analyze' calls in 'lucky.rs' /
+        // 'walk.rs' bypass this wrapper (upstream exports inside
+        // 'analyze' itself, so those paths export there).
+        let clause_id_before = self.clause_id;
+        let unsat_before = self.unsat;
+        let learned_clauses_before = self.stats.learned_clauses;
+        let learned_units_before = self.stats.learned_units;
+        let fixed_before: Vec<bool> =
+            self.ftab.iter().skip(1).map(|f| f.fixed()).collect();
+
         if self.stable {
             self.analyze_stable()
         } else {
             self.analyze_unstable()
+        }
+
+        let mut new_clauses: Vec<(i64, Vec<i32>)> = Vec::new();
+        for &c in &self.clauses {
+            if c.is_null() {
+                continue;
+            }
+            let (id, redundant, garbage, lits) = unsafe {
+                (
+                    (*c).id,
+                    (*c).redundant,
+                    (*c).garbage,
+                    (*c).literals.clone(),
+                )
+            };
+            if id > clause_id_before && redundant && !garbage && lits.len() >= 2 {
+                new_clauses.push((id, lits));
+            }
+        }
+        new_clauses.sort_by_key(|&(id, _)| id);
+        for (_, lits) in &new_clauses {
+            self.export_learned_large_clause(lits);
+        }
+
+        if self.stats.learned_clauses > learned_clauses_before
+            && self.stats.learned_units > learned_units_before
+        {
+            for idx in 1..=self.max_var {
+                let pos = (idx - 1) as usize;
+                if pos < fixed_before.len()
+                    && !fixed_before[pos]
+                    && self.flags(idx).fixed()
+                {
+                    let lit = if self.val(idx) < 0 { -idx } else { idx };
+                    self.export_learned_unit_clause(lit);
+                }
+            }
+        }
+
+        if self.unsat && !unsat_before {
+            self.export_learned_empty_clause();
         }
     }
 
@@ -1498,7 +1711,7 @@ impl Internal {
                 break;
             }
             while !self.unsat && !self.propagate() {
-                self.analyze();
+                self.analyze_wrapper();
             }
         }
         self.notify_assignments();
@@ -1675,7 +1888,7 @@ impl Internal {
                 if self.unsat {
                     continue;
                 } else {
-                    self.analyze();
+                    self.analyze_wrapper();
                 }
             } else if self.satisfied() {
                 // found model
@@ -1683,7 +1896,7 @@ impl Internal {
                     if self.unsat {
                         continue;
                     } else {
-                        self.analyze();
+                        self.analyze_wrapper();
                     }
                 } else if self.satisfied() {
                     res = 10;
@@ -1761,13 +1974,13 @@ impl Internal {
                     res = 20;
                 } else if !self.propagate() {
                     // let analyze run to get failed assumptions
-                    self.analyze();
+                    self.analyze_wrapper();
                 } else if !self.external_propagate() || self.unsat {
                     // external propagation
                     if self.unsat {
                         continue;
                     } else {
-                        self.analyze();
+                        self.analyze_wrapper();
                     }
                 } else if self.satisfied() {
                     // found model
@@ -1775,7 +1988,7 @@ impl Internal {
                         if self.unsat {
                             continue;
                         } else {
-                            self.analyze();
+                            self.analyze_wrapper();
                         }
                     } else if self.satisfied() {
                         res = 10;
