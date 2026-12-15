@@ -29,6 +29,13 @@ pub const NOUNTED: i32 = 4;
 pub struct Quotient {
     /// The literal which was factored.
     pub factor: i32,
+    /// The second literal of an XOR/ITE quotient ('second' in
+    /// legacy/src/factor.hpp); zero for a plain AND quotient.
+    pub second: i32,
+    /// The third literal of an XOR/ITE quotient ('third' in
+    /// legacy/src/factor.hpp, a variable index); zero for a plain
+    /// AND quotient.
+    pub third: i32,
     /// The position of this quotient in the list of quotients.
     pub id: usize,
     /// The id of the blocked clause (only used for proofs).
@@ -50,6 +57,8 @@ impl Quotient {
     pub fn new(factor: i32) -> Self {
         Quotient {
             factor,
+            second: 0,
+            third: 0,
             id: 0,
             bid: 0,
             prev: std::ptr::null_mut(),
@@ -103,12 +112,32 @@ pub struct Factoring {
     pub quotients_first: *mut Quotient,
     /// The last quotient of the list of quotients.
     pub quotients_last: *mut Quotient,
+    /// The XOR/ITE quotient of the current factorization
+    /// ('factoring.quotients.xorites' in legacy/src/factor.cpp).
+    /// It is not part of the linked list above and its factor is
+    /// not marked with 'FACTORS'.
+    pub quotients_xorites: *mut Quotient,
+    /// Owning storage of 'quotients_xorites' (the C++ code owns it
+    /// via a raw pointer and deletes it in 'release_quotients').
+    pub xorites_box: Option<Box<Quotient>>,
 }
 
 impl Factoring {
     pub fn new(internal: *mut Internal, limit: i64) -> Self {
-        let (max_var, bound) =
-            unsafe { ((*internal).max_var, (*internal).lim.elimbound as i32) };
+        // 'Factoring::Factoring' in legacy/src/factor.cpp:
+        //   bound = opts.factorbound - 1;
+        //   if (opts.factorboundelim) bound += opts.elimboundmax;
+        //   else bound += lim.elimbound;
+        let (max_var, bound) = unsafe {
+            let internal_ref = &*internal;
+            let mut bound = internal_ref.opts.factorbound - 1;
+            if internal_ref.opts.factorboundelim != 0 {
+                bound += internal_ref.opts.elimboundmax;
+            } else {
+                bound += internal_ref.lim.elimbound as i32;
+            }
+            (internal_ref.max_var, bound)
+        };
         let max_lit = 2 * (max_var as usize + 1);
         // The 'factor_occs_size' comparator of legacy/src/factor.cpp orders
         // the literals by the size of their occurrence lists (literals with
@@ -132,6 +161,8 @@ impl Factoring {
             quotients: Vec::new (),
             quotients_first: std::ptr::null_mut(),
             quotients_last: std::ptr::null_mut(),
+            quotients_xorites: std::ptr::null_mut(),
+            xorites_box: None,
         }
     }
 
@@ -264,6 +295,30 @@ impl Internal {
 
     /*------------------------------------------------------------------------*/
 
+    // Private helpers for the XOR/ITE factoring below.  Upstream
+    // 'init_noccs' (legacy/src/occs.cpp) is an idempotent resize
+    // ('ntab.resize' if too small, which 'breaks with factor' if
+    // asserted empty), whereas the Rust 'init_noccs' in occs.rs
+    // asserts the table is empty.  The factorization phase
+    // initializes the counters in 'factor_mode' and re-initializes
+    // (enlarges) them in 'get_new_extension_variable' while they
+    // are still live, so it needs the upstream resize semantics.
+
+    fn ensure_factor_noccs(&mut self) {
+        let size = 2 * std::cmp::max(self.vsize, self.max_var as usize + 1);
+        if self.ntab.len() < size {
+            self.ntab.resize(size, 0);
+        }
+    }
+
+    fn reset_factor_noccs(&mut self) {
+        if !self.ntab.is_empty() {
+            self.reset_noccs();
+        }
+    }
+
+    /*------------------------------------------------------------------------*/
+
     // Do full occurrence list as in elim.cpp but filter out useless clauses
     // ('factor_mode' in legacy/src/factor.cpp).
 
@@ -271,6 +326,9 @@ impl Internal {
         self.reset_watches ();
         assert! (!self.watching ());
         self.init_occs ();
+        if self.opts.factorxor != 0 && self.opts.factorsize > 2 {
+            self.ensure_factor_noccs ();
+        }
 
         let size_limit = self.opts.factorsize;
 
@@ -323,9 +381,15 @@ impl Internal {
         }
 
         // iterate counts of larger clauses rounds often
+        // Upstream: 'for (round = 1; !opts.factorxor && round <= rounds; ...)'
+        // -- longer clauses can always be useful with XORs, so the
+        // candidate reduction rounds are skipped with 'factorxor'.
         let rounds = self.opts.factorcandrounds as u32;
         let mut candidates_before = 0;
         for round in 1..=rounds {
+            if self.opts.factorxor != 0 {
+                break;
+            }
             if self.terminated_asynchronously () {
                 return;
             }
@@ -380,6 +444,9 @@ impl Internal {
 
     pub fn reset_factor_mode(&mut self) {
         self.reset_occs ();
+        if self.opts.factorxor != 0 && self.opts.factorsize > 2 {
+            self.reset_factor_noccs ();
+        }
         self.init_watches ();
         self.connect_watches (false);
     }
@@ -436,8 +503,14 @@ impl Internal {
             assert! (self.getfact (factor, FACTORS));
             self.unmarkfact (factor, FACTORS);
         }
+        if !factoring.quotients_xorites.is_null () {
+            // These are not marked (see 'release_quotients' in
+            // legacy/src/factor.cpp).
+            factoring.xorites_box = None;
+        }
         factoring.quotients_first = std::ptr::null_mut ();
         factoring.quotients_last = std::ptr::null_mut ();
+        factoring.quotients_xorites = std::ptr::null_mut ();
     }
 
     /*------------------------------------------------------------------------*/
@@ -484,6 +557,295 @@ impl Internal {
             unsafe { (*c).swept = false };
         }
         flauses.clear ();
+    }
+
+    /*------------------------------------------------------------------------*/
+
+    // Compute an xor or ite quotient.  Use noccs to count the number of
+    // matches for each second potential literal.  Reset by using a vector
+    // ('xorite_quotient' in legacy/src/factor.cpp).
+
+    pub fn xorite_quotient(
+        &mut self,
+        factoring: &mut Factoring,
+        first_factor: i32,
+        reduction_ptr: &mut i32,
+    ) -> *mut Quotient {
+        crate::LOG!("xorite for {}", first_factor);
+        // fast skip if the maximum number of matched clauses is too low
+        // factoring.bound is at least -1
+        let min_match_limit = (5 + factoring.bound).max (0) as usize;
+        if self.occs (first_factor).len () < min_match_limit
+            || self.occs (-first_factor).len () < min_match_limit
+        {
+            return std::ptr::null_mut ();
+        }
+        if self.val (first_factor) != 0 {
+            return std::ptr::null_mut ();
+        }
+        // init quotient (the other fields are set to 0 for sanity in
+        // upstream, which 'Quotient::new' already does here).
+        let mut res_box = Box::new (Quotient::new (first_factor));
+        let res: *mut Quotient = &mut *res_box;
+        let mut seconds: Vec<i32> = Vec::new ();
+        let mut thirds: Vec<i32> = Vec::new ();
+        let mut pairs: Vec<i32> = Vec::new ();
+        // Match clause c (containing first_factor) with a clause d
+        // (containing -first_factor).  The two clauses should coincide
+        // except on one literal.
+        let limit = factoring.limit;
+        let occs_first_len = self.occs (first_factor).len ();
+        let mut ticks = self.stats.ticks_factor
+            + self.cache_lines_of (
+                occs_first_len,
+                std::mem::size_of::<*mut Clause> (),
+            );
+        let occs_first = self.occs (first_factor).clone ();
+        for &c in occs_first.iter () {
+            ticks += 1;
+            if unsafe { (*c).garbage } {
+                continue;
+            }
+            if unsafe { (*c).size } < 3 {
+                continue;
+            }
+            if ticks > limit {
+                break;
+            }
+            if self.terminated_asynchronously () {
+                break;
+            }
+            let c_literals = unsafe { (*c).literals.clone () };
+            let c_size = unsafe { (*c).size };
+            for &lit in c_literals.iter () {
+                self.markfact (lit, NOUNTED);
+            }
+            let occs_neg_first_len = self.occs (-first_factor).len ();
+            ticks += self.cache_lines_of (
+                occs_neg_first_len,
+                std::mem::size_of::<*mut Clause> (),
+            );
+            let occs_neg_first = self.occs (-first_factor).clone ();
+            for &d in occs_neg_first.iter () {
+                ticks += 1;
+                if unsafe { (*d).garbage } {
+                    continue;
+                }
+                if unsafe { (*d).size } != c_size {
+                    continue;
+                }
+                if ticks > limit {
+                    break;
+                }
+                let mut matched = true;
+                let mut other = 0;
+                for lit in unsafe { (*d).literals.clone () } {
+                    // match with c.
+                    if lit == -first_factor {
+                        continue;
+                    }
+                    if self.getfact (lit, NOUNTED) {
+                        continue;
+                    }
+                    if other != 0 {
+                        matched = false;
+                        break;
+                    }
+                    other = lit;
+                }
+                if !matched {
+                    continue;
+                }
+                if other == 0 {
+                    // Technically self-subsuming but continue
+                    continue;
+                }
+                let aother = other.abs ();
+                let old_count = {
+                    let n = self.noccs (aother);
+                    let old = *n;
+                    *n += 1;
+                    old
+                };
+                if old_count == 0 {
+                    thirds.push (aother);
+                }
+                pairs.push (0);
+                pairs.push (other);
+                unsafe {
+                    (*res).qlauses.push (c);
+                    (*res).qlauses.push (d);
+                }
+                crate::LOG!(c, "xorite factor matched first");
+                crate::LOG!(d, "xorite factor matched second");
+                // also continue...
+            }
+            for &lit in c_literals.iter () {
+                self.unmarkfact (lit, NOUNTED);
+            }
+        }
+        {
+            // drop candidates that did not have enough matches.
+            let mut kept_thirds: Vec<i32> = Vec::new ();
+            for &lit in thirds.iter () {
+                let tmp = *self.noccs (lit);
+                *self.noccs (lit) = 0;
+                if (tmp as usize) < min_match_limit {
+                    crate::LOG!("dropping candidate third {} with {} matches", lit, tmp);
+                }
+                crate::LOG!("keeping candidate third {} with {} matches", lit, tmp);
+                if (tmp as usize) >= min_match_limit {
+                    kept_thirds.push (lit);
+                }
+            }
+            thirds = kept_thirds;
+        }
+        // find highest pair count (using noccs).
+        let mut matches: usize = 0;
+        let mut best_second = 0;
+        let mut best_third = 0;
+        for &third in thirds.iter () {
+            if unsafe { (*res).qlauses.len () } < 2 * min_match_limit {
+                break;
+            }
+            ticks += self.cache_lines_of (
+                unsafe { (*res).qlauses.len () },
+                std::mem::size_of::<*mut Clause> (),
+            );
+            let res_qlauses = unsafe { (*res).qlauses.clone () };
+            let num_pairs = res_qlauses.len () / 2;
+            for idx in 0..num_pairs {
+                let pair = pairs[2 * idx + 1];
+                if pair != third && pair != -third {
+                    continue;
+                }
+                let c = res_qlauses[2 * idx];
+                let d = res_qlauses[2 * idx + 1];
+                let d_literals = unsafe { (*d).literals.clone () };
+                for &lit in d_literals.iter () {
+                    self.markfact (lit, NOUNTED);
+                }
+                let mut other = 0;
+                for lit in unsafe { (*c).literals.clone () } {
+                    if lit == first_factor {
+                        continue;
+                    }
+                    if self.getfact (lit, NOUNTED) {
+                        continue;
+                    }
+                    assert! (other == 0);
+                    other = lit;
+                }
+                assert! (other != 0);
+                assert! (pairs.len () > 2 * idx && pairs[2 * idx] == 0);
+                pairs[2 * idx] = other;
+                for &lit in d_literals.iter () {
+                    self.unmarkfact (lit, NOUNTED);
+                }
+                crate::LOG!("factor pair ({}, {})", other, pair);
+                let counted_other = if pair == -third { -other } else { other };
+                let old_count = {
+                    let n = self.noccs (counted_other);
+                    let old = *n;
+                    *n += 1;
+                    old
+                };
+                if old_count == 0 {
+                    seconds.push (counted_other);
+                }
+            }
+            // noccs (other) contains count for (third, other) and
+            // (-third, -other).  seconds may contain both other and
+            // -other.  Upstream does not clear 'seconds' between
+            // thirds; stale entries then read a cleared count of 0.
+            for &other in seconds.iter () {
+                let tmp = *self.noccs (other) as usize;
+                *self.noccs (other) = 0;
+                if self.opts.factorxorite == 0 && other != -third {
+                    continue;
+                }
+                if self.opts.factorxorite == 2 && other == -third {
+                    continue;
+                }
+                if tmp > matches {
+                    matches = tmp;
+                    best_second = other;
+                    best_third = third;
+                } else if self.opts.factorxorrand == 0 && tmp == matches && other != -third {
+                    matches = tmp;
+                    best_second = other;
+                    best_third = third;
+                } else if self.opts.factorxorrand != 0 && tmp == matches {
+                    let mut random =
+                        crate::random::Random::from_seed (self.opts.seed as u64);
+                    random.add (
+                        (self.stats.factorings as u64).wrapping_add (other as u64),
+                    );
+                    if random.generate_bool () {
+                        matches = tmp;
+                        best_second = other;
+                        best_third = third;
+                    }
+                }
+            }
+        }
+
+        self.stats.ticks_factor = ticks;
+        // Remove all clauses except for the best.  Ensure that no clause
+        // is kept multiple times (due to duplicated matching clause)
+        // with the "swept" flag.  Unfortunately this can lead to fewer
+        // matches.
+        let old_qlauses = std::mem::take (unsafe { &mut (*res).qlauses });
+        let mut kept_qlauses: Vec<*mut Clause> = Vec::new ();
+        let mut pair_idx = 0;
+        let mut p = 0;
+        while p < old_qlauses.len () {
+            let c = old_qlauses[p];
+            let d = old_qlauses[p + 1];
+            p += 2;
+            let second = pairs[pair_idx];
+            let third_pair = pairs[pair_idx + 1];
+            pair_idx += 2;
+            let parity = if second == best_second && third_pair == best_third {
+                true
+            } else if second == -best_second && third_pair == -best_third {
+                false
+            } else {
+                continue;
+            };
+            if unsafe { (*c).swept } || unsafe { (*d).swept } {
+                crate::LOG!("factor decrement matches due to duplicate clause");
+                assert! (matches > 0);
+                matches -= 1;
+                continue;
+            }
+            // remember whether we matched on second or third for later
+            // (stored in 'matches' as 0/1, as upstream).
+            unsafe {
+                (*res).matches.push (parity as usize);
+                (*c).swept = true;
+                (*d).swept = true;
+            }
+            kept_qlauses.push (c);
+            kept_qlauses.push (d);
+            // keep and continue.
+        }
+        unsafe {
+            (*res).qlauses = kept_qlauses;
+            (*res).second = best_second;
+            (*res).third = best_third;
+        }
+        for &c in unsafe { (*res).qlauses.iter () } {
+            assert! (unsafe { (*c).swept });
+            unsafe { (*c).swept = false };
+        }
+        assert_eq! (unsafe { (*res).qlauses.len () }, 2 * matches);
+        *reduction_ptr = matches as i32 - 4;
+        assert! (factoring.quotients_xorites.is_null ());
+        assert! (factoring.xorites_box.is_none ());
+        factoring.xorites_box = Some (res_box);
+        factoring.quotients_xorites = res;
+        res
     }
 
     /*------------------------------------------------------------------------*/
@@ -1084,6 +1446,214 @@ impl Internal {
 
     /*------------------------------------------------------------------------*/
 
+    // This adds first the ITE definition (fresh = if factor then second
+    // else third) and then for each pair in qlauses the resulting
+    // unfactored clause.  XOR is just the special case where
+    // second = -third ('add_factor_xorite' in legacy/src/factor.cpp).
+    //
+    // The temporary clauses derived and deleted through the proof
+    // (with ids allocated from 'clause_id' regardless of whether a
+    // proof is active, exactly as upstream) support the LRAT chains
+    // of the simplified factored clauses.
+
+    pub fn add_factor_xorite(&mut self, q: *mut Quotient, fresh: i32) {
+        let (factor, second, third) =
+            unsafe { ((*q).factor, (*q).second, (*q).third) };
+        crate::LOG!(
+            "factored ite {} = if {} then {} else {}",
+            fresh,
+            factor,
+            second,
+            third
+        );
+        assert! (self.clause.is_empty ());
+        assert! (self.lrat_chain.is_empty ());
+        {
+            self.clause.push (fresh);
+            self.clause.push (factor);
+            self.clause.push (second);
+            self.new_factor_clause (fresh);
+            if self.lrat {
+                self.mini_chain.push (self.clause_id);
+            }
+            self.clause.clear ();
+        }
+        {
+            self.clause.push (fresh);
+            self.clause.push (-factor);
+            self.clause.push (third);
+            self.new_factor_clause (fresh);
+            if self.lrat {
+                self.mini_chain.push (self.clause_id);
+                // add the last two clauses
+                self.lrat_chain.push (-self.clause_id);
+                self.lrat_chain.push (-self.clause_id + 1);
+            }
+            self.clause.clear ();
+        }
+        {
+            self.clause.push (-fresh);
+            self.clause.push (factor);
+            self.clause.push (-second);
+            // but don't clear the lrat chain as it is the same.
+            self.new_factor_clause (-fresh);
+            if self.lrat {
+                self.mini_chain.push (self.clause_id);
+            }
+            self.clause.clear ();
+        }
+        {
+            self.clause.push (-fresh);
+            self.clause.push (-factor);
+            self.clause.push (-third);
+            self.new_factor_clause (-fresh);
+            if self.lrat {
+                self.mini_chain.push (self.clause_id);
+                self.lrat_chain.clear ();
+            }
+            self.clause.clear ();
+        }
+        // mini_chain contains the relevant ids.
+        // add simplified clauses.
+        let qlauses = unsafe { (*q).qlauses.clone () };
+        let qmatches = unsafe { (*q).matches.clone () };
+        for idx in 0..qlauses.len () / 2 {
+            let c = qlauses[2 * idx];
+            let d = qlauses[2 * idx + 1];
+            // resolve tells us whether we matched on second or third.
+            let resolve = qmatches[idx];
+            assert! (resolve <= 1);
+            self.clause_id += 1;
+            let first_tmp_id = self.clause_id;
+            self.clause_id += 1;
+            let second_tmp_id = self.clause_id;
+            if self.proof != 0 {
+                for lit in unsafe { (*c).literals.clone () } {
+                    if lit == second || lit == -second {
+                        continue;
+                    }
+                    self.clause.push (lit);
+                }
+                if resolve == 0 {
+                    self.clause.push (fresh);
+                } else {
+                    self.clause.push (-fresh);
+                }
+                if self.lrat {
+                    self.lrat_chain.push (unsafe { (*c).id });
+                    self.lrat_chain.push (self.mini_chain[resolve * 2]);
+                }
+                let proof = self.proof as *mut crate::proof::Proof;
+                let clause = self.clause.clone ();
+                let chain = self.lrat_chain.clone ();
+                unsafe {
+                    (*proof).add_derived_clause_literals (
+                        first_tmp_id,
+                        true,
+                        &clause,
+                        &chain,
+                    );
+                }
+                self.lrat_chain.clear ();
+                self.clause.clear ();
+                for lit in unsafe { (*d).literals.clone () } {
+                    if lit == third || lit == -third {
+                        continue;
+                    }
+                    self.clause.push (lit);
+                }
+                if resolve == 0 {
+                    self.clause.push (fresh);
+                } else {
+                    self.clause.push (-fresh);
+                }
+                if self.lrat {
+                    self.lrat_chain.push (unsafe { (*d).id });
+                    self.lrat_chain.push (self.mini_chain[resolve * 2 + 1]);
+                }
+                let proof = self.proof as *mut crate::proof::Proof;
+                let clause = self.clause.clone ();
+                let chain = self.lrat_chain.clone ();
+                unsafe {
+                    (*proof).add_derived_clause_literals (
+                        second_tmp_id,
+                        true,
+                        &clause,
+                        &chain,
+                    );
+                }
+                self.lrat_chain.clear ();
+                self.clause.clear ();
+            }
+            // ite-clause could contain -second and -third.
+            for lit in unsafe { (*c).literals.clone () } {
+                if lit == factor {
+                    continue;
+                } else if lit == -second {
+                    assert! (resolve == 0);
+                    continue;
+                } else if lit == second {
+                    assert! (resolve == 1);
+                    continue;
+                }
+                self.clause.push (lit);
+            }
+            if resolve == 0 {
+                self.clause.push (fresh);
+            } else {
+                self.clause.push (-fresh);
+            }
+            if self.lrat {
+                self.lrat_chain.push (first_tmp_id);
+                self.lrat_chain.push (second_tmp_id);
+            }
+            self.new_factor_clause (0);
+            self.lrat_chain.clear ();
+            self.clause.clear ();
+            if self.proof != 0 {
+                // ite-clause could contain -second and -third.
+                for lit in unsafe { (*c).literals.clone () } {
+                    if lit == second || lit == -second {
+                        continue;
+                    }
+                    self.clause.push (lit);
+                }
+                if resolve == 0 {
+                    self.clause.push (fresh);
+                } else {
+                    self.clause.push (-fresh);
+                }
+                let proof = self.proof as *mut crate::proof::Proof;
+                let clause = self.clause.clone ();
+                unsafe {
+                    (*proof).delete_clause (first_tmp_id, true, &clause);
+                }
+                self.clause.clear ();
+                // ite-clause could contain second and third.
+                for lit in unsafe { (*d).literals.clone () } {
+                    if lit == third || lit == -third {
+                        continue;
+                    }
+                    self.clause.push (lit);
+                }
+                if resolve == 0 {
+                    self.clause.push (fresh);
+                } else {
+                    self.clause.push (-fresh);
+                }
+                let proof = self.proof as *mut crate::proof::Proof;
+                let clause = self.clause.clone ();
+                unsafe {
+                    (*proof).delete_clause (second_tmp_id, true, &clause);
+                }
+                self.clause.clear ();
+            }
+        }
+        self.mini_chain.clear ();
+    }
+
+    /*------------------------------------------------------------------------*/
+
     // Remove deleted clauses once factored ('eagerly_remove_from_occurences'
     // in legacy/src/factor.cpp).
 
@@ -1163,6 +1733,7 @@ impl Internal {
             return false;
         }
         self.stats.factored += 1;
+        self.stats.factored_and += 1;
         factoring.fresh.push (fresh);
         let mut p = q;
         while !p.is_null () {
@@ -1182,6 +1753,46 @@ impl Internal {
             self.update_factored (factoring, p);
             p = unsafe { (*p).prev };
         }
+        assert! (fresh > 0);
+        self.resize_factoring (factoring, fresh);
+        true
+    }
+
+    /*------------------------------------------------------------------------*/
+
+    // XOR factoring ('apply_xorite_factoring' in
+    // legacy/src/factor.cpp).
+    //
+    // Deviation: upstream also records 'vidx (q->second)' (and, for
+    // an ITE, 'vidx (q->third)') in the fresh-definition cluster
+    // 'factoring.fresh.back ()', which 'adjust_scores_and_phases_of_
+    // fresh_variables' uses for the 'factorbumpheap'/'factorbumpqueue'
+    // heuristics.  The Rust 'factoring.fresh' is a flat vector of
+    // fresh variables only (a pre-existing simplification of the
+    // AND factoring port, whose score adjustment does not use the
+    // clusters), so only 'fresh' is recorded here.  This affects
+    // only those heuristics, not the added clauses or the proof.
+
+    pub fn apply_xorite_factoring(
+        &mut self,
+        factoring: &mut Factoring,
+        q: *mut Quotient,
+    ) -> bool {
+        let fresh = self.get_new_extension_variable ();
+        if fresh == 0 {
+            return false;
+        }
+        factoring.fresh.push (fresh);
+        self.stats.factored += 1;
+        let (second, third) = unsafe { ((*q).second, (*q).third) };
+        if second == -third {
+            self.stats.factored_xor += 1;
+        } else {
+            self.stats.factored_ite += 1;
+        }
+        self.add_factor_xorite (q, fresh);
+        self.delete_unfactored (q);
+        self.update_factored (factoring, q);
         assert! (fresh > 0);
         self.resize_factoring (factoring, fresh);
         true
@@ -1308,28 +1919,68 @@ impl Internal {
             }
             self.flags_mut (first_idx).factor &= !bit;
             let first_count = self.first_factor (&mut factoring, first);
+            // extract XOR matches after the "normal" factors in this loop.
             if first_count > 1 {
-                loop {
-                    let mut next_count = 0;
-                    let next = self.next_factor (&mut factoring, &mut next_count);
-                    if next == 0 {
-                        break;
-                    }
-                    assert! (next_count > 1);
-                    if next_count < 2 {
-                        break;
-                    }
-                    self.factorize_next (&mut factoring, next, next_count);
-                }
-                let mut reduction = 0;
-                let q = self.best_quotient (&mut factoring, &mut reduction);
-                if !q.is_null () {
-                    if (reduction as i32) > factoring.bound {
-                        if self.apply_factoring (&mut factoring, q) {
-                            factored += 1;
-                        } else {
-                            done = true;
+                // Upstream: 'for (; opts.factorxor < 2;)'.
+                if self.opts.factorxor < 2 {
+                    loop {
+                        let mut next_count = 0;
+                        let next =
+                            self.next_factor (&mut factoring, &mut next_count);
+                        if next == 0 {
+                            break;
                         }
+                        assert! (next_count > 1);
+                        if next_count < 2 {
+                            break;
+                        }
+                        self.factorize_next (&mut factoring, next, next_count);
+                    }
+                }
+                // only initialize to remove non-initialized warning later.
+                let mut reduction_usize = 0usize;
+                let mut q = self.best_quotient (&mut factoring, &mut reduction_usize);
+                let mut reduction = reduction_usize as i32;
+                // This is the best AND-gate factor (classical BVA).
+                // only try XOR/ITE factoring once per variable
+                // (as opposed to once per literal)
+                let opposite_factor_bit = 1u8 << (first > 0) as u8;
+                if self.opts.factorxor != 0
+                    && self.opts.factorsize > 2
+                    && (self.opts.factorxorsave == 0
+                        || self.flags (first_idx).factor & opposite_factor_bit != 0)
+                {
+                    // Get an XOR quotient which is better then the best
+                    // classical quotient (or 0).
+                    let mut xorite_reduction = 0i32;
+                    let p = self.xorite_quotient (
+                        &mut factoring,
+                        first,
+                        &mut xorite_reduction,
+                    );
+                    crate::LOG!(
+                        "best xorite quotient with {} reduction in clauses",
+                        xorite_reduction
+                    );
+                    // need 4 clauses for xor or ite definition.
+                    // prefer XOR over AND gates.
+                    if !p.is_null () && xorite_reduction >= reduction {
+                        q = p;
+                        reduction = xorite_reduction;
+                    }
+                }
+                if !q.is_null () && reduction > factoring.bound {
+                    // q->second tells us whether we are doing XOR or AND
+                    // factors.
+                    let q_second = unsafe { (*q).second };
+                    if q_second == 0 && self.apply_factoring (&mut factoring, q) {
+                        factored += 1;
+                    } else if q_second != 0
+                        && self.apply_xorite_factoring (&mut factoring, q)
+                    {
+                        factored += 1;
+                    } else {
+                        done = true;
                     }
                 }
             }
@@ -1481,6 +2132,9 @@ impl Internal {
         }
         // it does not enlarge otab, however, so we do this manually
         self.init_occs ();
+        if self.opts.factorxor != 0 && self.opts.factorsize > 2 {
+            self.ensure_factor_noccs ();
+        }
         assert! (self.vlit (new_internal) != 0);
         new_internal
     }
@@ -1616,5 +2270,286 @@ impl Internal {
         }
         // STOP_SIMPLIFIER (factor, FACTOR): profiling is not ported yet.
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::solver::Solver;
+    use std::collections::HashSet;
+
+    // Eight clause pairs over the factor literal 1.  Each pair shares
+    // exactly one further literal (a distinct 'r_i' in 10..=17) and
+    // differs in the factor and one distinguished literal, which is
+    // what 'xorite_quotient' matches on.  The parity alternates:
+    // four pairs have distinguished literals (4, -4) and four have
+    // (-4, 4).  Hence no literal (other than the shared 'r_i', each
+    // occurring only in its own pair) is common to the clauses of
+    // one side, so classical AND factoring on the factor or the
+    // distinguished literal gets no reduction, while XOR factoring
+    // matches all eight pairs with second=-4, third=4 (reduction
+    // 8-4=4).  AND factoring on an 'r_i' can chain the four pairs
+    // of one parity, for a reduction of only 4*2-(2+4)=2, which the
+    // tests' 'factorbound=3' (bound 2) does not let through.
+    fn xor_clauses() -> Vec<Vec<i32>> {
+        let mut clauses = Vec::new ();
+        for i in 0..4 {
+            let r = 10 + i;
+            clauses.push (vec![1, 4, r]);
+            clauses.push (vec![-1, -4, r]);
+        }
+        for i in 0..4 {
+            let r = 14 + i;
+            clauses.push (vec![1, -4, r]);
+            clauses.push (vec![-1, 4, r]);
+        }
+        clauses
+    }
+
+    // Same pair structure, but with two distinct distinguished
+    // variables 2 and 3, i.e. an ITE (second=2, third=3) instead of
+    // a pure XOR.
+    fn ite_clauses() -> Vec<Vec<i32>> {
+        let mut clauses = Vec::new ();
+        for i in 0..4 {
+            let r = 10 + i;
+            clauses.push (vec![1, 2, r]);
+            clauses.push (vec![-1, 3, r]);
+        }
+        for i in 0..4 {
+            let r = 14 + i;
+            clauses.push (vec![1, -2, r]);
+            clauses.push (vec![-1, -3, r]);
+        }
+        clauses
+    }
+
+    fn brute_sat(clauses: &[Vec<i32>]) -> bool {
+        let mut vars: Vec<i32> = Vec::new ();
+        for c in clauses {
+            for &lit in c {
+                let v = lit.abs ();
+                if !vars.contains (&v) {
+                    vars.push (v);
+                }
+            }
+        }
+        vars.sort_unstable ();
+        let n = vars.len ();
+        for mask in 0..(1u64 << n) {
+            let value = |lit: i32| -> bool {
+                let idx = vars.iter ().position (|&v| v == lit.abs ()).unwrap ();
+                ((mask >> idx) & 1 == 1) == (lit > 0)
+            };
+            if clauses.iter ().all (|c| c.iter ().any (|&lit| value (lit))) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn model_satisfies(solver: &Solver, clauses: &[Vec<i32>]) -> bool {
+        clauses
+            .iter ()
+            .all (|c| c.iter ().any (|&lit| solver.val (lit, true) == lit))
+    }
+
+    fn set_factorxor_options(solver: &mut Solver) {
+        assert! (solver.set ("factor", 1));
+        assert! (solver.set ("factorcheck", 0));
+        assert! (solver.set ("factorxor", 1));
+        assert! (solver.set ("factorxorite", 1));
+        assert! (solver.set ("factorxorrand", 1));
+        assert! (solver.set ("factorxorsave", 1));
+        assert! (solver.set ("factorsize", 20));
+        // bound = factorbound - 1 + elimbound(0) = 2: blocks the
+        // reduction-2 AND chains on the shared literals (see above)
+        // while letting the reduction-4 XOR/ITE factoring through.
+        assert! (solver.set ("factorbound", 3));
+    }
+
+    // Run one factorization phase directly on the internal, mirroring
+    // the 'factor_mode'/'run_factorization'/'reset_factor_mode'
+    // sequence of 'Internal::factor'.  Going through 'Solver::solve'
+    // would not reliably reach it for these tiny formulas (lucky
+    // phases / local search can satisfy them first, and 'factor' is
+    // only called from 'preprocess_quickly' with 'preprocesslight').
+    fn run_direct_factorization(solver: &mut Solver) {
+        let internal = unsafe { &mut *solver.internal };
+        internal.activating_all_new_imported_literals ();
+        internal.factor_mode ();
+        internal.run_factorization (i64::MAX / 4);
+        internal.reset_factor_mode ();
+        internal.propagated = 0;
+        if !internal.unsat && !internal.propagate () {
+            internal.learn_empty_clause ();
+        }
+    }
+
+    fn factored_stats(solver: &Solver) -> (i64, i64, i64, i64, i64) {
+        let s = unsafe { &(*solver.internal).stats };
+        (
+            s.factored,
+            s.factored_and,
+            s.factored_xor,
+            s.factored_ite,
+            s.factor_removed_irr,
+        )
+    }
+
+    #[test]
+    fn test_xorite_factoring_xor_fires_and_preserves_sat() {
+        let clauses = xor_clauses ();
+        assert! (brute_sat (&clauses));
+        let mut solver = Solver::new ();
+        set_factorxor_options (&mut solver);
+        for c in &clauses {
+            solver.clause (c);
+        }
+        run_direct_factorization (&mut solver);
+        let (factored, _and, factored_xor, _ite, removed_irr) =
+            factored_stats (&solver);
+        assert_eq! (solver.solve (), 10);
+        assert! (model_satisfies (&solver, &clauses));
+        assert!(
+            factored_xor >= 1,
+            "xorite XOR factoring did not fire (factored={}, xor={}, ite={})",
+            factored,
+            factored_xor,
+            _ite
+        );
+        assert! (factored >= 1);
+        assert! (removed_irr >= 16, "removed_irr={}", removed_irr);
+        // A fresh extension variable was introduced.
+        assert! (solver.vars () > 17, "vars={}", solver.vars ());
+    }
+
+    #[test]
+    fn test_xorite_factoring_ite_fires_and_preserves_sat() {
+        let clauses = ite_clauses ();
+        assert! (brute_sat (&clauses));
+        let mut solver = Solver::new ();
+        set_factorxor_options (&mut solver);
+        for c in &clauses {
+            solver.clause (c);
+        }
+        run_direct_factorization (&mut solver);
+        let (factored, _and, factored_xor, factored_ite, _removed) =
+            factored_stats (&solver);
+        assert_eq! (solver.solve (), 10);
+        assert! (model_satisfies (&solver, &clauses));
+        assert!(
+            factored_ite >= 1,
+            "xorite ITE factoring did not fire (factored={}, xor={}, ite={})",
+            factored,
+            factored_xor,
+            factored_ite
+        );
+        assert! (factored >= 1);
+        assert! (solver.vars () > 17, "vars={}", solver.vars ());
+    }
+
+    #[test]
+    fn test_xorite_factoring_lrat_chain_sanity() {
+        // Structural LRAT check of the proof streamed while XORite
+        // factoring fires: well-formed lines, unique positive ids,
+        // chain entries (by absolute value) referencing earlier or
+        // original clauses, a derived clause mentioning a fresh
+        // extension variable, and deletions of earlier derived
+        // (temporary) clauses.  Full RUP/RAT validation of streamed
+        // proofs lives in clause.rs; here we only sanity-check the
+        // chain structure emitted by 'add_factor_xorite'.
+        let clauses = xor_clauses ();
+        let mut path = std::env::temp_dir ();
+        path.push (format!(
+            "cadical-factor-xorite-test-{}.lrat",
+            std::process::id ()
+        ));
+        let _ = std::fs::remove_file (&path);
+        let path_str = path.to_str ().unwrap ().to_string ();
+        let mut solver = Solver::new ();
+        assert! (solver.set ("binary", 0));
+        assert! (solver.set ("lrat", 1));
+        set_factorxor_options (&mut solver);
+        assert! (solver.trace_proof (&path_str));
+        for c in &clauses {
+            solver.clause (c);
+        }
+        run_direct_factorization (&mut solver);
+        let (_factored, _and, factored_xor, _ite, _removed) =
+            factored_stats (&solver);
+        assert_eq! (solver.solve (), 10);
+        solver.close_proof_trace (false);
+        assert! (factored_xor >= 1, "xorite factoring did not fire");
+        let text = std::fs::read_to_string (&path).unwrap ();
+        let _ = std::fs::remove_file (&path);
+        assert! (!text.trim ().is_empty (), "empty LRAT proof");
+
+        // Original clauses are implicitly numbered 1..=len.
+        let mut known: HashSet<i64> =
+            (1..=clauses.len () as i64).collect ();
+        let mut derived_ids: HashSet<i64> = HashSet::new ();
+        let mut deleted_ids: Vec<i64> = Vec::new ();
+        let mut saw_fresh_literal = false;
+        let mut derived_lines = 0usize;
+        for line in text.lines () {
+            let line = line.trim ();
+            if line.is_empty () {
+                continue;
+            }
+            let toks: Vec<&str> = line.split_whitespace ().collect ();
+            if toks[0] == "d" || (toks.len () > 1 && toks[1] == "d") {
+                let didx = if toks[0] == "d" { 0 } else { 1 };
+                let id: i64 = toks[didx + 1].parse ().expect ("bad deletion id");
+                assert! (id > 0);
+                deleted_ids.push (id.abs ());
+                continue;
+            }
+            let nums: Vec<i64> = toks
+                .iter ()
+                .map (|t| t.parse::<i64> ().expect ("bad LRAT token"))
+                .collect ();
+            let id = nums[0];
+            assert! (id > 0, "non-positive LRAT id: {}", line);
+            assert! (!known.contains (&id), "duplicate LRAT id: {}", line);
+            let z = nums[1..]
+                .iter ()
+                .position (|&v| v == 0)
+                .expect ("LRAT line lacks clause terminator")
+                + 1;
+            assert_eq! (nums.last (), Some (&0), "LRAT line lacks final 0: {}", line);
+            let clause_lits = &nums[1..z];
+            if clause_lits.iter ().any (|&l| l.abs () > 17) {
+                saw_fresh_literal = true;
+            }
+            let chain = if nums.len () > z + 1 {
+                &nums[z + 1..nums.len () - 1]
+            } else {
+                &[]
+            };
+            for &ch in chain {
+                assert!(
+                    known.contains (&ch.abs ()),
+                    "LRAT chain id {} unknown: {}",
+                    ch,
+                    line
+                );
+            }
+            known.insert (id);
+            derived_ids.insert (id);
+            derived_lines += 1;
+        }
+        assert! (derived_lines > 0);
+        assert!(
+            saw_fresh_literal,
+            "no derived clause mentions a fresh extension variable:\n{}",
+            text
+        );
+        assert!(
+            deleted_ids.iter ().any (|id| derived_ids.contains (id)),
+            "no temporary derived clause was deleted:\n{}",
+            text
+        );
     }
 }
