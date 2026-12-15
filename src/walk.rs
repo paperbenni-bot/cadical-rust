@@ -70,6 +70,18 @@
 //    read-only snapshot, and only owned result data crosses back.
 //    With N>1 results may vary run to run (which worker wins, and
 //    hence the installed phases); with N unset/1 nothing changes.
+//    Early exit: each portfolio invocation creates one shared
+//    `Arc<AtomicBool>` stop signal, installed as `walk_stop` on the
+//    worker clones only (the main solver keeps `None`).  The first
+//    worker whose round reaches a satisfying assignment (broken
+//    empty, i.e. a new walk minimum of zero) sets it; the other
+//    workers poll it before their flip loop and then every 1024
+//    loop iterations (the modulo is only evaluated when `walk_stop`
+//    is `Some`, so the serial path pays one predictable branch per
+//    iteration) and abort their round, returning their current best
+//    minimum as an ordinary non-SAT result.  No worker found SAT
+//    means the flag is never set and every worker runs its full
+//    budget exactly as before this early exit was added.
 
 use crate::averages::Averages;
 use crate::clause::Clause;
@@ -83,6 +95,8 @@ use crate::random::Random;
 use crate::stats::Stats;
 use crate::var::Var;
 use crate::watch::Watch;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /*------------------------------------------------------------------------*/
 
@@ -1373,6 +1387,9 @@ pub struct WalkerDDFW {
     pub best_trail_pos: i32,
     pub minimum: usize,
     pub best_values: Vec<i8>, // best model stored so far
+    /// Set when this round aborted early because another portfolio
+    /// worker found a satisfying assignment (see the file header).
+    pub aborted_early: bool,
     // counts the number of transferred weight in order to estimate how
     // much the imprecision accumulated (debug only in C++)
     pub transferred_weights: f64,
@@ -1419,6 +1436,7 @@ impl WalkerDDFW {
             best_trail_pos: -1,
             minimum: usize::MAX,
             best_values: vec![0; nvars + 1],
+            aborted_early: false,
             transferred_weights: 0.0,
             vars_in_broken: Vec::new(),
             position_vars_in_broken: Vec::new(),
@@ -2414,6 +2432,12 @@ struct WalkSnapshot {
 struct WalkWorkerResult {
     thread_id: usize,
     res: i32,
+    /// True when this worker aborted its round early because
+    /// another portfolio worker found a satisfying assignment and
+    /// set the shared stop signal (its `res`/minimum are those at
+    /// the abort point, and `res` is never SAT for an aborted
+    /// worker: had it found SAT itself it would have won).
+    aborted: bool,
     improved: bool,
     saved: Vec<i8>,
     walk_minimum_after: i64,
@@ -2822,14 +2846,19 @@ fn walk_worker_run(
     thread_id: usize,
     limit: i64,
     prev: bool,
+    walk_stop: Arc<AtomicBool>,
 ) -> WalkWorkerResult {
     let mut boxed = walk_build_worker(snap, thread_id);
-    let res = boxed.walk_ddfw_round_serial(limit, prev);
+    // The stop signal lives only on this worker clone; the main
+    // solver (and the serial path) keep `walk_stop == None`.
+    boxed.walk_stop = Some(walk_stop);
+    let (res, aborted) = boxed.walk_ddfw_round_serial_inner(limit, prev);
     let metric_saved = walk_count_unsatisfied_saved(&boxed, &boxed.phases.saved);
     let improved = boxed.phases.saved != snap.phases.saved;
     let result = WalkWorkerResult {
         thread_id,
         res,
+        aborted,
         improved,
         saved: boxed.phases.saved.clone(),
         walk_minimum_after: boxed.stats.walk_minimum,
@@ -2862,10 +2891,31 @@ impl Internal {
 
     // Check whether to save the current phases as new global minimum.
 
+    /// Whether the shared portfolio stop signal has been set by a
+    /// worker that found a satisfying assignment.  Always false on
+    /// the serial path (`walk_stop == None`).
+    fn walk_stop_requested(&self) -> bool {
+        matches!(&self.walk_stop, Some(stop) if stop.load(Ordering::Relaxed))
+    }
+
+    /// Signal the other portfolio workers to abort their rounds.
+    /// A no-op on the serial path (`walk_stop == None`).
+    fn walk_request_stop(&self) {
+        if let Some(stop) = &self.walk_stop {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+
     pub fn walk_ddfw_save_minimum(&mut self, walker: &mut WalkerDDFW) {
         let broken = walker.broken.len();
         if broken >= walker.minimum {
             return;
+        }
+        if broken == 0 {
+            // A satisfying assignment: tell the other portfolio
+            // workers to abort promptly instead of burning their
+            // remaining tick budget.  No-op when serial.
+            self.walk_request_stop();
         }
         if broken as i64 <= self.stats.walk_minimum {
             self.stats.walk_minimum = broken as i64;
@@ -2920,6 +2970,20 @@ impl Internal {
         prev: bool,
         threads: usize,
     ) -> Option<i32> {
+        self.walk_ddfw_round_parallel_impl(limit, prev, threads)
+            .map(|(res, _aborted)| res)
+    }
+
+    /// As `walk_ddfw_round_parallel`, additionally reporting how
+    /// many workers aborted early via the shared stop signal after
+    /// some other worker found a satisfying assignment (used by
+    /// the early-exit test; the count has no effect on semantics).
+    fn walk_ddfw_round_parallel_impl(
+        &mut self,
+        limit: i64,
+        prev: bool,
+        threads: usize,
+    ) -> Option<(i32, usize)> {
         // Guards: anything that would make a throwaway clone diverge
         // from the serial round, or that connects outside state the
         // clone cannot (and must not) share, falls back to serial.
@@ -2969,13 +3033,19 @@ impl Internal {
             return None;
         }
         let snapshot = walk_snapshot_build(self)?;
+        // One shared early-exit signal per portfolio invocation: the
+        // first worker to find a satisfying assignment sets it and
+        // the others poll it in their flip loop (see the file
+        // header).  The main solver's own `walk_stop` stays `None`.
+        let walk_stop = Arc::new(AtomicBool::new(false));
         let results: Vec<Option<WalkWorkerResult>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(threads);
             for thread_id in 0..threads {
                 let snap = &snapshot;
+                let stop = Arc::clone(&walk_stop);
                 handles.push(scope.spawn(move || {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        walk_worker_run(snap, thread_id, limit, prev)
+                        walk_worker_run(snap, thread_id, limit, prev, stop)
                     }))
                     .ok()
                 }));
@@ -2996,8 +3066,15 @@ impl Internal {
         successes.retain(|r| r.res != 20);
         if successes.is_empty() {
             self.stats.walk += 1;
-            return Some(20);
+            return Some((20, 0));
         }
+        // Aborted workers keep their abort-point minimum/results
+        // below like any other worker; when one of them is the
+        // best non-SAT worker its (truncated) deltas are installed
+        // exactly as a full-budget worker's would be.  In practice
+        // aborts only happen after some worker found SAT, which
+        // then wins outright by the ranking key.
+        let aborted = successes.iter().filter(|r| r.aborted).count();
         // Best worker: SAT (10) first, then lowest walk minimum,
         // then fewest unsatisfied clauses under its saved phases,
         // then lowest thread id (thread 0 = serial trajectory).
@@ -3033,10 +3110,19 @@ impl Internal {
         self.stats.walk_flips_sideways += winner.walk_flips_sideways_delta;
         self.stats.walk_flips_transfer += winner.walk_flips_transfer_delta;
         self.stats.walk_improved += winner.walk_improved_delta;
-        Some(winner.res)
+        Some((winner.res, aborted))
     }
 
     fn walk_ddfw_round_serial(&mut self, limit: i64, prev: bool) -> i32 {
+        self.walk_ddfw_round_serial_inner(limit, prev).0
+    }
+
+    /// Serial DDFW round body, additionally reporting whether the
+    /// round aborted early through the shared portfolio stop
+    /// signal (`walk_stop`, only set on portfolio worker clones;
+    /// see the file header).  An aborted round returns its current
+    /// best minimum as an ordinary non-SAT result (`0`).
+    fn walk_ddfw_round_serial_inner(&mut self, limit: i64, prev: bool) -> (i32, bool) {
         self.stats.walk += 1;
 
         let mut propagated: Vec<i32> = Vec::new();
@@ -3045,7 +3131,7 @@ impl Internal {
         if res != 0 {
             failed = true;
             let _ = failed;
-            return res;
+            return (res, false);
         }
 
         // Remove all fixed variables first (assigned at decision level zero).
@@ -3160,11 +3246,35 @@ impl Internal {
             let mut flips: i64 = 0;
             const SIDEWAYS_PERCENT: f64 = 0.15; // probability for sideways flips
             let sideways_opt = self.opts.walkddfwstrat < 4;
-            while !self.terminated_asynchronously()
+            // Portfolio early exit: another worker may already have
+            // found a satisfying assignment while this one was
+            // still building its clone / importing clauses.  The
+            // `walk_stop` check inside the loop (every 1024
+            // iterations) handles the signal arriving later; on the
+            // serial path `walk_stop` is `None`, `aborted_early`
+            // stays false, and this costs one predictable branch.
+            if !walker.broken.is_empty() && self.walk_stop_requested() {
+                walker.aborted_early = true;
+            }
+            while !walker.aborted_early
+                && !self.terminated_asynchronously()
                 && !walker.broken.is_empty()
                 && walker.ticks < walker.limit
             {
                 flips += 1;
+                // Poll the shared stop signal every 1024 loop
+                // iterations (flips, sideways jumps and weight
+                // transfers all count as iterations here).  The
+                // modulo is only evaluated when `walk_stop` is
+                // `Some` (short-circuit), so serial cost is ~zero.
+                // On abort we fall through to `save_final_minimum`
+                // below, returning the current best minimum as a
+                // non-SAT result.
+                if self.walk_stop.is_some() && flips % 1024 == 0 && self.walk_stop_requested() {
+                    crate::LOG!("portfolio stop requested, aborting round at {} flips", flips);
+                    walker.aborted_early = true;
+                    break;
+                }
 
                 // first check if there is a weight reducing variable
                 let (weight_reducing_lit, weight_reduction) =
@@ -3235,6 +3345,14 @@ impl Internal {
                 res = 0;
             } else {
                 crate::LOG!("minimum is zero thus stop local search");
+                // Satisfying assignment found: signal the other
+                // portfolio workers to abort (already signalled
+                // from `walk_ddfw_save_minimum` when the zero
+                // minimum was first recorded; harmless to repeat,
+                // and covers every path to this exact SAT site).
+                // An aborted worker has `minimum > 0` here, so it
+                // never signals or reports SAT spuriously.
+                self.walk_request_stop();
                 res = 10;
             }
         } else {
@@ -3261,7 +3379,7 @@ impl Internal {
 
         self.stats.ticks_walk += walker.ticks;
         self.stats.ticks += walker.ticks;
-        res
+        (res, walker.aborted_early)
     }
 
     fn walk_ddfw_inner(&mut self) {
@@ -3644,6 +3762,121 @@ mod tests {
         assert_eq!(internal.stats.walk, 1);
         assert_eq!(internal.stats.walk_minimum, 1);
         assert_eq!(internal.level, 0);
+        walk_drop_clauses(&mut internal);
+    }
+
+    #[test]
+    fn walk_parallel_portfolio_early_exit_aborts_losers_after_sat() {
+        // Early exit: with a planted random 3-SAT instance at the
+        // phase-transition ratio and a tick budget far beyond what
+        // the winning seed needs, a portfolio worker that finds a
+        // satisfying assignment must set the shared stop signal and
+        // the remaining workers must abort their rounds instead of
+        // burning their full budgets.  The instance is generated
+        // deterministically (small xorshift PRNG, planted
+        // assignment); a handful of generator seeds are tried
+        // because exactly how quickly each portfolio seed finds
+        // the planted assignment varies, and at least one trial
+        // must exhibit both SAT and an early abort.  The reported
+        // abort count comes from `walk_ddfw_round_parallel_impl`
+        // (the `aborted` flag each worker returns), so this does
+        // not depend on wall-clock timing; the elapsed bound is a
+        // generous sanity check that the full budget was not run.
+        struct XorShift(u64);
+        impl XorShift {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                self.next() % n
+            }
+        }
+        let start = std::time::Instant::now();
+        let mut exhibited_early_exit = false;
+        for gen_seed in 1..=12u64 {
+            let n = 90i32;
+            let m = (4.26 * n as f64) as usize;
+            let mut rng = XorShift(0x9e37_79b9_7f4a_7c15u64 ^ gen_seed.wrapping_mul(0x2545_f491));
+            let planted: Vec<bool> = (0..n).map(|_| rng.next() & 1 == 1).collect();
+            let mut internal = walk_test_internal(n);
+            for _ in 0..m {
+                let mut vars: Vec<i32> = Vec::with_capacity(3);
+                while vars.len() < 3 {
+                    let v = rng.below(n as u64) as i32;
+                    if !vars.contains(&v) {
+                        vars.push(v);
+                    }
+                }
+                let mut lits: Vec<i32> = vars
+                    .iter()
+                    .map(|&v| if rng.next() & 1 == 1 { v + 1 } else { -(v + 1) })
+                    .collect();
+                let satisfied = lits.iter().any(|&lit| {
+                    let p = planted[(lit.unsigned_abs() - 1) as usize];
+                    (lit > 0) == p
+                });
+                if !satisfied {
+                    lits[0] = -lits[0];
+                }
+                walk_add_clause(&mut internal, lits);
+            }
+            // A budget far beyond the winning seed's needs: without
+            // early exit every worker would burn all of it (or find
+            // SAT on its own), with early exit the losers abort at
+            // their next 1024-iteration poll.
+            let (res, aborted) =
+                internal
+                    .walk_ddfw_round_parallel_impl(20_000_000, false, 4)
+                    .unwrap_or((0, 0));
+            let ok = res == 10
+                && internal.stats.walk_minimum == 0
+                && saved_assignment_satisfies_all(&internal)
+                && internal.walk_stop.is_none() // main solver never carries the signal
+                ;
+            if ok && aborted >= 1 {
+                exhibited_early_exit = true;
+                walk_drop_clauses(&mut internal);
+                break;
+            }
+            walk_drop_clauses(&mut internal);
+        }
+        assert!(
+            exhibited_early_exit,
+            "no trial exhibited SAT with an early-aborted portfolio worker"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(30),
+            "portfolio took too long: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn walk_ddfw_round_aborts_on_preset_stop_signal() {
+        // Deterministic abort-semantics check, complementing the
+        // portfolio test above: with the shared stop signal already
+        // set (as another worker that found SAT would leave it), a
+        // round must abort without flipping, report its current
+        // best minimum as a non-SAT result (0, never 10), and
+        // clean up to level 0 exactly like a finished round.
+        let mut internal = walk_test_internal(3);
+        walk_add_clause(&mut internal, vec![1, 2]);
+        walk_add_clause(&mut internal, vec![2, 3]);
+        walk_add_clause(&mut internal, vec![1, 3]);
+        internal.walk_stop = Some(Arc::new(AtomicBool::new(true)));
+        let (res, aborted) = internal.walk_ddfw_round_serial_inner(1_000_000, false);
+        assert_eq!(res, 0);
+        assert!(aborted);
+        assert_eq!(internal.stats.walk_flips, 0);
+        assert_eq!(internal.level, 0);
+        for idx in 1..=3 {
+            assert_eq!(internal.val(idx), 0);
+        }
         walk_drop_clauses(&mut internal);
     }
 

@@ -18,7 +18,8 @@ use crate::score::{ScoreSchedule, ScoreSmaller};
 use crate::stats::Stats;
 use crate::var::Var;
 use crate::watch::{Watch, Watches};
-use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
 
 // We are using the address of 'decision_reason' as pseudo reason for
 // decisions to distinguish assignment decisions from other assignments.
@@ -315,6 +316,13 @@ pub struct Internal {
     pub internal: usize,
     pub external: usize,
     pub termination_forced: bool,
+    /// Shared early-exit signal for the opt-in parallel DDFW walk
+    /// portfolio (`CADICAL_WALK_THREADS`, see `walk.rs`).  `None` on
+    /// the main/serial solver (the default, byte-identical serial
+    /// behavior); `Some` only on throwaway portfolio worker clones,
+    /// where the first worker to find a satisfying assignment sets
+    /// it and the others poll it and abort their round promptly.
+    pub walk_stop: Option<Arc<AtomicBool>>,
 }
 
 impl Internal {
@@ -1520,6 +1528,7 @@ impl Default for Internal {
             internal: 0,
             external: 0,
             termination_forced: false,
+            walk_stop: None,
         }
     }
 }
