@@ -34,7 +34,9 @@ def canon(name):
     return name
 
 def read_times(path, col):
-    rows = {}
+    """Return {(canon_instance, family): time} plus {canon_instance: (family, time)}."""
+    byfamily = {}
+    byname = {}
     with open(path, newline="") as f:
         for row in csv.DictReader(f):
             v = row.get(col, "")
@@ -43,26 +45,43 @@ def read_times(path, col):
             except ValueError:
                 t = None
             key = canon(row["instance"])
+            fam = row.get("family", "")
+            byfamily[(key, fam)] = t
             # Prefer the repo testcnf row when family duplicates exist
             # (bench adders share basenames with repo add64/add128).
-            if key in rows and row.get("family") != "testcnf":
-                continue
-            rows[key] = t
-    return rows
+            if key not in byname or fam == "testcnf":
+                byname[key] = (fam, t)
+    return byfamily, byname
 
-cpp = read_times(baseline, "cpp_time_s")
-faithful = read_times(baseline, "rust_time_s")
-opt = read_times(optimized, "rust_time_s") if optimized else {}
+def lookup(byfamily, byname, key, baseline_family):
+    if (key, baseline_family) in byfamily:
+        return byfamily[(key, baseline_family)]
+    # Pigeonhole family renamed php -> pigeonhole between suites.
+    if baseline_family == "php" and (key, "pigeonhole") in byfamily:
+        return byfamily[(key, "pigeonhole")]
+    # Do not fall back across families for testcnf instances: the bench
+    # adder add128.cnf is a different formula than repo add128.cnf.
+    return None
 
-selected = [n for n, t in cpp.items() if t is not None and t >= 0.03]
-selected.sort(key=lambda n: -cpp[n])
+cpp_fam, cpp = read_times(baseline, "cpp_time_s")
+faithful_fam, faithful = read_times(baseline, "rust_time_s")
+opt_fam, opt_any = read_times(optimized, "rust_time_s") if optimized else ({}, {})
+
+# Baseline instance -> family (for family-aware optimized lookup).
+base_family = {}
+with open(baseline, newline="") as f:
+    for row in csv.DictReader(f):
+        base_family[canon(row["instance"])] = row.get("family", "")
+
+selected = [n for n, (fam, t) in cpp.items() if t is not None and t >= 0.03]
+selected.sort(key=lambda n: -cpp[n][1])
 
 data = {
     "title": "C++ vs Rust (faithful) vs Rust (optimized)",
     "instances": selected,
-    "cpp": [cpp[n] for n in selected],
-    "rustFaithful": [faithful.get(n) for n in selected],
-    "rustOptimized": [opt.get(n) for n in selected],
+    "cpp": [cpp[n][1] for n in selected],
+    "rustFaithful": [faithful.get(n, (None, None))[1] for n in selected],
+    "rustOptimized": [lookup(opt_fam, opt_any, n, base_family.get(n, "")) for n in selected],
 }
 with open(out, "w") as f:
     json.dump(data, f, indent=2)

@@ -124,6 +124,22 @@ Remaining outliers: the generated adder add128 (3.34×, small
 absolute times) and rand3_n250_s1/s6 (~1.35×). Raw data:
 `bench/results-optimized2.csv`; the chart above uses it.
 
+### Third round: clause layout
+
+Profiling showed the remaining rand3 gap was memory-layout:
+Rust executed +18–20% more instructions and +46–70% more cache
+misses per propagation than C++, with a quarter of samples
+stalled loading literals from their separately allocated
+buffer. Replacing `Box<Clause>` + `Vec<i32>` literals with a
+C++-style flexible-array clause (one allocation, literals inline
+behind the header) closed most of it: on the same subset,
+geomean vs C++ improved from 1.231× to **1.091×**, rand3_n250_s1
+from 22.555 s to 17.146 s (now within 2% of C++), and
+prime4294967297 to 0.74× of C++ time. Verdicts again agree
+everywhere; LRAT proofs still validate (checked with the C
+`lrat-trim` on php10_9). Raw data:
+`bench/results-optimized3.csv`.
+
 ## Data
 
 - Baseline raw timings: `bench/results-baseline-testcnf-php.csv`
