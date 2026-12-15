@@ -293,3 +293,159 @@ impl Drop for LratTracer {
         }
     }
 }
+
+/*------------------------------------------------------------------------*/
+// Binary-format regression tests.  The decoder below is written
+// directly from the upstream encoding in legacy/src/lrattracer.cpp
+// ('d' + signed-varint ids + 0; 'a' + signed-varint id + signed
+// varint lits + 0 + signed varint chain ids + 0, where signed
+// means '2*abs(v)+(v<0)'), not by reusing encoder helpers.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tracer::ProofOutput;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Record {
+        Add(i64, Vec<i32>, Vec<i64>),
+        Del(Vec<i64>),
+    }
+
+    fn read_varint(data: &[u8], pos: &mut usize) -> u64 {
+        let mut result: u64 = 0;
+        let mut shift = 0;
+        loop {
+            assert!(*pos < data.len(), "unterminated varint at {}", pos);
+            let b = data[*pos];
+            *pos += 1;
+            result |= ((b & 0x7f) as u64) << shift;
+            shift += 7;
+            if b & 0x80 == 0 {
+                return result;
+            }
+        }
+    }
+
+    fn signed(x: u64) -> i64 {
+        let mag = (x >> 1) as i64;
+        if x & 1 == 1 {
+            -mag
+        } else {
+            mag
+        }
+    }
+
+    fn signed_id(data: &[u8], pos: &mut usize) -> i64 {
+        signed(read_varint(data, pos))
+    }
+
+    fn lits_until_zero(data: &[u8], pos: &mut usize) -> Vec<i32> {
+        let mut out = Vec::new();
+        loop {
+            let x = read_varint(data, pos);
+            if x == 0 {
+                return out;
+            }
+            out.push(signed(x) as i32);
+        }
+    }
+
+    fn ids_until_zero(data: &[u8], pos: &mut usize) -> Vec<i64> {
+        let mut out = Vec::new();
+        loop {
+            let x = read_varint(data, pos);
+            if x == 0 {
+                return out;
+            }
+            out.push(signed(x));
+        }
+    }
+
+    /// Decode a whole binary LRAT proof; panics on any malformed
+    /// byte, so returning implies the input was consumed exactly.
+    fn decode_lrat_binary(data: &[u8]) -> Vec<Record> {
+        let mut pos = 0;
+        let mut records = Vec::new();
+        while pos < data.len() {
+            let tag = data[pos];
+            pos += 1;
+            match tag {
+                b'd' => records.push(Record::Del(ids_until_zero(data, &mut pos))),
+                b'a' => {
+                    let id = signed_id(data, &mut pos);
+                    let clause = lits_until_zero(data, &mut pos);
+                    let chain = ids_until_zero(data, &mut pos);
+                    records.push(Record::Add(id, clause, chain));
+                }
+                _ => panic!("bad LRAT binary tag {:#x} at {}", tag, pos - 1),
+            }
+        }
+        records
+    }
+
+    fn proof_tmp_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "cadical_lrattracer_test_{}_{}.lratbin",
+            tag,
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn binary_units_conflict_decodes_ids_chain_and_single_empty() {
+        use crate::solver::Solver;
+        let path = proof_tmp_path("units");
+        let _ = std::fs::remove_file(&path);
+        let mut solver = Solver::new();
+        assert!(solver.set("binary", 1));
+        assert!(solver.set("lrat", 1));
+        assert!(solver.trace_proof(path.to_str().unwrap()));
+        solver.clause(&[1]);
+        solver.clause(&[-1]);
+        assert_eq!(solver.solve(), 20);
+        solver.close_proof_trace(false);
+        let bytes = std::fs::read(&path).unwrap();
+        let records = decode_lrat_binary(&bytes);
+        // Structurally, and exactly as upstream emits for this
+        // instance: one addition, id 3 (after originals 1,2),
+        // empty clause, chain [1, 2].
+        assert_eq!(records, vec![Record::Add(3, Vec::new(), vec![1, 2])]);
+        let empty = records
+            .iter()
+            .filter(|r| matches!(r, Record::Add(_, c, _) if c.is_empty()))
+            .count();
+        assert_eq!(empty, 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn binary_encoder_ids_chain_and_deletion_batch_decode() {
+        let path = proof_tmp_path("direct");
+        let _ = std::fs::remove_file(&path);
+        let file = Box::into_raw(
+            Box::new(ProofOutput::new_path(path.to_str().unwrap()).unwrap()),
+        );
+        let mut tracer = LratTracer::new(std::ptr::null_mut(), file, true);
+        tracer.add_derived_clause(10, &[-1, 64], &[4, 5]);
+        tracer.delete_clause(5, &[1]);
+        tracer.add_derived_clause(11, &[2], &[10, -1]);
+        tracer.add_derived_clause(16, &[], &[14, 15]);
+        tracer.close(false);
+        drop(tracer);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            decode_lrat_binary(&bytes),
+            vec![
+                Record::Add(10, vec![-1, 64], vec![4, 5]),
+                Record::Del(vec![5]),
+                Record::Add(11, vec![2], vec![10, -1]),
+                Record::Add(16, Vec::new(), vec![14, 15]),
+            ]
+        );
+        // Spot-check the signed encoding of the first id/clause:
+        // 'a', id 10 -> 20, lit -1 -> 3, lit 64 -> 128 (two bytes).
+        assert_eq!(bytes[..5], [b'a', 20, 3, 0x80, 0x01]);
+        let _ = std::fs::remove_file(&path);
+    }
+}

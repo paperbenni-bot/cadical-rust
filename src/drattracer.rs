@@ -508,3 +508,138 @@ impl Drop for DratTracer {
         }
     }
 }
+
+/*------------------------------------------------------------------------*/
+// Binary-format regression tests.  The decoder below is written
+// directly from the upstream encoding in legacy/src/drattracer.cpp
+// ('a'/'d' tag, then signed varints '2*abs(lit)+(lit<0)' in
+// little-endian 7-bit groups, terminated by a zero varint), not by
+// reusing encoder helpers, so an encoder change that is
+// self-consistent but incompatible with the format is caught.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tracer::ProofOutput;
+
+    fn read_varint(data: &[u8], pos: &mut usize) -> u64 {
+        let mut result: u64 = 0;
+        let mut shift = 0;
+        loop {
+            assert!(*pos < data.len(), "unterminated varint at {}", pos);
+            let b = data[*pos];
+            *pos += 1;
+            result |= ((b & 0x7f) as u64) << shift;
+            shift += 7;
+            if b & 0x80 == 0 {
+                return result;
+            }
+        }
+    }
+
+    fn signed(x: u64) -> i32 {
+        let mag = (x >> 1) as i32;
+        if x & 1 == 1 {
+            -mag
+        } else {
+            mag
+        }
+    }
+
+    fn lits_until_zero(data: &[u8], pos: &mut usize) -> Vec<i32> {
+        let mut out = Vec::new();
+        loop {
+            let x = read_varint(data, pos);
+            if x == 0 {
+                return out;
+            }
+            out.push(signed(x));
+        }
+    }
+
+    /// Decode a whole binary DRAT proof; panics on any malformed
+    /// byte, so returning implies the input was consumed exactly.
+    fn decode_drat_binary(data: &[u8]) -> Vec<(u8, Vec<i32>)> {
+        let mut pos = 0;
+        let mut records = Vec::new();
+        while pos < data.len() {
+            let tag = data[pos];
+            pos += 1;
+            assert!(
+                tag == b'a' || tag == b'd',
+                "bad DRAT binary tag {:#x} at {}",
+                tag,
+                pos - 1
+            );
+            records.push((tag, lits_until_zero(data, &mut pos)));
+        }
+        records
+    }
+
+    fn proof_tmp_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "cadical_drattracer_test_{}_{}.dratbin",
+            tag,
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn binary_units_conflict_decodes_to_single_empty_clause() {
+        use crate::solver::Solver;
+        let path = proof_tmp_path("units");
+        let _ = std::fs::remove_file(&path);
+        let mut solver = Solver::new();
+        assert!(solver.set("binary", 1));
+        assert!(solver.trace_proof(path.to_str().unwrap()));
+        solver.clause(&[1]);
+        solver.clause(&[-1]);
+        assert_eq!(solver.solve(), 20);
+        solver.close_proof_trace(false);
+        let bytes = std::fs::read(&path).unwrap();
+        let records = decode_drat_binary(&bytes);
+        let empty: Vec<_> = records.iter().filter(|(_, c)| c.is_empty()).collect();
+        assert_eq!(empty.len(), 1, "records: {:?}", records);
+        assert_eq!(
+            records.last(),
+            Some(&(b'a', Vec::new())),
+            "empty clause must be last: {:?}",
+            records
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn binary_encoder_multibyte_lits_and_deletion_decode() {
+        let path = proof_tmp_path("direct");
+        let _ = std::fs::remove_file(&path);
+        let file = Box::into_raw(
+            Box::new(ProofOutput::new_path(path.to_str().unwrap()).unwrap()),
+        );
+        let mut tracer = DratTracer::new(std::ptr::null_mut(), file, true);
+        tracer.add_derived_clause(10, &[-64, 65]);
+        tracer.add_derived_clause(11, &[1000, -1001]);
+        tracer.delete_clause(11, &[1000, -1001]);
+        tracer.add_derived_clause(12, &[]);
+        tracer.close(false);
+        drop(tracer);
+        let bytes = std::fs::read(&path).unwrap();
+        // Exact upstream byte layout, incl. two-byte varints:
+        // -64 -> 129, 65 -> 130, 1000 -> 2000, -1001 -> 2003.
+        let expected: Vec<u8> = vec![
+            b'a', 0x81, 0x01, 0x82, 0x01, 0x00, b'a', 0xd0, 0x0f, 0xd3, 0x0f, 0x00, b'd',
+            0xd0, 0x0f, 0xd3, 0x0f, 0x00, b'a', 0x00,
+        ];
+        assert_eq!(bytes, expected);
+        assert_eq!(
+            decode_drat_binary(&bytes),
+            vec![
+                (b'a', vec![-64, 65]),
+                (b'a', vec![1000, -1001]),
+                (b'd', vec![1000, -1001]),
+                (b'a', Vec::new()),
+            ]
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+}

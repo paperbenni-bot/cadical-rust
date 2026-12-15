@@ -243,14 +243,21 @@ impl VeripbTracer {
         if self.closed() {
             return;
         }
-        if witness != 0 && clause.first().copied() == Some(witness) {
+        // Upstream dispatches on 'witness != 0' first (the 'red'
+        // rule, with 'assert (witness == clause[0])' inside the
+        // emitter; the VeriPB 'red' line names the witness
+        // explicitly, so its position in the clause does not
+        // affect the emitted line).  Keep that precedence for
+        // every clause actually containing the witness, instead
+        // of requiring it to be first: a RAT clause whose witness
+        // is not first would otherwise fall through to 'rup' /
+        // 'pol', neither of which can justify it.  A witness not
+        // in the clause at all (which upstream asserts against)
+        // falls through to the chain/plain rules as before.
+        if witness != 0 && clause.contains(&witness) {
             self.veripb_add_derived_clause_witness(id, redundant, witness, clause);
         } else if self.with_antecedents && !chain.is_empty() {
             self.veripb_add_derived_clause_chain(id, redundant, clause, chain);
-        } else if witness != 0 && !clause.is_empty() {
-            // Upstream asserts 'witness == clause[0]'; without that
-            // invariant the 'red' rule cannot be written faithfully.
-            self.veripb_add_derived_clause_plain(id, redundant, clause);
         } else {
             self.veripb_add_derived_clause_plain(id, redundant, clause);
         }
@@ -376,5 +383,44 @@ impl Drop for VeripbTracer {
             }
             self.file = std::ptr::null_mut();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tracer::ProofOutput;
+
+    #[test]
+    fn witness_clause_uses_red_even_when_witness_not_first() {
+        // Upstream dispatches on 'witness != 0' before the
+        // antecedents/'pol' rule; the 'red' line names the witness
+        // explicitly, so its position in the clause is irrelevant.
+        // (Previously a not-first witness fell through to 'rup'.)
+        let path = std::env::temp_dir().join(format!(
+            "cadical_veripbtracer_test_{}.veripb",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let file = Box::into_raw(
+            Box::new(ProofOutput::new_path(path.to_str().unwrap()).unwrap()),
+        );
+        // antecedents = true, checked deletions = false
+        let mut tracer = VeripbTracer::new(std::ptr::null_mut(), file, false, true, false);
+        tracer.begin_proof(2);
+        tracer.add_derived_clause(3, false, -2, &[5, -2], &[1, 2]);
+        // No witness and an empty chain: 'rup' fallback.
+        tracer.add_derived_clause(4, false, 0, &[1], &[]);
+        tracer.close(false);
+        drop(tracer);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("red 1 x5 1 ~x2 >= 1 : x2 -> 0;\n"),
+            "proof: {:?}",
+            text
+        );
+        assert!(text.contains("rup 1 x1 >= 1;\n"), "proof: {:?}", text);
+        assert!(!text.contains("pol "), "proof: {:?}", text);
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -4,6 +4,16 @@
 // to find-and-delete a stored clause/chain by id) is replaced by a
 // 'HashMap'; the observable proof output is unchanged.  The nonce
 // hash table of the C++ code is not observable in the output.
+//
+// Binary-id encoding fix: upstream 'put_binary_id' has the default
+// 'can_be_negative = true' (legacy/src/lidruptracer.hpp), so every
+// binary id (own ids, chain ids, batch ids, the 'U' count) is
+// signed-varint encoded as '2*abs(id) + (id < 0)'.  This port
+// previously passed 'false' at every call site (unsigned encoding,
+// i.e. half the upstream value for positive ids); the text output
+// was unaffected, which is why only a byte-level comparison with
+// upstream binary output caught it.  All call sites now pass
+// 'true', matching the upstream default.
 
 use crate::internal::Internal;
 use crate::tracer::{proof_message, proof_print_enabled, ProofOutput};
@@ -146,13 +156,13 @@ impl LidrupTracer {
             if let Some(f) = self.out() {
                 f.put_byte(b'l');
             }
-            self.put_binary_id(id, false);
+            self.put_binary_id(id, true);
             for &lit in clause {
                 self.put_binary_lit(lit);
             }
             self.put_binary_zero();
             for &cid in chain {
-                self.put_binary_id(cid, false);
+                self.put_binary_id(cid, true);
             }
             self.put_binary_zero();
         } else {
@@ -182,7 +192,7 @@ impl LidrupTracer {
             if let Some(f) = self.out() {
                 f.put_byte(b'i');
             }
-            self.put_binary_id(id, false);
+            self.put_binary_id(id, true);
             for &lit in clause {
                 self.put_binary_lit(lit);
             }
@@ -212,7 +222,7 @@ impl LidrupTracer {
                     f.put_byte(b'w');
                 }
                 for id in &batch {
-                    self.put_binary_id(*id, false);
+                    self.put_binary_id(*id, true);
                 }
                 self.put_binary_zero();
             } else {
@@ -236,7 +246,7 @@ impl LidrupTracer {
                     f.put_byte(b'd');
                 }
                 for id in &batch {
-                    self.put_binary_id(*id, false);
+                    self.put_binary_id(*id, true);
                 }
                 self.put_binary_zero();
             } else {
@@ -260,7 +270,7 @@ impl LidrupTracer {
                     f.put_byte(b'r');
                 }
                 for id in &batch {
-                    self.put_binary_id(*id, false);
+                    self.put_binary_id(*id, true);
                 }
                 self.put_binary_zero();
             } else {
@@ -294,7 +304,7 @@ impl LidrupTracer {
                 if let Some(f) = self.out() {
                     f.put_byte(b'U');
                 }
-                self.put_binary_id(size, false);
+                self.put_binary_id(size, true);
             } else {
                 if let Some(f) = self.out() {
                     f.put_str("U ");
@@ -316,7 +326,7 @@ impl LidrupTracer {
                 debug_assert_eq!(conclusion.len(), 1);
                 if self.binary {
                     self.put_binary_zero();
-                    self.put_binary_id(id, false);
+                    self.put_binary_id(id, true);
                     self.put_binary_zero();
                 } else if let Some(f) = self.out() {
                     f.put_str("0 ");
@@ -338,7 +348,7 @@ impl LidrupTracer {
                 if self.binary {
                     self.put_binary_zero();
                     for cid in &chain {
-                        self.put_binary_id(*cid, false);
+                        self.put_binary_id(*cid, true);
                     }
                     self.put_binary_zero();
                 } else if let Some(f) = self.out() {
@@ -688,5 +698,133 @@ impl Drop for LidrupTracer {
             }
             self.file = std::ptr::null_mut();
         }
+    }
+}
+
+/*------------------------------------------------------------------------*/
+// Regression test for the signed binary-id encoding (see the
+// header note): upstream ids are signed varints, so id 1 encodes
+// as 0x02, not 0x01.  The decoder below implements the upstream
+// format independently of the encoder helpers.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tracer::ProofOutput;
+
+    fn read_varint(data: &[u8], pos: &mut usize) -> u64 {
+        let mut result: u64 = 0;
+        let mut shift = 0;
+        loop {
+            assert!(*pos < data.len(), "unterminated varint at {}", pos);
+            let b = data[*pos];
+            *pos += 1;
+            result |= ((b & 0x7f) as u64) << shift;
+            shift += 7;
+            if b & 0x80 == 0 {
+                return result;
+            }
+        }
+    }
+
+    fn signed(x: u64) -> i64 {
+        let mag = (x >> 1) as i64;
+        if x & 1 == 1 {
+            -mag
+        } else {
+            mag
+        }
+    }
+
+    fn signed_id(data: &[u8], pos: &mut usize) -> i64 {
+        signed(read_varint(data, pos))
+    }
+
+    fn lits_until_zero(data: &[u8], pos: &mut usize) -> Vec<i32> {
+        let mut out = Vec::new();
+        loop {
+            let x = read_varint(data, pos);
+            if x == 0 {
+                return out;
+            }
+            out.push(signed(x) as i32);
+        }
+    }
+
+    fn ids_until_zero(data: &[u8], pos: &mut usize) -> Vec<i64> {
+        let mut out = Vec::new();
+        loop {
+            let x = read_varint(data, pos);
+            if x == 0 {
+                return out;
+            }
+            out.push(signed(x));
+        }
+    }
+
+    /// Decode the record kinds used in the test below.
+    fn decode_lidrup_binary(data: &[u8]) -> Vec<(u8, i64, Vec<i32>, Vec<i64>)> {
+        let mut pos = 0;
+        let mut records = Vec::new();
+        while pos < data.len() {
+            let tag = data[pos];
+            pos += 1;
+            match tag {
+                b'i' => {
+                    let id = signed_id(data, &mut pos);
+                    let clause = lits_until_zero(data, &mut pos);
+                    records.push((tag, id, clause, Vec::new()));
+                }
+                b'l' => {
+                    let id = signed_id(data, &mut pos);
+                    let clause = lits_until_zero(data, &mut pos);
+                    let chain = ids_until_zero(data, &mut pos);
+                    records.push((tag, id, clause, chain));
+                }
+                b'd' | b'w' | b'r' => {
+                    let ids = ids_until_zero(data, &mut pos);
+                    records.push((tag, 0, Vec::new(), ids));
+                }
+                _ => panic!("bad LIDRUP binary tag {:#x} at {}", tag, pos - 1),
+            }
+        }
+        records
+    }
+
+    #[test]
+    fn binary_ids_are_signed_encoded() {
+        let path = std::env::temp_dir().join(format!(
+            "cadical_lidruptracer_test_{}.lidrupbin",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let file = Box::into_raw(
+            Box::new(ProofOutput::new_path(path.to_str().unwrap()).unwrap()),
+        );
+        let mut tracer = LidrupTracer::new(std::ptr::null_mut(), file, true);
+        tracer.add_original_clause(1, &[64], false);
+        tracer.add_original_clause(2, &[-65], false);
+        tracer.delete_clause(2, &[-65]);
+        tracer.add_derived_clause(3, &[], &[1, -2]);
+        tracer.close(false);
+        drop(tracer);
+        let bytes = std::fs::read(&path).unwrap();
+        // Signed ids: 1 -> 0x02, 2 -> 0x04, 3 -> 0x06 (the bug this
+        // guards against emitted the unsigned values 1, 2, 3).
+        let expected: Vec<u8> = vec![
+            b'i', 0x02, 0x80, 0x01, 0x00, b'i', 0x04, 0x83, 0x01, 0x00, b'd', 0x04, 0x00,
+            b'l', 0x06, 0x00, 0x02, 0x05, 0x00,
+        ];
+        assert_eq!(bytes, expected);
+        assert_eq!(
+            decode_lidrup_binary(&bytes),
+            vec![
+                (b'i', 1, vec![64], Vec::new()),
+                (b'i', 2, vec![-65], Vec::new()),
+                (b'd', 0, Vec::new(), vec![2]),
+                (b'l', 3, Vec::new(), vec![1, -2]),
+            ]
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }
