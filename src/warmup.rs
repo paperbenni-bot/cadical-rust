@@ -99,7 +99,9 @@ impl Internal {
                             }
                         }
                     }
-                    unsafe { (*clause).pos = k as i32 };
+                    // Upstream warmup.cpp deliberately does not update
+                    // 'clause->pos' here (the update is inside an
+                    // '#if 0' block there); only propagate.cpp does.
                     if v > 0 {
                         ws[j - 1].blit = r;
                     } else if v == 0 {

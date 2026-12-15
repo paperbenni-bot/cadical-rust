@@ -115,14 +115,6 @@ pub struct TaggedBinary {
     pub d: *mut Clause,
 }
 
-/// Literals of a clause, bounded by its authoritative `size` field
-/// (`shrink_clause` truncates `literals` and sets `size` together).
-/// Borrowed snapshot slice instead of cloning the `Vec`.
-#[inline]
-fn clause_lits<'a>(c: *mut Clause) -> &'a [i32] {
-    unsafe { std::slice::from_raw_parts((*c).lits().as_ptr(), (*c).size as usize) }
-}
-
 fn u2i(code: u32) -> i32 {
     // Inverse of `Internal::vlit`: positive literals get even codes,
     // negative literals odd codes.
@@ -696,7 +688,7 @@ impl Internal {
         // clause, and it contains none of the literals `-lit` whose
         // watch lists `walk_break_value` scans and permutes, so its
         // literals cannot be touched during the pick.
-        let lits = clause_lits(c);
+        let lits = unsafe { (*c).lits() };
         self.walk_pick_lit_from_lits(walker, lits, true)
     }
 
@@ -1517,7 +1509,7 @@ impl WalkerDDFW {
         assert!((pos as usize) < self.weight_clause_info.len());
         assert!(self.clause_info_ref(pos).binary || self.clause_info_ref(pos).clause == clause);
         // Slice scan: `connect_clause` pushes only to `woccs` lists.
-        for &lit in clause_lits(clause) {
+        for &lit in unsafe { (*clause).lits() } {
             self.connect_clause(internal, lit, clause, pos);
         }
     }
@@ -1676,7 +1668,7 @@ impl WalkerDDFW {
             }
         } else {
             self.ticks += 1;
-            for &l in clause_lits(counter.clause) {
+            for &l in unsafe { (*counter.clause).lits() } {
                 let idx = internal.vidx(l);
                 self.remove_uvar(internal, idx);
                 *self.critical_unsat_weight_mut(internal, l) -= counter.weight;
@@ -1775,7 +1767,7 @@ impl WalkerDDFW {
                 }
             } else {
                 self.ticks += 1;
-                for &l in clause_lits(counter.clause) {
+                for &l in unsafe { (*counter.clause).lits() } {
                     self.add_uvar(internal, l);
                     *self.critical_unsat_weight_mut(internal, l) += weight;
                 }
@@ -1824,7 +1816,7 @@ impl WalkerDDFW {
             &binary_lits
         } else {
             self.ticks += 1;
-            clause_lits(c.clause)
+            unsafe { (*c.clause).lits() }
         };
         // Bounded snapshot of the clause counters: this scan only
         // reads them (and bumps `ticks`, a separate field), so the
@@ -1904,7 +1896,12 @@ impl WalkerDDFW {
         self.transferred_weights += self.broken.len() as f64;
 
         internal.stats.walk_flips_transfer += 1;
-        self.ticks += 1 + internal.cache_lines_of(self.broken.len(), std::mem::size_of::<DDFWTagged>());
+        // Upstream charges 'sizeof(DDFW_Tagged)', which is 4 in the
+        // release (-DNDEBUG) build: the 'Clause *' member is debug-only
+        // there.  Our 'DDFWTagged' always carries the pointer (16
+        // bytes), so charge the release size to keep tick accounting
+        // (and hence walk-round termination) identical to upstream.
+        self.ticks += 1 + internal.cache_lines_of(self.broken.len(), 4);
         // Snapshot-length index loop over `broken`: the body only
         // transfers weights (counters/weights/random state) and
         // never pushes to or pops from `broken`.
@@ -1994,7 +1991,7 @@ impl WalkerDDFW {
             &binary_lits
         } else {
             self.ticks += 1;
-            clause_lits(w.clause)
+            unsafe { (*w.clause).lits() }
         };
         for &lit in lits {
             *self.critical_unsat_weight_mut(internal, lit) += weight_difference;
@@ -2036,7 +2033,7 @@ impl WalkerDDFW {
                 let mut count = 0u32;
                 let mut xor_lit = 0u32;
                 let mut satisfied = false;
-                for &lit in clause_lits(c.always_clause) {
+                for &lit in unsafe { (*c.always_clause).lits() } {
                     if internal.val(lit) > 0 {
                         count += 1;
                         xor_lit ^= internal.vidx(lit) as u32;
@@ -2056,7 +2053,7 @@ impl WalkerDDFW {
                     sat_weights[internal.vidx(xor_lit as i32) as usize] += c.weight;
                 }
                 if count == 0 {
-                    for &lit in clause_lits(c.always_clause) {
+                    for &lit in unsafe { (*c.always_clause).lits() } {
                         unsat_weights[internal.vidx(lit) as usize] += c.weight;
                     }
                 }
@@ -2096,7 +2093,7 @@ impl WalkerDDFW {
                 assert!(!t.c.is_null());
                 assert!((t.counter_pos as usize) < self.weight_clause_info.len());
                 assert!(self.clause_info_ref(t.counter_pos).always_clause == t.c);
-                for &lit in clause_lits(t.c) {
+                for &lit in unsafe { (*t.c).lits() } {
                     assert!(internal.val(lit) < 0);
                     count[internal.vidx(lit) as usize] += 1;
                 }
@@ -2131,7 +2128,7 @@ impl WalkerDDFW {
                 assert!(!t.c.is_null());
                 assert!((t.counter_pos as usize) < self.weight_clause_info.len());
                 assert!(self.clause_info_ref(t.counter_pos).always_clause == t.c);
-                for &lit in clause_lits(t.c) {
+                for &lit in unsafe { (*t.c).lits() } {
                     assert!(internal.val(lit) < 0);
                 }
             }
@@ -2308,7 +2305,7 @@ impl WalkerDDFW {
                 self.clause_info(pos).pos = self.broken.len() as PositionType;
                 self.broken.push(DDFWTagged::new(c, pos));
                 self.ticks += 1;
-                for &lit in clause_lits(c) {
+                for &lit in unsafe { (*c).lits() } {
                     *self.critical_unsat_weight_mut(internal, lit) += cw.weight;
                     self.add_uvar(internal, lit);
                 }
@@ -3965,6 +3962,89 @@ mod tests {
         }
         assert!(flips > 0);
         assert!(transfers > 0);
+        walk_drop_clauses(&mut internal);
+    }
+
+    #[test]
+    fn walk_ddfw_serial_round_matches_upstream_trajectory() {
+        // Pin the exact DDFW trajectory (seed derivation, flip and
+        // weight-transfer choices, RNG consumption and tick
+        // accounting) against upstream CaDiCaL on a deterministic
+        // planted 3-SAT instance.  Expected counters below are the
+        // upstream '-L1 --walkmineffinit=2000000' walk-1 numbers for
+        // this generator seed (gen_seed = 2 in the generator of
+        // 'walk_parallel_portfolio_early_exit_aborts_losers_after_sat'):
+        // starting from the all-positive saved phases above (the
+        // upstream default phase, with 'prev' still zero), upstream
+        // starts with 37 unsatisfied clauses and finds the minimum
+        // 0 in 3156 loop iterations (1855 reducing flips and 1301
+        // weight transfers) spending 36407 walk ticks.  Any change
+        // to the transfer tick charge, the RNG stream, or the
+        // tie-breaking scans changes these numbers, so this test
+        // fails loudly if the serial round drifts from upstream.
+        struct XorShift(u64);
+        impl XorShift {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                self.next() % n
+            }
+        }
+        let n = 90i32;
+        let m = (4.26 * n as f64) as usize;
+        let mut rng = XorShift(0x9e37_79b9_7f4a_7c15u64 ^ 2u64.wrapping_mul(0x2545_f491));
+        let planted: Vec<bool> = (0..n).map(|_| rng.next() & 1 == 1).collect();
+        let mut internal = walk_test_internal(n);
+        // Upstream initial saved phase is the default phase (+1);
+        // the test helper uses -1, so override like a fresh solver.
+        for idx in 1..=n {
+            internal.phases.saved[idx as usize] = 1;
+        }
+        for _ in 0..m {
+            let mut vars: Vec<i32> = Vec::with_capacity(3);
+            while vars.len() < 3 {
+                let v = rng.below(n as u64) as i32;
+                if !vars.contains(&v) {
+                    vars.push(v);
+                }
+            }
+            let mut lits: Vec<i32> = vars
+                .iter()
+                .map(|&v| if rng.next() & 1 == 1 { v + 1 } else { -(v + 1) })
+                .collect();
+            let satisfied = lits.iter().any(|&lit| {
+                let p = planted[(lit.unsigned_abs() - 1) as usize];
+                (lit > 0) == p
+            });
+            if !satisfied {
+                lits[0] = -lits[0];
+            }
+            walk_add_clause(&mut internal, lits);
+        }
+        let ticks_before = internal.stats.ticks_walk;
+        // 'prev = true' mirrors upstream 'local_search_round', whose
+        // initial assignment falls back to the saved phases because
+        // 'prev' is still zero at solver start.
+        let (res, aborted) = internal.walk_ddfw_round_serial_inner(2_000_000, true);
+        assert!(!aborted);
+        assert_eq!(res, 10);
+        assert_eq!(internal.stats.walk, 1);
+        assert_eq!(internal.stats.walk_minimum, 0);
+        assert_eq!(internal.stats.walk_improved, 1);
+        assert_eq!(internal.stats.walk_flips, 1855);
+        assert_eq!(internal.stats.walk_flips_reducing, 1855);
+        assert_eq!(internal.stats.walk_flips_sideways, 0);
+        assert_eq!(internal.stats.walk_flips_transfer, 1301);
+        assert_eq!(internal.stats.walk_broken, 3823);
+        assert_eq!(internal.stats.ticks_walk - ticks_before, 36407);
+        assert_eq!(internal.level, 0);
+        assert!(saved_assignment_satisfies_all(&internal));
         walk_drop_clauses(&mut internal);
     }
 
