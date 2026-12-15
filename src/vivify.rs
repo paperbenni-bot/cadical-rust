@@ -119,19 +119,6 @@ fn set_vivifier_mode(vivifier: &mut Vivifier, tier: VivifyMode) {
     };
 }
 
-/// Literals of a clause, bounded by its `size` field (private helper).
-/// Snapshot slice instead of a `to_vec()` copy: `size` is authoritative
-/// (`shrink_clause` truncates `literals` and sets `size` together), and
-/// the callers below only read the literals while holding `&mut self`;
-/// none of them assign to or push onto this clause's `literals` Vec
-/// while the slice is live (the strengthen path builds `kept` in a
-/// separate Vec and assigns it only after its scan loop has ended).
-fn clause_lits<'a>(c: *mut Clause) -> &'a [i32] {
-    unsafe {
-        std::slice::from_raw_parts((*c).lits().as_ptr(), (*c).size as usize)
-    }
-}
-
 /// Lexicographic comparison of two clauses ('vivify_flush_smaller').
 fn vivify_flush_smaller_cmp(a: *mut Clause, b: *mut Clause) -> Ordering {
     let alits = unsafe { &(*a).lits()[..(*a).size as usize] };
@@ -154,7 +141,7 @@ fn vivify_create_ref(internal: &Internal, c: *mut Clause) -> VivifyRef {
         count: [0; 2],
         clause: c,
     };
-    let lits = clause_lits(c);
+    let lits = unsafe { (*c).lits() };
     let mut best_lits: [i32; 2] = [0, 0];
     for i in 0..std::cmp::min(2, lits.len()) {
         let mut best: i32 = 0;
@@ -201,7 +188,7 @@ impl Internal {
 
     /// ('mark2 (Clause *)' in legacy/src/clause.cpp)
     fn vivify_mark2_clause(&mut self, c: *mut Clause) {
-        for &lit in clause_lits(c) {
+        for &lit in unsafe { (*c).lits() } {
             self.vivify_mark2_lit(lit);
         }
     }
@@ -209,7 +196,7 @@ impl Internal {
     /// ('unmark (Clause *)' in legacy/src/clause.cpp): signed unmarking,
     /// which also clears the 'mark2' bits.
     fn vivify_unmark_clause(&mut self, c: *mut Clause) {
-        for &lit in clause_lits(c) {
+        for &lit in unsafe { (*c).lits() } {
             self.unmark_lit(lit);
         }
     }
@@ -255,7 +242,7 @@ impl Internal {
         // `fixed()` does not mutate this clause; `kept` (assigned into
         // the clause below) and the proof `clause` copy are separate
         // Vecs built during the scan, so no owned snapshot is needed.
-        let old_lits = clause_lits(c);
+        let old_lits = unsafe { (*c).lits() };
         let mut clause: Vec<i32> = Vec::with_capacity(old_lits.len());
         let mut kept: Vec<i32> = Vec::with_capacity(old_lits.len());
         for &other in old_lits {
@@ -298,7 +285,7 @@ impl Internal {
         let mut res = 0;
         self.stats.clause_recompute_glue += 1;
         let stamp = self.stats.clause_recompute_glue;
-        for &lit in clause_lits(c) {
+        for &lit in unsafe { (*c).lits() } {
             let level = self.var(lit).level;
             if self.gtab[level as usize] == stamp {
                 continue;
@@ -440,7 +427,7 @@ impl Internal {
             return; // not decision level 0
         }
         assert!(self.lrat_chain.is_empty());
-        for &reason_lit in clause_lits(reason) {
+        for &reason_lit in unsafe { (*reason).lits() } {
             if lit == reason_lit {
                 continue;
             }
@@ -681,8 +668,8 @@ impl Internal {
                 prev = c;
                 continue;
             }
-            let prev_lits = clause_lits(prev);
-            let c_lits = clause_lits(c);
+            let prev_lits = unsafe { (*prev).lits() };
+            let c_lits = unsafe { (*c).lits() };
             let mut k: usize = 0;
             while k < prev_lits.len() {
                 if prev_lits[k] != c_lits[k] {
@@ -899,7 +886,7 @@ impl Internal {
                 *subsumes = start != reason
                     && unsafe { (*reason).size } <= unsafe { (*start).size };
                 crate::LOG!(reason, "resolving on {} with", uip);
-                for &other in clause_lits(reason) {
+                for &other in unsafe { (*reason).lits() } {
                     let v_level = self.var(other).level;
                     if !self.vivify_marked2_lit(other) && v_level != 0 {
                         crate::LOG!("not subsuming due to lit {}", other);
@@ -1018,7 +1005,7 @@ impl Internal {
                 let id = unsafe { (*reason).id };
                 self.lrat_chain.push(id);
             }
-            for &lit in clause_lits(reason) {
+            for &lit in unsafe { (*reason).lits() } {
                 let v_level = self.var(lit).level;
                 assert!(self.val(lit) < 0);
                 if v_level == 0 {
@@ -1218,7 +1205,7 @@ impl Internal {
             } else {
                 stack.push((lit, reason, true));
             }
-            for &other in clause_lits(reason) {
+            for &other in unsafe { (*reason).lits() } {
                 if other == lit {
                     continue;
                 }
@@ -1264,7 +1251,7 @@ impl Internal {
         sorted.clear();
         let mut found_units = false;
 
-        for &lit in clause_lits(c) {
+        for &lit in unsafe { (*c).lits() } {
             let tmp = self.fixed(lit);
             if tmp > 0 {
                 crate::LOG!(c, "satisfied by propagated unit {}", lit);
@@ -1293,7 +1280,7 @@ impl Internal {
 
         if self.level != 0 {
             let mut forced: i32 = 0;
-            for &lit in clause_lits(c) {
+            for &lit in unsafe { (*c).lits() } {
                 let tmp = self.val(lit);
                 if tmp < 0 {
                     continue;
@@ -1576,7 +1563,7 @@ impl Internal {
             let size = unsafe { (*c).size };
             let shift = 12 - size;
             let score: i64 = if shift < 1 { 1 } else { 1i64 << shift };
-            for &lit in clause_lits(c) {
+            for &lit in unsafe { (*c).lits() } {
                 *self.noccs(lit) += score;
             }
             crate::LOG!(c, "putting clause in candidates");

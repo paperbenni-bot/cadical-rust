@@ -66,15 +66,6 @@ pub struct ClauseSize {
     pub clause: *mut Clause,
 }
 
-/// Literals of a clause, bounded by its authoritative `size` field
-/// (`shrink_clause` truncates `literals` and sets `size` together).
-/// Borrowed snapshot slice instead of cloning the `Vec`: the scan
-/// loops below only read these literals while holding `&mut self`
-/// (strengthening/subsuming the candidate happens after the scan).
-fn clause_lits<'a>(c: *mut Clause) -> &'a [i32] {
-    unsafe { std::slice::from_raw_parts((*c).lits().as_ptr(), (*c).size as usize) }
-}
-
 impl Internal {
     /*------------------------------------------------------------------------*/
 
@@ -271,7 +262,7 @@ impl Internal {
         // rotates the *subsuming* clause (never `c`, asserted unequal
         // there) and the binary path only rewrites the dummy clause;
         // `c` itself is strengthened/subsumed after the loop.
-        let literals = clause_lits(c);
+        let literals = unsafe { (*c).lits() };
 
         for &lit in literals {
             // Only clauses which have a variable which has recently been added are
@@ -529,7 +520,7 @@ impl Internal {
             let mut subsume = 0;
             // Bounded slice snapshot, reused for the `noccs` pass
             // below: both passes only read `val`/`flags`.
-            let literals = clause_lits(c);
+            let literals = unsafe { (*c).lits() };
             for &lit in literals {
                 if self.val(lit) != 0 {
                     fixed = true;
@@ -659,7 +650,7 @@ impl Internal {
             // clause's literals are sorted (in place, below) strictly
             // after this loop, and the scan itself only reads
             // flags/`bins`/`occs` lengths and `noccs_of`.
-            let literals = clause_lits(c);
+            let literals = unsafe { (*c).lits() };
 
             for &lit in literals {
                 if !self.flags(lit).subsume {

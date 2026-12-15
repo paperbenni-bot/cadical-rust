@@ -41,18 +41,6 @@ pub struct SweepBinary {
     pub id: i64,
 }
 
-/// Literals of a clause, bounded by its authoritative `size` field
-/// (`shrink_clause` truncates `literals` and sets `size` together).
-/// Borrowed snapshot slice instead of cloning the `Vec`: the scan
-/// loops using this only read the literals while holding `&mut self`
-/// and never assign to or push onto this clause's `literals` Vec
-/// while the slice is live (rewriting a clause's literals happens
-/// strictly after its scan loop, in `substitute_connected_clauses`).
-#[inline]
-fn clause_lits<'a>(c: *mut Clause) -> &'a [i32] {
-    unsafe { std::slice::from_raw_parts((*c).lits().as_ptr(), (*c).size as usize) }
-}
-
 pub struct Sweeper {
     pub random: Random,
     pub depths: Vec<u32>,
@@ -352,7 +340,7 @@ impl Internal {
         if !self.can_sweep_clause(c) {
             return;
         }
-        for &lit in clause_lits(c) {
+        for &lit in unsafe { (*c).lits() } {
             let n = self.noccs(lit);
             debug_assert!(*n != 0);
             *n -= 1;
@@ -389,7 +377,7 @@ impl Internal {
             if !self.can_sweep_clause(c) {
                 continue;
             }
-            let lits = clause_lits(c);
+            let lits = unsafe { (*c).lits() };
             let mut satisfied = false;
             for &lit in lits {
                 let tmp = self.val(lit);
@@ -420,7 +408,7 @@ impl Internal {
             }
             unsafe {
                 if !(*c).garbage() {
-                    for &lit in clause_lits(c) {
+                    for &lit in (*c).lits() {
                         if self.active(lit) {
                             self.occs(lit).push(c);
                         }
@@ -482,7 +470,7 @@ impl Internal {
                 }
                 let mut unit = 0i32;
                 let mut satisfied = 0i32;
-                for &other in clause_lits(c) {
+                for &other in unsafe { (*c).lits() } {
                     let tmp = self.val(other);
                     if tmp < 0 {
                         continue;
@@ -757,7 +745,7 @@ impl Internal {
         // Slice scan: pushes go to `sweeper.clause` (a different Vec);
         // `sweep_update_noccs`/`mark_garbage` run only on the
         // early-return path, after the scan has broken out.
-        for &lit in clause_lits(c) {
+        for &lit in unsafe { (*c).lits() } {
             let tmp = self.val(lit);
             if tmp > 0 {
                 self.sweep_update_noccs(c);
@@ -1372,7 +1360,7 @@ impl Internal {
         if !self.lrat {
             return;
         }
-        for &lit in clause_lits(c) {
+        for &lit in unsafe { (*c).lits() } {
             debug_assert!(self.val(lit) <= 0);
             if self.val(lit) < 0 {
                 let uid = self.unit_id(-lit);
@@ -1446,7 +1434,7 @@ impl Internal {
             // this clause's literals are rewritten only far below,
             // after the scan (and the `sweep_substitute_lrat` scan)
             // have finished.
-            for &other in clause_lits(c) {
+            for &other in unsafe { (*c).lits() } {
                 if other == lit {
                     self.clause.push(repr);
                     continue;
@@ -1551,7 +1539,7 @@ impl Internal {
             // otherwise the representative is only counted if the clause
             // can still be swept.
             if flushed > 0 && unsafe { (*c).size } == 2 && unsafe { (*c).redundant() } {
-                for &l in clause_lits(c) {
+                for &l in unsafe { (*c).lits() } {
                     *self.noccs(l) += 1;
                 }
             } else if !repr_already_watched && self.can_sweep_clause(c) {

@@ -7,17 +7,6 @@ use crate::instantiate::Instantiator;
 use crate::internal::Internal;
 use std::cmp::Ordering;
 
-/// Literals of a clause, bounded by its authoritative `size` field
-/// (`shrink_clause` truncates `literals` and sets `size` together).
-/// Borrowed snapshot slice instead of cloning the `Vec`: the scan
-/// loops using this only read the literals while holding `&mut self`
-/// and never assign to or push onto this clause's `literals` Vec
-/// while the slice is live.
-#[inline]
-fn clause_lits<'a>(c: *mut Clause) -> &'a [i32] {
-    unsafe { std::slice::from_raw_parts((*c).lits().as_ptr(), (*c).size as usize) }
-}
-
 /// The 'Eliminator' of 'elim.hpp' (shared by 'elim.cpp' and 'backward.cpp').
 pub struct Eliminator {
     pub internal: *mut Internal,
@@ -198,7 +187,7 @@ impl Internal {
                 continue;
             }
             let mut clean = true;
-            for &lit in clause_lits(c) {
+            for &lit in unsafe { (*c).lits() } {
                 let f = self.flags(lit);
                 if f.eliminated() {
                     clean = false;
@@ -296,7 +285,7 @@ impl Internal {
         assert!(!unsafe { (*c).redundant() });
         // Slice snapshot: pushing to `occs(lit)` reallocates that
         // occurrence Vec, never this clause's `literals`.
-        for &lit in clause_lits(c) {
+        for &lit in unsafe { (*c).lits() } {
             if !self.active(lit) {
                 continue;
             }
@@ -338,7 +327,7 @@ impl Internal {
         except: i32,
     ) {
         assert!(!unsafe { (*c).redundant() });
-        for &lit in clause_lits(c) {
+        for &lit in unsafe { (*c).lits() } {
             if lit == except {
                 continue;
             }
@@ -375,7 +364,7 @@ impl Internal {
                 }
                 let mut unit: i32 = 0;
                 let mut satisfied: i32 = 0;
-                for &other in clause_lits(c) {
+                for &other in unsafe { (*c).lits() } {
                     let tmp = self.val(other);
                     if tmp < 0 {
                         continue;
@@ -447,7 +436,7 @@ impl Internal {
         self.stats.eliminate_otf_str += 1;
         self.stats.strengthened += 1;
         assert!(self.clause.is_empty());
-        for &lit in clause_lits(c) {
+        for &lit in unsafe { (*c).lits() } {
             if lit == pivot {
                 continue;
             }
@@ -513,7 +502,7 @@ impl Internal {
         // its literals to 'clause' and mark them (except for 'pivot').
         // Slice scan: the body pushes to `clause`/`analyzed` (separate
         // Vecs) and reads `val`; it never mutates this antecedent.
-        for &lit in clause_lits(c) {
+        for &lit in unsafe { (*c).lits() } {
             if lit == pivot {
                 s += 1;
                 continue;
@@ -555,7 +544,7 @@ impl Internal {
         // Then determine whether the second antecedent is satisfied, add
         // its literals to 'clause' and check for a clashing literal such
         // that the resolvent would be tautological.
-        for &lit in clause_lits(d) {
+        for &lit in unsafe { (*d).lits() } {
             if lit == -pivot {
                 t += 1;
                 continue;
@@ -1099,7 +1088,7 @@ impl Internal {
             }
             let mut satisfied = false;
             let mut falsified = false;
-            let lits = clause_lits(c);
+            let lits = unsafe { (*c).lits() };
             for &lit in lits {
                 let tmp = self.val(lit);
                 if tmp > 0 {
@@ -1168,7 +1157,7 @@ impl Internal {
                 break;
             }
             if !unsafe { (*c).garbage() } && !unsafe { (*c).redundant() } {
-                for &lit in clause_lits(c) {
+                for &lit in unsafe { (*c).lits() } {
                     if self.active(lit) {
                         self.occs(lit).push(c);
                     }

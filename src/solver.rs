@@ -56,8 +56,8 @@
 //    trait methods receive no solver argument.  Learned-clause
 //    export to a connected 'Learner' is reconstructed in
 //    'Internal::analyze_wrapper' ('internal.rs') instead of at the
-//    upstream call sites in 'analyze.cpp'/'backbone.cpp' (outside
-//    this task's editable files); see the note there.
+//    upstream call sites in 'analyze.cpp'/'backbone.cpp'; see the
+//    note there.
 //  * Proof tracing ('trace_proof'/'flush_proof_trace'/
 //    'close_proof_trace'/'reserve_ids') is ported below (see the
 //    proof-tracing section).  The streamed 'Proof' calls have been
@@ -119,9 +119,10 @@
 //  * 'close_proof_trace' flushing for the LIDRUP environment-variable
 //    trace in 'solve'/'propagate'/'implied' is skipped (not ported).
 //  * 'Solver::statistics'/'resources'/'options' print plain-text
-//    versions (no terminal colors) because 'Stats::print' and
-//    'Options::print' are empty stubs in this port; 'statistics'
-//    prints the core counters instead of the full generated table.
+//    versions (no terminal colors) because 'Stats' has no 'print'
+//    method and 'Options::print' is an empty stub in this port;
+//    'statistics' prints the core counters instead of the full
+//    generated table.
 //  * 'generate_cubes' externalizes the cube literals properly (the
 //    C++ 'External::generate_cubes' discards the externalized values).
 //  * 'copy_flags' copies 'ervars' from the source to the target (the
@@ -174,7 +175,7 @@ impl State {
 
 /// The 'External' layer of the C++ code is merged into 'Internal' in
 /// this port (see the header comment); this empty struct is kept for
-/// parity with the previous stub.
+/// parity.
 pub struct External;
 
 /*========================================================================*/
@@ -774,8 +775,9 @@ pub(crate) fn solver_add_new_original_clause(internal: &mut Internal, id: i64) {
 }
 
 /// ('Internal::add_original_lit' in legacy/src/internal.cpp; private
-/// copy here.  For non-zero literals this delegates to the stub in
-/// 'restore.rs', which only collects the literals.)
+/// copy here.  For non-zero literals this delegates to the
+/// collecting helper in 'restore.rs', which only collects the
+/// literals.)
 fn solver_add_original_lit(internal: &mut Internal, lit: i32) {
     assert!(lit == 0 || (lit.unsigned_abs() as i32) <= internal.max_var);
     if lit != 0 {
@@ -1928,7 +1930,7 @@ impl Solver {
     }
 
     /*------------------------------------------------------------------*/
-    // Internal helpers (raw-pointer access following the stub layout).
+    // Internal helpers (raw-pointer access to the merged 'Internal').
 
     fn internal_ref(&self) -> &Internal {
         assert!(!self.internal.is_null());
@@ -3626,7 +3628,7 @@ impl Solver {
         self.solver_print_statistics();
     }
 
-    /// Plain-text version of 'Stats::print' (see the header comment).
+    /// Plain-text statistics output (see the header comment).
     fn solver_print_statistics(&mut self) {
         let internal = self.internal_ref();
         if internal.opts.quiet != 0 {
@@ -5976,9 +5978,8 @@ mod tests {
         let mut solver = Solver::new();
         assert!(solver.configure("plain"));
         // Keep lucky phases/local search out: they call 'analyze'
-        // directly (in 'lucky.rs'/'walk.rs', outside this task's
-        // files), bypassing the wrapper-based export in
-        // 'Internal::analyze_wrapper'.
+        // directly (in 'lucky.rs'/'walk.rs'), bypassing the
+        // wrapper-based export in 'Internal::analyze_wrapper'.
         assert!(solver.set("lucky", 0));
         assert!(solver.set("walk", 0));
         solver.connect_learner(Box::new(RecordingLearner { rec: rec.clone() }));

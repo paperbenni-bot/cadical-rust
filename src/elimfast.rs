@@ -5,14 +5,6 @@ use crate::elim::Eliminator;
 use crate::internal::Internal;
 use std::cmp::Ordering;
 
-/// Literals of a clause, bounded by its authoritative `size` field
-/// (`shrink_clause` truncates `literals` and sets `size` together).
-/// Borrowed snapshot slice instead of cloning the `Vec`.
-#[inline]
-fn clause_lits<'a>(c: *mut Clause) -> &'a [i32] {
-    unsafe { std::slice::from_raw_parts((*c).lits().as_ptr(), (*c).size as usize) }
-}
-
 impl Internal {
     /*------------------------------------------------------------------------*/
 
@@ -297,7 +289,7 @@ impl Internal {
                 continue;
             }
             let mut clean = true;
-            for &lit in clause_lits(c) {
+            for &lit in unsafe { (*c).lits() } {
                 let f = self.flags(lit);
                 if f.eliminated() {
                     clean = false;
@@ -494,7 +486,7 @@ impl Internal {
             }
             let mut satisfied = false;
             let mut falsified = false;
-            let lits = clause_lits(c);
+            let lits = unsafe { (*c).lits() };
             for &lit in lits {
                 let tmp = self.val(lit);
                 if tmp > 0 {
@@ -567,7 +559,7 @@ impl Internal {
                 break;
             }
             if !unsafe { (*c).garbage() } && !unsafe { (*c).redundant() } {
-                for &lit in clause_lits(c) {
+                for &lit in unsafe { (*c).lits() } {
                     if self.active(lit) {
                         self.occs(lit).push(c);
                     }
