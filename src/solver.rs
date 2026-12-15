@@ -2330,9 +2330,8 @@ mod tests {
     #[test]
     fn test_simplify_unsat_and_propagate_unknown() {
         let mut solver = Solver::new();
-        // 'inprobe' calls 'extract_gates' in 'congruence.rs', which is
-        // still an 'unimplemented!()' stub in this port, so disable
-        // inprobing here (elimination in 'simplify' still runs).
+        // Keep 'inprobing' off here to isolate 'simplify' to
+        // elimination (inprobe would also run).
         assert!(solver.set("inprobing", 0));
         solver.clause(&[1, 2]);
         solver.clause(&[-1, 2]);

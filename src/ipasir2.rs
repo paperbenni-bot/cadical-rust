@@ -13,18 +13,14 @@
 // 'void *' solver handles.
 //
 // Deviations from the C++ code:
-//  * 'Solver' is still being ported concurrently ('src/solver.rs'):
-//    'add', 'assume', 'solve', 'val', 'failed' and 'set' exist but
-//    are 'unimplemented!()' stubs, and there are no
-//    'connect_terminator'/'connect_learner'/'connect_fixed_listener'
-//    (or disconnect) methods yet.  The functions below call the
-//    existing stub methods following the C++ semantics, as
-//    instructed, but the terminate/export/fixed callbacks are only
-//    *stored* in the wrapper (with the 'ccadical.cpp' 'Wrapper'
-//    helper methods 'terminate_requested'/'learning'/'learn_lit'/
-//    'notify_fixed' ported here) instead of being connected to the
-//    'Solver'.  They become effective once the 'Solver' port adds
-//    the connect methods and wires them to the wrapper.
+//  * The external-propagator connection API ('connect_terminator'/
+//    'connect_learner'/'connect_fixed_listener', or disconnect) is
+//    not ported in 'Solver' yet, so the terminate/export/fixed
+//    callbacks are only *stored* in the wrapper (with the
+//    'ccadical.cpp' 'Wrapper' helper methods 'terminate_requested'/
+//    'learning'/'learn_lit'/'notify_fixed' ported here) instead of
+//    being connected to the 'Solver'.  They become effective once
+//    the 'Solver' port adds the connect methods.
 //  * The C++ 'ipasir2_options' returns a pointer to a local
 //    'std::vector' that is destroyed on return (dangling pointer),
 //    preceded by two zero-initialized 'extra' slots and with a count
@@ -358,9 +354,7 @@ pub extern "C" fn ipasir2_signature(
 }
 
 /// 'ipasir2_init': create a solver (state CONFIG) and set the
-/// 'factor' option to 0, as in the C++ implementation.  Note that
-/// this calls 'Solver::set', which is still an 'unimplemented!()'
-/// stub in the concurrently ported 'src/solver.rs'.
+/// 'factor' option to 0, as in the C++ implementation.
 #[no_mangle]
 pub extern "C" fn ipasir2_init(solver: *mut *mut c_void) -> Ipasir2ErrorCode {
     if solver.is_null() {
@@ -456,9 +450,8 @@ pub extern "C" fn ipasir2_get_option_handle(
 /// 'ipasir2_set_option': set the value of the option identified by
 /// 'handle' (a pointer to an 'Ipasir2Option' entry).  The 'index'
 /// argument is ignored, as in the C++ implementation (none of the
-/// exposed options is indexed).  Calls 'Solver::set', still an
-/// 'unimplemented!()' stub in 'src/solver.rs' (see the header
-/// comment); the range/state checks follow 'ipasir2.h'.
+/// exposed options is indexed).  The range/state checks follow
+/// 'ipasir2.h'.
 #[no_mangle]
 pub extern "C" fn ipasir2_set_option(
     solver: *mut c_void,
@@ -746,12 +739,10 @@ pub extern "C" fn ipasir2_set_fixed(
 mod tests {
     use super::*;
 
-    // NOTE: tests deliberately avoid the 'Solver' methods that are
-    // still 'unimplemented!()' stubs ('add'/'assume'/'solve'/'val'/
-    // 'failed'/'set' in 'src/solver.rs') and exercise the wrapper,
-    // state machine, options and callback storage instead.  Paths
-    // that would call into the solver are only taken after the
-    // checks that reject them in 'ipasir2.h' order.
+    // NOTE: tests exercise the wrapper, state machine, options and
+    // callback storage; paths that would call into the solver are
+    // only taken after the checks that reject them in 'ipasir2.h'
+    // order.
 
     extern "C" fn dummy_terminate(data: *mut c_void) -> c_int {
         unsafe { *(data as *const c_int) }

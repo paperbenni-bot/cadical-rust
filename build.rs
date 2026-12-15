@@ -1,34 +1,28 @@
 use std::path::PathBuf;
 fn main() {
     let src = PathBuf::from("legacy/src");
-    let mut build = cc::Build::new();
-    build.cpp(true);
-    build.std("c++11");
-    build.opt_level(3);
-    build.define("NDEBUG", None);
-    build.define("NBUILD", None);
-    build.include(&src);
-    // collect cpp
-    for entry in std::fs::read_dir(&src).unwrap() {
-        let p = entry.unwrap().path();
-        if let Some(ext) = p.extension() {
-            if ext == "cpp" {
-                let name = p.file_name().unwrap().to_str().unwrap();
-                // The Rust binary provides its own 'main' (see src/main.rs,
-                // dispatching to the cadical/mobical apps by program name),
-                // so the C++ application entry points are not compiled.
-                if name == "mobical.cpp" || name == "cadical.cpp" { continue; }
-                build.file(&p);
-            }
-        }
-    }
-    build.compile("cadicalcpp");
-    // compile citten.c as C (the 'kitten' sub-solver, renamed in 3.1.0)
+
+    // The Rust port is self-contained except for the 'citten' sub-solver
+    // (the successor of 'kitten'), which the sweeping and definition
+    // extraction phases call through the FFI in src/kitten.rs.  Only
+    // citten.c and its error-reporting companion citterr.cpp are still
+    // compiled from the legacy C++ sources; everything else (including
+    // the solver itself and the program entry points) is Rust.
     let mut cbuild = cc::Build::new();
     cbuild.opt_level(3);
     cbuild.define("NDEBUG", None);
     cbuild.include(&src);
     cbuild.file(src.join("citten.c"));
     cbuild.compile("kitten");
+
+    let mut cpbuild = cc::Build::new();
+    cpbuild.cpp(true);
+    cpbuild.std("c++11");
+    cpbuild.opt_level(3);
+    cpbuild.define("NDEBUG", None);
+    cpbuild.include(&src);
+    cpbuild.file(src.join("citterr.cpp"));
+    cpbuild.compile("citterr");
+
     println!("cargo:rustc-link-lib=stdc++");
 }
