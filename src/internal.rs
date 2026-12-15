@@ -849,3 +849,1273 @@ impl Internal {
         Self::default()
     }
 }
+
+/*========================================================================*/
+//
+// Solve entry points, ported from legacy/src/internal.cpp (the main search
+// loop and its helpers: 'Internal::solve', 'cdcl_loop_with_inprocessing',
+// 'propagate_assumptions', 'already_solved', 'restore_clauses',
+// 'init_search_limits', 'init_preprocessing_limits', 'preprocess*',
+// 'local_search*', 'try_to_satisfy_formula_by_saved_phases',
+// 'produce_failed_assumptions', 'lookahead', 'solve_and_generate_cubes',
+// 'finalize', 'implied') plus the inline helpers from 'internal.hpp'
+// ('search_limits_hit') and 'limit.cpp' ('limit'/'reset_limits') and
+// 'clause.cpp' ('decay_clauses_upon_incremental_clauses'), which were
+// missing as 'Internal' methods in this port.
+//
+// Deviations from the C++ version, following the other ported modules:
+//  * 'activating_all_new_imported_literals' is a no-op here: variables are
+//    activated eagerly when they are internalized by the 'Solver' layer
+//    (see the private copies in 'solver.rs'), and there is no 'imports'
+//    field in this 'Internal' yet.  The call sites are kept as comments.
+//  * Profiling scopes ('PROFILE_SCOPE') are not ported.
+//  * 'lim.lucky' has no field in 'limit.rs', so 'run_lucky' in 'solve' is
+//    always true (the C++ default 'lim.lucky == 0' also makes the first
+//    call run lucky) and 'lucky_phases' is called without its
+//    'update_limits' argument, as in 'lucky.rs'.
+//  * The 'walkmineffinit'/'walkalgo' options do not exist in 'options.rs'
+//    yet, so 'local_search_round' uses the legacy defaults (1000 and
+//    DDFW), as noted there.
+//  * 'stats.stable_phases_current' has no field in 'stats.rs'; resetting
+//    it in 'init_search_limits' is skipped.
+//  * In 'restore_clauses_before_solve' the actual restore is only called
+//    when the 'restore.rs' precondition ('restoreall == 2' or a non-empty
+//    'tainted' table) holds, as in 'lookahead.rs'; with
+//    'restoreall == 1' and no tainted literals nothing is restored here
+//    even if the extension stack is non-empty.
+//  * 'check_solve_result' style checking is not done here (the external
+//    clause lists needed for it are not kept in this port); see
+//    'solver.rs'.
+//
+/*------------------------------------------------------------------------*/
+
+impl Internal {
+    /// ('limit' in legacy/src/limit.cpp, delegating to the free functions
+    /// in 'limit.rs'.)
+    pub fn limit(&mut self, name: &str, val: i32) -> bool {
+        crate::limit::limit(&mut self.lim, &mut self.inc, name, val)
+    }
+
+    /// ('is_valid_limit' in legacy/src/limit.cpp.)
+    pub fn is_valid_limit(name: &str) -> bool {
+        crate::limit::is_valid_limit(name)
+    }
+
+    /// ('reset_limits' in legacy/src/limit.cpp.)
+    pub fn reset_limits(&mut self) {
+        crate::limit::reset_limits(&mut self.lim, &mut self.inc);
+    }
+
+    /// 'Internal::scale' of 'limit.cpp' (private copy; 'elim.rs' has its
+    /// own 'elim_scale'): scale 'v' relative to the clause/variable ratio.
+    fn scale_for_limits(&self, v: f64) -> f64 {
+        let ratio = crate::util::relative(
+            self.stats.current.irredundant as f64,
+            self.stats.active as f64,
+        );
+        crate::limit::scale(v, ratio)
+    }
+
+    /// ('search_limits_hit' in legacy/src/internal.hpp.)
+    pub fn search_limits_hit(&mut self) -> bool {
+        assert!(!self.preprocessing);
+        assert!(!self.localsearching);
+
+        if self.lim.conflicts >= 0 && self.stats.conflicts >= self.lim.conflicts {
+            crate::LOG!("conflict limit {} reached", self.lim.conflicts);
+            return true;
+        }
+        if self.lim.decisions >= 0 && self.stats.decisions >= self.lim.decisions {
+            crate::LOG!("decision limit {} reached", self.lim.decisions);
+            return true;
+        }
+        if self.lim.ticks >= 0
+            && self.stats.ticks.search[0] + self.stats.ticks.search[1] >= self.lim.ticks
+        {
+            crate::LOG!("ticks limit {} reached", self.lim.ticks);
+            return true;
+        }
+        false
+    }
+
+    // Wrappers dispatching on the stable/unstable mode ('*_wrapper' in
+    // legacy/src/internal.cpp, in the profiling build there).
+    pub fn propagate_wrapper(&mut self) -> bool {
+        if self.stable {
+            self.propagate_stable()
+        } else {
+            self.propagate_unstable()
+        }
+    }
+
+    pub fn analyze_wrapper(&mut self) {
+        if self.stable {
+            self.analyze_stable()
+        } else {
+            self.analyze_unstable()
+        }
+    }
+
+    pub fn decide_wrapper(&mut self) -> i32 {
+        if self.stable {
+            self.decide_stable()
+        } else {
+            self.decide_unstable()
+        }
+    }
+
+    /// ('already_solved' in legacy/src/internal.cpp.)
+    pub fn already_solved(&mut self) -> i32 {
+        let mut res = 0;
+        if self.unsat || self.unsat_constraint {
+            crate::LOG!("already inconsistent");
+            res = 20;
+        } else {
+            if self.level != 0 && self.opts.ilb == 0 {
+                self.backtrack(0);
+            }
+            if self.level == 0 && !self.propagate() {
+                crate::LOG!("root level propagation produces conflict");
+                self.learn_empty_clause();
+                res = 20;
+            }
+            if self.max_var == 0 && res == 0 {
+                res = 10;
+            }
+        }
+        res
+    }
+
+    /// ('Internal::restore_clauses' in legacy/src/internal.cpp, calling
+    /// the external restore ported in 'restore.rs' as 'restore_clauses'.)
+    pub fn restore_clauses_before_solve(&mut self) -> i32 {
+        if self.opts.restoreall == 0 && self.tainted.is_empty() {
+            crate::LOG!("no tainted literals and nothing to restore");
+            self.report('*', 0);
+            return 0;
+        }
+        self.report('+', 0);
+        // Deviation (see the section header): 'restore_clauses' in
+        // 'restore.rs' asserts this precondition.
+        if self.opts.restoreall == 2 || !self.tainted.is_empty() {
+            self.restore_clauses();
+        }
+        self.report('r', 0);
+        if !self.unsat && self.level == 0 && !self.propagate() {
+            crate::LOG!("root level propagation after restore produces conflict");
+            self.learn_empty_clause();
+            return 20;
+        }
+        0
+    }
+
+    /// ('init_preprocessing_limits' in legacy/src/internal.cpp.)
+    pub fn init_preprocessing_limits(&mut self) {
+        let incremental = self.lim.initialized;
+        if incremental {
+            crate::LOG!("reinitializing preprocessing limits incrementally");
+        } else {
+            crate::LOG!("initializing preprocessing limits and increments");
+        }
+
+        if !incremental {
+            self.last.elim.marked = -1;
+            self.lim.elim =
+                self.stats.conflicts + self.scale_for_limits(self.opts.elimint as f64) as i64;
+        }
+        crate::LOG!(
+            "elim limit {} after {} conflicts",
+            self.lim.elim,
+            self.lim.elim - self.stats.conflicts
+        );
+
+        // Initialize and reset elimination bounds in any case.
+        self.lim.elimbound = self.opts.elimboundmin as i64;
+        crate::LOG!("elimination bound {}", self.lim.elimbound);
+
+        if !incremental {
+            self.last.ternary.marked = -1;
+            self.lim.compact = self.stats.conflicts + self.opts.compactint as i64;
+            crate::LOG!(
+                "initial compact limit {} increment {}",
+                self.lim.compact,
+                self.lim.compact - self.stats.conflicts
+            );
+        }
+
+        if !incremental {
+            let mut delta = if self.stats.current.irredundant != 0 {
+                (self.stats.current.irredundant as f64).log10()
+            } else {
+                100.0
+            };
+            delta *= delta;
+            self.lim.inprobe =
+                self.stats.conflicts + (self.opts.inprobeint as f64 * delta) as i64;
+        }
+        crate::LOG!(
+            "probe limit {} after {} conflicts",
+            self.lim.inprobe,
+            self.lim.inprobe - self.stats.conflicts
+        );
+
+        if !incremental {
+            self.lim.condition = self.stats.conflicts + self.opts.conditionint as i64;
+        }
+        crate::LOG!(
+            "condition limit {} increment {}",
+            self.lim.condition,
+            self.lim.condition - self.stats.conflicts
+        );
+
+        if self.inc.preprocessing <= 0 {
+            self.lim.preprocessing = 0;
+            crate::LOG!("no preprocessing");
+        } else {
+            self.lim.preprocessing = self.inc.preprocessing;
+            crate::LOG!(
+                "limiting to {} preprocessing rounds",
+                self.lim.preprocessing
+            );
+        }
+    }
+
+    /// ('init_search_limits' in legacy/src/internal.cpp.)
+    pub fn init_search_limits(&mut self) {
+        let incremental = self.lim.initialized;
+        if incremental {
+            crate::LOG!("reinitializing search limits incrementally");
+        } else {
+            crate::LOG!("initializing search limits and increments");
+        }
+
+        if !incremental {
+            self.last.reduce.conflicts = -1;
+            self.lim.reduce = self.stats.conflicts + self.opts.reduceinit as i64;
+        }
+        crate::LOG!(
+            "reduce limit {} after {} conflicts",
+            self.lim.reduce,
+            self.lim.reduce - self.stats.conflicts
+        );
+
+        if !incremental {
+            self.lim.flush = self.opts.flushint as i64;
+            self.inc.flush = self.opts.flushint as i64;
+        }
+        crate::LOG!(
+            "flush limit {} interval {}",
+            self.lim.flush,
+            self.inc.flush
+        );
+
+        // Initialize or reset 'rephase' limits in any case.
+        self.lim.rephase = self.stats.conflicts + self.opts.rephaseint as i64;
+        self.lim.rephased = [0, 0];
+        self.last.stabilize.rephased = 0;
+        crate::LOG!(
+            "new rephase limit {} after {} conflicts",
+            self.lim.rephase,
+            self.lim.rephase - self.stats.conflicts
+        );
+
+        // Initialize or reset 'restart' limits in any case.
+        self.lim.restart = self.stats.conflicts + self.opts.restartint as i64;
+        crate::LOG!(
+            "new restart limit {} increment {}",
+            self.lim.restart,
+            self.lim.restart - self.stats.conflicts
+        );
+
+        if !incremental {
+            self.stable = self.opts.stabilize != 0 && self.opts.stabilizeonly != 0;
+            if self.stable {
+                crate::LOG!("starting in always forced stable phase");
+            } else {
+                crate::LOG!("starting in default non-stable phase");
+            }
+            self.init_averages();
+        } else if self.opts.stabilize != 0 && self.opts.stabilizeonly != 0 {
+            crate::LOG!("keeping always forced stable phase");
+            assert!(self.stable);
+        } else if self.stable {
+            crate::LOG!("switching back to default non-stable phase");
+            self.stable = false;
+            self.swap_averages();
+        } else {
+            crate::LOG!("keeping non-stable phase");
+        }
+
+        self.inc.stabilize = 0;
+        self.last.stabilize.conflicts = self.stats.conflicts;
+        self.lim.stabilize = self.stats.conflicts + self.opts.stabilizeinit as i64;
+        self.last.stabilize.ticks = self.stats.ticks.search[0];
+        // 'stats.stable_phases_current = 0' has no field in 'stats.rs'
+        // (see the section header).
+        crate::LOG!(
+            "new ticks-based stabilize limit {} after {} conflicts",
+            self.lim.stabilize,
+            self.opts.stabilizeinit
+        );
+
+        if self.opts.stabilize != 0 && self.opts.reluctant != 0 && self.opts.reluctantint != 0 {
+            crate::LOG!(
+                "new restart reluctant doubling sequence period {}",
+                self.opts.reluctant
+            );
+            self.reluctant
+                .enable(self.opts.reluctantint, self.opts.reluctantmax as i64);
+        } else {
+            self.reluctant.disable();
+        }
+
+        // Conflict and decision limits.
+        if self.inc.conflicts < 0 {
+            self.lim.conflicts = -1;
+            crate::LOG!("no limit on conflicts");
+        } else {
+            self.lim.conflicts = self.stats.conflicts + self.inc.conflicts;
+            crate::LOG!(
+                "conflict limit after {} conflicts at {} conflicts",
+                self.inc.conflicts,
+                self.lim.conflicts
+            );
+        }
+
+        if self.inc.decisions < 0 {
+            self.lim.decisions = -1;
+            crate::LOG!("no limit on decisions");
+        } else {
+            self.lim.decisions = self.stats.decisions + self.inc.decisions;
+            crate::LOG!(
+                "decision limit after {} decisions at {} decisions",
+                self.inc.decisions,
+                self.lim.decisions
+            );
+        }
+
+        if self.inc.ticks < 0 {
+            self.lim.ticks = -1;
+            crate::LOG!("no limit on ticks");
+        } else {
+            self.lim.ticks =
+                self.stats.ticks.search[0] + self.stats.ticks.search[1] + self.inc.ticks;
+            crate::LOG!(
+                "ticks limit after {} ticks at {} ticks",
+                self.inc.ticks,
+                self.lim.ticks
+            );
+        }
+
+        if self.inc.localsearch <= 0 {
+            self.lim.localsearch = 0;
+            crate::LOG!("no local search");
+        } else {
+            self.lim.localsearch = self.inc.localsearch;
+            crate::LOG!(
+                "limiting to {} local search rounds",
+                self.lim.localsearch
+            );
+        }
+
+        if incremental && self.opts.recomputetier != 0 {
+            for m in 0..2 {
+                for u in self.stats.used[m].iter_mut() {
+                    *u = 0;
+                }
+            }
+            self.stats.bump_used = vec![0, 0];
+            for u in 0..2 {
+                self.tier1[u] = std::cmp::max(
+                    self.tier1[u],
+                    if self.opts.tier1minglue != 0 {
+                        self.opts.tier1minglue
+                    } else {
+                        2
+                    },
+                );
+                self.tier2[u] = std::cmp::max(
+                    self.tier2[u],
+                    if self.opts.tier2minglue != 0 {
+                        self.opts.tier2minglue
+                    } else {
+                        6
+                    },
+                );
+            }
+            self.stats.tierecomputed = 0;
+        }
+
+        if incremental {
+            self.last.incremental_decay.last_id = 0;
+        } else {
+            self.lim.incremental_decay = self.opts.incdecayint as i64;
+        }
+
+        if !incremental {
+            self.lim.random_decision = self.stats.conflicts + self.opts.randecinit as i64;
+        }
+        crate::LOG!(
+            "randomize decision limit {} after {} conflicts",
+            self.lim.random_decision,
+            self.lim.random_decision - self.stats.conflicts
+        );
+
+        self.lim.initialized = true;
+    }
+
+    /// ('preprocess_round' in legacy/src/internal.cpp.)
+    pub fn preprocess_round(&mut self, round: i32, triggered: &mut bool) -> bool {
+        let _ = round;
+        if self.unsat {
+            return false;
+        }
+        if self.max_var == 0 {
+            return false;
+        }
+        if self.terminated_asynchronously() {
+            return false;
+        }
+        if !*triggered {
+            self.report('(', 0);
+            *triggered = true;
+        }
+        let before_vars = self.stats.active;
+        let before_clauses = self.stats.current.irredundant;
+        self.stats.preprocessings += 1;
+        assert!(!self.preprocessing);
+        self.preprocessing = true;
+        crate::PHASE!(
+            "preprocessing",
+            self.stats.preprocessings,
+            "starting round {} with {} variables and {} clauses",
+            round,
+            before_vars,
+            before_clauses
+        );
+        let old_elimbound = self.lim.elimbound;
+        let old_eliminated = self.stats.all.eliminated;
+        if self.opts.inprobing != 0 {
+            self.inprobe(false);
+        }
+        if self.opts.elim != 0 {
+            self.elim(false);
+        }
+        if self.opts.condition != 0 {
+            self.condition(false);
+        }
+        let after_vars = self.stats.active;
+        let after_clauses = self.stats.current.irredundant;
+        assert!(self.preprocessing);
+        self.preprocessing = false;
+        crate::PHASE!(
+            "preprocessing",
+            self.stats.preprocessings,
+            "finished round {} with {} variables and {} clauses",
+            round,
+            after_vars,
+            after_clauses
+        );
+        self.report('P', 0);
+        if self.unsat {
+            return false;
+        }
+        if after_vars != before_vars {
+            return true;
+        }
+        if old_elimbound < self.lim.elimbound {
+            return true;
+        }
+        if old_eliminated < self.stats.all.eliminated {
+            return true;
+        }
+        false
+    }
+
+    /// ('preprocess_quickly' in legacy/src/internal.cpp.)
+    pub fn preprocess_quickly(&mut self, always: bool, triggered: &mut bool) {
+        if self.unsat {
+            return;
+        }
+        if self.max_var == 0 {
+            return;
+        }
+        if self.terminated_asynchronously() {
+            return;
+        }
+        if self.opts.preprocesslight == 0 {
+            return;
+        }
+        if !always && self.stats.searches > 1 {
+            return;
+        }
+        let before_vars = self.stats.active;
+        let before_clauses = self.stats.current.irredundant;
+        assert!(!self.preprocessing);
+        self.preprocessing = true;
+        *triggered = true;
+        self.report('(', 0);
+        crate::PHASE!(
+            "preprocessing",
+            self.stats.preprocessings,
+            "starting with {} variables and {} clauses",
+            before_vars,
+            before_clauses
+        );
+        if self.extract_gates(true) {
+            self.decompose();
+        }
+        self.binary_clauses_backbone();
+        if self.sweep() {
+            self.decompose();
+        }
+        self.mark_duplicated_binary_clauses_as_garbage();
+        self.factor();
+
+        if self.opts.fastelim != 0 {
+            self.elimfast();
+        }
+        let after_vars = self.stats.active;
+        let after_clauses = self.stats.current.irredundant;
+        assert!(self.preprocessing);
+        self.preprocessing = false;
+        crate::PHASE!(
+            "preprocessing",
+            self.stats.preprocessings,
+            "finished with {} variables and {} clauses",
+            after_vars,
+            after_clauses
+        );
+        self.report('P', 0);
+    }
+
+    /// ('preprocess' in legacy/src/internal.cpp.)
+    pub fn preprocess(&mut self, always: bool) -> i32 {
+        let mut triggered = false;
+
+        if self.opts.deduplicateallinit != 0 && self.stats.deduplicatedinitrounds == 0 {
+            self.deduplicate_all_clauses();
+        }
+        self.preprocess_quickly(always, &mut triggered);
+        let mut i = 0;
+        while i < self.lim.preprocessing {
+            if !self.preprocess_round(i as i32, &mut triggered) {
+                break;
+            }
+            i += 1;
+        }
+        if triggered {
+            self.report(')', 0);
+        }
+        if self.unsat {
+            return 20;
+        }
+        0
+    }
+
+    /*--------------------------------------------------------------------*/
+
+    /// ('try_to_satisfy_formula_by_saved_phases' in
+    /// legacy/src/internal.cpp.)
+    pub fn try_to_satisfy_formula_by_saved_phases(&mut self) -> i32 {
+        crate::LOG!("satisfying formula by saved phases");
+        assert_eq!(self.level, 0);
+        assert!(!self.force_saved_phase);
+        assert_eq!(self.propagated, self.trail.len());
+        self.force_saved_phase = true;
+        if self.external_prop {
+            assert_eq!(self.level, 0);
+            crate::LOG!("external notifications are turned off during preprocessing.");
+            self.private_steps = true;
+        }
+        let mut res = 0;
+        while res == 0 {
+            if self.satisfied() {
+                crate::LOG!("formula indeed satisfied by saved phases");
+                res = 10;
+            } else if self.decide() != 0 {
+                crate::LOG!("inconsistent assumptions with redundant clauses and phases");
+                res = 20;
+            } else if !self.propagate() {
+                crate::LOG!("saved phases do not satisfy redundant clauses");
+                assert!(self.level > 0);
+                self.backtrack(0);
+                self.conflict = std::ptr::null_mut(); // ignore conflict
+                assert_eq!(res, 0);
+                break;
+            }
+        }
+        assert!(self.force_saved_phase);
+        self.force_saved_phase = false;
+        if self.external_prop {
+            self.private_steps = false;
+            crate::LOG!("external notifications are turned back on.");
+            if self.level == 0 {
+                self.notify_assignments(); // In case fixed assignments were found.
+            } else {
+                self.renotify_trail_after_local_search();
+            }
+        }
+        res
+    }
+
+    /// ('produce_failed_assumptions' in legacy/src/internal.cpp; called
+    /// through the external propagator paths in C++.)
+    pub fn produce_failed_assumptions(&mut self) {
+        crate::LOG!("producing failed assumptions");
+        assert_eq!(self.level, 0);
+        assert!(!self.assumptions.is_empty());
+        while !self.unsat {
+            assert!(!self.satisfied());
+            self.notify_assignments();
+            if self.decide() != 0 {
+                break;
+            }
+            while !self.unsat && !self.propagate() {
+                self.analyze();
+            }
+        }
+        self.notify_assignments();
+        if self.unsat {
+            crate::LOG!("formula is actually unsatisfiable unconditionally");
+        } else {
+            crate::LOG!("assumptions indeed failing");
+        }
+    }
+
+    /// ('local_search_round' in legacy/src/internal.cpp; see the section
+    /// header for the 'walkmineffinit'/'walkalgo' defaults used here.)
+    pub fn local_search_round(&mut self, round: i32) -> i32 {
+        assert!(round > 0);
+        if self.unsat {
+            return 0;
+        }
+        if self.max_var == 0 {
+            return 0;
+        }
+        if self.terminated_asynchronously() {
+            return 0;
+        }
+        self.set_mode(Mode::Walk);
+        assert!(!self.localsearching);
+        self.localsearching = true;
+
+        // Determine propagation limit quadratically scaled with rounds.
+        let mut limit: i64 = 1000;
+        limit *= round as i64;
+        if i64::MAX / round as i64 > limit {
+            limit *= round as i64;
+        } else {
+            limit = i64::MAX;
+        }
+
+        let res = self.walk_ddfw_round(limit, true);
+
+        assert!(self.localsearching);
+        self.localsearching = false;
+        self.reset_mode(Mode::Walk);
+        self.report('L', 0);
+
+        res
+    }
+
+    /// ('local_search' in legacy/src/internal.cpp.)
+    pub fn local_search(&mut self) -> i32 {
+        if self.unsat {
+            return 0;
+        }
+        if self.max_var == 0 {
+            return 0;
+        }
+        if self.opts.walk == 0 {
+            return 0;
+        }
+        if !self.constraint.is_empty() {
+            return 0;
+        }
+        if self.lim.localsearch == 0 {
+            return 0;
+        }
+
+        let mut res = 0;
+        assert_eq!(self.level, 0);
+
+        let mut i = 1;
+        while res == 0 && i <= self.lim.localsearch {
+            res = self.local_search_round(i as i32);
+            i += 1;
+        }
+
+        if res == 10 {
+            crate::LOG!("local search determined formula to be satisfiable");
+            assert_eq!(self.stats.walk.minimum, 0);
+            res = self.try_to_satisfy_formula_by_saved_phases();
+        } else if res == 20 {
+            crate::LOG!("local search determined assumptions to be inconsistent");
+            assert!(!self.assumptions.is_empty());
+        }
+
+        res
+    }
+
+    /// ('decay_clauses_upon_incremental_clauses' in
+    /// legacy/src/clause.cpp; private copy in this solve section, as no
+    /// 'Internal' method for it exists in 'clause.rs' yet.)
+    pub fn decay_clauses_upon_incremental_clauses(&mut self) {
+        if self.opts.incdecay == 0 {
+            return;
+        }
+        if self.stats.searches == 0 {
+            return;
+        }
+        if self.stats.conflicts < self.lim.incremental_decay {
+            return;
+        }
+
+        crate::PHASE!(
+            "decay",
+            self.stats.incremental_decay,
+            "decaying clauses with next decaying at conflict {} (after the next incremental call)",
+            self.lim.incremental_decay
+        );
+
+        let clauses = self.clauses.clone();
+        for c in clauses {
+            if unsafe { (*c).garbage } || !unsafe { (*c).redundant } {
+                continue;
+            }
+            if unsafe { (*c).id } >= self.last.incremental_decay.last_id {
+                continue;
+            }
+            match self.opts.incdecay {
+                1 => unsafe {
+                    (*c).glue += 1;
+                },
+                2 => {
+                    if unsafe { (*c).glue } < self.tier1[0] {
+                        unsafe {
+                            (*c).used = 1;
+                        }
+                    }
+                }
+                3 => {
+                    if unsafe { (*c).glue } < self.tier1[0] {
+                        unsafe {
+                            (*c).used = 1;
+                        }
+                    }
+                    unsafe {
+                        (*c).glue += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        self.lim.incremental_decay += self.stats.conflicts + self.opts.incdecayint as i64;
+        self.stats.incremental_decay += 1;
+        self.last.incremental_decay.last_id = self.clause_id;
+    }
+
+    /*--------------------------------------------------------------------*/
+
+    /// ('cdcl_loop_with_inprocessing' in legacy/src/internal.cpp: the
+    /// main CDCL search loop with interleaved inprocessing.)
+    pub fn cdcl_loop_with_inprocessing(&mut self) -> i32 {
+        let mut res = 0;
+
+        if self.stable {
+            self.report('[', 0);
+        } else {
+            self.report('{', 0);
+        }
+
+        while res == 0 {
+            if self.unsat {
+                res = 20;
+            } else if self.unsat_constraint {
+                res = 20;
+            } else if !self.propagate_wrapper() {
+                self.analyze_wrapper(); // propagate and analyze
+            } else if self.iterating {
+                self.iterate(); // report learned unit
+            } else if self.terminated_asynchronously() {
+                break; // externally terminated
+            } else if !self.external_propagate() || self.unsat {
+                // external propagation
+                if self.unsat {
+                    continue;
+                } else {
+                    self.analyze();
+                }
+            } else if self.satisfied() {
+                // found model
+                if !self.external_check_solution() || self.unsat {
+                    if self.unsat {
+                        continue;
+                    } else {
+                        self.analyze();
+                    }
+                } else if self.satisfied() {
+                    res = 10;
+                }
+            } else if self.search_limits_hit() {
+                break; // decision or conflict limit
+            } else if self.terminated_asynchronously() {
+                break; // externally terminated
+            } else if self.restarting() {
+                self.restart(); // restart by backtracking
+            } else if self.rephasing() {
+                self.rephase(); // reset variable phases
+            } else if self.reducing() {
+                self.reduce(); // collect useless clauses
+            } else if self.inprobing() {
+                self.inprobe(true); // schedule of inprocessing
+            } else if self.ineliminating() {
+                self.elim(true); // variable elimination
+            } else if self.compacting() {
+                self.compact(); // collect variables
+            } else if self.conditioning() {
+                self.condition(true); // globally blocked clauses
+            } else {
+                res = self.decide_wrapper(); // next decision
+            }
+        }
+
+        if self.stable {
+            self.report(']', 0);
+        } else {
+            self.report('}', 0);
+        }
+
+        res
+    }
+
+    /// ('propagate_assumptions' in legacy/src/internal.cpp.)
+    pub fn propagate_assumptions(&mut self) -> i32 {
+        // 'activating_all_new_imported_literals' is a no-op here (see the
+        // section header).
+        if self.proof != 0 {
+            let proof = self.proof as *mut crate::proof::Proof;
+            unsafe {
+                (*proof).solve_query();
+            }
+        }
+        if self.opts.ilb != 0 {
+            self.sort_and_reuse_assumptions();
+            debug_assert!(self.opts.ilb == 2 || (self.level as usize) <= self.assumptions.len());
+            self.stats.ilbtriggers += 1;
+            self.stats.ilbsuccess += (self.level > 0) as i64;
+            self.stats.levelsreused += self.level as i64;
+            if self.level != 0 {
+                assert!(self.control.len() > 1);
+                self.stats.literalsreused +=
+                    self.num_assigned as i64 - self.control[1].trail as i64;
+            }
+        }
+        self.init_search_limits();
+        self.init_report_limits();
+
+        let mut res = self.already_solved(); // root-level propagation is done here
+
+        let mut last_assumption_level = self.assumptions.len() as i32;
+        if !self.constraint.is_empty() {
+            last_assumption_level += 1;
+        }
+
+        if res == 0 {
+            res = self.restore_clauses_before_solve();
+            while res == 0 {
+                if self.unsat {
+                    res = 20;
+                } else if self.unsat_constraint {
+                    res = 20;
+                } else if !self.propagate() {
+                    // let analyze run to get failed assumptions
+                    self.analyze();
+                } else if !self.external_propagate() || self.unsat {
+                    // external propagation
+                    if self.unsat {
+                        continue;
+                    } else {
+                        self.analyze();
+                    }
+                } else if self.satisfied() {
+                    // found model
+                    if !self.external_check_solution() || self.unsat {
+                        if self.unsat {
+                            continue;
+                        } else {
+                            self.analyze();
+                        }
+                    } else if self.satisfied() {
+                        res = 10;
+                    }
+                } else if self.search_limits_hit() {
+                    break; // decision or conflict limit
+                } else if self.terminated_asynchronously() {
+                    break; // externally terminated
+                } else if self.level >= last_assumption_level {
+                    break;
+                } else {
+                    res = self.decide();
+                }
+            }
+        }
+
+        if self.unsat || self.unsat_constraint {
+            res = 20;
+        }
+
+        if res == 0 && self.satisfied() {
+            res = 10;
+        }
+
+        self.finalize(res);
+        self.reset_solving();
+        self.report_solving(res);
+
+        res
+    }
+
+    /// ('implied' in legacy/src/internal.cpp: collect the internal trail
+    /// literals implied at the last assumption level.)
+    pub fn implied(&mut self, entrailed: &mut Vec<i32>) {
+        let last_assumption_level = self.assumptions.len();
+
+        let mut trail_limit = self.trail.len();
+        if (self.level as usize) > last_assumption_level {
+            trail_limit = self.control[last_assumption_level + 1].trail as usize;
+        }
+
+        for i in 0..trail_limit {
+            entrailed.push(self.trail[i]);
+        }
+    }
+
+    /// The external version of 'implied' ('External::implied' in
+    /// legacy/src/external.cpp): externalize the implied internal trail
+    /// literals and filter out tainted literals and extension variables.
+    /// Private copy in this solve section (the merged 'External' layer
+    /// lives in 'solver.rs', but this 'External' helper is needed by
+    /// 'Internal::finalize' here).
+    pub fn implied_external(&mut self) -> Vec<i32> {
+        let mut ilits: Vec<i32> = Vec::new();
+        self.implied(&mut ilits);
+
+        let mut trailed: Vec<i32> = Vec::new();
+        for ilit in ilits {
+            assert!(ilit != 0);
+            let elit = self.externalize(ilit);
+            let eidx = elit.unsigned_abs() as usize;
+            let is_extension_var = eidx < self.ervars.len() && self.ervars[eidx];
+            if !self.marked_ext(&self.tainted, elit) && !is_extension_var {
+                trailed.push(elit);
+            }
+        }
+        trailed
+    }
+
+    /// ('External::conclude_unknown' in legacy/src/external.cpp.)
+    pub fn conclude_unknown(&mut self) {
+        if self.proof == 0 || self.concluded {
+            return;
+        }
+        self.concluded = true;
+
+        let trail = self.implied_external();
+        let proof = self.proof as *mut crate::proof::Proof;
+        unsafe {
+            (*proof).conclude_unknown(&trail);
+        }
+    }
+
+    /*--------------------------------------------------------------------*/
+
+    /// ('solve' in legacy/src/internal.cpp.)
+    pub fn solve(&mut self, preprocess_only: bool) -> i32 {
+        assert!(self.clause.is_empty());
+        self.stats.searches += 1;
+        // 'activating_all_new_imported_literals' is a no-op here (see the
+        // section header).
+        if self.proof != 0 {
+            let proof = self.proof as *mut crate::proof::Proof;
+            unsafe {
+                (*proof).solve_query();
+            }
+        }
+        if self.opts.ilb != 0 {
+            self.sort_and_reuse_assumptions();
+            debug_assert!(self.opts.ilb != 0 || (self.level as usize) <= self.assumptions.len());
+            self.stats.ilbtriggers += 1;
+            self.stats.ilbsuccess += (self.level > 0) as i64;
+            self.stats.levelsreused += self.level as i64;
+            if self.level != 0 {
+                assert!(self.control.len() > 1);
+                self.stats.literalsreused +=
+                    self.num_assigned as i64 - self.control[1].trail as i64;
+            }
+            if self.propagator != 0 {
+                self.renotify_trail_after_ilb();
+            }
+        }
+        if preprocess_only {
+            crate::LOG!("internal solving in preprocessing only mode");
+        } else {
+            crate::LOG!("internal solving in full mode");
+        }
+        self.init_report_limits();
+        let mut res = self.already_solved();
+        if res == 0 && preprocess_only && self.level != 0 {
+            self.backtrack(0);
+        }
+        if res == 0 {
+            res = self.restore_clauses_before_solve();
+        }
+        if res == 0 || (res == 10 && self.external_prop) {
+            self.init_preprocessing_limits();
+            if !preprocess_only {
+                self.init_search_limits();
+            }
+        }
+        if !preprocess_only && res == 0 && self.level == 0 {
+            res = self.local_search();
+        }
+        // 'lim.lucky' has no field in 'limit.rs' (see the section
+        // header), so this is always true.
+        let run_lucky = self.stats.conflicts >= 0;
+        let update_lucky_limits = self.opts.luckylate == 0;
+        let _ = update_lucky_limits;
+        let will_do_any_preprocessing = (self.opts.preprocesslight != 0 && self.stats.searches <= 1)
+            || preprocess_only
+            || self.lim.preprocessing != 0;
+        if !preprocess_only && res == 0 && self.level == 0 && self.opts.luckyearly != 0 && run_lucky
+        {
+            res = self.lucky_phases();
+        }
+        if res == 0 && self.level == 0 {
+            res = self.preprocess(preprocess_only);
+        }
+        if !preprocess_only {
+            if res == 0
+                && self.level == 0
+                && will_do_any_preprocessing
+                && self.opts.luckylate != 0
+                && run_lucky
+            {
+                res = self.lucky_phases();
+            }
+            if res == 0 && self.level == 0 {
+                res = self.local_search();
+            }
+            if res == 0 {
+                self.decay_clauses_upon_incremental_clauses();
+            }
+            if res == 0 || (res == 10 && self.external_prop) {
+                if res == 10 && self.external_prop && self.level != 0 {
+                    self.backtrack(0);
+                }
+                res = self.cdcl_loop_with_inprocessing();
+            }
+        }
+        self.finalize(res);
+        self.reset_solving();
+        self.report_solving(res);
+        res
+    }
+
+    /// ('solve_and_generate_cubes' in legacy/src/internal.cpp.)
+    pub fn solve_and_generate_cubes(
+        &mut self,
+        depth: i32,
+        min_depth: i32,
+    ) -> crate::lookahead::CubesWithStatus {
+        assert!(self.clause.is_empty());
+        assert!(!self.lookingahead);
+        self.lookingahead = true;
+        if self.proof != 0 {
+            let proof = self.proof as *mut crate::proof::Proof;
+            unsafe {
+                (*proof).solve_query();
+            }
+        }
+        // 'activating_all_new_imported_literals' is a no-op here (see the
+        // section header).
+        if self.external_prop {
+            if self.level != 0 {
+                self.backtrack(0);
+            }
+            crate::LOG!("external notifications are turned off during preprocessing.");
+            self.private_steps = true;
+        }
+
+        let mut cubes = crate::lookahead::CubesWithStatus::new();
+        let mut res = self.already_solved();
+        if res == 0 {
+            res = self.restore_clauses_before_solve();
+        }
+        if self.unsat {
+            res = 20;
+        }
+        if res != 0 {
+            res = self.solve(true);
+        }
+        cubes.status = res;
+        if res == 0 {
+            cubes = self.generate_cubes(depth, min_depth);
+        }
+        self.lookingahead = false;
+        res = cubes.status;
+        self.finalize(res);
+        self.reset_solving();
+        self.report_solving(res);
+        if self.external_prop {
+            self.private_steps = false;
+            crate::LOG!("external notifications are turned back on.");
+            self.notify_assignments(); // In case fixed assignments were found.
+        }
+        cubes
+    }
+
+    /// ('lookahead' in legacy/src/internal.cpp.)
+    pub fn lookahead(&mut self, lit: &mut i32) -> i32 {
+        assert!(self.clause.is_empty());
+        assert!(!self.lookingahead);
+        self.lookingahead = true;
+        if self.proof != 0 {
+            let proof = self.proof as *mut crate::proof::Proof;
+            unsafe {
+                (*proof).solve_query();
+            }
+        }
+        // 'activating_all_new_imported_literals' is a no-op here (see the
+        // section header).
+        if self.external_prop {
+            if self.level != 0 {
+                self.backtrack(0);
+            }
+            crate::LOG!("external notifications are turned off during preprocessing.");
+            self.private_steps = true;
+        }
+        let mut res = self.already_solved();
+        if res == 0 {
+            res = self.restore_clauses_before_solve();
+        }
+        if self.unsat {
+            res = 20;
+        }
+        if res == 0 {
+            *lit = self.lookahead_probing();
+        } else if res == 20 {
+            *lit = i32::MIN;
+        }
+        if *lit == i32::MIN {
+            assert!(self.unsat || self.unsat_constraint);
+            res = 20;
+            *lit = 0;
+        } else {
+            assert!(!self.unsat && !self.unsat_constraint);
+        }
+        self.finalize(res);
+        self.reset_solving();
+        self.report_solving(res);
+        assert!(self.lookingahead);
+        self.lookingahead = false;
+        if self.external_prop {
+            self.private_steps = false;
+            crate::LOG!("external notifications are turned back on.");
+            self.notify_assignments(); // In case fixed assignments were found.
+        }
+        res
+    }
+
+    /*--------------------------------------------------------------------*/
+
+    /// ('finalize' in legacy/src/internal.cpp.)
+    pub fn finalize(&mut self, res: i32) {
+        if self.proof == 0 {
+            return;
+        }
+        crate::LOG!("finalizing");
+        let proof = self.proof as *mut crate::proof::Proof;
+        if self.frat {
+            for evar in 1..=self.ext_max_var {
+                assert!(evar > 0);
+                let eidx = 2 * evar as usize;
+                let mut sign = 1i32;
+                let mut id = self.ext_units.get(eidx).copied().unwrap_or(0);
+                if id == 0 {
+                    sign = -1;
+                    id = self.ext_units.get(eidx + 1).copied().unwrap_or(0);
+                }
+                if id != 0 {
+                    unsafe {
+                        (*proof).finalize_external_unit(id, evar * sign);
+                    }
+                }
+            }
+            for lit in 1..=self.max_var {
+                let elit = if (lit as usize) < self.i2e.len() && self.i2e[lit as usize] != 0 {
+                    self.externalize(lit)
+                } else {
+                    0
+                };
+                if elit != 0 {
+                    let eidx = ((elit < 0) as usize) + 2 * elit.unsigned_abs() as usize;
+                    let id = self.ext_units.get(eidx).copied().unwrap_or(0);
+                    if id != 0 {
+                        debug_assert!(
+                            (lit as usize) * 2 + (lit < 0) as usize
+                                >= self.unit_clauses_idx.len()
+                                || self.unit_clauses_idx
+                                    [self.vlit(lit)]
+                                    == id
+                        );
+                        continue;
+                    }
+                }
+                if (self.vlit(lit)) >= self.unit_clauses_idx.len() {
+                    continue;
+                }
+                let id = self.unit_clauses_idx[self.vlit(lit)];
+                if id == 0 {
+                    continue;
+                }
+                unsafe {
+                    (*proof).finalize_unit(id, lit);
+                }
+            }
+            let clauses = self.clauses.clone();
+            for c in clauses {
+                if !unsafe { (*c).garbage } || (unsafe { (*c).size } == 2 && !unsafe { (*c).flushed }) {
+                    unsafe {
+                        (*proof).finalize_clause_ptr(c);
+                    }
+                }
+            }
+            if self.conflict_id != 0 {
+                unsafe {
+                    (*proof).finalize_clause(self.conflict_id, &[]);
+                }
+            }
+        }
+        unsafe {
+            (*proof).report_status(res, self.conflict_id);
+        }
+        if res == 10 {
+            self.conclude_sat();
+        } else if res == 20 {
+            self.conclude_unsat();
+        } else if res == 0 {
+            self.conclude_unknown();
+        }
+    }
+
+    /// ('reset_solving' in legacy/src/internal.cpp.)
+    pub fn reset_solving(&mut self) {
+        if self.termination_forced {
+            self.termination_forced = false;
+            crate::LOG!("reset forced termination");
+        }
+    }
+}

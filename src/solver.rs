@@ -1,6 +1,76 @@
-// Ported from legacy/src/cadical.hpp and legacy/src/solver.cpp
+// Ported from legacy/src/solver.cpp and the 'Solver' declarations in
+// legacy/src/cadical.hpp (post-3.1.0 upstream).
+//
+// The C++ code is split into three layers ('Solver' facade, 'External'
+// communication layer, 'Internal' solver).  In this port the 'External'
+// layer is merged into 'Internal' (see 'extend.rs'/'restore.rs'): the
+// external-to-internal mapping ('e2i'/'i2e'), the external maximum
+// variable ('ext_max_var'), assumptions, constraint, extension stacks
+// and friends live on 'Internal'.  The 'External' methods used by
+// 'solver.cpp' are therefore implemented here as private helpers on
+// 'Solver'/'Internal' (named 'solver_*'/'external_*'), following the
+// style of the other ported modules.
+//
+// Deviations from the C++ version:
+//  * Tracing of API calls ('CADICAL_API_TRACE'), proof tracing
+//    ('trace_proof'/'flush_proof_trace'/'close_proof_trace'), the
+//    terminator/learner/fixed-listener/external-propagator connection
+//    API and the DIMACS/extension file IO ('read_dimacs',
+//    'write_dimacs', 'write_extension', 'read_solution') are not part
+//    of the stubbed Rust API of this file and are not ported here.
+//    The internal proof object ('Internal::proof') is only used when
+//    already present; nothing in this file creates one.
+//  * Variable activation is eager: 'Internal::declare_variable' in
+//    'internal.rs' is not ported and there is no 'imports' list or
+//    'DECLARED' flag status in this port, so a newly internalized
+//    variable is marked active, enqueued and pushed to the score heap
+//    immediately (at 'internalize' time, as in 'factor.rs'
+//    'init_new_var') instead of at the next 'solve'/'decide' call via
+//    'activating_all_new_imported_literals'.  The externally visible
+//    effect at 'solve' time is the same.
+//  * The 'varinitswitch'/'varswitchscale' options (the 'ExtToInt'
+//    hash-table switch thresholds) do not exist in 'options.rs' (the
+//    mapping is a plain 'Vec' here), so the special-case update in
+//    'Solver::set' for "varinitswitch" is a no-op.  Likewise the
+//    'varindexorder'/'varprioritizefirst'/'varprioritizeswap' and
+//    'varkeepname' options are missing in 'options.rs'; internal
+//    variables are numbered sequentially in order of first use and
+//    enqueued at the end, which are the legacy defaults.
+//  * 'checkfrozen'/'moltentab' (the 'External' molten-literal table)
+//    is kept on 'Solver' itself instead of on 'Internal'.
+//  * 'External::original' (the saved external clauses used only for
+//    'opts.check' witness checking) is not kept; checking is skipped
+//    in 'call_external_solve_and_check_results', as in the other
+//    ported modules.  'stats.up_learn_*' counters do not exist in
+//    'stats.rs' and are skipped in the clause-addition copy below.
+//  * Clause ids: 'Internal::new_clause' in 'clause.rs' always
+//    increments 'clause_id', so ids of added original clauses may
+//    skip a number compared to C++ (only observable in proofs, which
+//    are not produced through this API here).
+//  * 'close_proof_trace' flushing for the LIDRUP environment-variable
+//    trace in 'solve'/'propagate'/'implied' is skipped (not ported).
+//  * 'Solver::statistics'/'resources'/'options' print plain-text
+//    versions (no terminal colors) because 'Stats::print' and
+//    'Options::print' are empty stubs in this port; 'statistics'
+//    prints the core counters instead of the full generated table.
+//  * 'generate_cubes' externalizes the cube literals properly (the
+//    C++ 'External::generate_cubes' discards the externalized values).
+//  * 'copy_flags' copies 'ervars' from the source to the target (the
+//    C++ line assigns in the opposite direction, which looks like an
+//    upstream bug).
+//  * 'Internal::check' (enabling online proof checking when leaving
+//    the CONFIGURING state with 'check'/'checkproof' set) is not
+//    ported; 'transition_to_steady_state' skips it.
+//  * 'Solver::limit' keeps the stubbed 'i32' value type instead of
+//    the C++ 'int64_t'.
 
+use crate::config::Config;
+use crate::extend::WitnessIterator;
+use crate::flags::Flags;
 use crate::internal::Internal;
+use crate::options::Options;
+use crate::queue::Link;
+use crate::var::Var;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(i32)]
@@ -9,11 +79,12 @@ pub enum State {
     Configuring = 2,
     Steady = 4,
     Adding = 8,
-    Solving = 16,
-    Satisfied = 32,
-    Unsatisfied = 64,
-    Deleting = 128,
-    Inconclusive = 256,
+    AddingConstraint = 16,
+    Solving = 32,
+    Satisfied = 64,
+    Unsatisfied = 128,
+    Deleting = 256,
+    Inconclusive = 512,
 }
 
 impl State {
@@ -22,10 +93,17 @@ impl State {
         | State::Satisfied as i32
         | State::Unsatisfied as i32
         | State::Inconclusive as i32;
-    pub const VALID: i32 = Self::READY | State::Adding as i32;
+    pub const VALID: i32 = Self::READY | State::Adding as i32 | State::AddingConstraint as i32;
     pub const INVALID: i32 = State::Initializing as i32 | State::Deleting as i32;
+
+    pub fn bit(self) -> i32 {
+        self as i32
+    }
 }
 
+/// The 'External' layer of the C++ code is merged into 'Internal' in
+/// this port (see the header comment); this empty struct is kept for
+/// parity with the previous stub.
 pub struct External;
 
 pub struct Solver {
@@ -34,6 +112,702 @@ pub struct Solver {
     pub state: State,
     pub adding_clause: bool,
     pub adding_constraint: bool,
+    /// Molten literals for the 'checkfrozen' option ('External::moltentab'
+    /// in C++), indexed by external variable.
+    pub moltentab: Vec<bool>,
+    /// Mirror of 'External::checkfrozen' in C++.
+    pub checkfrozen: bool,
+}
+
+/*------------------------------------------------------------------------*/
+// Private copies of the 'External' layer helpers (see the header
+// comment).  These operate on the merged 'Internal'.
+
+/// Whether an external literal is marked in a boolean map (private copy
+/// of 'External::marked', as in 'restore.rs'/'extend.rs').
+fn solver_marked_ext(map: &[bool], elit: i32) -> bool {
+    let a = elit.unsigned_abs() as usize;
+    if a == 0 {
+        return false;
+    }
+    let ulit = 2 * (a - 1) + (elit < 0) as usize;
+    ulit < map.len() && map[ulit]
+}
+
+/// Mark an external literal in a boolean map (private copy of
+/// 'External::mark', as in 'restore.rs'/'extend.rs').
+fn solver_mark_ext(map: &mut Vec<bool>, elit: i32) {
+    let a = elit.unsigned_abs() as usize;
+    if a == 0 {
+        return;
+    }
+    let ulit = 2 * (a - 1) + (elit < 0) as usize;
+    if ulit >= map.len() {
+        map.resize(ulit + 1, false);
+    }
+    map[ulit] = true;
+}
+
+/// The internal variable index for an external variable ('internal_lit'
+/// in C++), or 0 if there is no mapping yet.
+fn solver_internal_lit_unsigned(internal: &Internal, elit: i32) -> i32 {
+    assert!(elit != i32::MIN);
+    let eidx = elit.unsigned_abs() as usize;
+    if eidx == 0 || eidx >= internal.e2i.len() {
+        0
+    } else {
+        internal.e2i[eidx]
+    }
+}
+
+/// ('External::reset_extended' in C++.)
+fn solver_reset_extended(internal: &mut Internal) {
+    internal.extended = false;
+}
+
+/// Enqueue a freshly activated variable at the end of the decision
+/// queue and push it to the score heap ('init_enqueue' in
+/// legacy/src/queue.cpp, default branch; the 'varprioritizeswap'
+/// branch needs an option that 'options.rs' does not have).
+fn solver_enqueue_new_var(internal: &mut Internal, idx: i32) {
+    internal.stats.bumped += 1;
+    internal.btab[idx as usize] = internal.stats.bumped;
+    internal.queue.enqueue(&mut internal.links, idx);
+    internal.update_queue_unassigned(internal.queue.last);
+    if !internal.scores.contains(idx as u32) {
+        internal.scores.push_back(idx as u32);
+    }
+}
+
+/// Grow all internal per-variable tables so that indices up to
+/// 'new_max_var' are valid ('Internal::enlarge'/'reserve_vars' in
+/// legacy/src/internal.cpp, allocation part only: 'max_var' and the
+/// variable statistics are updated by 'solver_declare_variable').
+fn solver_enlarge_tables(internal: &mut Internal, new_max_var: i32) {
+    assert!(new_max_var >= 0);
+    let was_first = internal.vsize == 0;
+    let mut new_vsize = if internal.vsize > 0 {
+        internal.vsize
+    } else {
+        1 + new_max_var as usize
+    };
+    while new_vsize <= new_max_var as usize {
+        new_vsize *= 2;
+    }
+
+    // The 'vals' array is accessed with negative indices as well, thus
+    // it is allocated with an offset into the middle of the block
+    // ('enlarge_vals' in C++).
+    if internal.vals.is_null() || new_vsize > internal.vsize {
+        let old_max_var = internal.max_var;
+        let old_vals = internal.vals;
+        let old_vsize = internal.vsize;
+        let mut new_vals_box = vec![0i8; 2 * new_vsize].into_boxed_slice();
+        let new_vals = unsafe { (Box::into_raw(new_vals_box) as *mut i8).add(new_vsize) };
+        if !old_vals.is_null() {
+            for src in 1..=old_max_var {
+                unsafe {
+                    *new_vals.offset(-(src as isize)) = *old_vals.offset(-(src as isize));
+                    *new_vals.offset(src as isize) = *old_vals.offset(src as isize);
+                }
+            }
+            if old_vsize > 0 {
+                unsafe {
+                    let base = old_vals.sub(old_vsize);
+                    let _ = Box::from_raw(std::slice::from_raw_parts_mut(base, 2 * old_vsize));
+                }
+            }
+        }
+        internal.vals = new_vals;
+    }
+    if new_vsize > internal.vsize {
+        internal.vsize = new_vsize;
+    }
+    let nvars = new_vsize;
+    if internal.vtab.len() < nvars {
+        internal.vtab.resize(nvars, Var::default());
+    }
+    if internal.parents.len() < nvars {
+        internal.parents.resize(nvars, 0);
+    }
+    if internal.links.len() < nvars {
+        internal.links.resize(nvars, Link::default());
+    }
+    if internal.btab.len() < nvars {
+        internal.btab.resize(nvars, 0);
+    }
+    if internal.gtab.len() < nvars {
+        internal.gtab.resize(nvars, 0);
+    }
+    if internal.stab.len() < nvars {
+        internal.stab.resize(nvars, 0.0);
+    }
+    if internal.marks.len() < nvars {
+        internal.marks.resize(nvars, 0);
+    }
+    if internal.ftab.len() < nvars {
+        internal.ftab.resize(nvars, Flags::default());
+    }
+    if internal.ptab.len() < 2 * nvars {
+        internal.ptab.resize(2 * nvars, -1);
+    }
+    let saved_phase: i8 = if internal.opts.phase != 0 { 1 } else { -1 };
+    if internal.phases.saved.len() < nvars {
+        internal.phases.saved.resize(nvars, saved_phase);
+    }
+    if internal.phases.forced.len() < nvars {
+        internal.phases.forced.resize(nvars, 0);
+    }
+    if internal.phases.target.len() < nvars {
+        internal.phases.target.resize(nvars, 0);
+    }
+    if internal.phases.best.len() < nvars {
+        internal.phases.best.resize(nvars, 0);
+    }
+    if internal.phases.prev.len() < nvars {
+        internal.phases.prev.resize(nvars, 0);
+    }
+    if internal.lrat || internal.frat {
+        if internal.unit_clauses_idx.len() < 2 * nvars {
+            internal.unit_clauses_idx.resize(2 * nvars, 0);
+        }
+    }
+    // For the first literal we cannot distinguish between not watching
+    // and watching, therefore we resize the watch lists, because we
+    // are watching anyway (as in 'enlarge'/'reserve_vars' in C++).
+    if was_first || internal.watching() {
+        if internal.wtab.len() < 2 * nvars {
+            internal.wtab.resize(2 * nvars, Vec::new());
+        }
+    }
+    if internal.occurring() && internal.otab.len() < 2 * nvars {
+        internal.otab.resize(2 * nvars, Vec::new());
+    }
+    if !internal.ntab.is_empty() && internal.ntab.len() < 2 * nvars {
+        internal.ntab.resize(2 * nvars, 0);
+    }
+    if internal.propagator != 0 && internal.relevanttab.len() < nvars {
+        internal.relevanttab.resize(nvars, 0);
+    }
+}
+
+/// ('Internal::declare_variable' in legacy/src/internal.cpp, with the
+/// eager activation described in the header comment.)
+fn solver_declare_variable(internal: &mut Internal, ilit: i32) {
+    assert!(ilit != 0 && ilit != i32::MIN);
+    let idx = ilit.unsigned_abs() as i32;
+    solver_enlarge_tables(internal, idx);
+    if idx >= internal.max_var {
+        let gap = (idx - internal.max_var) as i64;
+        internal.stats.unused += gap;
+        internal.stats.inactive += gap;
+        internal.max_var = idx;
+    }
+    if internal.flags(ilit).status != Flags::UNUSED {
+        return; // already declared (or beyond) in C++ terms
+    }
+    // Mark active (the C++ 'mark_declared' + 'mark_active' pair, folded
+    // into one eager step here), enqueue and push to the score heap.
+    internal.flags_mut(idx).status = Flags::ACTIVE;
+    internal.stats.unused -= 1;
+    internal.stats.inactive -= 1;
+    internal.stats.active += 1;
+    solver_enqueue_new_var(internal, idx);
+    internal.stats.vars += 1;
+}
+
+/// ('Internal::reactivate' in legacy/src/flags.cpp.)
+fn solver_reactivate(internal: &mut Internal, ilit: i32) {
+    let idx = ilit.unsigned_abs() as i32;
+    assert!(!internal.active(ilit));
+    let status = internal.flags(ilit).status;
+    assert!(status != Flags::FIXED);
+    assert!(status != Flags::UNUSED);
+    match status {
+        Flags::ELIMINATED => internal.stats.now.eliminated -= 1,
+        Flags::SUBSTITUTED => internal.stats.now.substituted -= 1,
+        Flags::PURE => internal.stats.now.pure -= 1,
+        _ => {}
+    }
+    {
+        let f = internal.flags_mut(ilit);
+        f.status = Flags::ACTIVE;
+        f.sweep = false;
+    }
+    internal.stats.reactivated += 1;
+    internal.stats.inactive -= 1;
+    internal.stats.active += 1;
+    // Re-enqueue only if the variable left the heap (it normally stays
+    // in the decision queue while inactive, as in the other modules).
+    if !internal.scores.contains(idx as u32) {
+        solver_enqueue_new_var(internal, idx);
+    }
+}
+
+/// ('External::reserve' in legacy/src/external.cpp.)
+fn solver_reserve_external(
+    internal: &mut Internal,
+    moltentab: &mut Vec<bool>,
+    checkfrozen: bool,
+    new_max_var: i32,
+) {
+    assert!(internal.ext_max_var < new_max_var);
+    // 'internal->reserve_vars (new_max_var)': allocate the internal
+    // tables, without changing 'max_var'.
+    solver_enlarge_tables(internal, new_max_var);
+    if internal.lrat || internal.frat {
+        let need = 2 * new_max_var as usize + 2;
+        if internal.ext_units.len() < need {
+            internal.ext_units.resize(need, 0);
+        }
+    }
+    if internal.lrat && internal.ext_flags.len() < new_max_var as usize + 1 {
+        internal.ext_flags.resize(new_max_var as usize + 1, false);
+    }
+    if internal.ervars.len() < new_max_var as usize + 1 {
+        internal.ervars.resize(new_max_var as usize + 1, false);
+    }
+    // 'reserve_at_least (internal->i2e, new_max_var + 1)' in C++ only
+    // reserves capacity; the length is driven by 'declare_var' below.
+    crate::util::reserve_at_least(&mut internal.i2e, new_max_var as usize + 1);
+    if checkfrozen && moltentab.len() < new_max_var as usize + 1 {
+        moltentab.resize(new_max_var as usize + 1, false);
+    }
+    internal.ext_max_var = new_max_var;
+}
+
+/// ('External::declare_var' in legacy/src/external.cpp.)
+fn solver_declare_var(internal: &mut Internal, new_var: i32, extension: bool) -> i32 {
+    let mut ilit = solver_internal_lit_unsigned(internal, new_var);
+    if ilit == 0 {
+        // 'varkeepname' does not exist in 'options.rs'; the legacy
+        // default is sequential numbering.
+        ilit = internal.max_var + 1;
+        if (ilit as usize) >= internal.i2e.len() {
+            internal.i2e.resize(ilit as usize + 1, 0);
+        }
+        if (new_var as usize) >= internal.e2i.len() {
+            internal.e2i.resize(new_var as usize + 1, 0);
+        }
+        crate::LOG!("new mapping external {} to internal {}", new_var, ilit);
+        internal.e2i[new_var as usize] = ilit;
+        internal.i2e[ilit as usize] = new_var;
+        solver_declare_variable(internal, ilit);
+        assert!(internal.max_var >= ilit);
+    }
+    if extension {
+        internal.stats.variables_extension += 1;
+    } else {
+        internal.stats.variables_original += 1;
+    }
+    internal.e2i[new_var as usize]
+}
+
+/// ('External::init' in legacy/src/external.cpp.)
+fn solver_init_external(
+    internal: &mut Internal,
+    moltentab: &mut Vec<bool>,
+    checkfrozen: bool,
+    new_max_var: i32,
+    extension: bool,
+) {
+    if new_max_var <= internal.ext_max_var {
+        solver_declare_var(internal, new_max_var, extension);
+        return;
+    }
+    solver_reserve_external(internal, moltentab, checkfrozen, new_max_var);
+    solver_declare_var(internal, new_max_var, extension);
+}
+
+/// ('External::internalize' in legacy/src/external.cpp.)
+fn solver_internalize(
+    internal: &mut Internal,
+    moltentab: &mut Vec<bool>,
+    checkfrozen: bool,
+    elit: i32,
+    extension: bool,
+) -> i32 {
+    if elit == 0 {
+        return 0;
+    }
+    assert!(elit != i32::MIN);
+    let eidx = elit.unsigned_abs() as i32;
+    if extension && eidx <= internal.ext_max_var {
+        panic!(
+            "can not add a definition for an already used variable {}",
+            eidx
+        );
+    }
+    if eidx > internal.ext_max_var {
+        solver_init_external(internal, moltentab, checkfrozen, eidx, extension);
+    }
+    if extension {
+        if (eidx as usize) >= internal.ervars.len() {
+            internal.ervars.resize(eidx as usize + 1, false);
+        }
+        internal.ervars[eidx as usize] = true;
+    }
+    let mut ilit_unsigned = solver_internal_lit_unsigned(internal, eidx);
+    if ilit_unsigned == 0 {
+        ilit_unsigned = solver_declare_var(internal, eidx, false);
+    }
+    let mut ilit = ilit_unsigned;
+    if elit < 0 {
+        ilit = -ilit;
+    }
+    if checkfrozen && (eidx as usize) < moltentab.len() && moltentab[eidx as usize] {
+        panic!("can not reuse molten literal {}", eidx);
+    }
+    let status = internal.flags(ilit).status;
+    if status == Flags::UNUSED {
+        solver_declare_variable(internal, ilit_unsigned);
+    } else if status != Flags::ACTIVE && status != Flags::FIXED {
+        // The C++ 'DECLARED' status has no counterpart here (variables
+        // are activated eagerly), so only eliminated/substituted/pure
+        // variables reach this branch.
+        solver_reactivate(internal, ilit_unsigned);
+    }
+    // 'flags.factored = extension' in C++: the Rust 'Flags' has no
+    // plain 'factored' bit (see 'flags.rs'), so only the elimination
+    // flag clearing is kept.
+    if extension {
+        internal.flags_mut(ilit).elim = false;
+    }
+    if !solver_marked_ext(&internal.tainted, elit) && solver_marked_ext(&internal.witness, -elit) {
+        crate::LOG!("marking tainted {}", elit);
+        solver_mark_ext(&mut internal.tainted, elit);
+    }
+    ilit
+}
+
+/// Whether the given external literal is a valid input literal
+/// ('External::is_valid_input' in C++).
+fn solver_is_valid_input(internal: &Internal, elit: i32) -> bool {
+    assert!(elit != 0 && elit != i32::MIN);
+    let eidx = elit.unsigned_abs() as usize;
+    eidx > internal.ext_max_var as usize
+        || eidx >= internal.ervars.len()
+        || !internal.ervars[eidx]
+}
+
+/// ('External::frozen' in legacy/src/external.hpp, on the merged
+/// internal frozen counter.)
+fn solver_frozen_elit(internal: &Internal, elit: i32) -> bool {
+    assert!(elit != 0 && elit != i32::MIN);
+    let eidx = elit.unsigned_abs() as i32;
+    if eidx > internal.ext_max_var {
+        return false;
+    }
+    let ilit = solver_internal_lit_unsigned(internal, eidx);
+    if ilit == 0 {
+        return false;
+    }
+    internal.frozen(ilit)
+}
+
+/// ('External::fixed' in legacy/src/internal.hpp.)
+fn solver_fixed_elit(internal: &Internal, elit: i32) -> i32 {
+    assert!(elit != 0 && elit != i32::MIN);
+    let eidx = elit.unsigned_abs() as i32;
+    if eidx > internal.ext_max_var {
+        return 0;
+    }
+    let ilit_unsigned = solver_internal_lit_unsigned(internal, eidx);
+    if ilit_unsigned == 0 {
+        return 0;
+    }
+    let ilit = if elit < 0 {
+        -ilit_unsigned
+    } else {
+        ilit_unsigned
+    };
+    internal.fixed(ilit)
+}
+
+/// ('Internal::phase' in legacy/src/phases.cpp; private copy here, as
+/// 'phases.rs' only ports 'copy_phases'.)
+fn solver_phase_internal(internal: &mut Internal, lit: i32) {
+    let idx = internal.vidx(lit);
+    let new_forced_phase = crate::util::sign(lit) as i8;
+    if internal.phases.forced[idx as usize] != new_forced_phase {
+        internal.phases.forced[idx as usize] = new_forced_phase;
+    }
+}
+
+/// ('Internal::unphase' in legacy/src/phases.cpp; private copy here.)
+fn solver_unphase_internal(internal: &mut Internal, lit: i32) {
+    let idx = internal.vidx(lit);
+    internal.phases.forced[idx as usize] = 0;
+}
+
+/*------------------------------------------------------------------------*/
+// Clause addition: private copies of 'Internal::add_original_lit' and
+// 'Internal::add_new_original_clause' (legacy/src/internal.cpp and
+// legacy/src/clause.cpp), which are not ported as 'Internal' methods
+// in this port ('restore.rs' only has stubs of them).
+
+fn solver_add_new_original_clause(internal: &mut Internal, id: i64) {
+    if !internal.from_propagator && internal.level != 0 && internal.opts.ilb == 0 {
+        internal.backtrack_without_updating_phases(0);
+    } else if internal.changed_val != 0 {
+        assert!(internal.val(internal.changed_val) != 0);
+        let new_level = internal.var(internal.changed_val).level - 1;
+        assert!(new_level >= 0);
+        internal.backtrack_without_updating_phases(new_level);
+    }
+    assert_eq!(internal.changed_val, 0);
+    crate::LOG!(internal.original.as_slice(), "original clause");
+    assert!(internal.clause.is_empty());
+    let mut skip = false;
+    let mut learned_levels: Vec<i32> = Vec::new();
+    let mut unassigned = 0usize;
+    internal.newest_clause = std::ptr::null_mut();
+    if internal.unsat {
+        crate::LOG!("skipping clause since formula is already inconsistent");
+        skip = true;
+    } else {
+        let original = internal.original.clone();
+        for &lit in &original {
+            let tmp = internal.marked_lit(lit);
+            if tmp > 0 {
+                crate::LOG!("removing duplicated literal {}", lit);
+            } else if tmp < 0 {
+                crate::LOG!("tautological since both {} and {} occur", -lit, lit);
+                skip = true;
+            } else {
+                internal.mark_lit(lit);
+                let ftmp = internal.fixed(lit);
+                if ftmp < 0 {
+                    crate::LOG!("removing falsified literal {}", lit);
+                    if internal.lrat {
+                        let elit = internal.externalize(lit);
+                        let eidx =
+                            ((elit > 0) as usize) + 2 * elit.unsigned_abs() as usize;
+                        // the external units are handled somewhere else
+                        if internal.ext_units.get(eidx).copied().unwrap_or(0) == 0 {
+                            let uid = internal.unit_id(-lit);
+                            internal.lrat_chain.push(uid);
+                        }
+                    }
+                } else if ftmp > 0 {
+                    crate::LOG!("satisfied since literal {} true", lit);
+                    skip = true;
+                } else {
+                    internal.clause.push(lit);
+                    assert!(internal.flags(lit).status != Flags::UNUSED);
+                    let vtmp = internal.val(lit);
+                    if vtmp != 0 {
+                        let lev = internal.var(lit).level;
+                        if !learned_levels.contains(&lev) {
+                            learned_levels.push(lev);
+                        }
+                    } else {
+                        unassigned += 1;
+                    }
+                }
+            }
+        }
+        for &lit in &original {
+            internal.unmark_lit(lit);
+        }
+    }
+    if skip {
+        if internal.proof != 0 {
+            let proof = internal.proof as *mut crate::proof::Proof;
+            let eclause = internal.eclause.clone();
+            unsafe {
+                (*proof).delete_external_original_clause(id, false, &eclause);
+            }
+        }
+    } else {
+        let mut new_id = id;
+        let size = internal.clause.len();
+        if internal.original.len() > size {
+            internal.clause_id += 1;
+            new_id = internal.clause_id;
+            if internal.proof != 0 {
+                let proof = internal.proof as *mut crate::proof::Proof;
+                if internal.lrat {
+                    internal.lrat_chain.push(id);
+                }
+                let clause = internal.clause.clone();
+                let chain = internal.lrat_chain.clone();
+                let eclause = internal.eclause.clone();
+                unsafe {
+                    (*proof).add_derived_clause_literals(new_id, false, &clause, &chain);
+                    (*proof).delete_external_original_clause(id, false, &eclause);
+                }
+            }
+            if internal.from_propagator
+                && internal.opts.check != 0
+                && internal.is_external_forgettable(id)
+            {
+                internal.mark_garbage_external_forgettable(id);
+            }
+        }
+        internal.eclause.clear();
+        internal.lrat_chain.clear();
+        if size == 0 {
+            assert!(!internal.unsat);
+            internal.unsat = true;
+            internal.conflict_id = new_id;
+            internal.marked_failed = true;
+            internal.conclusion.push(new_id);
+        } else if size == 1 {
+            internal.handle_external_clause(std::ptr::null_mut(), new_id);
+        } else {
+            internal.move_literals_to_watch();
+            internal.check_watched_literal_invariants();
+            let glue = (learned_levels.len() + unassigned) as i32;
+            assert!(glue <= size as i32);
+            let clause_redundancy = internal.from_propagator && internal.ext_clause_forgettable;
+            // Deviation: 'new_clause' increments 'clause_id' itself
+            // (see the header comment), so the clause id may differ
+            // from 'new_id' by the pre-allocated original id.
+            let c = internal.new_clause(clause_redundancy, glue);
+            let cid = unsafe { (*c).id };
+            internal.original.clear();
+            internal.handle_external_clause(c, cid);
+            internal.watch_clause(c);
+            internal.clause.clear();
+            internal.newest_clause = c;
+        }
+    }
+    internal.clause.clear();
+    internal.lrat_chain.clear();
+}
+
+/// ('Internal::add_original_lit' in legacy/src/internal.cpp; private
+/// copy here.  For non-zero literals this delegates to the stub in
+/// 'restore.rs', which only collects the literals.)
+fn solver_add_original_lit(internal: &mut Internal, lit: i32) {
+    assert!(lit == 0 || (lit.unsigned_abs() as i32) <= internal.max_var);
+    if lit != 0 {
+        internal.add_original_lit(lit);
+        return;
+    }
+    let id = if internal.original_id < internal.reserved_ids {
+        internal.original_id += 1;
+        internal.original_id
+    } else {
+        internal.clause_id += 1;
+        internal.clause_id
+    };
+    if internal.proof != 0 {
+        assert!(!internal.original.is_empty() || !internal.eclause.is_empty());
+        let proof = internal.proof as *mut crate::proof::Proof;
+        let eclause = internal.eclause.clone();
+        unsafe {
+            (*proof).add_external_original_clause(id, false, &eclause, false);
+        }
+    }
+    if internal.opts.check != 0
+        && (internal.opts.checkwitness != 0 || internal.opts.checkfailed != 0)
+    {
+        let forgettable = internal.from_propagator && internal.ext_clause_forgettable;
+        if forgettable {
+            assert!(!internal.original.is_empty() || !internal.eclause.is_empty());
+            let mut saved: Vec<i32> = vec![1];
+            saved.extend(internal.eclause.iter().copied());
+            internal.forgettable_original.insert(id, saved);
+        }
+    }
+    solver_add_new_original_clause(internal, id);
+    internal.original.clear();
+}
+
+/*------------------------------------------------------------------------*/
+// Traversal helpers for 'copy' (private copies of the C++
+// 'ClauseIterator'/'WitnessIterator' based traversals in
+// legacy/src/external.cpp and legacy/src/internal.cpp).
+
+#[derive(Default)]
+struct SolverWitnessCollector {
+    entries: Vec<(Vec<i32>, Vec<i32>, i64)>,
+}
+
+impl WitnessIterator for SolverWitnessCollector {
+    fn witness(&mut self, clause: &[i32], witness: &[i32], id: i64) -> bool {
+        self.entries.push((clause.to_vec(), witness.to_vec(), id));
+        true
+    }
+}
+
+/// Collect the irredundant clauses in external literals ('Solver::
+/// traverse_clauses' in legacy/src/solver.cpp: frozen units first,
+/// then the internal clauses of 'Internal::traverse_clauses').
+fn solver_collect_clauses(internal: &Internal) -> Vec<Vec<i32>> {
+    let mut result: Vec<Vec<i32>> = Vec::new();
+    if internal.unsat {
+        // 'External::traverse_all_frozen_units_as_clauses' returns
+        // true without clauses and 'Internal::traverse_clauses'
+        // yields the empty clause.
+        result.push(Vec::new());
+        return result;
+    }
+    for idx in 1..=internal.ext_max_var {
+        if !solver_frozen_elit(internal, idx) {
+            continue;
+        }
+        let tmp = solver_fixed_elit(internal, idx);
+        if tmp == 0 {
+            continue;
+        }
+        result.push(vec![if tmp < 0 { -idx } else { idx }]);
+    }
+    let clauses = internal.clauses.clone();
+    for c in clauses {
+        if unsafe { (*c).garbage } || unsafe { (*c).redundant } {
+            continue;
+        }
+        let mut satisfied = false;
+        let mut eclause: Vec<i32> = Vec::new();
+        let lits = unsafe { (*c).literals.clone() };
+        for ilit in lits {
+            let tmp = internal.fixed(ilit);
+            if tmp > 0 {
+                satisfied = true;
+                break;
+            }
+            if tmp < 0 {
+                continue;
+            }
+            if (ilit.unsigned_abs() as usize) < internal.i2e.len()
+                && internal.i2e[ilit.unsigned_abs() as usize] != 0
+            {
+                eclause.push(internal.externalize(ilit));
+            }
+            // Unmapped internal literals (extension variables without
+            // an external name) are skipped here; in C++ they would
+            // externalize to 0.
+        }
+        if !satisfied {
+            result.push(eclause);
+        }
+    }
+    result
+}
+
+/// ('External::copy_flags' in legacy/src/external.cpp; see the header
+/// comment for the reversed 'ervars' assignment in C++.)
+fn solver_copy_flags(this: &Internal, other: &mut Internal) {
+    let limit = std::cmp::min(this.ext_max_var, other.ext_max_var);
+    for eidx in 1..=limit {
+        let this_ilit = solver_internal_lit_unsigned(this, eidx);
+        if this_ilit == 0 {
+            continue;
+        }
+        let other_ilit = solver_internal_lit_unsigned(other, eidx);
+        if other_ilit == 0 {
+            continue;
+        }
+        if !this.active(this_ilit) || !other.active(other_ilit) {
+            continue;
+        }
+        let this_flags = *this.flags(this_ilit);
+        this_flags.copy(other.flags_mut(other_ilit));
+    }
+    other.ervars = this.ervars.clone();
 }
 
 impl Default for Solver {
@@ -44,54 +818,643 @@ impl Default for Solver {
 
 impl Solver {
     pub fn new() -> Self {
-        let internal = Box::into_raw(Box::new(Internal::default()));
-        Self {
-            internal,
+        // C++ 'Solver::Solver': the API-trace environment variable
+        // handling ('CADICAL_API_TRACE'/'CADICAL_LIDRUP_TRACE') is not
+        // ported (no trace file fields in this port); see the header
+        // comment.
+        let ptr = Box::into_raw(Box::new(Internal::default()));
+        // Back-pointers as in the C++ constructors ('opts (this)',
+        // 'stats (this)', 'arena (this)', 'profiles (this)' and
+        // 'Internal::internal (this)').
+        unsafe {
+            (*ptr).opts.internal = ptr;
+            (*ptr).stats.internal = ptr;
+            (*ptr).arena.internal = ptr as usize;
+            (*ptr).profiles.internal = ptr as usize;
+            (*ptr).internal = ptr as usize;
+        }
+        let checkfrozen = unsafe { (*ptr).opts.checkfrozen != 0 };
+        Solver {
+            internal: ptr,
             external: 0,
             state: State::Configuring,
             adding_clause: false,
             adding_constraint: false,
+            moltentab: Vec::new(),
+            checkfrozen,
         }
     }
 
     pub fn signature() -> &'static str {
-        "cadical"
+        "cadical-3.1.0"
     }
 
     pub fn version() -> &'static str {
-        "3.0.1"
+        "3.1.0"
     }
 
-    pub fn add(&mut self, _lit: i32) {
-        unimplemented!()
+    /*------------------------------------------------------------------*/
+    // Internal helpers (raw-pointer access following the stub layout).
+
+    fn internal_ref(&self) -> &Internal {
+        assert!(!self.internal.is_null());
+        unsafe { &*self.internal }
+    }
+
+    fn internal_mut(&mut self) -> &mut Internal {
+        assert!(!self.internal.is_null());
+        let ptr = self.internal;
+        unsafe { &mut *ptr }
+    }
+
+    fn internal_mut_from_ref(&self) -> &mut Internal {
+        assert!(!self.internal.is_null());
+        let ptr = self.internal;
+        unsafe { &mut *ptr }
+    }
+
+    fn state_in(&self, mask: i32) -> bool {
+        (self.state.bit() & mask) != 0
+    }
+
+    fn set_state(&mut self, state: State) {
+        assert!((state.bit() as u32).is_power_of_two());
+        if self.state == state {
+            return;
+        }
+        self.state = state;
+    }
+
+    // Contract checks ('REQUIRE_*' macros in legacy/src/contract.hpp;
+    // they abort in C++, here they are assertions).
+    fn require_valid(&self) {
+        assert!(!self.internal.is_null(), "internal solver not initialized");
+        assert!(
+            self.state_in(State::VALID),
+            "solver in invalid state"
+        );
+    }
+
+    fn require_ready(&self) {
+        self.require_valid();
+        assert!(
+            self.state_in(State::READY),
+            "add/constrain incomplete (terminating zero not added)"
+        );
+    }
+
+    fn require_valid_or_solving(&self) {
+        assert!(!self.internal.is_null(), "internal solver not initialized");
+        assert!(
+            self.state_in(State::VALID | State::Solving.bit()),
+            "solver neither in valid nor solving state"
+        );
+    }
+
+    fn require_ready_or_solving(&self) {
+        assert!(!self.internal.is_null(), "internal solver not initialized");
+        assert!(
+            self.state_in(State::READY | State::Solving.bit()),
+            "solver neither in ready nor solving state"
+        );
+    }
+
+    fn require_valid_lit(&self, lit: i32) {
+        assert!(
+            lit != 0 && lit != i32::MIN,
+            "invalid literal '{}'",
+            lit
+        );
+        assert!(
+            solver_is_valid_input(self.internal_ref(), lit),
+            "extension variable '{}' defined by the solver internally \
+             (all user variables have to be declared explicitly \
+             if 'factor' is enabled)",
+            lit.unsigned_abs()
+        );
+    }
+
+    fn check_frozen_elit(&self, elit: i32) -> bool {
+        if !self.checkfrozen {
+            return true;
+        }
+        let eidx = elit.unsigned_abs() as usize;
+        if eidx >= self.moltentab.len() {
+            return true;
+        }
+        !self.moltentab[eidx]
+    }
+
+    fn require_valid_molten_lit(&self, lit: i32) {
+        self.require_valid_lit(lit);
+        assert!(
+            self.check_frozen_elit(lit),
+            "can not reuse molten literal {}",
+            lit
+        );
+    }
+
+    /*------------------------------------------------------------------*/
+    // 'External' reset helpers (merged layer).
+
+    fn reset_extended_external(&mut self) {
+        solver_reset_extended(self.internal_mut());
+    }
+
+    fn reset_assumptions_external(&mut self) {
+        self.internal_mut().reset_assumptions();
+    }
+
+    fn reset_concluded_external(&mut self) {
+        self.internal_mut().reset_concluded();
+    }
+
+    /// ('External::reset_constraint' in legacy/src/external.cpp.)
+    fn reset_constraint_external(&mut self) {
+        let was_adding_constraint = self.adding_constraint;
+        let internal = self.internal_mut();
+        if was_adding_constraint {
+            if !internal.constraint.is_empty() {
+                crate::LOG!("the constraint was not finished");
+                // Not finalized yet and thus not frozen: just drop it.
+                internal.constraint.clear();
+                self.adding_constraint = false;
+            }
+        } else if !internal.constraint.is_empty() || internal.unsat_constraint {
+            internal.reset_constraint();
+        }
+    }
+
+    /// ('External::update_molten_literals' in legacy/src/external.cpp.)
+    fn update_molten_literals(&mut self) {
+        if !self.checkfrozen {
+            return;
+        }
+        let ext_max_var = self.internal_ref().ext_max_var;
+        if self.moltentab.len() < ext_max_var as usize + 1 {
+            self.moltentab.resize(ext_max_var as usize + 1, false);
+        }
+        for idx in 1..=ext_max_var {
+            if self.moltentab[idx as usize] {
+                continue;
+            }
+            if solver_frozen_elit(self.internal_ref(), idx) {
+                continue;
+            }
+            self.moltentab[idx as usize] = true;
+        }
+    }
+
+    /// The state transition of 'Solver::transition_to_steady_state' in
+    /// legacy/src/solver.cpp.
+    pub fn transition_to_steady_state(&mut self) {
+        if self.state == State::Configuring {
+            crate::LOG!("API leaves state CONFIGURING");
+            // C++ calls 'internal->check()' here when 'check' and
+            // 'checkproof' are enabled; online proof checking is not
+            // ported (see the header comment).
+            let internal = self.internal_ref();
+            let _ = internal.opts.check != 0 && internal.opts.checkproof != 0;
+        } else if self.state == State::Satisfied
+            || self.state == State::Unsatisfied
+            || self.state == State::Inconclusive
+        {
+            crate::LOG!("API leaves state SOLVED");
+            self.reset_assumptions_external();
+            self.reset_concluded_external();
+            self.reset_constraint_external();
+            self.reset_extended_external();
+        }
+        if self.state == State::Adding || self.state == State::AddingConstraint {
+            return;
+        }
+        if self.state != State::Steady {
+            self.set_state(State::Steady);
+        }
+    }
+
+    /*------------------------------------------------------------------*/
+    // Clause addition ('External::add').
+
+    fn external_add(&mut self, elit: i32) {
+        assert!(elit != i32::MIN);
+        self.reset_extended_external();
+
+        let ptr = self.internal;
+        let forgettable = {
+            let internal = unsafe { &mut *ptr };
+            internal.opts.check != 0
+                && (internal.opts.checkwitness != 0 || internal.opts.checkfailed != 0)
+                && internal.from_propagator
+                && internal.ext_clause_forgettable
+        };
+        // The external 'original' clause list for witness checking is
+        // not kept in this port (see the header comment); the internal
+        // 'original' list is filled by 'solver_add_original_lit'.
+
+        let ilit = {
+            let internal = unsafe { &mut *ptr };
+            solver_internalize(
+                internal,
+                &mut self.moltentab,
+                self.checkfrozen,
+                elit,
+                false,
+            )
+        };
+        let internal = unsafe { &mut *ptr };
+
+        if elit != 0 && (internal.proof != 0 || forgettable) {
+            internal.eclause.push(elit);
+            if internal.lrat {
+                let eidx = ((elit > 0) as usize) + 2 * elit.unsigned_abs() as usize;
+                let unit_id = internal.ext_units.get(eidx).copied().unwrap_or(0);
+                let a = elit.unsigned_abs() as usize;
+                if a >= internal.ext_flags.len() {
+                    internal.ext_flags.resize(a + 1, false);
+                }
+                let added = internal.ext_flags[a];
+                if unit_id != 0 && !added {
+                    internal.ext_flags[a] = true;
+                    internal.lrat_chain.push(unit_id);
+                }
+            }
+        }
+        if elit == 0 && internal.proof != 0 && internal.lrat {
+            let eclause = internal.eclause.clone();
+            for e in eclause {
+                let a = e.unsigned_abs() as usize;
+                if a < internal.ext_flags.len() {
+                    internal.ext_flags[a] = false;
+                }
+            }
+        }
+        if elit != 0 {
+            crate::LOG!("adding external {} as internal {}", elit, ilit);
+        }
+        // 'activating_all_new_imported_literals' for the external
+        // propagator case is a no-op here (eager activation, see the
+        // header comment).
+        solver_add_original_lit(internal, ilit);
+
+        if elit == 0 && (internal.proof != 0 || forgettable) {
+            internal.eclause.clear();
+        }
+    }
+
+    /// Add valid literal to clause or zero to terminate clause.
+    pub fn add(&mut self, lit: i32) {
+        assert!(
+            self.state_in(State::READY | State::Adding.bit()),
+            "state not ready or adding"
+        );
+        if lit != 0 {
+            self.require_valid_molten_lit(lit);
+            let internal = self.internal_ref();
+            if internal.opts.factor != 0 && internal.opts.factorcheck == 1 {
+                assert!(
+                    lit.unsigned_abs() as i32 <= internal.ext_max_var,
+                    "adding literal '{}' with undeclared variable '{}' \
+                     (checking that user variables are declared explicitly failed \
+                     as both 'factor' and 'factorcheck' are enabled)",
+                    lit,
+                    lit.unsigned_abs()
+                );
+            }
+            if internal.opts.factorcheck == 2 {
+                assert!(
+                    lit.unsigned_abs() as i32 <= internal.ext_max_var,
+                    "adding literal '{}' with undeclared variable '{}' \
+                     (checking that user variables are declared explicitly failed \
+                     as 'factorcheck == 2' even if 'factor' is disabled)",
+                    lit,
+                    lit.unsigned_abs()
+                );
+            }
+        }
+        assert!(!self.adding_constraint);
+        self.transition_to_steady_state();
+        self.external_add(lit);
+        self.adding_clause = lit != 0;
+        if self.adding_clause {
+            self.set_state(State::Adding);
+        } else {
+            self.set_state(State::Steady);
+        }
+    }
+
+    /// Add all literals of 'lits' as one clause ('Solver::clause' with
+    /// a literal array in C++).
+    pub fn clause(&mut self, lits: &[i32]) {
+        for &lit in lits {
+            assert!(lit != 0 && lit != i32::MIN, "invalid literal '{}'", lit);
+            self.add(lit);
+        }
+        self.add(0);
     }
 
     pub fn inconsistent(&self) -> bool {
-        unimplemented!()
+        self.internal_ref().unsat
     }
 
-    pub fn assume(&mut self, _lit: i32) {
-        unimplemented!()
+    /*------------------------------------------------------------------*/
+    // Assumptions and solving.
+
+    pub fn assume(&mut self, lit: i32) {
+        self.require_ready();
+        self.require_valid_molten_lit(lit);
+        self.transition_to_steady_state();
+        // 'External::assume' in legacy/src/external.cpp.
+        self.reset_extended_external();
+        let ptr = self.internal;
+        {
+            let internal = unsafe { &mut *ptr };
+            if internal.proof != 0 {
+                let proof = internal.proof as *mut crate::proof::Proof;
+                unsafe {
+                    (*proof).add_assumption(lit);
+                }
+            }
+        }
+        let ilit = {
+            let internal = unsafe { &mut *ptr };
+            solver_internalize(
+                internal,
+                &mut self.moltentab,
+                self.checkfrozen,
+                lit,
+                false,
+            )
+        };
+        assert!(ilit != 0);
+        crate::LOG!("assuming external {} as internal {}", lit, ilit);
+        self.internal_mut().assume(ilit);
+    }
+
+    /// ('External::solve' in legacy/src/external.cpp, minus the
+    /// not-ported result checking.)
+    fn external_solve(&mut self, preprocess_only: bool) -> i32 {
+        self.reset_extended_external();
+        self.update_molten_literals();
+        let res = self.internal_mut().solve(preprocess_only);
+        self.internal_mut().reset_limits();
+        res
+    }
+
+    /// ('Solver::call_external_solve_and_check_results' in
+    /// legacy/src/solver.cpp.)
+    fn call_external_solve_and_check_results(&mut self, preprocess_only: bool) -> i32 {
+        self.transition_to_steady_state();
+        assert!(self.state_in(State::READY));
+        self.set_state(State::Solving);
+        let res = self.external_solve(preprocess_only);
+        if res == 10 {
+            self.set_state(State::Satisfied);
+        } else if res == 20 {
+            self.set_state(State::Unsatisfied);
+        } else {
+            self.set_state(State::Inconclusive);
+        }
+        res
     }
 
     pub fn solve(&mut self) -> i32 {
-        unimplemented!()
+        self.require_ready();
+        self.call_external_solve_and_check_results(false)
     }
 
-    pub fn val(&self, _lit: i32, _use_default: bool) -> i32 {
-        unimplemented!()
+    pub fn simplify(&mut self, rounds: i32) -> i32 {
+        self.require_ready();
+        assert!(rounds >= 0, "negative number of simplification rounds '{}'", rounds);
+        self.internal_mut().limit("preprocessing", rounds);
+        let lucky = self.internal_ref().opts.lucky;
+        let res = {
+            self.internal_mut().opts.lucky = 0;
+            let res = self.call_external_solve_and_check_results(true);
+            self.internal_mut().opts.lucky = lucky;
+            res
+        };
+        res
     }
 
-    pub fn flip(&mut self, _lit: i32) -> bool {
-        unimplemented!()
+    /// ('Solver::propagate' in legacy/src/solver.cpp.)
+    pub fn propagate(&mut self) -> i32 {
+        self.require_ready();
+        self.transition_to_steady_state();
+        self.set_state(State::Solving);
+        // 'External::propagate_assumptions' in legacy/src/external.cpp.
+        let res = self.internal_mut().propagate_assumptions();
+        if res == 10 && !self.internal_ref().extended {
+            self.internal_mut().extend();
+        }
+        self.internal_mut().reset_limits();
+        if res == 10 {
+            self.set_state(State::Satisfied);
+        } else if res == 20 {
+            self.set_state(State::Unsatisfied);
+        } else {
+            self.set_state(State::Inconclusive);
+        }
+        res
     }
 
-    pub fn flippable(&self, _lit: i32) -> bool {
-        unimplemented!()
+    /// Collect the literals implied by unit propagation under the
+    /// current assumptions ('Solver::implied' in legacy/src/solver.cpp).
+    pub fn implied(&mut self, entrailed: &mut Vec<i32>) {
+        self.require_valid();
+        assert!(
+            self.state == State::Inconclusive || self.state == State::Satisfied,
+            "can only get implied literals only in unknown or satisfied state"
+        );
+        self.internal_mut().conclude_unknown();
+        let ext = self.internal_mut().implied_external();
+        entrailed.clear();
+        entrailed.extend(ext);
     }
 
-    pub fn failed(&self, _lit: i32) -> bool {
-        unimplemented!()
+    /// ('Solver::lookahead' in legacy/src/solver.cpp.)
+    pub fn lookahead(&mut self) -> i32 {
+        self.require_ready();
+        assert!(
+            self.state != State::Satisfied && self.state != State::Unsatisfied,
+            "cannot call when the problem is already solved"
+        );
+        self.transition_to_steady_state();
+        self.set_state(State::Solving);
+        // 'External::lookahead' in legacy/src/external.cpp.
+        self.reset_extended_external();
+        self.update_molten_literals();
+        let mut ilit = 0;
+        let res = self.internal_mut().lookahead(&mut ilit);
+        let elit = if ilit != 0 && ilit != i32::MIN {
+            self.internal_ref().externalize(ilit)
+        } else {
+            0
+        };
+        if res == 10 {
+            self.set_state(State::Satisfied);
+        } else if res == 20 {
+            self.set_state(State::Unsatisfied);
+        } else {
+            self.set_state(State::Inconclusive);
+        }
+        elit
+    }
+
+    /// ('Solver::generate_cubes' in legacy/src/solver.cpp.)
+    pub fn generate_cubes(
+        &mut self,
+        depth: i32,
+        min_depth: i32,
+    ) -> crate::lookahead::CubesWithStatus {
+        self.require_ready();
+        assert!(
+            self.state != State::Satisfied && self.state != State::Unsatisfied,
+            "cannot call when the problem is already solved"
+        );
+        self.transition_to_steady_state();
+        self.set_state(State::Solving);
+        // 'External::generate_cubes' in legacy/src/external.cpp (with
+        // the externalization actually applied, see the header).
+        self.reset_extended_external();
+        self.update_molten_literals();
+        let mut cubes = self.internal_mut().solve_and_generate_cubes(depth, min_depth);
+        self.internal_mut().reset_limits();
+        for cube in cubes.cubes.iter_mut() {
+            for lit in cube.iter_mut() {
+                if *lit != 0 && *lit != i32::MIN {
+                    *lit = self.internal_ref().externalize(*lit);
+                }
+            }
+        }
+        if cubes.status == 10 {
+            self.set_state(State::Satisfied);
+        } else if cubes.status == 20 {
+            self.set_state(State::Unsatisfied);
+        } else {
+            self.set_state(State::Inconclusive);
+        }
+        cubes
+    }
+
+    pub fn reset_assumptions(&mut self) {
+        self.require_ready();
+        self.transition_to_steady_state();
+        self.reset_assumptions_external();
+        self.reset_concluded_external();
+        self.reset_constraint_external();
+    }
+
+    /*------------------------------------------------------------------*/
+    // Model and core accessors.
+
+    pub fn val(&self, lit: i32, use_default: bool) -> i32 {
+        self.require_valid();
+        self.require_valid_lit(lit);
+        assert!(
+            self.state == State::Satisfied,
+            "can only get value in satisfied state"
+        );
+        if !use_default {
+            assert!(
+                lit < self.internal_ref().ext_max_var,
+                "lit of undeclare variable"
+            );
+        }
+        let internal = self.internal_mut_from_ref();
+        if !internal.extended {
+            internal.extend();
+        }
+        internal.conclude_sat();
+        let res = internal.ext_ival(lit);
+        assert!(res == lit || res == -lit);
+        res
+    }
+
+    pub fn flip(&mut self, lit: i32) -> bool {
+        self.require_valid();
+        self.require_valid_lit(lit);
+        assert!(
+            self.state == State::Satisfied,
+            "can only flip value in satisfied state"
+        );
+        assert!(
+            self.internal_ref().propagator == 0,
+            "can only flip when no external propagator is present"
+        );
+        // 'External::flip' in legacy/src/external.cpp.
+        let internal = self.internal_ref();
+        let eidx = lit.unsigned_abs() as i32;
+        if eidx > internal.ext_max_var {
+            return false;
+        }
+        if solver_marked_ext(&internal.witness, lit) {
+            return false;
+        }
+        let ilit = solver_internal_lit_unsigned(internal, eidx);
+        if ilit == 0 {
+            return false;
+        }
+        let internal = self.internal_mut_from_ref();
+        let res = internal.flip(ilit);
+        if res && internal.extended {
+            internal.extended = false;
+        }
+        res
+    }
+
+    pub fn flippable(&self, lit: i32) -> bool {
+        self.require_valid();
+        self.require_valid_lit(lit);
+        assert!(
+            self.state == State::Satisfied,
+            "can only flip value in satisfied state"
+        );
+        assert!(
+            self.internal_ref().propagator == 0,
+            "can only flip when no external propagator is present"
+        );
+        // 'External::flippable' in legacy/src/external.cpp.
+        let internal = self.internal_ref();
+        let eidx = lit.unsigned_abs() as i32;
+        if eidx > internal.ext_max_var {
+            return false;
+        }
+        if solver_marked_ext(&internal.witness, lit) {
+            return false;
+        }
+        let ilit = solver_internal_lit_unsigned(internal, eidx);
+        if ilit == 0 {
+            return false;
+        }
+        self.internal_mut_from_ref().flippable(ilit)
+    }
+
+    pub fn failed(&self, lit: i32) -> bool {
+        self.require_valid();
+        self.require_valid_lit(lit);
+        assert!(
+            self.state == State::Unsatisfied,
+            "can only get failed assumptions in unsatisfied state"
+        );
+        // 'External::failed' in legacy/src/external.cpp.
+        let internal = self.internal_ref();
+        let eidx = lit.unsigned_abs() as i32;
+        if eidx > internal.ext_max_var {
+            return false;
+        }
+        let ilit_unsigned = solver_internal_lit_unsigned(internal, eidx);
+        if ilit_unsigned == 0 {
+            return false;
+        }
+        let ilit = if lit < 0 {
+            -ilit_unsigned
+        } else {
+            ilit_unsigned
+        };
+        let internal = self.internal_mut_from_ref();
+        let res = internal.failed(ilit);
+        res
     }
 
     pub fn state(&self) -> State {
@@ -108,170 +1471,1063 @@ impl Solver {
         }
     }
 
+    /*------------------------------------------------------------------*/
+    // Variable declaration.
+
     pub fn vars(&mut self) -> i32 {
-        unimplemented!()
+        self.require_valid_or_solving();
+        self.internal_ref().ext_max_var
     }
 
-    pub fn resize(&mut self, _min_max_var: i32) {
-        unimplemented!()
+    pub fn resize(&mut self, min_max_var: i32) {
+        self.require_valid_or_solving();
+        if self.state != State::Solving {
+            self.transition_to_steady_state();
+        }
+        if min_max_var <= self.internal_ref().ext_max_var {
+            crate::LOG!("do nothing");
+        } else {
+            let ptr = self.internal;
+            let internal = unsafe { &mut *ptr };
+            solver_reserve_external(
+                internal,
+                &mut self.moltentab,
+                self.checkfrozen,
+                min_max_var,
+            );
+        }
     }
 
-    pub fn declare_more_variables(&mut self, _n: i32) -> i32 {
-        unimplemented!()
+    pub fn declare_more_variables(&mut self, number_of_vars: i32) -> i32 {
+        self.require_valid_or_solving();
+        assert!(
+            number_of_vars <= i32::MAX - self.internal_ref().ext_max_var,
+            "cannot declare more than 32-bit literals"
+        );
+        if self.state != State::Solving {
+            self.transition_to_steady_state();
+        }
+        let new_max_var = self.internal_ref().ext_max_var + number_of_vars;
+        if number_of_vars != 0 {
+            let ptr = self.internal;
+            let internal = unsafe { &mut *ptr };
+            solver_reserve_external(
+                internal,
+                &mut self.moltentab,
+                self.checkfrozen,
+                new_max_var,
+            );
+        }
+        new_max_var
     }
 
     pub fn declare_one_more_variable(&mut self) -> i32 {
-        unimplemented!()
+        self.require_valid_or_solving();
+        if self.state != State::Solving {
+            self.transition_to_steady_state();
+        }
+        let new_max_var = self.internal_ref().ext_max_var + 1;
+        let ptr = self.internal;
+        let internal = unsafe { &mut *ptr };
+        solver_init_external(
+            internal,
+            &mut self.moltentab,
+            self.checkfrozen,
+            new_max_var,
+            false,
+        );
+        new_max_var
     }
 
-    pub fn is_valid_option(_name: &str) -> bool {
-        unimplemented!()
+    /*------------------------------------------------------------------*/
+    // Options, configurations and limits.
+
+    pub fn is_valid_option(name: &str) -> bool {
+        Options::has(name).is_some()
     }
 
-    pub fn get(&self, _name: &str) -> i32 {
-        unimplemented!()
+    pub fn is_preprocessing_option(name: &str) -> bool {
+        Options::is_preprocessing_option(name)
     }
 
-    pub fn set(&mut self, _name: &str, _val: i32) -> bool {
-        unimplemented!()
+    pub fn is_valid_long_option(arg: &str) -> bool {
+        let mut name = String::new();
+        let mut val = 0;
+        Options::parse_long_option(arg, &mut name, &mut val)
     }
 
-    pub fn set_long_option(&mut self, _arg: &str) -> bool {
-        unimplemented!()
+    pub fn get(&self, name: &str) -> i32 {
+        self.require_valid_or_solving();
+        self.internal_mut_from_ref().opts.get(name)
     }
 
-    pub fn is_valid_configuration(_name: &str) -> bool {
-        unimplemented!()
+    pub fn set(&mut self, name: &str, val: i32) -> bool {
+        self.require_valid();
+        if name != "log" && name != "quiet" && name != "report" && name != "verbose" {
+            assert!(
+                self.state == State::Configuring,
+                "can only set option 'set (\"{}\", {})' right after initialization",
+                name,
+                val
+            );
+        }
+        let res = self.internal_mut().opts.set(name, val);
+        // These options need to be applied in the first add, so we must
+        // update the value immediately (C++ updates
+        // 'external->e2i.limit_to_check' for "varinitswitch", which has
+        // no counterpart in this port; see the header comment).
+        if name == "checkfrozen" {
+            self.checkfrozen = val != 0;
+            crate::LOG!("updating checkfrozen");
+        }
+        res
     }
 
-    pub fn configure(&mut self, _name: &str) -> bool {
-        unimplemented!()
+    pub fn set_long_option(&mut self, arg: &str) -> bool {
+        self.require_valid();
+        assert!(
+            self.state == State::Configuring,
+            "can only set option '{}' right after initialization",
+            arg
+        );
+        let mut res = false;
+        if arg.starts_with("--") {
+            let mut name = String::new();
+            let mut val = 0;
+            res = Options::parse_long_option(arg, &mut name, &mut val);
+            if res {
+                let name = name.clone();
+                self.set(&name, val);
+            }
+        }
+        res
     }
 
-    pub fn optimize(&mut self, _val: i32) {
-        unimplemented!()
+    pub fn optimize(&mut self, val: i32) {
+        self.require_valid();
+        self.internal_mut().opts.optimize(val);
     }
 
-    pub fn limit(&mut self, _name: &str, _val: i32) -> bool {
-        unimplemented!()
+    pub fn limit(&mut self, name: &str, val: i32) -> bool {
+        self.require_valid();
+        assert!(
+            name != "preprocessing" || val <= i32::MAX,
+            "cannot set preprocessing limit to more than INT32_MAX"
+        );
+        assert!(
+            name != "localsearch" || val <= i32::MAX,
+            "cannot set the number of local search before startup to more than INT32_MAX"
+        );
+        self.internal_mut().limit(name, val)
     }
 
-    pub fn is_valid_limit(_name: &str) -> bool {
-        unimplemented!()
+    pub fn is_valid_limit(name: &str) -> bool {
+        Internal::is_valid_limit(name)
     }
 
-    pub fn simplify(&mut self, _rounds: i32) -> i32 {
-        unimplemented!()
+    pub fn prefix(&mut self, p: &str) {
+        self.require_valid_or_solving();
+        self.internal_mut().prefix = p.to_string();
     }
+
+    pub fn is_valid_configuration(name: &str) -> bool {
+        Config::has(name)
+    }
+
+    pub fn configure(&mut self, name: &str) -> bool {
+        self.require_valid();
+        assert!(
+            self.state == State::Configuring,
+            "can only set configuration '{}' right after initialization",
+            name
+        );
+        Config::set(&mut self.internal_mut().opts, name)
+    }
+
+    /*------------------------------------------------------------------*/
+    // Termination, constraint and clause-database queries.
 
     pub fn terminate(&mut self) {
-        unimplemented!()
+        // Since 'terminate' is asynchronous it should not print
+        // anything and has no state requirement (as in C++).
+        self.internal_mut().terminate();
     }
 
-    pub fn propagate(&mut self) -> i32 {
-        unimplemented!()
-    }
-
-    pub fn lookahead(&mut self) -> i32 {
-        unimplemented!()
-    }
-
-    pub fn constrain(&mut self, _lit: i32) {
-        unimplemented!()
+    /// Add literal to the constraint clause ('Solver::constrain' in
+    /// legacy/src/solver.cpp; 'External::constrain' in
+    /// legacy/src/external.cpp).
+    pub fn constrain(&mut self, lit: i32) {
+        assert!(
+            self.state_in(State::READY | State::AddingConstraint.bit()),
+            "state not ready or adding constraint"
+        );
+        if lit != 0 {
+            self.require_valid_molten_lit(lit);
+        }
+        assert!(!self.adding_clause);
+        self.transition_to_steady_state();
+        // Replace a previous finished constraint.
+        if !self.adding_constraint {
+            let internal = self.internal_ref();
+            if !internal.constraint.is_empty() || internal.unsat_constraint {
+                self.reset_constraint_external();
+            }
+        }
+        self.reset_extended_external();
+        let ptr = self.internal;
+        let ilit = {
+            let internal = unsafe { &mut *ptr };
+            solver_internalize(
+                internal,
+                &mut self.moltentab,
+                self.checkfrozen,
+                lit,
+                false,
+            )
+        };
+        if lit != 0 {
+            crate::LOG!(
+                "adding external {} as internal {} to constraint",
+                lit,
+                ilit
+            );
+        } else {
+            let internal = unsafe { &mut *ptr };
+            if internal.proof != 0 {
+                let proof = internal.proof as *mut crate::proof::Proof;
+                let external_constraint: Vec<i32> =
+                    internal.constraint.iter().map(|&l| internal.externalize(l)).collect();
+                unsafe {
+                    (*proof).add_constraint(&external_constraint);
+                }
+            }
+        }
+        self.internal_mut().constrain(ilit);
+        self.adding_constraint = lit != 0;
+        if self.adding_constraint {
+            self.set_state(State::AddingConstraint);
+        } else {
+            self.set_state(State::Steady);
+        }
     }
 
     pub fn constraint_failed(&self) -> bool {
-        unimplemented!()
-    }
-
-    pub fn reset_assumptions(&mut self) {
-        unimplemented!()
+        self.require_valid();
+        assert!(
+            self.state == State::Unsatisfied,
+            "can only determine if constraint failed in unsatisfied state"
+        );
+        self.internal_ref().failed_constraint()
     }
 
     pub fn reset_constraint(&mut self) {
-        unimplemented!()
+        self.require_valid();
+        let was_adding_constraint = self.state == State::AddingConstraint;
+        self.reset_constraint_external();
+        if was_adding_constraint {
+            self.set_state(State::Steady);
+        }
     }
 
     pub fn active(&self) -> i32 {
-        unimplemented!()
+        self.require_valid();
+        self.internal_ref().stats.active as i32
     }
 
     pub fn redundant(&self) -> i64 {
-        unimplemented!()
+        self.require_valid();
+        self.internal_ref().stats.current.redundant
     }
 
     pub fn irredundant(&self) -> i64 {
-        unimplemented!()
+        self.require_valid();
+        self.internal_ref().stats.current.irredundant
     }
 
-    pub fn frozen(&self, _lit: i32) -> bool {
-        unimplemented!()
+    /*------------------------------------------------------------------*/
+    // Freezing, fixing and phases.
+
+    pub fn frozen(&self, lit: i32) -> bool {
+        self.require_valid();
+        self.require_valid_lit(lit);
+        solver_frozen_elit(self.internal_ref(), lit)
     }
 
-    pub fn freeze(&mut self, _lit: i32) {
-        unimplemented!()
+    pub fn freeze(&mut self, lit: i32) {
+        self.require_ready();
+        self.require_valid_molten_lit(lit);
+        self.transition_to_steady_state();
+        // 'External::freeze' in legacy/src/external.cpp (on the merged
+        // frozen counter, see the header comment).
+        self.reset_extended_external();
+        let ptr = self.internal;
+        let ilit = {
+            let internal = unsafe { &mut *ptr };
+            solver_internalize(
+                internal,
+                &mut self.moltentab,
+                self.checkfrozen,
+                lit,
+                false,
+            )
+        };
+        self.internal_mut().freeze(ilit);
     }
 
-    pub fn melt(&mut self, _lit: i32) {
-        unimplemented!()
+    pub fn melt(&mut self, lit: i32) {
+        self.require_valid();
+        self.require_valid_molten_lit(lit);
+        assert!(
+            solver_frozen_elit(self.internal_ref(), lit),
+            "can not melt completely melted literal '{}'",
+            lit
+        );
+        self.transition_to_steady_state();
+        self.reset_extended_external();
+        let ptr = self.internal;
+        let ilit = {
+            let internal = unsafe { &mut *ptr };
+            solver_internalize(
+                internal,
+                &mut self.moltentab,
+                self.checkfrozen,
+                lit,
+                false,
+            )
+        };
+        self.internal_mut().melt(ilit);
     }
 
-    pub fn fixed(&self, _lit: i32) -> i32 {
-        unimplemented!()
+    pub fn fixed(&self, lit: i32) -> i32 {
+        self.require_valid_or_solving();
+        self.require_valid_lit(lit);
+        solver_fixed_elit(self.internal_ref(), lit)
     }
 
-    pub fn phase(&mut self, _lit: i32) {
-        unimplemented!()
+    pub fn phase(&mut self, lit: i32) {
+        self.require_ready_or_solving();
+        self.require_valid_molten_lit(lit);
+        if self.state != State::Solving {
+            self.transition_to_steady_state();
+        }
+        // 'External::phase' in legacy/src/external.cpp.
+        if lit.unsigned_abs() as i32 > self.internal_ref().ext_max_var {
+            self.reset_extended_external();
+        }
+        let ptr = self.internal;
+        let ilit = {
+            let internal = unsafe { &mut *ptr };
+            solver_internalize(
+                internal,
+                &mut self.moltentab,
+                self.checkfrozen,
+                lit,
+                false,
+            )
+        };
+        // Eager activation replaces the C++ 'imports' check here.
+        solver_phase_internal(self.internal_mut(), ilit);
     }
 
-    pub fn unphase(&mut self, _lit: i32) {
-        unimplemented!()
+    pub fn unphase(&mut self, lit: i32) {
+        self.require_ready_or_solving();
+        self.require_valid_molten_lit(lit);
+        if self.state != State::Solving {
+            self.transition_to_steady_state();
+        }
+        // 'External::unphase' in legacy/src/external.cpp.
+        let internal = self.internal_ref();
+        let eidx = lit.unsigned_abs() as i32;
+        if eidx > internal.ext_max_var {
+            crate::LOG!("resetting forced phase of unused external {} ignored", lit);
+            return;
+        }
+        let ilit_unsigned = solver_internal_lit_unsigned(internal, eidx);
+        if ilit_unsigned == 0 {
+            crate::LOG!("resetting forced phase of unused external {} ignored", lit);
+            return;
+        }
+        let ilit = if lit < 0 {
+            -ilit_unsigned
+        } else {
+            ilit_unsigned
+        };
+        solver_unphase_internal(self.internal_mut(), ilit);
     }
 
-    pub fn copy(&self, _other: &mut Solver) {
-        unimplemented!()
+    /*------------------------------------------------------------------*/
+    // Copying, statistics and reporting.
+
+    /// ('Solver::copy' in legacy/src/solver.cpp.)
+    pub fn copy(&self, other: &mut Solver) {
+        self.require_ready();
+        assert!(
+            other.state_in(State::Configuring.bit()),
+            "target solver already modified"
+        );
+        {
+            let this_ptr = self.internal;
+            let other_ptr = other.internal;
+            unsafe {
+                (*this_ptr).opts.copy(&mut (*other_ptr).opts);
+            }
+        }
+        let nvars = self.internal_ref().ext_max_var;
+        other.resize(nvars);
+        let clauses = solver_collect_clauses(self.internal_ref());
+        for clause in &clauses {
+            for &lit in clause {
+                other.add(lit);
+            }
+            other.add(0);
+        }
+        // Witnesses forward, including the non-frozen units (as in
+        // 'Solver::traverse_witnesses_forward').
+        let mut collector = SolverWitnessCollector::default();
+        self.internal_mut_from_ref()
+            .traverse_witnesses_forward(&mut collector);
+        {
+            let internal = self.internal_ref();
+            if !internal.unsat {
+                for idx in 1..=internal.ext_max_var {
+                    if solver_frozen_elit(internal, idx) {
+                        continue;
+                    }
+                    let tmp = solver_fixed_elit(internal, idx);
+                    if tmp == 0 {
+                        continue;
+                    }
+                    let unit = if tmp < 0 { -idx } else { idx };
+                    let ilit_unsigned = solver_internal_lit_unsigned(internal, idx);
+                    let ilit = if tmp < 0 {
+                        -ilit_unsigned
+                    } else {
+                        ilit_unsigned
+                    };
+                    let id = if internal.lrat {
+                        internal.unit_id(ilit)
+                    } else {
+                        1
+                    };
+                    collector
+                        .entries
+                        .push((vec![unit], vec![unit], id + internal.ext_max_var as i64));
+                }
+            }
+        }
+        for (clause, witness, id) in &collector.entries {
+            other
+                .internal_mut()
+                .push_external_clause_and_witness_on_extension(clause, witness, *id);
+        }
+        solver_copy_flags(self.internal_ref(), other.internal_mut());
+    }
+
+    /// ('Solver::get_statistic_value' in legacy/src/solver.cpp.)
+    pub fn get_statistic_value(&self, name: &str) -> i64 {
+        let internal = self.internal_ref();
+        match name {
+            "conflicts" => internal.stats.conflicts,
+            "decisions" => internal.stats.decisions,
+            "ticks" => internal.stats.ticks.search[0] + internal.stats.ticks.search[1],
+            "propagations" => internal.stats.propagations.search,
+            "clauses" => internal.stats.current.total,
+            "redundant" => internal.stats.current.redundant,
+            "irredundant" => internal.stats.current.irredundant,
+            "fixed" => internal.stats.all.fixed,
+            "eliminated" => internal.stats.all.eliminated + internal.stats.all.fasteliminated,
+            "substituted" => internal.stats.all.substituted,
+            _ => -1,
+        }
     }
 
     pub fn usage() {
-        unimplemented!()
+        Options::usage();
     }
 
     pub fn configurations() {
-        unimplemented!()
+        Config::usage();
+    }
+
+    /// Print build information ('Solver::build' in legacy/src/solver.cpp,
+    /// without terminal colors).
+    pub fn build() {
+        println!("c Version {}", Self::version());
+        let identifier = crate::version::identifier();
+        if identifier != "0" && !identifier.is_empty() {
+            println!("c {}", identifier);
+        }
+        let compiler = crate::version::compiler();
+        if compiler != "0" && !compiler.is_empty() {
+            println!("c {}", compiler);
+        }
+        let date = crate::version::date();
+        if date != "0" && !date.is_empty() {
+            println!("c {}", date);
+        }
+        let flags = crate::version::flags();
+        if flags != "0" && !flags.is_empty() {
+            println!("c {}", flags);
+        }
     }
 
     pub fn statistics(&mut self) {
-        unimplemented!()
+        if self.state == State::Deleting {
+            return;
+        }
+        self.require_valid_or_solving();
+        self.solver_print_statistics();
+    }
+
+    /// Plain-text version of 'Stats::print' (see the header comment).
+    fn solver_print_statistics(&mut self) {
+        let internal = self.internal_ref();
+        if internal.opts.quiet != 0 {
+            return;
+        }
+        let verbosity = internal.opts.verbose + internal.opts.stats;
+        if verbosity < 0 {
+            return;
+        }
+        let prefix = internal.prefix.clone();
+        let stats = &internal.stats;
+        println!("{}statistics", prefix);
+        let ticks = stats.ticks.search[0] + stats.ticks.search[1];
+        let propagations = stats.propagations.search;
+        println!("{}searches:               {:15}", prefix, stats.searches);
+        println!("{}conflicts:              {:15}", prefix, stats.conflicts);
+        println!("{}decisions:              {:15}", prefix, stats.decisions);
+        println!("{}propagations:           {:15}", prefix, propagations);
+        println!("{}ticks:                  {:15}", prefix, ticks);
+        println!("{}restarts:               {:15}", prefix, stats.restarts);
+        println!("{}variables:              {:15}", prefix, stats.vars);
+        println!("{}active variables:       {:15}", prefix, stats.active);
+        println!("{}fixed variables:        {:15}", prefix, stats.all.fixed);
+        println!("{}eliminated variables:   {:15}", prefix, stats.all.eliminated + stats.all.fasteliminated);
+        println!("{}substituted variables:  {:15}", prefix, stats.all.substituted);
+        println!("{}clauses:                {:15}", prefix, stats.current.total);
+        println!("{}redundant clauses:      {:15}", prefix, stats.current.redundant);
+        println!("{}irredundant clauses:    {:15}", prefix, stats.current.irredundant);
+        println!("{}learned clauses:        {:15}", prefix, stats.learned.clauses);
+        println!("{}units:                  {:15}", prefix, stats.units);
+        println!("{}garbage clauses:        {:15}", prefix, stats.garbage.clauses);
+        println!("{}preprocessings:         {:15}", prefix, stats.preprocessings);
+        println!("{}elimination rounds:     {:15}", prefix, stats.elimrounds);
+        println!("{}probing rounds:         {:15}", prefix, stats.probingrounds);
+        println!("{}restorations:           {:15}", prefix, stats.restorations);
+        println!("{}restored clauses:       {:15}", prefix, stats.restored);
+        println!(
+            "{}seconds are measured in {} time for solving",
+            prefix,
+            if internal.opts.realtime != 0 {
+                "real"
+            } else {
+                "process"
+            }
+        );
+        if verbosity <= 0 {
+            return;
+        }
+        println!("{}glue usage", prefix);
+        internal_print_tier_usage(self);
     }
 
     pub fn resources(&mut self) {
-        unimplemented!()
+        if self.state == State::Deleting {
+            return;
+        }
+        self.require_valid_or_solving();
+        // 'Internal::print_resource_usage' in legacy/src/stats.cpp
+        // (plain-text copy, see the header comment).
+        let internal = self.internal_ref();
+        if internal.opts.quiet != 0 {
+            return;
+        }
+        let prefix = internal.prefix.clone();
+        let m = crate::resources::maximum_resident_set_size();
+        println!("{}resources", prefix);
+        println!(
+            "{}total process time since initialization: {:12.2}    seconds",
+            prefix,
+            internal.process_time()
+        );
+        println!(
+            "{}total real time since initialization:    {:12.2}    seconds",
+            prefix,
+            internal.real_time()
+        );
+        println!(
+            "{}maximum resident set size of process:    {:12.2}    MB",
+            prefix,
+            m as f64 / ((1u64 << 20) as f64)
+        );
     }
 
     pub fn options(&mut self) {
-        unimplemented!()
+        self.require_valid();
+        // Plain-text version of 'Options::print' (see the header
+        // comment).
+        let internal = self.internal_mut();
+        if internal.opts.quiet != 0 {
+            return;
+        }
+        let prefix = internal.prefix.clone();
+        let verbose = internal.opts.verbose != 0;
+        let mut different = 0u32;
+        for o in crate::options::TABLE.iter() {
+            let val = *internal.opts.val(o.index);
+            if val != o.def {
+                different += 1;
+            }
+            if verbose || val != o.def {
+                let same = val == o.def;
+                if o.lo == 0 && o.hi == 1 {
+                    println!(
+                        "{}  --{}={} ({} default '{}')",
+                        prefix,
+                        o.name,
+                        if val != 0 { "true" } else { "false" },
+                        if same { "same as" } else { "different from" },
+                        if o.def != 0 { "true" } else { "false" }
+                    );
+                } else {
+                    println!(
+                        "{}  --{}={} ({} default '{}')",
+                        prefix,
+                        o.name,
+                        val,
+                        if same { "same as" } else { "different from" },
+                        o.def
+                    );
+                }
+            }
+        }
+        if different == 0 {
+            println!("{}all options are set to their default value", prefix);
+        }
     }
 
     pub fn conclude(&mut self) {
-        unimplemented!()
+        self.require_valid();
+        assert!(
+            self.state == State::Unsatisfied
+                || self.state == State::Satisfied
+                || self.state == State::Inconclusive,
+            "can only conclude in satisfied, unsatisfied or inconclusive state"
+        );
+        if self.state == State::Unsatisfied {
+            self.internal_mut().conclude_unsat();
+        } else if self.state == State::Satisfied {
+            self.internal_mut().conclude_sat();
+        } else if self.state == State::Inconclusive {
+            self.internal_mut().conclude_unknown();
+        }
+        assert!(
+            self.state == State::Unsatisfied
+                || self.state == State::Satisfied
+                || self.state == State::Inconclusive
+        );
     }
+}
 
-    pub fn prefix(&mut self, _p: &str) {
-        unimplemented!()
-    }
-
-    pub fn transition_to_steady_state(&mut self) {
-        unimplemented!()
-    }
+/// Call 'Internal::print_tier_usage_statistics' through a helper so
+/// that 'Solver::solver_print_statistics' does not hold a reference
+/// into 'Internal' while calling it.
+fn internal_print_tier_usage(solver: &mut Solver) {
+    solver.internal_mut().print_tier_usage_statistics();
 }
 
 impl Drop for Solver {
     fn drop(&mut self) {
-        if !self.internal.is_null() {
-            unsafe {
-                drop(Box::from_raw(self.internal));
-            }
-            self.internal = std::ptr::null_mut();
+        self.state = State::Deleting;
+        if self.internal.is_null() {
+            return;
         }
+        let ptr = self.internal;
+        self.internal = std::ptr::null_mut();
+        unsafe {
+            let internal = &mut *ptr;
+            // As in 'Internal::~Internal' in C++: delete all clauses.
+            for c in internal.clauses.drain(..) {
+                if !c.is_null() {
+                    drop(Box::from_raw(c));
+                }
+            }
+            if !internal.vals.is_null() && internal.vsize > 0 {
+                let base = internal.vals.sub(internal.vsize);
+                let _ = Box::from_raw(std::slice::from_raw_parts_mut(
+                    base,
+                    2 * internal.vsize,
+                ));
+                internal.vals = std::ptr::null_mut();
+            }
+            if internal.external != 0 {
+                drop(Box::from_raw(
+                    internal.external as *mut crate::extend::ExtendState,
+                ));
+                internal.external = 0;
+            }
+        }
+        unsafe {
+            drop(Box::from_raw(ptr));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_version_and_signature() {
+        assert_eq!(Solver::version(), "3.1.0");
+        assert_eq!(Solver::signature(), "cadical-3.1.0");
+    }
+
+    #[test]
+    fn test_empty_formula_is_sat() {
+        let mut solver = Solver::new();
+        assert_eq!(solver.solve(), 10);
+        assert_eq!(solver.state(), State::Satisfied);
+        assert_eq!(solver.status(), 10);
+    }
+
+    #[test]
+    fn test_add_solve_sat_and_val() {
+        let mut solver = Solver::new();
+        // (-1 2), (1 2), (-1 -2): only 1=false, 2=true satisfies this.
+        solver.clause(&[-1, 2]);
+        solver.clause(&[1, 2]);
+        solver.clause(&[-1, -2]);
+        assert_eq!(solver.vars(), 2);
+        assert_eq!(solver.solve(), 10);
+        assert_eq!(solver.state(), State::Satisfied);
+        assert_eq!(solver.val(1, true), -1);
+        assert_eq!(solver.val(2, true), 2);
+        assert_eq!(solver.val(-1, true), -1);
+        // IPASIR semantics: 'val' returns the literal that is true
+        // under the assignment, i.e. 'val (-2) == 2' here.
+        assert_eq!(solver.val(-2, true), 2);
+        assert!(!solver.inconsistent());
+        assert!(solver.get_statistic_value("conflicts") >= 0);
+        assert_eq!(solver.get_statistic_value("nosuchstat"), -1);
+    }
+
+    #[test]
+    fn test_unit_clauses() {
+        let mut solver = Solver::new();
+        solver.add(1);
+        assert_eq!(solver.state(), State::Adding);
+        solver.add(0);
+        assert_eq!(solver.state(), State::Steady);
+        solver.clause(&[-1, 2]);
+        assert_eq!(solver.solve(), 10);
+        assert_eq!(solver.val(1, true), 1);
+        assert_eq!(solver.val(2, true), 2);
+        assert_eq!(solver.fixed(1), 1);
+        assert_eq!(solver.fixed(-2), -1);
+    }
+
+    #[test]
+    fn test_solve_unsat_without_assumptions() {
+        let mut solver = Solver::new();
+        solver.clause(&[1, 2]);
+        solver.clause(&[-1, 2]);
+        solver.clause(&[1, -2]);
+        solver.clause(&[-1, -2]);
+        assert_eq!(solver.solve(), 20);
+        assert_eq!(solver.state(), State::Unsatisfied);
+        assert_eq!(solver.status(), 20);
+        assert!(solver.inconsistent());
+    }
+
+    #[test]
+    fn test_assumptions_and_failed() {
+        let mut solver = Solver::new();
+        solver.clause(&[-1, 2]);
+        solver.clause(&[1, 2]);
+        solver.clause(&[-1, -2]);
+        solver.assume(1);
+        assert_eq!(solver.solve(), 20);
+        assert_eq!(solver.state(), State::Unsatisfied);
+        // Variable 1 was assumed true, which is the (only) reason.
+        assert!(solver.failed(1));
+        assert!(!solver.failed(-1));
+        // Variable 2 was not assumed, so it cannot be in the core.
+        assert!(!solver.failed(2));
+        // A fresh attempt with the opposite assumption works.
+        solver.assume(-1);
+        assert_eq!(solver.solve(), 10);
+        assert_eq!(solver.val(1, true), -1);
+        assert_eq!(solver.val(2, true), 2);
+    }
+
+    #[test]
+    fn test_declare_variables() {
+        let mut solver = Solver::new();
+        solver.resize(5);
+        assert_eq!(solver.vars(), 5);
+        assert_eq!(solver.declare_more_variables(2), 7);
+        assert_eq!(solver.vars(), 7);
+        assert_eq!(solver.declare_one_more_variable(), 8);
+        assert_eq!(solver.vars(), 8);
+        solver.clause(&[8]);
+        assert_eq!(solver.solve(), 10);
+        assert_eq!(solver.val(8, true), 8);
+        // Declared but unused variables take their default value.
+        assert_eq!(solver.val(3, true), -3);
+    }
+
+    #[test]
+    fn test_options_get_set_configure_limit() {
+        assert!(Solver::is_valid_option("elim"));
+        assert!(!Solver::is_valid_option("nosuchoption"));
+        assert!(Solver::is_preprocessing_option("elim"));
+        assert!(Solver::is_valid_long_option("--elim"));
+        assert!(Solver::is_valid_long_option("--no-elim"));
+        assert!(!Solver::is_valid_long_option("--nosuchoption"));
+        assert!(Solver::is_valid_configuration("plain"));
+        assert!(!Solver::is_valid_configuration("nosuch"));
+
+        let mut solver = Solver::new();
+        assert_eq!(solver.get("elim"), 1);
+        assert_eq!(solver.get("nosuchoption"), 0);
+        assert!(solver.set("elim", 0));
+        assert_eq!(solver.get("elim"), 0);
+        assert!(!solver.set("nosuchoption", 1));
+        assert!(solver.set_long_option("--elim=1"));
+        assert_eq!(solver.get("elim"), 1);
+        assert!(!solver.set_long_option("elim"));
+        assert!(solver.configure("sat"));
+        assert!(solver.limit("conflicts", 100));
+        assert!(!solver.limit("nosuchlimit", 1));
+        assert!(Solver::is_valid_limit("conflicts"));
+        assert!(!Solver::is_valid_limit("nosuchlimit"));
+        solver.optimize(1);
+        solver.prefix("c solver-test ");
+        // Reporting calls must not panic.
+        solver.statistics();
+        solver.resources();
+        solver.options();
+        Solver::usage();
+        Solver::configurations();
+        Solver::build();
+    }
+
+    #[test]
+    fn test_simplify_unsat_and_propagate_unknown() {
+        let mut solver = Solver::new();
+        // 'inprobe' calls 'extract_gates' in 'congruence.rs', which is
+        // still an 'unimplemented!()' stub in this port, so disable
+        // inprobing here (elimination in 'simplify' still runs).
+        assert!(solver.set("inprobing", 0));
+        solver.clause(&[1, 2]);
+        solver.clause(&[-1, 2]);
+        solver.clause(&[1, -2]);
+        solver.clause(&[-1, -2]);
+        assert_eq!(solver.simplify(2), 20);
+        assert_eq!(solver.state(), State::Unsatisfied);
+        assert!(solver.inconsistent());
+
+        let mut solver = Solver::new();
+        solver.clause(&[1, 2]);
+        solver.clause(&[-1, 2]);
+        // No unit propagation at the root level: unknown, no implicates.
+        assert_eq!(solver.propagate(), 0);
+        assert_eq!(solver.state(), State::Inconclusive);
+        let mut implied: Vec<i32> = Vec::new();
+        solver.implied(&mut implied);
+        assert!(implied.is_empty());
+        assert_eq!(solver.solve(), 10);
+        assert_eq!(solver.val(2, true), 2);
+    }
+
+    #[test]
+    fn test_constrain_freeze_phase() {
+        let mut solver = Solver::new();
+        solver.phase(1);
+        solver.clause(&[1, 2]);
+        solver.clause(&[-1, 2]);
+        solver.clause(&[1, -2]);
+        solver.constrain(-1);
+        assert_eq!(solver.state(), State::AddingConstraint);
+        solver.constrain(-2);
+        solver.constrain(0);
+        assert_eq!(solver.state(), State::Steady);
+        // The constraint (-1 -2) excludes the remaining models.
+        assert_eq!(solver.solve(), 20);
+        assert!(solver.constraint_failed());
+
+        let mut solver = Solver::new();
+        solver.freeze(1);
+        assert!(solver.frozen(1));
+        assert!(solver.frozen(-1));
+        solver.melt(1);
+        assert!(!solver.frozen(1));
+        solver.clause(&[1, 2]);
+        assert_eq!(solver.solve(), 10);
+        assert_eq!(solver.val(1, true), 1);
+    }
+
+    #[test]
+    fn test_copy() {
+        let mut solver = Solver::new();
+        solver.clause(&[-1, 2]);
+        solver.clause(&[1, 2]);
+        solver.clause(&[-1, -2]);
+        assert_eq!(solver.solve(), 10);
+
+        let mut other = Solver::new();
+        solver.copy(&mut other);
+        assert_eq!(other.vars(), 2);
+        assert_eq!(other.solve(), 10);
+        // The model of the copy satisfies every original clause.
+        for clause in [[-1, 2], [1, 2], [-1, -2]] {
+            assert!(clause.iter().any(|&lit| other.val(lit, true) == lit));
+        }
+    }
+
+    #[test]
+    fn test_sparse_and_out_of_order_variables() {
+        // Variables used out of order and with gaps: the external to
+        // internal mapping is not the identity here.
+        let mut solver = Solver::new();
+        solver.clause(&[5, -3]);
+        solver.clause(&[-5, 3]);
+        solver.clause(&[5, 3]);
+        assert_eq!(solver.vars(), 5);
+        assert_eq!(solver.solve(), 10);
+        // (5 -3), (-5 3), (5 3) force 5 and 3 true under the model.
+        assert_eq!(solver.val(5, true), 5);
+        assert_eq!(solver.val(3, true), 3);
+        // Declared by the gap (reserve) but never used internally.
+        assert_eq!(solver.val(4, true), -4);
+        assert_eq!(solver.fixed(4), 0);
+    }
+
+    #[test]
+    fn test_incremental_clause_addition() {
+        let mut solver = Solver::new();
+        solver.clause(&[1, 2]);
+        assert_eq!(solver.solve(), 10);
+        // Adding clauses after a satisfying call destroys the model
+        // state and the next solve sees the extended formula.
+        solver.clause(&[-1, 2]);
+        solver.clause(&[1, -2]);
+        solver.clause(&[-1, -2]);
+        assert_eq!(solver.state(), State::Steady);
+        assert_eq!(solver.solve(), 20);
+        assert!(solver.inconsistent());
+    }
+
+    #[test]
+    fn test_random_formulas_against_brute_force() {
+        // Deterministic mini random 3-SAT instances, checked against
+        // exhaustive enumeration (including model validation).
+        let mut rng: u64 = 0x9e3779b97f4a7c15;
+        let mut next = move || {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 33) as u32
+        };
+        for _trial in 0..24 {
+            let nvars = 7i32;
+            let nclauses = 25;
+            let mut clauses: Vec<Vec<i32>> = Vec::new();
+            for _ in 0..nclauses {
+                let mut clause: Vec<i32> = Vec::new();
+                for _ in 0..3 {
+                    let var = 1 + (next() % nvars as u32) as i32;
+                    let lit = if next() % 2 == 0 { var } else { -var };
+                    if !clause.contains(&lit) && !clause.contains(&-lit) {
+                        clause.push(lit);
+                    }
+                }
+                if !clause.is_empty() {
+                    clauses.push(clause);
+                }
+            }
+            // Brute force satisfiability.
+            let mut brute_sat = false;
+            for mask in 0..(1u32 << nvars) {
+                let value = |lit: i32| {
+                    let bit = (mask >> (lit.unsigned_abs() - 1)) & 1 == 1;
+                    if lit > 0 {
+                        bit
+                    } else {
+                        !bit
+                    }
+                };
+                if clauses.iter().all(|c| c.iter().any(|&l| value(l))) {
+                    brute_sat = true;
+                    break;
+                }
+            }
+            let mut solver = Solver::new();
+            for clause in &clauses {
+                solver.clause(clause);
+            }
+            let res = solver.solve();
+            if brute_sat {
+                assert_eq!(res, 10, "clauses: {:?}", clauses);
+                // Validate the returned model on every clause.
+                for clause in &clauses {
+                    assert!(
+                        clause.iter().any(|&lit| solver.val(lit, true) == lit),
+                        "model falsifies clause {:?}",
+                        clause
+                    );
+                }
+            } else {
+                assert_eq!(res, 20, "clauses: {:?}", clauses);
+            }
+        }
+    }
+
+    #[test]
+    fn test_pigeonhole_unsat() {
+        // 5 pigeons, 4 holes: x(p,h) = 4*p + h + 1.
+        let mut solver = Solver::new();
+        let npigeons = 5i32;
+        let nholes = 4i32;
+        let var = |p: i32, h: i32| p * nholes + h + 1;
+        for p in 0..npigeons {
+            let clause: Vec<i32> = (0..nholes).map(|h| var(p, h)).collect();
+            solver.clause(&clause);
+        }
+        for h in 0..nholes {
+            for p in 0..npigeons {
+                for q in (p + 1)..npigeons {
+                    solver.clause(&[-var(p, h), -var(q, h)]);
+                }
+            }
+        }
+        assert_eq!(solver.solve(), 20);
+        assert_eq!(solver.state(), State::Unsatisfied);
+    }
+
+    #[test]
+    fn test_flip_and_flippable() {
+        let mut solver = Solver::new();
+        // Only (1 2): both assignments of the model can be flipped
+        // independently because both literals are true.
+        solver.clause(&[1, 2]);
+        assert_eq!(solver.solve(), 10);
+        let v1 = solver.val(1, true);
+        let v2 = solver.val(2, true);
+        assert_eq!((v1, v2), (1, 2));
+        assert!(solver.flippable(1));
+        assert!(solver.flip(1));
+        assert_eq!(solver.val(1, true), -1);
+        assert_eq!(solver.val(2, true), 2);
+        assert!(solver.flip(-1));
+        assert_eq!(solver.val(1, true), 1);
+        // Now flip 2: with 1 true, 2 can be flipped as well.
+        assert!(solver.flip(2));
+        assert_eq!(solver.val(1, true), 1);
+        assert_eq!(solver.val(2, true), -2);
+        // 1 can no longer be flipped because (1 2) would be falsified.
+        assert!(!solver.flippable(1));
     }
 }
