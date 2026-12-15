@@ -1220,6 +1220,116 @@ impl Internal {
         self.queue.bumped = self.btab[idx as usize];
         crate::LOG!("queue unassigned now {} bumped {}", idx, self.btab[idx as usize]);
     }
+
+    /*--------------------------------------------------------------------*/
+    // Online proof checking ('Internal::new_proof_on_demand',
+    // 'Internal::force_lrat', 'Internal::resize_unit_clause_idx',
+    // 'Internal::check' and the tracing helpers in
+    // legacy/src/proof.cpp).  Private copies of the first three also
+    // exist in 'solver.rs' for the file-tracer path, following the
+    // established 'solver_*' duplication pattern there.
+    //
+    // Deviation (event delivery): upstream connects the checkers
+    // directly to 'Proof' (virtual 'Tracer' dispatch).  Here
+    // 'Proof' only dispatches to the sealed 'AnyTracer' enum of
+    // file tracers, so each checker is instead driven through a
+    // 'FratTracer' carrier connected to 'Proof' in its place (see
+    // the header comments in 'checker.rs'/'lratchecker.rs'): the
+    // carrier serialises the proof events to a temporary file and
+    // 'sync_checkers' replays them into the checkers at the sync
+    // hooks in this file ('analyze_wrapper', the preprocessing
+    // rounds and 'finalize').  The checkers themselves are owned
+    // through 'stat_tracers' (in upstream order: LRAT checker first
+    // when 'checkproof > 1', then the DRAT checker when
+    // 'checkproof' is 1 or 3) and freed in 'Solver::drop'.
+
+    /// ('Internal::new_proof_on_demand' in legacy/src/proof.cpp.)
+    pub fn new_proof_on_demand(&mut self) {
+        if self.proof == 0 {
+            crate::LOG!("connecting proof to internal solver");
+            let ptr = self as *mut Internal;
+            self.proof =
+                Box::into_raw(Box::new(crate::proof::Proof::new(ptr))) as usize;
+        }
+    }
+
+    /// ('Internal::force_lrat' in legacy/src/proof.cpp.)
+    pub fn force_lrat(&mut self) {
+        if self.lrat {
+            return;
+        }
+        assert!(self.proof != 0);
+        self.lrat = true;
+    }
+
+    /// ('Internal::resize_unit_clause_idx' in legacy/src/proof.cpp.)
+    pub fn resize_unit_clause_idx(&mut self) {
+        let new_vsize = if self.vsize > 0 {
+            2 * self.vsize
+        } else {
+            1 + self.max_var.max(0) as usize
+        };
+        if self.unit_clauses_idx.len() < 2 * new_vsize {
+            self.unit_clauses_idx.resize(2 * new_vsize, 0);
+        }
+    }
+
+    /// ('Internal::check' in legacy/src/proof.cpp: enable online
+    /// proof checking by connecting the checkers selected by
+    /// 'opts.checkproof'.)  Called from
+    /// 'Solver::transition_to_steady_state' when leaving the
+    /// CONFIGURING state with 'opts.check' and 'opts.checkproof'
+    /// enabled.
+    pub fn check(&mut self) {
+        self.new_proof_on_demand();
+        let proof_ptr = self.proof as *mut crate::proof::Proof;
+        if self.opts.checkproof > 1 {
+            let ptr = self as *mut Internal;
+            let mut lratchecker =
+                Box::new(crate::lratchecker::LratChecker::new(ptr));
+            crate::LOG!("PROOF connecting LRAT proof checker");
+            self.force_lrat();
+            self.frat = true;
+            self.resize_unit_clause_idx();
+            lratchecker.connect_carrier(proof_ptr);
+            self.stat_tracers.push(Box::into_raw(lratchecker) as usize);
+        }
+        if self.opts.checkproof == 1 || self.opts.checkproof == 3 {
+            let ptr = self as *mut Internal;
+            let mut checker = Box::new(crate::checker::Checker::new(ptr));
+            crate::LOG!("PROOF connecting proof checker");
+            checker.connect_carrier(proof_ptr);
+            self.stat_tracers.push(Box::into_raw(checker) as usize);
+        }
+    }
+
+    /// Replay all proof events buffered in the checker carriers
+    /// since the last sync into the connected checkers (the
+    /// carrier-feed deviation documented above).  A no-op when no
+    /// checker is connected, i.e. on the default path.
+    pub fn sync_checkers(&mut self) {
+        if self.stat_tracers.is_empty() {
+            return;
+        }
+        let mut idx = 0usize;
+        if self.opts.checkproof > 1 {
+            if idx < self.stat_tracers.len() {
+                let p = self.stat_tracers[idx] as *mut crate::lratchecker::LratChecker;
+                unsafe {
+                    (*p).sync_carrier();
+                }
+            }
+            idx += 1;
+        }
+        if self.opts.checkproof == 1 || self.opts.checkproof == 3 {
+            if idx < self.stat_tracers.len() {
+                let p = self.stat_tracers[idx] as *mut crate::checker::Checker;
+                unsafe {
+                    (*p).sync_carrier();
+                }
+            }
+        }
+    }
 }
 
 fn score_less(_a: u32, _b: u32) -> bool {
@@ -1484,6 +1594,9 @@ impl Internal {
             } else {
                 self.analyze_unstable()
             }
+            // Replay the just-streamed learned clauses (if any) into
+            // the online proof checkers (see 'sync_checkers').
+            self.sync_checkers();
             return;
         }
         // Mirror of the learner export points in upstream
@@ -1557,6 +1670,9 @@ impl Internal {
         if self.unsat && !unsat_before {
             self.export_learned_empty_clause();
         }
+        // Replay the just-streamed learned clauses (if any) into
+        // the online proof checkers (see 'sync_checkers').
+        self.sync_checkers();
     }
 
     pub fn decide_wrapper(&mut self) -> i32 {
@@ -1917,6 +2033,9 @@ impl Internal {
             after_clauses
         );
         self.report('P', 0);
+        // Replay this round's streamed proof events (probing and
+        // elimination resolvents) into the online proof checkers.
+        self.sync_checkers();
         if self.unsat {
             return false;
         }
@@ -1987,6 +2106,10 @@ impl Internal {
             after_clauses
         );
         self.report('P', 0);
+        // Replay this round's streamed proof events (gate
+        // extraction, sweep, factorization and fast elimination)
+        // into the online proof checkers.
+        self.sync_checkers();
     }
 
     /// ('preprocess' in legacy/src/internal.cpp.)
@@ -2654,35 +2777,42 @@ impl Internal {
                     }
                 }
             }
-            for lit in 1..=self.max_var {
-                let elit = if (lit as usize) < self.i2e.len() && self.i2e[lit as usize] != 0 {
-                    self.externalize(lit)
-                } else {
-                    0
-                };
-                if elit != 0 {
-                    let eidx = ((elit < 0) as usize) + 2 * elit.unsigned_abs() as usize;
-                    let id = self.ext_units.get(eidx).copied().unwrap_or(0);
-                    if id != 0 {
-                        debug_assert!(
-                            (lit as usize) * 2 + (lit < 0) as usize
-                                >= self.unit_clauses_idx.len()
-                                || self.unit_clauses_idx
-                                    [self.vlit(lit)]
-                                    == id
-                        );
+            // Upstream iterates 'lits' ('-1, 1, -2, 2, ...', both
+            // signs): learned units on negative literals are stored
+            // at 'vlit (-idx)' and must be finalized too.
+            for idx in 1..=self.max_var {
+                for lit in [-idx, idx] {
+                    let elit = if (lit.unsigned_abs() as usize) < self.i2e.len()
+                        && self.i2e[lit.unsigned_abs() as usize] != 0
+                    {
+                        self.externalize(lit)
+                    } else {
+                        0
+                    };
+                    if elit != 0 {
+                        let eidx =
+                            ((elit < 0) as usize) + 2 * elit.unsigned_abs() as usize;
+                        let id = self.ext_units.get(eidx).copied().unwrap_or(0);
+                        if id != 0 {
+                            debug_assert!(
+                                (lit.unsigned_abs() as usize) * 2
+                                    + (lit < 0) as usize
+                                    >= self.unit_clauses_idx.len()
+                                    || self.unit_clauses_idx[self.vlit(lit)] == id
+                            );
+                            continue;
+                        }
+                    }
+                    if self.vlit(lit) >= self.unit_clauses_idx.len() {
                         continue;
                     }
-                }
-                if (self.vlit(lit)) >= self.unit_clauses_idx.len() {
-                    continue;
-                }
-                let id = self.unit_clauses_idx[self.vlit(lit)];
-                if id == 0 {
-                    continue;
-                }
-                unsafe {
-                    (*proof).finalize_unit(id, lit);
+                    let id = self.unit_clauses_idx[self.vlit(lit)];
+                    if id == 0 {
+                        continue;
+                    }
+                    unsafe {
+                        (*proof).finalize_unit(id, lit);
+                    }
                 }
             }
             let clauses = self.clauses.clone();
@@ -2697,6 +2827,17 @@ impl Internal {
                 unsafe {
                     (*proof).finalize_clause(self.conflict_id, &[]);
                 }
+            }
+        }
+        // Replay all remaining streamed events (including the
+        // finalize sweep above) into the online proof checkers and
+        // deliver the status report the carrier dispatch drops for
+        // the LRAT checker (see 'sync_checkers').
+        self.sync_checkers();
+        if self.opts.checkproof > 1 && !self.stat_tracers.is_empty() {
+            let p = self.stat_tracers[0] as *mut crate::lratchecker::LratChecker;
+            unsafe {
+                (*p).report_status(res, self.conflict_id);
             }
         }
         unsafe {

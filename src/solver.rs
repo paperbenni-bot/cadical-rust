@@ -45,8 +45,14 @@
 //    incomplete for results needing those derivations, and the
 //    DRAT tracer replays the clauses present in the internal
 //    database at 'report_status' time (see 'drattracer.rs').
-//    Online proof checking ('Internal::check' with the stubbed
-//    'checker.rs'/'lratchecker.rs') remains not ported.
+//    Online proof checking ('Internal::check' in 'internal.rs',
+//    called from 'transition_to_steady_state' below when 'check'
+//    and 'checkproof' are enabled) is ported in
+//    'checker.rs'/'lratchecker.rs', with the carrier-feed deviation
+//    documented there ('Proof' dispatch in this port only reaches
+//    the sealed 'AnyTracer' file tracers, so the checkers are fed
+//    through 'FratTracer' carriers instead of being connected to
+//    'Proof' directly as upstream).
 //  * Congruence soundness in proof mode: 'extract_gates' in
 //    'congruence.rs' skips the technique in DRAT-only proof mode
 //    ('proof != 0' without LRAT/FRAT) and runs it in LRAT/FRAT
@@ -81,10 +87,12 @@
 //    'opts.check' witness checking) is not kept; checking is skipped
 //    in 'call_external_solve_and_check_results', as in the other
 //    ported modules.
-//  * Clause ids: 'Internal::new_clause' in 'clause.rs' always
-//    increments 'clause_id', so ids of added original clauses may
-//    skip a number compared to C++ (only observable in proofs, which
-//    are not produced through this API here).
+//  * Clause ids: added original clauses get their pre-allocated
+//    proof id as solver clause id via an explicit
+//    'new_clause_with_id' call in 'solver_add_new_original_clause'
+//    (upstream 'new_clause (red, glue, new_id)' semantics), so
+//    proof ids and internal clause ids agree for originals
+//    (including restored clauses).
 //  * 'close_proof_trace' flushing for the LIDRUP environment-variable
 //    trace in 'solve'/'propagate'/'implied' is skipped (not ported).
 //  * 'Solver::statistics'/'resources'/'options' print plain-text
@@ -97,8 +105,9 @@
 //    C++ line assigns in the opposite direction, which looks like an
 //    upstream bug).
 //  * 'Internal::check' (enabling online proof checking when leaving
-//    the CONFIGURING state with 'check'/'checkproof' set) is not
-//    ported; 'transition_to_steady_state' skips it.
+//    the CONFIGURING state with 'check'/'checkproof' set) is ported
+//    in 'internal.rs' and called from 'transition_to_steady_state'
+//    below, with the carrier-feed deviation described above.
 //  * 'Solver::limit' keeps the stubbed 'i32' value type instead of
 //    the C++ 'int64_t'.
 
@@ -670,10 +679,17 @@ pub(crate) fn solver_add_new_original_clause(internal: &mut Internal, id: i64) {
             let glue = (learned_levels.len() + unassigned) as i32;
             assert!(glue <= size as i32);
             let clause_redundancy = internal.from_propagator && internal.ext_clause_forgettable;
-            // Deviation: 'new_clause' increments 'clause_id' itself
-            // (see the header comment), so the clause id may differ
-            // from 'new_id' by the pre-allocated original id.
-            let c = internal.new_clause(clause_redundancy, glue);
+            // Upstream 'add_new_original_clause' passes the
+            // pre-allocated original id explicitly to 'new_clause'
+            // (the 'new_id' argument); mirror that with
+            // 'new_clause_with_id' so the solver clause id always
+            // equals the proof id (reserved, shortened and restored
+            // clauses alike).  The two-argument 'new_clause'
+            // heuristic in 'clause.rs' cannot recover the restored
+            // clauses' old id and reused the current 'clause_id' for
+            // every restored clause, colliding ids in the proof
+            // stream (exposed by the online LRAT checker).
+            let c = internal.new_clause_with_id(clause_redundancy, glue, new_id);
             let cid = unsafe { (*c).id };
             internal.original.clear();
             internal.handle_external_clause(c, cid);
@@ -1171,11 +1187,19 @@ impl Solver {
     pub fn transition_to_steady_state(&mut self) {
         if self.state == State::Configuring {
             crate::LOG!("API leaves state CONFIGURING");
-            // C++ calls 'internal->check()' here when 'check' and
-            // 'checkproof' are enabled; online proof checking is not
-            // ported (see the header comment).
-            let internal = self.internal_ref();
-            let _ = internal.opts.check != 0 && internal.opts.checkproof != 0;
+            // 'Solver::transition_to_steady_state' in upstream calls
+            // 'internal->check()' here when 'check' and 'checkproof'
+            // are enabled (online proof checking, see the header
+            // comment for the carrier-feed deviation).
+            let ptr = self.internal;
+            let check = unsafe {
+                (*ptr).opts.check != 0 && (*ptr).opts.checkproof != 0
+            };
+            if check {
+                unsafe {
+                    (*ptr).check();
+                }
+            }
         } else if self.state == State::Satisfied
             || self.state == State::Unsatisfied
             || self.state == State::Inconclusive
@@ -2664,6 +2688,26 @@ impl Solver {
         println!("{}probing rounds:         {:15}", prefix, stats.probingrounds);
         println!("{}restorations:           {:15}", prefix, stats.restorations);
         println!("{}restored clauses:       {:15}", prefix, stats.restored_clauses);
+        // 'Internal::print_statistics' in upstream also prints the
+        // connected stat tracers (the online proof checkers).
+        {
+            let stat_tracers = internal.stat_tracers.clone();
+            let checkproof = internal.opts.checkproof;
+            let mut idx = 0usize;
+            if checkproof > 1 && idx < stat_tracers.len() {
+                let p = stat_tracers[idx] as *mut crate::lratchecker::LratChecker;
+                idx += 1;
+                unsafe {
+                    (*p).print_stats();
+                }
+            }
+            if (checkproof == 1 || checkproof == 3) && idx < stat_tracers.len() {
+                let p = stat_tracers[idx] as *mut crate::checker::Checker;
+                unsafe {
+                    (*p).print_stats();
+                }
+            }
+        }
         println!(
             "{}seconds are measured in {} time for solving",
             prefix,
@@ -2993,6 +3037,26 @@ impl Drop for Solver {
                 }
                 internal.file_tracers.clear();
                 drop(Box::from_raw(proof_ptr));
+            }
+            // Free the online proof checkers (owned through
+            // 'stat_tracers', in upstream 'Internal::check' order:
+            // LRAT checker first when 'checkproof > 1', then the
+            // DRAT checker when 'checkproof' is 1 or 3).  Their
+            // 'FratTracer' carriers were freed with 'Proof' above;
+            // dropping a checker removes its carrier temp file.
+            if !internal.stat_tracers.is_empty() {
+                let checkproof = internal.opts.checkproof;
+                let stat_tracers = std::mem::take(&mut internal.stat_tracers);
+                let mut idx = 0usize;
+                if checkproof > 1 && idx < stat_tracers.len() {
+                    let p = stat_tracers[idx] as *mut crate::lratchecker::LratChecker;
+                    idx += 1;
+                    drop(Box::from_raw(p));
+                }
+                if (checkproof == 1 || checkproof == 3) && idx < stat_tracers.len() {
+                    let p = stat_tracers[idx] as *mut crate::checker::Checker;
+                    drop(Box::from_raw(p));
+                }
             }
         }
         unsafe {
@@ -3965,6 +4029,122 @@ mod tests {
             }
         }
         clauses
+    }
+
+    fn solve_with_checkproof(cnf: &[Vec<i32>], checkproof: i32) -> i32 {
+        let mut solver = Solver::new();
+        assert!(solver.set("check", 1));
+        assert!(solver.set("checkproof", checkproof));
+        for clause in cnf {
+            solver.clause(clause);
+        }
+        let res = solver.solve();
+        // The checkers must have been connected on leaving the
+        // CONFIGURING state and freed without aborting on drop.
+        assert!(!solver.internal_ref().stat_tracers.is_empty());
+        res
+    }
+
+    #[test]
+    fn test_online_proof_checking_pigeonhole_all_modes() {
+        // Online proof checking ('check' + 'checkproof') in all
+        // three modes (1=DRAT checker, 2=LRAT checker, 3=both) on
+        // UNSAT pigeonhole instances: the correct UNSAT result must
+        // be returned and no checker may abort.  A SAT pigeonhole
+        // instance is checked too.
+        for checkproof in [1, 2, 3] {
+            assert_eq!(
+                solve_with_checkproof(&pigeonhole_clauses(5, 4), checkproof),
+                20,
+                "checkproof={}",
+                checkproof
+            );
+            assert_eq!(
+                solve_with_checkproof(&pigeonhole_clauses(4, 3), checkproof),
+                20,
+                "checkproof={}",
+                checkproof
+            );
+        }
+        assert_eq!(solve_with_checkproof(&pigeonhole_clauses(3, 3), 3), 10);
+    }
+
+    #[test]
+    fn test_online_proof_checking_elim_and_congruence_gates() {
+        // Gate-rich UNSAT instance: three AND gates with the same
+        // inputs (x=1, y=2; outputs z=3, w=4, u=5) plus units
+        // forcing a contradiction.  Preprocessing (gate extraction
+        // and congruence in 'preprocess_quickly', fast elimination
+        // in the pigeonhole test above) streams derived clauses
+        // with proof chains into the checkers.
+        let cnf = vec![
+            vec![-3, 1],
+            vec![-3, 2],
+            vec![-1, -2, 3],
+            vec![-4, 1],
+            vec![-4, 2],
+            vec![-1, -2, 4],
+            vec![-5, 1],
+            vec![-5, 2],
+            vec![-1, -2, 5],
+            vec![1],
+            vec![2],
+            vec![3],
+            vec![-4],
+            vec![-5],
+        ];
+        assert_eq!(solve_with_checkproof(&cnf, 3), 20);
+        assert_eq!(solve_with_checkproof(&cnf, 1), 20);
+        assert_eq!(solve_with_checkproof(&cnf, 2), 20);
+        // Small UNSAT instance whose middle variable has bounded
+        // resolvents (elimination in preprocessing).
+        let elim = vec![vec![1, 2], vec![-1, 2], vec![1, -2], vec![-1, -2]];
+        assert_eq!(solve_with_checkproof(&elim, 3), 20);
+    }
+
+    #[test]
+    fn test_online_proof_checking_only_with_check_and_checkproof() {
+        // Without 'check' (or without 'checkproof') no checker is
+        // connected and solving is unchanged.
+        let mut solver = Solver::new();
+        assert!(solver.set("checkproof", 3));
+        for clause in pigeonhole_clauses(4, 3) {
+            solver.clause(&clause);
+        }
+        assert!(solver.internal_ref().stat_tracers.is_empty());
+        assert_eq!(solver.solve(), 20);
+
+        let mut solver = Solver::new();
+        assert!(solver.set("check", 1));
+        assert!(solver.set("checkproof", 0));
+        for clause in pigeonhole_clauses(4, 3) {
+            solver.clause(&clause);
+        }
+        assert!(solver.internal_ref().stat_tracers.is_empty());
+        assert_eq!(solver.solve(), 20);
+    }
+
+    #[test]
+    fn test_online_proof_checking_incremental() {
+        // The checkers persist across solves: SAT first, then add a
+        // fourth pigeon (variables 10..12 for holes 0..2 in the
+        // 'pigeonhole_clauses' numbering with 3 holes) to make the
+        // instance UNSAT and solve again.
+        let mut solver = Solver::new();
+        assert!(solver.set("check", 1));
+        assert!(solver.set("checkproof", 3));
+        for clause in pigeonhole_clauses(3, 3) {
+            solver.clause(&clause);
+        }
+        assert_eq!(solver.solve(), 10);
+        let var = |p: i32, h: i32| p * 3 + h + 1;
+        solver.clause(&[var(3, 0), var(3, 1), var(3, 2)]);
+        for h in 0..3 {
+            for p in 0..3 {
+                solver.clause(&[-var(3, h), -var(p, h)]);
+            }
+        }
+        assert_eq!(solver.solve(), 20);
     }
 
     #[test]
