@@ -97,6 +97,7 @@ mod tracer;
 pub mod cadical;
 pub mod mobical;
 mod ccadical;
+mod cppabi;
 mod ipasir;
 mod exttoint;
 mod ipasir2;

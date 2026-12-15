@@ -16,4 +16,7 @@ set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
-CADICAL_ROOT="${CADICAL_ROOT:-$ROOT}" cargo test "$@"
+# NOTE: '--test-threads=1' is required: mobical's fork-based execution
+# tests fork() from the test process, which is only safe when no other
+# test threads are running (a forked child inherits locked mutexes).
+CADICAL_ROOT="${CADICAL_ROOT:-$ROOT}" cargo test "$@" -- --test-threads=1

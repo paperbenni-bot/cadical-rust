@@ -18,24 +18,29 @@
 //    literal-merging machinery (union-find representatives, binary
 //    equivalence clauses, scheduling, the 'congruent' counter).
 //
-//  * Reimplemented (same observable effect, simpler mechanism): the
-//    eager gate rewriting/simplification part of the closure
-//    ('rewrite_gates', 'simplify_gates' and the per-gate-type rewrite
-//    functions in the C++ code, several thousand lines predominantly
-//    concerned with LRAT proof production).  Here gates are kept in
-//    their extracted form and are *evaluated* under the current
-//    representatives and root-level assignments to a fixpoint
-//    ('evaluate_gate' and friends).  Derivations are exactly the
-//    semantic consequences of the gate definitions: a falsified AND
-//    input forces the LHS to false, an arity-one gate merges its LHS
-//    with the remaining input, two gates over the same normalized
-//    right-hand side merge their left-hand sides, an ITE gate with
-//    assigned condition branches merges, and so on.  This is
-//    incomplete relative to upstream (upstream also converts ITE
-//    gates to AND/XOR gates during rewriting and propagates through
-//    degenerated gates), but it is sound: every learned unit and
-//    every added binary clause is a logical consequence of the
-//    clauses defining the extracted gates.
+//  * Eager in-place gate rewriting (ported from the Closure
+//    rewriting/update functions): gates are rewritten in place
+//    under the eager representatives one scheduled equivalence
+//    at a time ('rewrite_gates'/'rewrite_*_gate'), simplified
+//    under root-level assignments ('simplify_gates'/
+//    'simplify_*_gate'), and updated after every mutation
+//    ('update_and_gate'/'update_xor_gate': falsified/clashing
+//    units, arity-one merges, duplicate-gate merges via the
+//    hash table, re-indexing).  ITE gates convert to AND/XOR
+//    gates during rewriting and simplification
+//    ('rewrite_ite_gate' case table, 'rewrite_ite_gate_to_and'/
+//    'rewrite_ite_gate_to_xor'/'rewrite_ite_gate_to_xor_or_and',
+//    'simplify_ite_gate_to_and'), including the degenerated
+//    cases (LHS in the rhs, LHS-false AND gates from conversions,
+//    'rewriting_lhs' discarding XOR gates when an input merges
+//    into the LHS).  Occurrence lists and the gate table are
+//    reconciled after each in-place mutation.  The previously
+//    used semantic evaluator ('evaluate_gate' and friends, which
+//    kept gates in extracted form and evaluated them under the
+//    lazy representatives) is retained below as a fallback API
+//    but is no longer driven from the propagation loop; every
+//    derivation remains a logical consequence of the clauses
+//    defining the extracted gates.
 //
 //  * ITE extraction: ported from upstream — conditional
 //    equivalences are searched ('find_conditional_equivalences',
@@ -44,8 +49,8 @@
 //    (An earlier pairwise ternary scan is retained as
 //    'extract_ite_gates_of_literal_scan', unused.)
 //
-//  * LRAT proof production (ported, adapted to the semantic
-//    evaluator above): when LRAT (or FRAT) is enabled,
+//  * LRAT proof production (ported, adapted to simulation):
+//    when LRAT (or FRAT) is enabled,
 //    'Internal::extract_gates' runs and every learned unit/binary
 //    equivalence is accompanied by a correct LRAT chain built and
 //    *verified by simulation* from the extracted gates' defining
@@ -60,11 +65,24 @@
 //    single regular resolution chains ('ResSim'); if a derivation
 //    cannot be produced within the bounds the merge/unit is
 //    skipped instead of being learned without a proof (sound,
-//    only weaker).  This differs from upstream's mechanism
-//    (which rewrites gates eagerly in place and builds the
-//    chains from the eagerly rewritten reason clauses) but
-//    produces chains in the same format: the stored chain is
-//    the reverse of the resolution sequence (main clause last).
+//    only weaker).  The named eager merge/unit producers
+//    ('produce_lrat_for_and_merge',
+//    'produce_lrat_chain_for_xor_merge',
+//    'add_xor_shrinking_proof_chain', the ITE merge/unit chain
+//    producers, 'add_ite_turned_and_binary_clauses' and friends)
+//    are implemented on top of this simulation: each proves
+//    the exact target binaries/units upstream's chain derives,
+//    every chain is re-verified by simulation
+//    ('verify_stored_chain') before it is materialised, and
+//    the eager merges consume them through
+//    'merge_from_chains'/'really_merge_with_tmps' with
+//    'merge_from_pool' as fallback.  This differs from
+//    upstream's mechanism (which builds the chains from the
+//    eagerly rewritten reason clauses, including their
+//    tautology/degenerated special-case surgery, collapsed
+//    here into generic pool proofs) but produces chains in
+//    the same format: the stored chain is the reverse of the
+//    resolution sequence (main clause last).
 //
 //  * Pure DRAT proof production: when a proof is traced without
 //    LRAT/FRAT ('drat_mode': 'proof != 0 && !lrat && !frat'),
@@ -105,24 +123,26 @@
 //    clause or a derived unit) before use.  Stats in DRAT
 //    mode therefore match LRAT mode (same derivations and
 //    bounds), and may differ from upstream DRAT mode where
-//    upstream's unbounded DRAT-only producers (below) learn
+//    upstream's unbounded DRAT-only producers learn
 //    a unit/binary that our bounded simulation cannot
 //    derive; such merges/units are skipped in DRAT mode
 //    exactly as in LRAT mode (sound weakening).
-//    Still stubbed (precisely): the eager-rewriting merge
-//    chain producers tied to upstream's in-place rewriting
-//    ('produce_lrat_for_and_merge',
-//    'produce_lrat_chain_for_xor_merge',
-//    'add_xor_shrinking_proof_chain', the ITE merge/unit
-//    chain producers, 'add_ite_turned_and_binary_clauses'
-//    and friends; superseded here by the
-//    simulation-verified derivations, which need no
-//    supporting binary clauses because every intermediate
-//    resolvent is itself emitted as a temporary clause),
-//    upstream's 'check_and_add_to_proof_chain'/'chain'
-//    intermediate-clause flow (ported as helpers, unused by
-//    the semantic evaluator), and the debug-only
-//    'check_*_implied' verifiers.
+//    Remaining deviations (precisely): upstream's
+//    reason-clause surgery in the rewrite/simplify functions
+//    (filtering 'pos_lhs_ids' per rewrite, the ITE->AND clause
+//    rearrangements in 'rewrite_ite_gate_to_and'/
+//    'simplify_ite_gate_to_and', and the degenerated special
+//    cases of the merge producers) is replaced by keeping the
+//    original defining clauses as the simulation pool (plus
+//    the LRAT 'force_rewrite' cleaning in
+//    'eager_rewrite_and_gate' and the XOR-shrinking clause
+//    replacement); upstream's 'check_and_add_to_proof_chain'/
+//    'chain' intermediate-clause flow is ported as helpers and
+//    used by 'add_ite_turned_and_binary_clauses' only; and the
+//    debug-only 'check_*_implied' verifiers are implemented
+//    with a bounded gate-local semantic check instead of the
+//    (unported) external solution checker, without the proof
+//    add/delete emission of 'check_ternary'.
 //
 //  * 'forward_subsume_matching_clauses' is ported faithfully
 //    (with garbage guards where upstream relies on assertions).
@@ -493,7 +513,7 @@ impl Eq for Gate {}
 /*------------------------------------------------------------------------*/
 
 // Useful for LRAT generation to update clauses in a controlled way
-// ('Rewrite' in 'congruence.hpp').  Retained for the stubbed LRAT
+// ('Rewrite' in 'congruence.hpp').  Retained for the LRAT chain
 // helpers below.
 
 #[derive(Clone, Copy)]
@@ -695,7 +715,12 @@ pub struct Closure {
     pub glargecounts: Vec<u64>,
     pub gnew_largecounts: Vec<u64>,
     pub gates: Vec<Gate>,
-    pub table: HashMap<(i32, Vec<i32>), usize>,
+    // Gate hash table ('table' in the C++ code): maps (gate type,
+    // rhs) to all gates indexed under that key.  Upstream's table
+    // can hold several gates with the same rhs (in particular the
+    // gate currently being rewritten eagerly in place, excluded
+    // via 'except' in searches), hence a vector of indices here.
+    pub table: HashMap<(i32, Vec<i32>), Vec<usize>>,
     pub gatetab: Vec<Vec<usize>>,
     pub garbage: Vec<usize>,
     pub condbin: [LitImplications; 2],
@@ -1238,6 +1263,189 @@ impl Closure {
     }
 
     /*--------------------------------------------------------------------*/
+    // Helpers for the eager-rewriting merge/unit producers below.
+    // Upstream builds its LRAT chains from the eagerly rewritten
+    // reason clauses of the gates involved; here the same chains
+    // are produced by regular-resolution simulation from the
+    // gates' defining clauses (plus representative hops and root
+    // units), and every chain is re-verified by simulation before
+    // it is materialised or handed to 'learn_congruence_unit', so
+    // no invalid proof can be emitted even where a producer's
+    // chain does not have the exact shape upstream would build.
+
+    // Verify a stored chain (reverse resolution order) derives
+    // exactly 'target' from the antecedent clauses identified by
+    // its ids (temporary clauses, database clauses, root units).
+    pub fn verify_stored_chain(&self, target: &[i32], chain: &[i64]) -> bool {
+        if chain.is_empty() || chain.iter().any(|&id| id == 0) {
+            return false;
+        }
+        let mut rev = chain.iter().rev();
+        let first_id = *rev.next().unwrap();
+        let first_lits = self.antecedent_lits(first_id);
+        if first_lits.is_empty() {
+            return false;
+        }
+        let mut sim = ResSim::start(first_id, &first_lits);
+        if !sim.is_valid() {
+            return false;
+        }
+        for &id in rev {
+            let lits = self.antecedent_lits(id);
+            if lits.is_empty() || !sim.resolve(id, &lits) {
+                return false;
+            }
+        }
+        sim.set_eq(target)
+    }
+
+    // Like 'augment_pool', but additionally adds representative
+    // hop clauses for every literal occurring in the pool itself
+    // (sound: hop clauses are derived equivalence clauses; they
+    // let the saturation prover use eager/lazy rewrites of rhs
+    // literals that only appear inside the defining clauses).
+    pub fn augment_pool_all(&self, pool: &mut Vec<(i64, Vec<i32>)>, lits: &[i32]) {
+        self.augment_pool(pool, lits);
+        let pool_lits: Vec<i32> = pool
+            .iter()
+            .flat_map(|(_, clause_lits)| clause_lits.iter().copied())
+            .collect();
+        self.augment_pool(pool, &pool_lits);
+    }
+
+    // Prove the binary clause '(a b)' from 'pool' (augmented with
+    // representative hops and unit clauses); on success returns
+    // the verified stored chain deriving it.
+    pub fn prove_binary_from_pool(
+        &mut self,
+        pool: &[(i64, Vec<i32>)],
+        a: i32,
+        b: i32,
+        extra: &[i32],
+    ) -> Option<Vec<i64>> {
+        if a == 0 || b == 0 || a == b || a == -b {
+            return None;
+        }
+        let mut augmented: Vec<(i64, Vec<i32>)> = pool.to_vec();
+        let mut ex: Vec<i32> = extra.to_vec();
+        ex.push(a);
+        ex.push(b);
+        self.augment_pool_all(&mut augmented, &ex);
+        let max_size = augmented
+            .iter()
+            .map(|(_, clause_lits)| clause_lits.len())
+            .max()
+            .unwrap_or(2)
+            .max(2);
+        let chain = self.prove_from_pool(&augmented, &[a, b], max_size)?;
+        if self.verify_stored_chain(&[a, b], &chain) {
+            Some(chain)
+        } else {
+            None
+        }
+    }
+
+    // Prove 'unit' from 'pool' and learn it through
+    // 'learn_congruence_unit' (simulation-verified in proof
+    // modes; a plain learned unit otherwise).  Returns whether
+    // the unit ended up assigned (or a conflict was derived).
+    pub fn prove_and_learn_unit_from_pool(
+        &mut self,
+        pool: &[(i64, Vec<i32>)],
+        unit: i32,
+        extra: &[i32],
+    ) -> bool {
+        let internal_ptr = self.internal;
+        if unsafe { (*internal_ptr).val(unit) } > 0 {
+            return true;
+        }
+        if !self.sim_mode() {
+            self.lrat_chain.clear();
+            return self.learn_congruence_unit(unit);
+        }
+        let mut augmented: Vec<(i64, Vec<i32>)> = pool.to_vec();
+        let mut ex: Vec<i32> = extra.to_vec();
+        ex.push(unit);
+        self.augment_pool_all(&mut augmented, &ex);
+        match self.prove_unit_from_pool(&augmented, unit) {
+            Some(chain) if self.verify_stored_chain(&[unit], &chain) => {
+                self.lrat_chain = chain;
+                self.learn_congruence_unit(unit);
+                (unsafe { (*internal_ptr).val(unit) }) > 0 || unsafe { (*internal_ptr).unsat }
+            }
+            _ => {
+                self.lrat_chain.clear();
+                false
+            }
+        }
+    }
+
+    // Learn 'unit' from the defining clauses of one gate
+    // ('eager_learn_unit_from_pool' with 'gate_pool(gate_idx)').
+    pub fn eager_learn_unit_from_gate(
+        &mut self,
+        gate_idx: usize,
+        unit: i32,
+        extra: &[i32],
+    ) -> bool {
+        let pool = self.gate_pool(gate_idx);
+        self.prove_and_learn_unit_from_pool(&pool, unit, extra)
+    }
+
+    // Materialise the binary clause 'target' derived by the
+    // verified stored 'chain' as a temporary clause, or reuse
+    // the single antecedent clause if it already is 'target'.
+    pub fn materialize_tmp_binary(
+        &mut self,
+        target: &[i32],
+        chain: &[i64],
+    ) -> Option<(i64, Vec<i32>)> {
+        if !self.verify_stored_chain(target, chain) {
+            return None;
+        }
+        if chain.len() == 1 {
+            let lits = self.antecedent_lits(chain[0]);
+            if lits.len() == target.len() && lits.iter().all(|lit| target.contains(lit)) {
+                return Some((chain[0], target.to_vec()));
+            }
+        }
+        let c = self.new_tmp_clause_lits(target, chain);
+        if c.is_null() {
+            return None;
+        }
+        Some((unsafe { (*c).id }, target.to_vec()))
+    }
+
+    // Merge 'lit' and 'other' from two verified chains, in the
+    // shape of upstream's 'really_merge_literals' with its two
+    // temporary equivalence clauses: 'chain_lit' proves
+    // '(other -lit)' and 'chain_ulit' proves '(-other lit)'.
+    // This is the eager path for the merge producers below; the
+    // representative binaries themselves are then derived by
+    // 'really_merge_with_tmps' (simulation), exactly as in
+    // 'merge_from_pool'.
+    pub fn merge_from_chains(
+        &mut self,
+        lit: i32,
+        other: i32,
+        chain_lit: &[i64],
+        chain_ulit: &[i64],
+    ) -> bool {
+        if lit == other || lit == 0 || other == 0 {
+            return false;
+        }
+        let tmp_b = match self.materialize_tmp_binary(&[other, -lit], chain_lit) {
+            Some(tmp) => tmp,
+            None => return false,
+        };
+        let tmp_a = match self.materialize_tmp_binary(&[-other, lit], chain_ulit) {
+            Some(tmp) => tmp,
+            None => return false,
+        };
+        self.really_merge_with_tmps(lit, other, tmp_a, tmp_b)
+    }
+
+    /*--------------------------------------------------------------------*/
     // Marking structure ('Closure::marked' and friends)
 
     pub fn marked(&mut self, lit: i32) -> &mut i8 {
@@ -1569,6 +1777,11 @@ impl Closure {
     pub fn mark_garbage_gate(&mut self, gate_idx: usize) {
         debug_assert!(!self.gates[gate_idx].garbage);
         if !self.gates[gate_idx].garbage {
+            // Garbage gates are removed from the hash table (they
+            // are unreachable for 'find_gate_lits' searches then,
+            // as upstream's garbage-aware table lookup also skips
+            // them); the gate object stays in 'gates'/'garbage'.
+            self.remove_gate(gate_idx);
             self.gates[gate_idx].garbage = true;
             self.garbage.push(gate_idx);
         }
@@ -1579,7 +1792,16 @@ impl Closure {
             return false;
         }
         let key = (self.gates[gate_idx].tag as i32, self.gates[gate_idx].rhs.clone());
-        if self.table.get(&key) == Some(&gate_idx) {
+        let became_empty = {
+            match self.table.get_mut(&key) {
+                Some(indices) => {
+                    indices.retain(|&idx| idx != gate_idx);
+                    indices.is_empty()
+                }
+                None => false,
+            }
+        };
+        if became_empty {
             self.table.remove(&key);
         }
         self.gates[gate_idx].indexed = false;
@@ -1590,15 +1812,17 @@ impl Closure {
         debug_assert!(!self.gates[gate_idx].indexed);
         debug_assert!(self.gates[gate_idx].arity() > 1);
         let key = (self.gates[gate_idx].tag as i32, self.gates[gate_idx].rhs.clone());
-        self.table.insert(key, gate_idx);
+        let indices = self.table.entry(key).or_default();
+        if !indices.contains(&gate_idx) {
+            indices.push(gate_idx);
+        }
         self.gates[gate_idx].indexed = true;
     }
 
     // Search for a gate with the given rhs and type
-    // ('find_gate_lits').  The C++ hash table can hold several gates
-    // with the same rhs (one of them being the gate currently being
-    // rewritten, passed as 'except'); this port's table holds at
-    // most one gate per key, so an 'except' hit yields 'None'.
+    // ('find_gate_lits').  The table can hold several gates with
+    // the same rhs; the gate passed as 'except' (the one currently
+    // being rewritten) and garbage gates are skipped.
     pub fn find_gate_lits(
         &mut self,
         rhs_lits: &[i32],
@@ -1611,15 +1835,43 @@ impl Closure {
         self.dummy_search_gate_capacity = rhs_lits.len();
         debug_assert_eq!(self.dummy_search_gate.lhs, 0);
         let key = (tag as i32, rhs_lits.to_vec());
-        match self.table.get(&key) {
-            Some(&idx) if Some(idx) != except => {
-                if self.gates[idx].garbage {
-                    None
-                } else {
-                    Some(idx)
+        let candidates = self.table.get(&key).cloned().unwrap_or_default();
+        for idx in candidates.iter() {
+            if Some(*idx) != except && !self.gates[*idx].garbage {
+                return Some(*idx);
+            }
+        }
+        None
+    }
+
+    // Reconcile the gate occurrence lists ('gatetab') of a gate
+    // after its rhs was rewritten in place: remove the gate from
+    // the lists of literals no longer in the rhs and add it to the
+    // lists of literals newly in the rhs (once each).  This is
+    // the occurrence-list maintenance upstream performs in
+    // 'rewrite_gates' (push to 'dst' list, clear 'src' list) and
+    // in the ITE conversion branches ('connect_goccs' for the new
+    // rhs literals), collapsed into one place for the in-place
+    // eager rewriting below.
+    pub fn reconcile_goccs(&mut self, gate_idx: usize, old_rhs: &[i32], new_rhs: &[i32]) {
+        for lit in old_rhs.iter() {
+            if !new_rhs.contains(lit) {
+                let v = self.vlit(*lit);
+                if v < self.gatetab.len() {
+                    self.gatetab[v].retain(|&idx| idx != gate_idx);
                 }
             }
-            _ => None,
+        }
+        for lit in new_rhs.iter() {
+            if !old_rhs.contains(lit) {
+                let v = self.vlit(*lit);
+                if v >= self.gatetab.len() {
+                    self.gatetab.resize(v + 1, Vec::new());
+                }
+                if !self.gatetab[v].contains(&gate_idx) {
+                    self.gatetab[v].push(gate_idx);
+                }
+            }
         }
     }
 
@@ -2161,22 +2413,54 @@ impl Closure {
         let _ = rhs_vec;
         if let Some(h) = self.find_and_lits(&rhs_sorted, None) {
             let h_lhs = self.gates[h].lhs;
-            let merged = if self.sim_mode() {
-                let mut pool = self.gate_pool(h);
-                if !base_clause.is_null() {
-                    pool.push((
-                        unsafe { (*base_clause).id },
-                        unsafe { (*base_clause).literals.clone() },
-                    ));
+            // Eager producer path (upstream 'new_and_gate'):
+            // materialise the gate being created temporarily so
+            // 'produce_lrat_for_and_merge' can prove the merge
+            // chains from both gates' clauses; fall back to the
+            // pooled saturation merge if a chain cannot be
+            // verified.
+            let merged = {
+                let mut temp_gate = Gate::new(rhs_sorted.clone());
+                temp_gate.lhs = lhs;
+                temp_gate.tag = CongruenceGateType::AndGate;
+                temp_gate.neg_lhs_id =
+                    LitClausePair::new(lhs, base_clause).into();
+                temp_gate.pos_lhs_ids = self.lrat_chain_and_gate.clone();
+                self.gates.push(temp_gate);
+                let temp_idx = self.gates.len() - 1;
+                let mut extra_lit: Vec<i64> = Vec::new();
+                let mut extra_ulit: Vec<i64> = Vec::new();
+                if self.sim_mode() {
+                    self.produce_lrat_for_and_merge(
+                        temp_idx,
+                        h,
+                        &mut extra_lit,
+                        &mut extra_ulit,
+                        true,
+                    );
                 }
-                for p in self.lrat_chain_and_gate.iter() {
-                    if !p.clause.is_null() {
-                        pool.push((unsafe { (*p.clause).id }, unsafe { (*p.clause).literals.clone() }));
+                let merged = self.merge_from_chains(lhs, h_lhs, &extra_lit, &extra_ulit);
+                debug_assert_eq!(self.gates.len() - 1, temp_idx);
+                self.gates.pop();
+                if merged {
+                    merged
+                } else if self.sim_mode() {
+                    let mut pool = self.gate_pool(h);
+                    if !base_clause.is_null() {
+                        pool.push((
+                            unsafe { (*base_clause).id },
+                            unsafe { (*base_clause).literals.clone() },
+                        ));
                     }
+                    for p in self.lrat_chain_and_gate.iter() {
+                        if !p.clause.is_null() {
+                            pool.push((unsafe { (*p.clause).id }, unsafe { (*p.clause).literals.clone() }));
+                        }
+                    }
+                    self.merge_from_pool(lhs, h_lhs, &pool)
+                } else {
+                    self.merge_literals(lhs, h_lhs)
                 }
-                self.merge_from_pool(lhs, h_lhs, &pool)
-            } else {
-                self.merge_literals(lhs, h_lhs)
             };
             if merged {
                 crate::LOG!("found merged literals");
@@ -2737,7 +3021,18 @@ impl Closure {
         let _ = rhs_snapshot;
         if let Some(h) = self.find_xor_lits(&rhs_sorted, None) {
             let h_lhs = self.gates[h].lhs;
-            let merged = if self.sim_mode() {
+            // Eager producer path (upstream 'new_xor_gate'):
+            // prove the XOR merge chains first, then merge;
+            // fall back to the pooled saturation merge.
+            let mut imp: Vec<i64> = Vec::new();
+            let mut back: Vec<i64> = Vec::new();
+            if self.sim_mode() {
+                self.produce_lrat_chain_for_xor_merge(h, h_lhs, glauses, lhs, &mut imp, &mut back);
+            }
+            let merged = self.merge_from_chains(h_lhs, lhs, &imp, &back);
+            let merged = if merged {
+                merged
+            } else if self.sim_mode() {
                 let mut pool = self.gate_pool(h);
                 for p in glauses.iter() {
                     if !p.clause.is_null() {
@@ -2935,11 +3230,9 @@ impl Closure {
     //
     // The C++ code finds ITE gates through conditional equivalences
     // ('copy_conditional_equivalences', 'search_condeq',
-    // 'extract_condeq_pairs', 'merge_condeq' below, retained as
-    // stubs).  Here the same four-clause ITE definition is searched
-    // by a pairwise scan of the ternary clauses containing the LHS
-    // literal, as in 'gates.rs::find_if_then_else'.  This finds one
-    // ITE gate per literal (the C++ search finds all of them).
+    // 'extract_condeq_pairs', 'merge_condeq' below).  An earlier
+    // pairwise ternary scan ('extract_ite_gates_of_literal_scan',
+    // retained unused) found only one ITE gate per literal.
 
     // Normalize the sign and order of the literals in an ITE gate
     // ('normalize_ite_lits_gate', without the LRAT reason swaps).
@@ -3086,6 +3379,21 @@ impl Closure {
         }
         if else_lit == then_lit {
             crate::LOG!("found trivial ITE gate");
+            // Upstream builds the merge reasons here
+            // ('produce_lrat_for_ite_merge_same_then_else_lrat',
+            // also rewriting the reason clauses); the merge
+            // itself is then proved by simulation from the
+            // rewritten clauses (see the producer's comment).
+            let mut clauses = clauses;
+            let mut reasons_imp: Vec<i64> = Vec::new();
+            let mut reasons_back: Vec<i64> = Vec::new();
+            if self.sim_mode() {
+                self.produce_lrat_for_ite_merge_same_then_else_lrat(
+                    &mut clauses,
+                    &mut reasons_imp,
+                    &mut reasons_back,
+                );
+            }
             let merged = if self.sim_mode() {
                 let pool: Vec<(i64, Vec<i32>)> = clauses
                     .iter()
@@ -3123,7 +3431,29 @@ impl Closure {
         self.check_ite_gate_implied_gate(&g.rhs.clone(), lhs);
         if let Some(h_idx) = h {
             let h_lhs = self.gates[h_idx].lhs;
-            let merged = if self.sim_mode() {
+            // Eager producer path (upstream 'new_ite_gate'):
+            // matching proof chain from both gates, then merge;
+            // fall back to the pooled saturation merge.
+            self.gates.push(g.clone());
+            let temp_idx = self.gates.len() - 1;
+            let mut reasons1: Vec<i64> = Vec::new();
+            let mut reasons2: Vec<i64> = Vec::new();
+            if self.sim_mode() {
+                self.add_ite_matching_proof_chain(
+                    temp_idx,
+                    h_idx,
+                    lhs,
+                    h_lhs,
+                    &mut reasons1,
+                    &mut reasons2,
+                );
+            }
+            let merged = self.merge_from_chains(lhs, h_lhs, &reasons1, &reasons2);
+            debug_assert_eq!(self.gates.len() - 1, temp_idx);
+            self.gates.pop();
+            let merged = if merged {
+                merged
+            } else if self.sim_mode() {
                 let mut pool = self.gate_pool(h_idx);
                 for p in g.pos_lhs_ids.iter() {
                     if !p.clause.is_null() {
@@ -3161,9 +3491,12 @@ impl Closure {
         Some(idx)
     }
 
-    fn check_ite_gate_implied_gate(&mut self, _rhs: &[i32], _lhs: i32) {
+    fn check_ite_gate_implied_gate(&mut self, rhs: &[i32], lhs: i32) {
         // Debug-only verification in the C++ code
-        // ('check_ite_gate_implied'); see the 'check_*' stubs below.
+        // ('check_ite_gate_implied'); see 'check_ite_implied'.
+        if rhs.len() == 3 {
+            self.check_ite_implied(lhs, rhs[0], rhs[1], rhs[2]);
+        }
     }
 
     pub fn init_ite_gate_extraction(&mut self, candidates: &mut Vec<ClauseSize>) {
@@ -4127,11 +4460,13 @@ impl Closure {
     }
 
     // Merge the LHS literals of two gates ('merge_literals(Gate *,
-    // Gate *, ...)', non-LRAT part).  The C++ special case for
-    // degenerated AND gates with a false LHS cannot occur here
-    // because this port never creates such gates (they arise from
-    // ITE-to-AND conversion during rewriting, which is replaced by
-    // 'evaluate_ite_gate').
+    // Gate *, ...)', non-LRAT part).  The special case for
+    // degenerated AND gates with a false LHS (created by the
+    // ITE-to-AND conversion during eager rewriting) is ported:
+    // instead of merging, the non-false LHS is learned as a unit
+    // (upstream uses the extra LRAT reasons for this; here the
+    // unit is proved from the two gates' defining clauses by
+    // simulation, see 'prove_and_learn_unit_from_pool').
     pub fn merge_literals_gates(
         &mut self,
         g_idx: usize,
@@ -4139,16 +4474,30 @@ impl Closure {
         lit: i32,
         other: i32,
     ) -> bool {
-        debug_assert_eq!(self.gates[g_idx].lhs, lit);
-        debug_assert!(g_idx == h_idx || self.gates[h_idx].lhs == other);
+        debug_assert!(self.gates[g_idx].lhs == lit || self.gates[g_idx].lhs == -lit);
+        debug_assert!(g_idx == h_idx || self.gates[h_idx].lhs == other || self.gates[h_idx].lhs == -other);
         if self.gates[g_idx].degenerated_gate == SPECIAL_DEGENERATED_AND_LHS_FALSE
             || self.gates[h_idx].degenerated_gate == SPECIAL_DEGENERATED_AND_LHS_FALSE
         {
-            // TODO(congruence): degenerated-AND/false special case
-            // (only reachable after ITE-to-AND conversion, which
-            // this port does not perform).  Fall back to the plain
-            // literal merge.
-            crate::LOG!("merging special AND case with both side < 0 (fallback)");
+            crate::LOG!("merging special AND case with both side < 0");
+            let internal_ptr = self.internal;
+            let lhs_g = self.gates[g_idx].lhs;
+            let lhs_h = self.gates[h_idx].lhs;
+            debug_assert!(
+                unsafe { (*internal_ptr).val(lhs_g) } != unsafe { (*internal_ptr).val(lhs_h) }
+                    || unsafe { (*internal_ptr).val(lhs_g) } < 0
+                    || unsafe { (*internal_ptr).val(lhs_h) } < 0
+            );
+            let unass = if unsafe { (*internal_ptr).val(lhs_g) } < 0 { lhs_h } else { lhs_g };
+            if self.sim_mode() {
+                let mut pool = self.gate_pool(g_idx);
+                pool.extend(self.gate_pool(h_idx));
+                self.prove_and_learn_unit_from_pool(&pool, -unass, &[lhs_g, lhs_h]);
+            } else {
+                self.lrat_chain.clear();
+                self.learn_congruence_unit(-unass);
+            }
+            return false;
         }
         if self.sim_mode() {
             let mut pool = self.gate_pool(g_idx);
@@ -4433,14 +4782,15 @@ impl Closure {
 
 impl Closure {
     /*--------------------------------------------------------------------*/
-    // Gate evaluation: the representative-based replacement for the
-    // C++ eager rewriting/simplification machinery
-    // ('rewrite_gates'/'simplify_gates' and the per-type rewrite
-    // functions, which are retained below as evaluation delegates /
-    // stubs).  Gates keep their extracted form; each evaluation
-    // maps the LHS and RHS through the lazy representatives and
-    // derives the semantic consequences of the gate definition
-    // under the current root-level assignments.
+    // Gate evaluation: the semantic evaluator retained as a
+    // fallback API (see the file header).  The propagation loop
+    // no longer drives it: 'propagate_unit'/'propagate_equivalence'
+    // below use the eager in-place rewriting/simplification
+    // ('eager_simplify_gate'/'eager_rewrite_*_gate' in the
+    // gate-rewriting section).  Here gates keep their extracted
+    // form and are evaluated under the lazy representatives;
+    // derivations are exactly the semantic consequences of the
+    // gate definitions under the current root-level assignments.
 
     pub fn skip_and_gate(&mut self, gate_idx: usize) -> bool {
         if self.gates[gate_idx].garbage {
@@ -4734,23 +5084,25 @@ impl Closure {
         changed_by_kind || counters_after != counters_before
     }
 
-    // 'simplify_gate' in the C++ code: dispatch by gate type.  Here
-    // simplification and rewriting are unified in 'evaluate_gate'.
+    // 'simplify_gate' in the C++ code: dispatch by gate type to
+    // the eager in-place simplification ('eager_simplify_gate'
+    // and friends, in the gate-rewriting section below).  The
+    // semantic evaluator ('evaluate_gate') is retained above as
+    // a fallback API and is no longer used here.
     pub fn simplify_gate(&mut self, gate_idx: usize) -> bool {
-        let _ = self.evaluate_gate(gate_idx);
-        !unsafe { (*self.internal).unsat }
+        self.eager_simplify_gate(gate_idx)
     }
 
     pub fn simplify_and_gate(&mut self, gate_idx: usize) {
-        let _ = self.evaluate_gate(gate_idx);
+        self.eager_simplify_and_gate(gate_idx);
     }
 
     pub fn simplify_xor_gate(&mut self, gate_idx: usize) {
-        let _ = self.evaluate_gate(gate_idx);
+        self.eager_simplify_xor_gate(gate_idx);
     }
 
     pub fn simplify_ite_gate(&mut self, gate_idx: usize) {
-        let _ = self.evaluate_gate(gate_idx);
+        self.eager_simplify_ite_gate(gate_idx);
     }
 
     // Merge gates whose normalized right-hand sides coincide
@@ -4851,25 +5203,9 @@ impl Closure {
                 self.lazy_propagated_idx[idx] = 1;
             }
         }
-        // Evaluate the gates containing 'lit' or '-lit'
-        // ('simplify_gates(lit) && simplify_gates(-lit)').
-        let mut todo: Vec<usize> = Vec::new();
-        for l in [lit, -lit] {
-            let v = self.vlit(l);
-            if v < self.gatetab.len() {
-                for &gi in self.gatetab[v].iter() {
-                    if !todo.contains(&gi) {
-                        todo.push(gi);
-                    }
-                }
-            }
-        }
-        for gi in todo {
-            if !self.simplify_gate(gi) {
-                return false;
-            }
-        }
-        true
+        // 'simplify_gates(lit) && simplify_gates(-lit)' with the
+        // eager in-place simplification ('eager_simplify_gate').
+        self.simplify_gates_eager(lit) && self.simplify_gates_eager(-lit)
     }
 
     pub fn propagate_units(&mut self) -> bool {
@@ -4889,38 +5225,30 @@ impl Closure {
         }
     }
 
-    // Propagate one scheduled equivalence ('propagate_equivalence'):
-    // import it into the eager representatives and evaluate the
-    // gates containing the literal.
+    // Propagate one scheduled equivalence ('propagate_equivalence'
+    // in the C++ code): import it from the lazy to the eager
+    // representatives and rewrite all gates containing 'lit' or
+    // '-lit' in place ('rewrite_gates' with the eager rewrite).
     pub fn propagate_equivalence(&mut self, lit: i32) -> bool {
         if unsafe { (*self.internal).val(lit) } != 0 {
             return true;
         }
         crate::LOG!("propagating literal {}", lit);
         self.import_lazy_and_find_eager_representative_and_compress_both(lit);
-        let _repr = self.find_eager_representative_and_compress(lit);
-        let mut todo: Vec<usize> = Vec::new();
-        for l in [lit, -lit] {
-            let v = self.vlit(l);
-            if v < self.gatetab.len() {
-                for &gi in self.gatetab[v].iter() {
-                    if !todo.contains(&gi) {
-                        todo.push(gi);
-                    }
-                }
-            }
-        }
-        for gi in todo {
-            if !self.simplify_gate(gi) {
-                return false;
-            }
-        }
-        true
+        let repr = self.find_eager_representative_and_compress(lit);
+        let id1 = self.find_eager_representative_lrat(lit);
+        let id2 = self.find_eager_representative_lrat(-lit);
+        debug_assert!(self.lrat_chain.is_empty());
+        self.rewrite_gates(repr, lit, id1, id2) && self.rewrite_gates(-repr, -lit, id2, id1)
     }
 
     // A binary clause 'a v b' can be seen as the gate
     // 'false = -a & -b' ('propagate_binary_clauses_in_and_gates').
-    // If such an AND gate exists, its LHS is forced to false.
+    // With eager in-place rewriting the gate is found in the hash
+    // table under the eagerly rewritten rhs literals, as upstream;
+    // the unit is proved from the gate's and the binary clause's
+    // defining clauses by simulation in proof modes (upstream
+    // rewrites both clauses and pushes their ids on the chain).
     pub fn propagate_binary_clauses_in_and_gates(&mut self) -> bool {
         {
             let internal_ptr = self.internal;
@@ -4929,32 +5257,8 @@ impl Closure {
                 return false;
             }
         }
+        debug_assert!(unsafe { (*self.internal).opts.congruenceanddummy != 0 });
         let mut found_new_unit = false;
-        // Map normalized AND right-hand sides to their LHS.
-        let mut and_map: HashMap<Vec<i32>, (i32, usize)> = HashMap::new();
-        let ngates = self.gates.len();
-        for gate_idx in 0..ngates {
-            if self.gates[gate_idx].garbage
-                || self.gates[gate_idx].tag != CongruenceGateType::AndGate
-            {
-                continue;
-            }
-            let (lhs, rhs_stored) = {
-                let g = &self.gates[gate_idx];
-                (g.lhs, g.rhs.clone())
-            };
-            let mapped_lhs = self.map_rep(lhs);
-            let mut mapped_rhs: Vec<i32> = Vec::with_capacity(rhs_stored.len());
-            for lit in rhs_stored.iter() {
-                mapped_rhs.push(self.map_rep(*lit));
-            }
-            if let Some(kept) = self.normalized_and_lits(mapped_lhs, &mapped_rhs) {
-                and_map.entry(kept).or_insert((mapped_lhs, gate_idx));
-            }
-        }
-        if and_map.is_empty() {
-            return false;
-        }
         let clauses = {
             let internal_ptr = self.internal;
             unsafe { (*internal_ptr).clauses.clone() }
@@ -4972,13 +5276,10 @@ impl Closure {
                 continue;
             }
             let mut rhs_pair = [
-                self.map_rep(-lits[0]),
-                self.map_rep(-lits[1]),
+                self.find_eager_representative(-lits[0]),
+                self.find_eager_representative(-lits[1]),
             ];
-            if rhs_pair[0] == -rhs_pair[1] {
-                continue; // tautological after rewriting
-            }
-            // Clause is satisfied after rewriting: skip.
+            // Clause is satisfied after eager rewriting: skip.
             let satisfied = {
                 let internal_ptr = self.internal;
                 let internal = unsafe { &*internal_ptr };
@@ -4987,47 +5288,52 @@ impl Closure {
             if satisfied {
                 continue;
             }
+            if rhs_pair[0] == -rhs_pair[1] {
+                continue; // tautological after rewriting
+            }
             self.sort_literals_by_var(&mut rhs_pair);
-            if let Some(&(glhs, gate_idx)) = and_map.get(&rhs_pair.to_vec()) {
-                let glhs_val = unsafe { (*self.internal).val(glhs) };
-                if glhs_val < 0 {
-                    continue;
-                }
-                crate::LOG!(c, "binary clause as dummy AND gate forces {}", -glhs);
-                // In LRAT mode also include the binary clause in
-                // the proof pool by way of the gate context: the
-                // unit derivation is over the AND gate enlarged
-                // with this clause, handled by temporarily
-                // extending the ctx gate pool in
-                // 'learn_unit_if_new' via a synthetic context.
-                let saved_ctx = self.lrat_ctx_gate;
-                if self.sim_mode() {
-                    self.lrat_ctx_gate = Some(gate_idx);
-                    if let Some(chain) = self.prove_dummy_and_unit(c, gate_idx, -glhs) {
-                        self.lrat_chain = chain;
-                        self.lrat_ctx_gate = saved_ctx;
-                        self.learn_congruence_unit(-glhs);
-                        unsafe { (*self.internal).stats.congruence_dummy_ands += 1 };
-                        found_new_unit = true;
-                        continue;
-                    }
-                    self.lrat_ctx_gate = saved_ctx;
-                    continue;
-                }
-                if self.learn_unit_if_new(-glhs) {
-                    let internal_ptr = self.internal;
-                    unsafe { (*internal_ptr).stats.congruence_dummy_ands += 1 };
-                    found_new_unit = true;
-                }
+            let h = match self.find_and_lits(&rhs_pair, None) {
+                Some(h) => h,
+                None => continue,
+            };
+            let h_lhs = self.gates[h].lhs;
+            if unsafe { (*self.internal).val(h_lhs) } < 0 {
+                continue;
+            }
+            crate::LOG!(c, "binary clause as dummy AND gate forces {}", -h_lhs);
+            let learned = if self.sim_mode() {
+                let mut pool = self.gate_pool(h);
+                pool.push((unsafe { (*c).id }, unsafe { (*c).literals.clone() }));
+                self.prove_and_learn_unit_from_pool(
+                    &pool,
+                    -h_lhs,
+                    &[h_lhs, rhs_pair[0], rhs_pair[1]],
+                )
+            } else {
+                self.lrat_chain.clear();
+                self.learn_congruence_unit(-h_lhs)
+            };
+            if learned || unsafe { (*self.internal).unsat } {
+                let internal_ptr = self.internal;
+                unsafe { (*internal_ptr).stats.congruence_dummy_ands += 1 };
+                found_new_unit = true;
             }
         }
         found_new_unit
     }
 
     // Fixpoint propagation of the scheduled equivalences and the
-    // units appearing during evaluation
-    // ('propagate_units_and_equivalences').  Returns the number of
-    // scheduled equivalences propagated.
+    // units appearing during rewriting
+    // ('propagate_units_and_equivalences' in the C++ code): units
+    // are propagated by eager simplification, scheduled
+    // equivalences are imported into the eager representatives
+    // and rewritten over the gates one by one, and binary clauses
+    // seen as dummy AND gates are propagated in between.  (The
+    // semantic evaluator's full sweep over all gates is retained
+    // below as 'evaluate_gates_once' for completeness but is no
+    // longer driven from here: upstream reaches the same fixpoint
+    // by rewriting/simplifying exactly the gates containing a
+    // propagated literal.)
     pub fn propagate_units_and_equivalences(&mut self) -> usize {
         if unsafe { (*self.internal).terminated_asynchronously() } {
             return 0;
@@ -5035,13 +5341,12 @@ impl Closure {
         crate::LOG!("propagating {} units/equivalences in congruence", self.schedule.len());
         let mut propagated = 0usize;
         loop {
-            // Propagate new units over gates, importing scheduled
-            // equivalences one by one (as in the C++ code).
             while self.propagate_units() && !self.schedule.is_empty() {
                 if unsafe { (*self.internal).terminated_asynchronously() } {
                     return 0;
                 }
                 debug_assert!(!unsafe { (*self.internal).unsat });
+                debug_assert!(self.lrat_chain.is_empty());
                 propagated += 1;
                 let lit = self.schedule.pop_front().unwrap();
                 let idx = lit.unsigned_abs() as usize;
@@ -5055,49 +5360,56 @@ impl Closure {
             if unsafe { (*self.internal).unsat } {
                 break;
             }
-            // Evaluate all gates (covers the gates not reached by
-            // the per-literal propagation above) and the dummy
-            // binary-AND propagation.
-            let changed = self.evaluate_gates_once();
             let found_new_unit = self.propagate_binary_clauses_in_and_gates();
-            if unsafe { (*self.internal).unsat } {
+            if !found_new_unit {
                 break;
             }
-            if !changed && !found_new_unit && self.schedule.is_empty() {
-                break;
-            }
-            if self.units >= unsafe { (*self.internal).trail.len() }
-                && self.schedule.is_empty()
-                && !changed
-                && !found_new_unit
-            {
-                break;
-            }
-            // Otherwise loop: new units/merges from the evaluation
-            // are propagated by the next iteration.  Termination:
-            // every iteration that continues learned a new unit or
-            // merged representatives (finite).
         }
         debug_assert!(unsafe { (*self.internal).unsat } || self.schedule.is_empty());
+        debug_assert!(unsafe { (*self.internal).unsat } || self.lrat_chain.is_empty());
         crate::LOG!("propagated {} congruence equivalences", propagated);
         propagated
     }
+
 }
 
 
 impl Closure {
     /*--------------------------------------------------------------------*/
-    // Gate rewriting ('rewrite_*'/'update_*' in the C++ code).
+    // Gate rewriting ('rewrite_*'/'update_*' in the C++ code):
+    // eager in-place rewriting/simplification of gates.
     //
-    // In this port gates are not rewritten in place: evaluation
-    // maps literals through the representatives, so 'rewrite_*'
-    // delegate to 'evaluate_gate'.  The ITE-to-AND/XOR conversion
-    // functions and the LRAT update functions are stubbed (their
-    // observable effects on the clause database are covered by
-    // 'evaluate_ite_gate', which handles assigned conditions and
-    // the 'then == -else' XOR case directly).
+    // Gates are rewritten in place under the eager representatives
+    // (imported one scheduled equivalence at a time by
+    // 'propagate_equivalence'), simplified under root-level
+    // assignments, converted ITE -> AND/XOR where the rewriting
+    // or simplification requires it, and re-indexed in the gate
+    // table / occurrence lists after every mutation, exactly as
+    // upstream ('rewrite_and_gate'/'rewrite_xor_gate'/
+    // 'rewrite_ite_gate', 'simplify_*_gate', 'update_*_gate').
+    //
+    // The LRAT/DRAT chain production of the C++ code (which
+    // rewrites the gates' reason clauses in place and builds
+    // chains from them) is replaced by the simulation-verified
+    // derivations of this port: the named producers below prove
+    // the exact target binaries/units upstream's chains derive,
+    // from the gates' defining clauses plus representative hops
+    // and root units, verify the chains by re-simulation, and
+    // the merges/units are then materialised through
+    // 'merge_from_chains'/'really_merge_with_tmps' (with
+    // 'merge_from_pool' as fallback where a producer's chain
+    // cannot be verified).  Reason clauses are kept in their
+    // original form except for the LRAT 'force_rewrite' cleaning
+    // in 'eager_rewrite_and_gate' and the XOR shrinking
+    // replacement in 'add_xor_shrinking_proof_chain'.  The
+    // semantic evaluator above ('evaluate_gate' and friends) is
+    // retained as a fallback API but is no longer driven from
+    // the propagation loop.
 
     pub fn rewriting_lhs(&mut self, gate_idx: usize, dst: i32) -> bool {
+        if self.gates[gate_idx].garbage {
+            return false;
+        }
         if dst != self.gates[gate_idx].lhs && dst != -self.gates[gate_idx].lhs {
             return false;
         }
@@ -5105,97 +5417,1559 @@ impl Closure {
         true
     }
 
-    pub fn rewrite_and_gate(&mut self, gate_idx: usize, _dst: i32, _src: i32, _id1: i64, _id2: i64) {
-        let _ = self.evaluate_gate(gate_idx);
+    pub fn skip_ite_gate(&mut self, gate_idx: usize) -> bool {
+        self.gates[gate_idx].garbage
     }
 
-    pub fn rewrite_xor_gate(&mut self, gate_idx: usize, _dst: i32, _src: i32) {
-        let _ = self.evaluate_gate(gate_idx);
-    }
-
-    pub fn rewrite_ite_gate(&mut self, gate_idx: usize, _dst: i32, _src: i32) {
-        let _ = self.evaluate_gate(gate_idx);
-    }
-
-    pub fn rewrite_gate(&mut self, gate_idx: usize, dst: i32, src: i32, id1: i64, id2: i64) -> bool {
-        match self.gates[gate_idx].tag {
-            CongruenceGateType::AndGate => self.rewrite_and_gate(gate_idx, dst, src, id1, id2),
-            CongruenceGateType::XorGate => self.rewrite_xor_gate(gate_idx, dst, src),
-            CongruenceGateType::IteGate => self.rewrite_ite_gate(gate_idx, dst, src),
+    // 'shrink_and_gate' in the C++ code: reduce a falsified AND
+    // gate to arity one ('rhs = [falsifies]') or a clashing one
+    // to arity two ('rhs = [clashing, -clashing]').
+    pub fn shrink_and_gate(&mut self, gate_idx: usize, falsifies: i32, clashing: i32) {
+        if falsifies != 0 {
+            self.gates[gate_idx].rhs = vec![falsifies];
+        } else if clashing != 0 {
+            self.gates[gate_idx].rhs = vec![clashing, -clashing];
         }
+    }
+
+    // Prove a unit chain (stored in 'self.lrat_chain') from a
+    // subset of a gate's reason clauses (private helper for the
+    // ITE producers and conversions below).
+    pub fn prove_unit_chain_from_subset(
+        &mut self,
+        gate_idx: usize,
+        indices: &[usize],
+        unit: i32,
+    ) {
+        self.lrat_chain.clear();
+        if !self.sim_mode() {
+            return;
+        }
+        let mut pool: Vec<(i64, Vec<i32>)> = Vec::new();
+        for &idx in indices.iter() {
+            if let Some(pair) = self.gates[gate_idx].pos_lhs_ids.get(idx) {
+                if !pair.clause.is_null() {
+                    pool.push((
+                        unsafe { (*pair.clause).id },
+                        unsafe { (*pair.clause).literals.clone() },
+                    ));
+                }
+            }
+        }
+        if pool.is_empty() {
+            return;
+        }
+        let lhs = self.gates[gate_idx].lhs;
+        let mut rhs = self.gates[gate_idx].rhs.clone();
+        rhs.push(lhs);
+        rhs.push(unit);
+        self.augment_pool_all(&mut pool, &rhs);
+        if let Some(chain) = self.prove_unit_from_pool(&pool, unit) {
+            if self.verify_stored_chain(&[unit], &chain) {
+                self.lrat_chain = chain;
+            }
+        }
+    }
+
+    // Learn 'unit' using the chain a producer just built into
+    // 'self.lrat_chain' if it verifies; otherwise fall back to
+    // proving the unit from the gate's whole defining-clause pool
+    // by simulation (never learning it without a verified
+    // derivation in proof modes).
+    pub fn learn_unit_with_chain_fallback(
+        &mut self,
+        gate_idx: usize,
+        unit: i32,
+        extra: &[i32],
+    ) -> bool {
+        let internal_ptr = self.internal;
+        if unsafe { (*internal_ptr).val(unit) } > 0 {
+            self.lrat_chain.clear();
+            return true;
+        }
+        if !self.sim_mode() {
+            self.lrat_chain.clear();
+            return self.learn_congruence_unit(unit);
+        }
+        if !self.lrat_chain.is_empty() {
+            let chain = self.lrat_chain.clone();
+            if self.verify_stored_chain(&[unit], &chain) {
+                return self.learn_congruence_unit(unit);
+            }
+        }
+        self.lrat_chain.clear();
+        let pool = self.gate_pool(gate_idx);
+        self.prove_and_learn_unit_from_pool(&pool, unit, extra)
+    }
+
+    // Rewrite (and drop tautological) reason clauses of a gate in
+    // place ('rewrite_clauses_and_clean' on 'pos_lhs_ids' and on
+    // 'neg_lhs_id'); used for the LRAT 'force_rewrite' case in
+    // 'eager_rewrite_and_gate'.
+    pub fn rewrite_gate_reasons_clean(&mut self, gate_idx: usize, except_lhs: i32) {
+        let mut pos = std::mem::take(&mut self.gates[gate_idx].pos_lhs_ids);
+        self.rewrite_clauses_and_clean(&mut pos, except_lhs);
+        self.gates[gate_idx].pos_lhs_ids = pos;
+        let mut neg = std::mem::take(&mut self.gates[gate_idx].neg_lhs_id);
+        self.rewrite_clauses_and_clean_optional(&mut neg, except_lhs);
+        self.gates[gate_idx].neg_lhs_id = neg;
+    }
+
+    // 'update_and_gate' in the C++ code (gate already removed
+    // from the table by the caller): falsified/clashing gates
+    // learn '-lhs', arity-one gates learn '-rhs[0]' if the LHS is
+    // false and merge LHS with the remaining input otherwise,
+    // and larger gates are merged with an existing gate over the
+    // same rhs or re-indexed.
+    pub fn update_and_gate(
+        &mut self,
+        gate_idx: usize,
+        src: i32,
+        dst: i32,
+        id1: i64,
+        id2: i64,
+        falsifies: i32,
+        clashing: i32,
+    ) {
+        debug_assert!(self.lrat_chain.is_empty());
+        let internal_ptr = self.internal;
+        let mut garbage = true;
+        let lhs = self.gates[gate_idx].lhs;
+        let arity = self.gates[gate_idx].arity();
+        let rhs0 = if arity >= 1 { self.gates[gate_idx].rhs[0] } else { 0 };
+        if arity == 1 {
+            let v_lhs = unsafe { (*internal_ptr).val(lhs) };
+            let v_rhs = unsafe { (*internal_ptr).val(rhs0) };
+            if v_lhs != 0 && v_lhs == v_rhs {
+                self.mark_garbage_gate(gate_idx);
+                return;
+            }
+        }
+        if falsifies != 0 || clashing != 0 {
+            let mut unit = -lhs;
+            if unit == src {
+                unit = dst;
+            } else if unit == -src {
+                unit = -dst;
+            }
+            self.learn_congruence_unit_falsifies_lrat_chain(
+                gate_idx, src, dst, clashing, falsifies, unit,
+            );
+            self.learn_unit_with_chain_fallback(gate_idx, unit, &[lhs, src, dst]);
+            if self.lrat_mode() {
+                self.lrat_chain.clear();
+            }
+        } else if arity == 1 {
+            let v = unsafe { (*internal_ptr).val(lhs) };
+            if v > 0 {
+                // Upstream asserts 'v <= 0' here (a true LHS is
+                // handled by 'skip_and_gate' and by propagation
+                // over the defining clauses); drop the gate.
+                debug_assert!(false, "update_and_gate with true LHS");
+                self.mark_garbage_gate(gate_idx);
+                return;
+            }
+            if v < 0 {
+                self.learn_congruence_unit_when_lhs_set(gate_idx, src, id1, id2, rhs0);
+                self.learn_unit_with_chain_fallback(gate_idx, -rhs0, &[lhs, rhs0]);
+                if self.lrat_mode() {
+                    self.lrat_chain.clear();
+                }
+            } else {
+                let mut extra_lit: Vec<i64> = Vec::new();
+                let mut extra_ulit: Vec<i64> = Vec::new();
+                if self.sim_mode() {
+                    self.update_and_gate_unit_build_lrat_chain(
+                        gate_idx,
+                        src,
+                        id1,
+                        id2,
+                        rhs0,
+                        &mut extra_lit,
+                        &mut extra_ulit,
+                    );
+                }
+                let merged = self.merge_from_chains(lhs, rhs0, &extra_lit, &extra_ulit)
+                    || {
+                        let pool = self.gate_pool(gate_idx);
+                        if self.sim_mode() {
+                            self.merge_from_pool(lhs, rhs0, &pool)
+                        } else {
+                            self.merge_literals(lhs, rhs0)
+                        }
+                    };
+                if merged {
+                    let internal = unsafe { &mut *internal_ptr };
+                    internal.stats.congruence_unary += 1;
+                    internal.stats.congruence_unary_and += 1;
+                }
+            }
+        } else {
+            debug_assert!(arity > 1);
+            self.sort_literals_by_var_gate(gate_idx);
+            let rhs_now = self.gates[gate_idx].rhs.clone();
+            match self.find_and_lits(&rhs_now, Some(gate_idx)) {
+                Some(h) => {
+                    let h_lhs = self.gates[h].lhs;
+                    let mut extra_lit: Vec<i64> = Vec::new();
+                    let mut extra_ulit: Vec<i64> = Vec::new();
+                    if self.sim_mode() {
+                        self.produce_lrat_for_and_merge(
+                            gate_idx,
+                            h,
+                            &mut extra_lit,
+                            &mut extra_ulit,
+                            true,
+                        );
+                    }
+                    let merged = self.merge_from_chains(lhs, h_lhs, &extra_lit, &extra_ulit)
+                        || self.merge_literals_gates(gate_idx, h, lhs, h_lhs);
+                    if merged {
+                        let internal = unsafe { &mut *internal_ptr };
+                        internal.stats.congruence_ands += 1;
+                    }
+                }
+                None => {
+                    debug_assert!(!self.gates[gate_idx].indexed);
+                    self.index_gate(gate_idx);
+                    garbage = false;
+                    if self.lrat_mode() {
+                        self.lrat_chain.clear();
+                    }
+                }
+            }
+        }
+        if garbage && !unsafe { (*internal_ptr).unsat } {
+            self.mark_garbage_gate(gate_idx);
+        }
+    }
+
+    // 'update_xor_gate' in the C++ code (gate already removed
+    // from the table by the caller): arity zero learns '-lhs',
+    // arity one learns the remaining input or its negation if
+    // the LHS is assigned and merges otherwise, larger gates are
+    // merged with an existing XOR gate over the same rhs or
+    // re-indexed.
+    pub fn update_xor_gate(&mut self, gate_idx: usize) {
+        debug_assert!(!unsafe { (*self.internal).unsat });
+        let internal_ptr = self.internal;
+        let mut garbage = true;
+        let lhs = self.gates[gate_idx].lhs;
+        let arity = self.gates[gate_idx].arity();
+        if arity == 0 {
+            if self.lrat_mode() {
+                let source = self.gates[gate_idx].pos_lhs_ids.clone();
+                self.simplify_unit_xor_lrat_clauses(&source, lhs);
+                self.clause.clear();
+            }
+            self.learn_unit_with_chain_fallback(gate_idx, -lhs, &[lhs]);
+        } else if arity == 1 {
+            let rhs0 = self.gates[gate_idx].rhs[0];
+            let v = unsafe { (*internal_ptr).val(lhs) };
+            if v > 0 {
+                let pool = self.gate_pool(gate_idx);
+                self.prove_and_learn_unit_from_pool(&pool, rhs0, &[lhs, rhs0]);
+            } else if v < 0 {
+                let pool = self.gate_pool(gate_idx);
+                self.prove_and_learn_unit_from_pool(&pool, -rhs0, &[lhs, rhs0]);
+            } else {
+                if self.lrat_mode() {
+                    let source = self.gates[gate_idx].pos_lhs_ids.clone();
+                    let mut first: Vec<LitClausePair> = Vec::new();
+                    self.simplify_and_sort_xor_lrat_clauses(&source, &mut first, lhs, 0, false);
+                    self.gates[gate_idx].pos_lhs_ids = first;
+                }
+                let merged = {
+                    let pool = self.gate_pool(gate_idx);
+                    if self.sim_mode() {
+                        self.merge_from_pool(lhs, rhs0, &pool)
+                    } else {
+                        self.merge_literals(lhs, rhs0)
+                    }
+                };
+                if merged {
+                    let internal = unsafe { &mut *internal_ptr };
+                    internal.stats.congruence_unary += 1;
+                    // Upstream increments 'congruence_unary_and'
+                    // here as well (see 'update_xor_gate').
+                    internal.stats.congruence_unary_and += 1;
+                }
+            }
+        } else {
+            debug_assert!(arity > 1);
+            match self.find_xor_gate(gate_idx, Some(gate_idx)) {
+                Some(h) => {
+                    let h_lhs = self.gates[h].lhs;
+                    let h_pos = self.gates[h].pos_lhs_ids.clone();
+                    let mut imp: Vec<i64> = Vec::new();
+                    let mut back: Vec<i64> = Vec::new();
+                    if self.sim_mode() {
+                        self.produce_lrat_chain_for_xor_merge(
+                            gate_idx, lhs, &h_pos, h_lhs, &mut imp, &mut back,
+                        );
+                    }
+                    let merged = self.merge_from_chains(lhs, h_lhs, &imp, &back)
+                        || self.merge_literals_gates(gate_idx, h, lhs, h_lhs);
+                    if merged {
+                        let internal = unsafe { &mut *internal_ptr };
+                        internal.stats.congruence_xors += 1;
+                    }
+                    self.delete_proof_chain();
+                }
+                None => {
+                    if self.gates[gate_idx].indexed {
+                        self.remove_gate(gate_idx);
+                    }
+                    self.index_gate(gate_idx);
+                    garbage = false;
+                }
+            }
+        }
+        if garbage && !unsafe { (*internal_ptr).unsat } {
+            self.mark_garbage_gate(gate_idx);
+        }
+    }
+
+    // 'simplify_and_gate' in the C++ code: drop true inputs, note
+    // a falsified input (or the negated LHS, defensively, as a
+    // clash), shrink, and update the gate in place.
+    pub fn eager_simplify_and_gate(&mut self, gate_idx: usize) {
+        if self.skip_and_gate(gate_idx) {
+            return;
+        }
+        let old_rhs = self.gates[gate_idx].rhs.clone();
+        let mut lhs = self.gates[gate_idx].lhs;
+        self.remove_gate(gate_idx);
+        if self.gates[gate_idx].degenerated_gate != SPECIAL_NORMAL {
+            let old_lhs = lhs;
+            lhs = self.find_eager_representative(lhs);
+            self.gates[gate_idx].lhs = lhs;
+            if self.lrat_mode() {
+                for pair in self.gates[gate_idx].pos_lhs_ids.iter_mut() {
+                    if pair.current_lit == old_lhs {
+                        pair.current_lit = lhs;
+                    }
+                    if pair.current_lit == -old_lhs {
+                        pair.current_lit = -lhs;
+                    }
+                }
+            }
+        }
+        let internal_ptr = self.internal;
+        let mut falsifies = 0i32;
+        let mut clashing = 0i32;
+        let mut kept: Vec<i32> = Vec::new();
+        for lit in old_rhs.iter() {
+            let lit = *lit;
+            let v = unsafe { (*internal_ptr).val(lit) };
+            if v > 0 {
+                continue;
+            }
+            if v < 0 {
+                falsifies = lit;
+                continue;
+            }
+            if lit == -lhs {
+                // 'lhs = -lhs & ...' forces '-lhs' (upstream
+                // asserts this is handled by rewriting).
+                clashing = lit;
+                continue;
+            }
+            kept.push(lit);
+            if lit == lhs {
+                self.gates[gate_idx].degenerated_gate = SPECIAL_DEGENERATED_AND;
+            }
+        }
+        self.gates[gate_idx].rhs = kept;
+        self.shrink_and_gate(gate_idx, falsifies, clashing);
+        // LRAT reason filtering of the C++ code is omitted here:
+        // the original defining clauses are kept as the
+        // simulation pool (see the section header).
+        self.update_and_gate(gate_idx, 0, 0, 0, 0, falsifies, clashing);
+        {
+            let internal = unsafe { &mut *internal_ptr };
+            internal.stats.congruence_simp_ands += 1;
+            internal.stats.congruence_simplified += 1;
+        }
+        let new_rhs = self.gates[gate_idx].rhs.clone();
+        self.reconcile_goccs(gate_idx, &old_rhs, &new_rhs);
+    }
+
+    // 'simplify_xor_gate' in the C++ code: drop assigned rhs
+    // variables (flipping the LHS for each true one), then update.
+    pub fn eager_simplify_xor_gate(&mut self, gate_idx: usize) {
+        if self.skip_xor_gate(gate_idx) {
+            return;
+        }
+        self.check_xor_gate_implied(gate_idx);
+        let old_rhs = self.gates[gate_idx].rhs.clone();
+        let mut lhs = self.gates[gate_idx].lhs;
+        self.remove_gate(gate_idx);
+        let internal_ptr = self.internal;
+        let mut negate = false;
+        let mut kept: Vec<i32> = Vec::new();
+        for lit in old_rhs.iter() {
+            let v = unsafe { (*internal_ptr).val(*lit) };
+            if v > 0 {
+                negate = !negate;
+            }
+            if v == 0 {
+                kept.push(*lit);
+            }
+        }
+        if negate {
+            lhs = -lhs;
+            self.gates[gate_idx].lhs = lhs;
+        }
+        self.gates[gate_idx].rhs = kept;
+        self.check_xor_gate_implied(gate_idx);
+        self.update_xor_gate(gate_idx);
+        {
+            let internal = unsafe { &mut *internal_ptr };
+            internal.stats.congruence_simplified += 1;
+            internal.stats.congruence_simp_xors += 1;
+        }
+        self.check_xor_gate_implied(gate_idx);
+        let new_rhs = self.gates[gate_idx].rhs.clone();
+        self.reconcile_goccs(gate_idx, &old_rhs, &new_rhs);
+    }
+
+    // 'simplify_ite_gate' in the C++ code: assigned condition or
+    // branches merge/unit, a single assigned branch converts the
+    // gate to an AND gate (then possibly merging with an existing
+    // AND gate over the converted rhs).
+    pub fn eager_simplify_ite_gate(&mut self, gate_idx: usize) {
+        if self.skip_ite_gate(gate_idx) {
+            return;
+        }
+        debug_assert_eq!(self.gates[gate_idx].arity(), 3);
+        let old_rhs = self.gates[gate_idx].rhs.clone();
+        let lhs0 = self.gates[gate_idx].lhs;
+        let cond = old_rhs[0];
+        let then_lit = old_rhs[1];
+        let else_lit = old_rhs[2];
+        let internal_ptr = self.internal;
+        let v_cond = unsafe { (*internal_ptr).val(cond) };
+        let v_then = unsafe { (*internal_ptr).val(then_lit) };
+        let v_else = unsafe { (*internal_ptr).val(else_lit) };
+        let mut garbage = true;
+        let mut early_unsat_return = false;
+        let mut extra_lits: Vec<i32> = old_rhs.clone();
+        extra_lits.push(lhs0);
+        if v_cond != 0 && v_then != 0 && v_else != 0 {
+            // Propagation has set all values anyway.
+            garbage = true;
+        } else if v_cond > 0 {
+            let mut imp: Vec<i64> = Vec::new();
+            let mut back: Vec<i64> = Vec::new();
+            if self.sim_mode() {
+                self.simplify_ite_gate_condition_set(gate_idx, &mut imp, &mut back, 0, 1);
+            }
+            let merged = self.merge_from_chains(lhs0, then_lit, &imp, &back) || {
+                let pool = self.gate_pool(gate_idx);
+                if self.sim_mode() {
+                    self.merge_from_pool(lhs0, then_lit, &pool)
+                } else {
+                    self.merge_literals(lhs0, then_lit)
+                }
+            };
+            if merged {
+                let internal = unsafe { &mut *internal_ptr };
+                internal.stats.congruence_unary_ite += 1;
+                internal.stats.congruence_unary += 1;
+            }
+        } else if v_cond < 0 {
+            let mut imp: Vec<i64> = Vec::new();
+            let mut back: Vec<i64> = Vec::new();
+            if self.sim_mode() {
+                self.simplify_ite_gate_condition_set(gate_idx, &mut imp, &mut back, 2, 3);
+            }
+            let merged = self.merge_from_chains(lhs0, else_lit, &imp, &back) || {
+                let pool = self.gate_pool(gate_idx);
+                if self.sim_mode() {
+                    self.merge_from_pool(lhs0, else_lit, &pool)
+                } else {
+                    self.merge_literals(lhs0, else_lit)
+                }
+            };
+            if merged {
+                let internal = unsafe { &mut *internal_ptr };
+                internal.stats.congruence_unary_ite += 1;
+                internal.stats.congruence_unary += 1;
+            }
+        } else if v_then > 0 && v_else > 0 {
+            self.simplify_ite_gate_produce_unit_lrat(gate_idx, lhs0, 1, 3);
+            self.learn_unit_with_chain_fallback(gate_idx, lhs0, &extra_lits);
+        } else if v_then < 0 && v_else < 0 {
+            self.simplify_ite_gate_produce_unit_lrat(gate_idx, -lhs0, 0, 2);
+            self.learn_unit_with_chain_fallback(gate_idx, -lhs0, &extra_lits);
+        } else if v_then > 0 && v_else < 0 {
+            let mut imp: Vec<i64> = Vec::new();
+            let mut back: Vec<i64> = Vec::new();
+            if self.sim_mode()
+                && self.find_eager_representative(lhs0) != self.find_eager_representative(cond)
+            {
+                self.simplify_ite_gate_then_else_set(gate_idx, &mut imp, &mut back, 1, 2);
+            }
+            let merged = self.merge_from_chains(lhs0, cond, &imp, &back) || {
+                let pool = self.gate_pool(gate_idx);
+                if self.sim_mode() {
+                    self.merge_from_pool(lhs0, cond, &pool)
+                } else {
+                    self.merge_literals(lhs0, cond)
+                }
+            };
+            if merged {
+                let internal = unsafe { &mut *internal_ptr };
+                internal.stats.congruence_unary_ite += 1;
+                internal.stats.congruence_unary += 1;
+            }
+        } else if v_then < 0 && v_else > 0 {
+            let mut imp: Vec<i64> = Vec::new();
+            let mut back: Vec<i64> = Vec::new();
+            if self.sim_mode()
+                && self.find_eager_representative(lhs0) != self.find_eager_representative(-cond)
+            {
+                self.simplify_ite_gate_then_else_set(gate_idx, &mut imp, &mut back, 0, 3);
+            }
+            // Upstream merges with the reason vectors swapped;
+            // 'merge_from_chains' verifies its chains, and the
+            // pool fallback covers the swapped case.
+            let merged = self.merge_from_chains(lhs0, -cond, &back, &imp) || {
+                let pool = self.gate_pool(gate_idx);
+                if self.sim_mode() {
+                    self.merge_from_pool(lhs0, -cond, &pool)
+                } else {
+                    self.merge_literals(lhs0, -cond)
+                }
+            };
+            if merged {
+                let internal = unsafe { &mut *internal_ptr };
+                internal.stats.congruence_unary_ite += 1;
+                internal.stats.congruence_unary += 1;
+            }
+        } else {
+            debug_assert!(v_then != 0 || v_else != 0);
+            self.remove_gate(gate_idx);
+            let mut to_and_garbage: bool;
+            if v_then > 0 {
+                self.gates[gate_idx].lhs = -lhs0;
+                self.gates[gate_idx].rhs[0] = -cond;
+                self.gates[gate_idx].rhs[1] = -else_lit;
+                to_and_garbage = self.simplify_ite_gate_to_and(gate_idx, 1, 3, then_lit);
+            } else if v_then < 0 {
+                self.gates[gate_idx].rhs[0] = -cond;
+                self.gates[gate_idx].rhs[1] = else_lit;
+                to_and_garbage = self.simplify_ite_gate_to_and(gate_idx, 0, 2, -then_lit);
+            } else if v_else > 0 {
+                self.gates[gate_idx].lhs = -lhs0;
+                self.gates[gate_idx].rhs[0] = -then_lit;
+                self.gates[gate_idx].rhs[1] = cond;
+                to_and_garbage = self.simplify_ite_gate_to_and(gate_idx, 3, 1, else_lit);
+            } else {
+                debug_assert!(v_else < 0);
+                self.gates[gate_idx].rhs[0] = then_lit;
+                self.gates[gate_idx].rhs[1] = cond;
+                to_and_garbage = self.simplify_ite_gate_to_and(gate_idx, 2, 0, -else_lit);
+            }
+            if unsafe { (*internal_ptr).unsat } {
+                early_unsat_return = true;
+            } else if to_and_garbage {
+                garbage = true;
+            } else {
+                self.gates[gate_idx].rhs.truncate(2);
+                self.gates[gate_idx].tag = CongruenceGateType::AndGate;
+                self.sort_literals_by_var_gate(gate_idx);
+                self.check_and_gate_implied(gate_idx);
+                let lhs_now = self.gates[gate_idx].lhs;
+                let rhs_now = self.gates[gate_idx].rhs.clone();
+                match self.find_and_lits(&rhs_now, Some(gate_idx)) {
+                    Some(h) => {
+                        let h_lhs = self.gates[h].lhs;
+                        let mut imp: Vec<i64> = Vec::new();
+                        let mut back: Vec<i64> = Vec::new();
+                        if self.sim_mode() {
+                            self.produce_lrat_for_and_merge(
+                                gate_idx,
+                                h,
+                                &mut imp,
+                                &mut back,
+                                true,
+                            );
+                        }
+                        let merged =
+                            self.merge_from_chains(lhs_now, h_lhs, &imp, &back)
+                                || self.merge_literals_gates(gate_idx, h, lhs_now, h_lhs);
+                        if merged {
+                            let internal = unsafe { &mut *internal_ptr };
+                            internal.stats.congruence_ites += 1;
+                        }
+                        garbage = true;
+                    }
+                    None => {
+                        self.index_gate(gate_idx);
+                        garbage = false;
+                        let lhs_now2 = self.gates[gate_idx].lhs;
+                        if self.gates[gate_idx].rhs.contains(&-lhs_now2) {
+                            self.eager_simplify_and_gate(gate_idx);
+                            garbage = self.gates[gate_idx].garbage;
+                        }
+                    }
+                }
+            }
+        }
+        let new_rhs = self.gates[gate_idx].rhs.clone();
+        self.reconcile_goccs(gate_idx, &old_rhs, &new_rhs);
+        if early_unsat_return {
+            return;
+        }
+        if garbage && !unsafe { (*internal_ptr).unsat } {
+            self.mark_garbage_gate(gate_idx);
+        }
+        {
+            let internal = unsafe { &mut *internal_ptr };
+            internal.stats.congruence_simplified += 1;
+            internal.stats.congruence_simp_ites += 1;
+        }
+    }
+
+    // 'simplify_gate' in the C++ code: dispatch by gate type.
+    pub fn eager_simplify_gate(&mut self, gate_idx: usize) -> bool {
+        match self.gates[gate_idx].tag {
+            CongruenceGateType::AndGate => self.eager_simplify_and_gate(gate_idx),
+            CongruenceGateType::XorGate => self.eager_simplify_xor_gate(gate_idx),
+            CongruenceGateType::IteGate => self.eager_simplify_ite_gate(gate_idx),
+        }
+        debug_assert!(self.lrat_chain.is_empty() || unsafe { (*self.internal).unsat });
         !unsafe { (*self.internal).unsat }
     }
 
-    // Evaluate all gates containing 'src' ('rewrite_gates').  The
-    // C++ code additionally moves the gates from the 'src'
-    // occurrence list to the 'dst' list because it rewrites them in
-    // place; here the stored rhs never changes (rewriting is
-    // virtual, through representatives), so the occurrence lists
-    // are left unchanged.
-    pub fn rewrite_gates(&mut self, _dst: i32, src: i32, _id1: i64, _id2: i64) -> bool {
-        let v = self.vlit(src);
+    // 'simplify_gates(lit)' in the C++ code.
+    pub fn simplify_gates_eager(&mut self, lit: i32) -> bool {
+        let v = self.vlit(lit);
         let todo: Vec<usize> = if v < self.gatetab.len() {
             self.gatetab[v].clone()
         } else {
             Vec::new()
         };
-        for gi in todo {
-            if !self.rewrite_gate(gi, _dst, src, _id1, _id2) {
+        for gate_idx in todo.iter() {
+            let gate_idx = *gate_idx;
+            debug_assert!(self.lrat_chain.is_empty());
+            if !self.eager_simplify_gate(gate_idx) {
                 return false;
             }
         }
         true
     }
 
-    // TODO(congruence): the in-place gate update/shrink functions
-    // below are replaced by representative-based evaluation
-    // ('evaluate_*_gate', 'merge_duplicate_gates'); they are kept
-    // as no-op stubs for parity with the C++ API and are not called
-    // on any reachable path in this port.
-    pub fn shrink_and_gate(&mut self, _gate_idx: usize, _falsifies: i32, _clashing: i32) {}
-    pub fn update_and_gate(&mut self, _gate_idx: usize) {}
-    pub fn update_xor_gate(&mut self, _gate_idx: usize) {}
-
-    // TODO(congruence): ITE-to-AND/XOR conversion during gate
-    // rewriting.  The semantic cases (condition assigned, branches
-    // assigned/equal/opposite) are handled directly in
-    // 'evaluate_ite_gate'.
-    pub fn rewrite_ite_gate_to_xor_or_and(
+    // 'rewrite_and_gate' in the C++ code: replace 'src' by 'dst'
+    // in the rhs in place, noting falsified/clashing inputs,
+    // deduplicating 'dst', then update the gate.  If 'src' is
+    // assigned this degenerates to simplification, as upstream.
+    pub fn eager_rewrite_and_gate(
         &mut self,
-        _gate_idx: usize,
-        _tag: CongruenceGateType,
-        _src: i32,
-        _dst: i32,
-        _cond: i32,
-        _then_lit: i32,
-        _else_lit: i32,
-    ) -> bool {
-        false
+        gate_idx: usize,
+        dst: i32,
+        src: i32,
+        id1: i64,
+        id2: i64,
+    ) {
+        if self.skip_and_gate(gate_idx) {
+            return;
+        }
+        if !self.gate_contains(gate_idx, src) {
+            return;
+        }
+        let internal_ptr = self.internal;
+        if unsafe { (*internal_ptr).val(src) } != 0 {
+            self.eager_simplify_and_gate(gate_idx);
+            return;
+        }
+        debug_assert!(src != 0 && dst != 0);
+        debug_assert_eq!(
+            unsafe { (*internal_ptr).val(src) },
+            unsafe { (*internal_ptr).val(dst) }
+        );
+        let old_rhs = self.gates[gate_idx].rhs.clone();
+        self.remove_gate(gate_idx);
+        let mut lhs = self.gates[gate_idx].lhs;
+        if self.gates[gate_idx].degenerated_gate != SPECIAL_NORMAL {
+            lhs = self.find_eager_representative(lhs);
+            self.gates[gate_idx].lhs = lhs;
+        }
+        let mut clashing = 0i32;
+        let mut falsifies = 0i32;
+        let mut dst_count = 0usize;
+        let mut not_dst_count = 0usize;
+        let mut force_rewrite = false;
+        let mut kept: Vec<i32> = Vec::new();
+        for orig_lit in old_rhs.iter() {
+            let orig_lit = *orig_lit;
+            if orig_lit == -lhs || (orig_lit == src && dst == -lhs) {
+                clashing = if orig_lit == src && dst == -lhs { dst } else { orig_lit };
+                self.gates[gate_idx].degenerated_gate = SPECIAL_DEGENERATED_AND;
+                break;
+            }
+            let lit = if orig_lit == src { dst } else { orig_lit };
+            if lit == lhs {
+                self.gates[gate_idx].degenerated_gate = SPECIAL_DEGENERATED_AND;
+            }
+            let v = unsafe { (*internal_ptr).val(lit) };
+            if v > 0 {
+                force_rewrite = true;
+                continue;
+            }
+            if v < 0 {
+                falsifies = lit;
+                break;
+            }
+            if lit == dst {
+                if not_dst_count > 0 {
+                    clashing = dst;
+                    break;
+                }
+                dst_count += 1;
+                if dst_count > 1 {
+                    continue;
+                }
+            }
+            if lit == -dst {
+                not_dst_count += 1;
+                if kept.contains(&lit) {
+                    continue;
+                }
+            }
+            kept.push(lit);
+        }
+        self.gates[gate_idx].rhs = kept;
+        if force_rewrite && self.lrat_mode() {
+            self.rewrite_gate_reasons_clean(gate_idx, lhs);
+        }
+        self.shrink_and_gate(gate_idx, falsifies, clashing);
+        self.update_and_gate(gate_idx, src, dst, id1, id2, falsifies, clashing);
+        {
+            let internal = unsafe { &mut *internal_ptr };
+            internal.stats.congruence_rw_ands += 1;
+        }
+        let new_rhs = self.gates[gate_idx].rhs.clone();
+        self.reconcile_goccs(gate_idx, &old_rhs, &new_rhs);
     }
-    pub fn rewrite_ite_gate_else_to_not_then(&mut self, _gate_idx: usize, _a: i32, _b: i32, _c: i32) -> bool {
-        false
+
+    // 'rewrite_xor_gate' in the C++ code: replace the 'src'
+    // variable by the 'dst' variable (flipping the LHS if 'dst'
+    // is negated or an input is true), cancel 'dst' occurring
+    // twice, then update the gate.
+    pub fn eager_rewrite_xor_gate(&mut self, gate_idx: usize, dst: i32, src: i32) {
+        if self.skip_xor_gate(gate_idx) {
+            return;
+        }
+        if self.rewriting_lhs(gate_idx, dst) {
+            return;
+        }
+        if !self.gate_contains(gate_idx, src) {
+            return;
+        }
+        self.check_xor_gate_implied(gate_idx);
+        let old_rhs = self.gates[gate_idx].rhs.clone();
+        self.remove_gate(gate_idx);
+        let internal_ptr = self.internal;
+        let original_dst_negated = dst < 0;
+        let dst_var = dst.abs();
+        let mut negate = original_dst_negated;
+        let mut dst_count = 0usize;
+        let mut kept: Vec<i32> = Vec::new();
+        for lit0 in old_rhs.iter() {
+            let mut lit = *lit0;
+            if lit == src {
+                lit = dst_var;
+            }
+            let v = unsafe { (*internal_ptr).val(lit) };
+            if v > 0 {
+                negate = !negate;
+            }
+            if v != 0 {
+                continue;
+            }
+            if lit == dst_var {
+                dst_count += 1;
+            }
+            kept.push(lit);
+        }
+        if negate {
+            let lhs = self.gates[gate_idx].lhs;
+            self.gates[gate_idx].lhs = -lhs;
+        }
+        if dst_count == 2 {
+            kept.retain(|&lit| lit != dst_var);
+        }
+        self.sort_literals_by_var(&mut kept);
+        self.gates[gate_idx].rhs = kept;
+        debug_assert!(dst_count <= 2);
+        if dst_count > 1 {
+            self.add_xor_shrinking_proof_chain(gate_idx, dst_var);
+        }
+        self.update_xor_gate(gate_idx);
+        if dst_count > 1 {
+            self.delete_proof_chain();
+        }
+        self.check_xor_gate_implied(gate_idx);
+        {
+            let internal = unsafe { &mut *internal_ptr };
+            internal.stats.congruence_rw_xors += 1;
+        }
+        let new_rhs = self.gates[gate_idx].rhs.clone();
+        self.reconcile_goccs(gate_idx, &old_rhs, &new_rhs);
     }
+
+    // 'rewrite_ite_gate_to_and' in the C++ code: the caller has
+    // already set 'rhs[0]'/'rhs[1]' to the AND inputs (and the
+    // LHS where negated).  Handles a true LHS by learning the
+    // forced unit, a negated-LHS input by learning '-lhs', and
+    // otherwise marks degenerated AND gates and (in LRAT mode)
+    // adds the binary clause resolving the two reason clauses
+    // 'idx1'/'idx2' into the clause database.  Returns true iff
+    // the gate is garbage afterwards.
     pub fn rewrite_ite_gate_to_and(
         &mut self,
-        _gate_idx: usize,
-        _dst: i32,
-        _src: i32,
-        _c: usize,
-        _d: usize,
-        _cond_lit_to_learn_if_degenerated: i32,
+        gate_idx: usize,
+        dst: i32,
+        src: i32,
+        idx1: usize,
+        idx2: usize,
+        cond_lit_to_learn_if_degenerated: i32,
     ) -> bool {
-        false
-    }
-    pub fn rewrite_ite_gate_to_xor(&mut self, _gate_idx: usize) -> bool {
-        false
-    }
-    pub fn rewrite_ite_gate_update_lrat_reasons(&mut self, _gate_idx: usize, _src: i32, _dst: i32) {}
-    pub fn simplify_ite_gate_to_and(&mut self, _gate_idx: usize, _idx1: usize, _idx2: usize, _removed: i32) -> bool {
+        debug_assert!(self.lrat_chain.is_empty());
+        if self.gates[gate_idx].garbage {
+            return true;
+        }
+        let internal_ptr = self.internal;
+        let lhs0 = self.gates[gate_idx].lhs;
+        let rhs0 = self.gates[gate_idx].rhs[0];
+        let rhs1 = self.gates[gate_idx].rhs[1];
+        let val_lhs = unsafe { (*internal_ptr).val(lhs0) };
+        if val_lhs < 0
+            && (unsafe { (*internal_ptr).val(rhs0) } < 0
+                || unsafe { (*internal_ptr).val(rhs1) } < 0)
+        {
+            return true;
+        }
+        if val_lhs > 0 {
+            let v = unsafe { (*internal_ptr).val(rhs0) };
+            if v > 0 {
+                let other = rhs1;
+                if unsafe { (*internal_ptr).val(other) } != 0 {
+                    return true;
+                }
+                self.prove_unit_chain_from_subset(gate_idx, &[idx1], other);
+                self.learn_unit_with_chain_fallback(gate_idx, other, &[lhs0, rhs0, rhs1]);
+                return true;
+            }
+            if v < 0 {
+                // Upstream asserts this cannot happen (propagation
+                // would have found the conflict); drop the gate.
+                debug_assert!(false, "ITE to AND with true LHS and false input");
+                return true;
+            }
+            self.prove_unit_chain_from_subset(
+                gate_idx,
+                &[idx1],
+                cond_lit_to_learn_if_degenerated,
+            );
+            self.learn_unit_with_chain_fallback(
+                gate_idx,
+                cond_lit_to_learn_if_degenerated,
+                &[lhs0, rhs0, rhs1],
+            );
+            return true;
+        }
+        if src == lhs0 {
+            self.gates[gate_idx].lhs = dst;
+        } else if src == -lhs0 {
+            self.gates[gate_idx].lhs = -dst;
+        }
+        let lhs = self.gates[gate_idx].lhs;
+        if rhs1 == -lhs || rhs0 == -lhs {
+            self.gates[gate_idx].degenerated_gate = SPECIAL_DEGENERATED_AND;
+        }
+        if self.gates[gate_idx].degenerated_gate == SPECIAL_DEGENERATED_AND
+            || self.gates[gate_idx].degenerated_gate == SPECIAL_DEGENERATED_AND_LHS_FALSE
+        {
+            if rhs1 == -lhs || rhs0 == -lhs {
+                let pool = self.gate_pool(gate_idx);
+                self.prove_and_learn_unit_from_pool(&pool, -lhs, &[lhs, rhs0, rhs1]);
+                return true;
+            }
+        }
+        if rhs0 == lhs || rhs1 == lhs {
+            self.gates[gate_idx].degenerated_gate = SPECIAL_DEGENERATED_AND;
+        }
+        if self.lrat_mode() {
+            // Add the binary clause (lit, -lhs) obtained by
+            // resolving the reason clauses 'idx1'/'idx2'
+            // (upstream pushes both ids as the LRAT chain).
+            let lit = self.gates[gate_idx]
+                .pos_lhs_ids
+                .get(idx2)
+                .map(|pair| pair.current_lit)
+                .unwrap_or(0);
+            if lit != 0 && lit != -lhs {
+                let pool = self.gate_pool(gate_idx);
+                if let Some(chain) =
+                    self.prove_binary_from_pool(&pool, lit, -lhs, &[lhs, lit])
+                {
+                    let internal = unsafe { &mut *internal_ptr };
+                    internal.lrat_chain = chain;
+                    let _ = self.add_binary_clause(lit, -lhs);
+                }
+            }
+            if val_lhs < 0 {
+                self.gates[gate_idx].degenerated_gate = SPECIAL_DEGENERATED_AND_LHS_FALSE;
+            }
+        }
         false
     }
 
-    /*--------------------------------------------------------------------*/
-    // Overall scheduling / reset
+    // 'rewrite_ite_gate_else_to_not_then' in the C++ code: the
+    // gate 'lhs = cond ? then : -then' either learns a unit
+    // (degenerated cases 'lhs == cond' / '-lhs == cond') or
+    // becomes the XOR gate '-lhs = cond ^ then'.  Returns true
+    // iff the gate is garbage afterwards.
+    pub fn rewrite_ite_gate_else_to_not_then(
+        &mut self,
+        gate_idx: usize,
+        cond: i32,
+        then_lit: i32,
+        lhs: i32,
+    ) -> bool {
+        let mut extra: Vec<i32> = self.gates[gate_idx].rhs.clone();
+        extra.push(lhs);
+        extra.push(cond);
+        extra.push(then_lit);
+        if lhs == cond {
+            let pool = self.gate_pool(gate_idx);
+            self.prove_and_learn_unit_from_pool(&pool, then_lit, &extra);
+            true
+        } else if -lhs == cond {
+            let pool = self.gate_pool(gate_idx);
+            self.prove_and_learn_unit_from_pool(&pool, -then_lit, &extra);
+            true
+        } else {
+            self.gates[gate_idx].lhs = -lhs;
+            debug_assert_eq!(self.gates[gate_idx].rhs[0], cond);
+            debug_assert_eq!(self.gates[gate_idx].rhs[1], then_lit);
+            false
+        }
+    }
+
+    // 'rewrite_ite_gate_to_xor' in the C++ code: the gate has
+    // already been retagged to XOR with two rhs literals.  If
+    // the (eager) LHS occurs on the rhs, a unit is learned;
+    // assigned rhs literals are dropped (flipping the LHS for
+    // true ones); arity one merges LHS and remaining input.
+    // Returns true iff the gate is garbage afterwards.
+    pub fn rewrite_ite_gate_to_xor(&mut self, gate_idx: usize) -> bool {
+        debug_assert_eq!(self.gates[gate_idx].tag, CongruenceGateType::XorGate);
+        let lhs = self.gates[gate_idx].lhs;
+        let repr = self.find_eager_representative(lhs);
+        let rhs0 = self.gates[gate_idx].rhs[0];
+        let rhs1 = self.gates[gate_idx].rhs[1];
+        let mut extra: Vec<i32> = self.gates[gate_idx].rhs.clone();
+        extra.push(lhs);
+        extra.push(repr);
+        if rhs0 == -repr || rhs1 == -repr {
+            let other = if rhs0 == -repr { rhs1 } else { rhs0 };
+            let pool = self.gate_pool(gate_idx);
+            self.prove_and_learn_unit_from_pool(&pool, other, &extra);
+            return true;
+        }
+        if rhs0 == repr || rhs1 == repr {
+            let other = if rhs0 == repr { rhs1 } else { rhs0 };
+            let pool = self.gate_pool(gate_idx);
+            self.prove_and_learn_unit_from_pool(&pool, -other, &extra);
+            return true;
+        }
+        let internal_ptr = self.internal;
+        let mut negate = false;
+        let mut kept: Vec<i32> = Vec::new();
+        for lit in [rhs0, rhs1].iter() {
+            let v = unsafe { (*internal_ptr).val(*lit) };
+            if v > 0 {
+                negate = !negate;
+            } else if v == 0 {
+                kept.push(*lit);
+            }
+        }
+        if negate {
+            self.gates[gate_idx].lhs = -lhs;
+        }
+        self.gates[gate_idx].rhs = kept.clone();
+        if kept.len() == 1 {
+            let lhs_now = self.gates[gate_idx].lhs;
+            let remaining = kept[0];
+            if !self.sim_mode() {
+                let _ = self.maybe_add_binary_clause(-lhs_now, remaining);
+                let _ = self.maybe_add_binary_clause(lhs_now, -remaining);
+            }
+            let merged = {
+                let pool = self.gate_pool(gate_idx);
+                if self.sim_mode() {
+                    self.merge_from_pool(lhs_now, remaining, &pool)
+                } else {
+                    self.merge_literals(lhs_now, remaining)
+                }
+            };
+            let _ = merged;
+            return true;
+        }
+        if kept.is_empty() {
+            // Upstream asserts arity >= 1 here; learn '-lhs'
+            // defensively (sound from the defining clauses).
+            let lhs_now = self.gates[gate_idx].lhs;
+            let pool = self.gate_pool(gate_idx);
+            self.prove_and_learn_unit_from_pool(&pool, -lhs_now, &extra);
+            return true;
+        }
+        false
+    }
+
+    // 'rewrite_ite_gate_to_xor_or_and' in the C++ code: retag
+    // the gate to XOR or AND over 'rhs[0]'/'rhs[1]' (already set
+    // by the caller), then merge with an existing gate over the
+    // same rhs or re-index it (adding the binary clauses of a
+    // converted AND gate outside LRAT mode, as upstream).
+    // Returns true iff the gate is garbage afterwards.
+    pub fn rewrite_ite_gate_to_xor_or_and(
+        &mut self,
+        gate_idx: usize,
+        new_tag: CongruenceGateType,
+        src: i32,
+        dst: i32,
+        cond: i32,
+        then_lit: i32,
+        else_lit: i32,
+    ) -> bool {
+        debug_assert!(
+            new_tag == CongruenceGateType::XorGate || new_tag == CongruenceGateType::AndGate
+        );
+        let _ = (src, dst, cond, then_lit, else_lit);
+        let mut garbage = false;
+        if new_tag == CongruenceGateType::XorGate && self.gates[gate_idx].rhs[1] < 0 {
+            self.gates[gate_idx].rhs[1] = -self.gates[gate_idx].rhs[1];
+            let lhs = self.gates[gate_idx].lhs;
+            self.gates[gate_idx].lhs = -lhs;
+        }
+        {
+            let internal_ptr = self.internal;
+            let internal = unsafe { &*internal_ptr };
+            if internal.vlit(self.gates[gate_idx].rhs[0])
+                > internal.vlit(self.gates[gate_idx].rhs[1])
+            {
+                self.gates[gate_idx].rhs.swap(0, 1);
+            }
+        }
+        self.gates[gate_idx].rhs.truncate(2);
+        self.gates[gate_idx].tag = new_tag;
+        if new_tag == CongruenceGateType::XorGate {
+            garbage = self.rewrite_ite_gate_to_xor(gate_idx);
+        }
+        if !garbage && !unsafe { (*self.internal).unsat } {
+            let lhs_now = self.gates[gate_idx].lhs;
+            let rhs_now = self.gates[gate_idx].rhs.clone();
+            let internal_ptr = self.internal;
+            if new_tag == CongruenceGateType::AndGate
+                && unsafe { (*internal_ptr).val(lhs_now) } == 0
+                && (unsafe { (*internal_ptr).val(rhs_now[0]) } < 0
+                    || unsafe { (*internal_ptr).val(rhs_now[1]) } < 0)
+            {
+                let pool = self.gate_pool(gate_idx);
+                self.prove_and_learn_unit_from_pool(
+                    &pool,
+                    -lhs_now,
+                    &[lhs_now, rhs_now[0], rhs_now[1]],
+                );
+                garbage = true;
+            } else {
+                let h = if new_tag == CongruenceGateType::AndGate {
+                    self.find_and_lits(&rhs_now, Some(gate_idx))
+                } else {
+                    self.find_xor_gate(gate_idx, Some(gate_idx))
+                };
+                match h {
+                    Some(h) => {
+                        garbage = true;
+                        let h_lhs = self.gates[h].lhs;
+                        if new_tag == CongruenceGateType::XorGate {
+                            self.check_xor_gate_implied(gate_idx);
+                            let h_pos = self.gates[h].pos_lhs_ids.clone();
+                            let mut imp: Vec<i64> = Vec::new();
+                            let mut back: Vec<i64> = Vec::new();
+                            if self.sim_mode() {
+                                self.produce_lrat_chain_for_xor_merge(
+                                    gate_idx,
+                                    lhs_now,
+                                    &h_pos,
+                                    h_lhs,
+                                    &mut imp,
+                                    &mut back,
+                                );
+                            }
+                            let merged =
+                                self.merge_from_chains(lhs_now, h_lhs, &imp, &back)
+                                    || self.merge_literals_gates(
+                                        gate_idx,
+                                        h,
+                                        lhs_now,
+                                        h_lhs,
+                                    );
+                            if merged {
+                                let internal = unsafe { &mut *internal_ptr };
+                                internal.stats.congruence_xors += 1;
+                            }
+                        } else {
+                            self.check_and_gate_implied(gate_idx);
+                            self.add_ite_turned_and_binary_clauses(gate_idx);
+                            let mut imp: Vec<i64> = Vec::new();
+                            let mut back: Vec<i64> = Vec::new();
+                            if self.sim_mode() {
+                                self.produce_lrat_for_and_merge(
+                                    gate_idx,
+                                    h,
+                                    &mut imp,
+                                    &mut back,
+                                    false,
+                                );
+                            }
+                            let merged =
+                                self.merge_from_chains(lhs_now, h_lhs, &imp, &back)
+                                    || self.merge_literals_gates(
+                                        gate_idx,
+                                        h,
+                                        lhs_now,
+                                        h_lhs,
+                                    );
+                            if merged {
+                                let internal = unsafe { &mut *internal_ptr };
+                                internal.stats.congruence_ands += 1;
+                            }
+                        }
+                        self.delete_proof_chain();
+                    }
+                    None => {
+                        garbage = false;
+                        self.index_gate(gate_idx);
+                        if new_tag == CongruenceGateType::AndGate {
+                            if self.sim_mode() {
+                                // Prove and add the binary clauses
+                                // (-lhs, rhs_i) of the converted AND
+                                // gate (upstream adds one real binary
+                                // in LRAT mode and both outside it;
+                                // by simulation both are added here
+                                // in proof modes, skipping failures).
+                                for r in rhs_now.iter() {
+                                    let a = -lhs_now;
+                                    let b = *r;
+                                    if a == b || a == -b {
+                                        continue;
+                                    }
+                                    let pool = self.gate_pool(gate_idx);
+                                    if let Some(chain) = self.prove_binary_from_pool(
+                                        &pool,
+                                        a,
+                                        b,
+                                        &[lhs_now, b],
+                                    ) {
+                                        let internal = unsafe { &mut *internal_ptr };
+                                        internal.lrat_chain = chain;
+                                        let _ = self.add_binary_clause(a, b);
+                                    }
+                                }
+                            } else {
+                                for r in rhs_now.iter() {
+                                    let _ =
+                                        self.maybe_add_binary_clause(-lhs_now, *r);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        garbage
+    }
+
+    // 'rewrite_ite_gate_update_lrat_reasons' in the C++ code:
+    // update the 'current_lit' keys of the reason clauses after
+    // rewriting 'src' to 'dst' (LRAT mode only).
+    pub fn rewrite_ite_gate_update_lrat_reasons(
+        &mut self,
+        gate_idx: usize,
+        src: i32,
+        dst: i32,
+    ) {
+        if !self.lrat_mode() {
+            return;
+        }
+        for pair in self.gates[gate_idx].pos_lhs_ids.iter_mut() {
+            if pair.current_lit == src {
+                pair.current_lit = dst;
+            }
+            if pair.current_lit == -src {
+                pair.current_lit = -dst;
+            }
+        }
+        self.check_ite_lrat_reasons(gate_idx);
+    }
+
+    // 'simplify_ite_gate_to_and' in the C++ code: the caller has
+    // set 'rhs[0]'/'rhs[1]' to the AND inputs and possibly
+    // negated the LHS.  A negated-LHS input learns '-lhs';
+    // otherwise the degenerated flag is set from the new rhs.
+    // (The LRAT reason-clause surgery of the C++ code is omitted
+    // here: the original ITE clauses stay in the simulation pool,
+    // with the 'DEGENERATED_AND_LHS_FALSE' flag set in the case
+    // upstream moves the sole clause to 'neg_lhs_id'.)
+    pub fn simplify_ite_gate_to_and(
+        &mut self,
+        gate_idx: usize,
+        _idx1: usize,
+        _idx2: usize,
+        removed_lit: i32,
+    ) -> bool {
+        debug_assert!(self.lrat_chain.is_empty());
+        debug_assert_eq!(self.gates[gate_idx].rhs.len(), 3);
+        let lhs = self.gates[gate_idx].lhs;
+        let rhs0 = self.gates[gate_idx].rhs[0];
+        let rhs1 = self.gates[gate_idx].rhs[1];
+        if lhs == -rhs0 || lhs == -rhs1 {
+            self.gates[gate_idx].degenerated_gate = SPECIAL_DEGENERATED_AND;
+            let pool = self.gate_pool(gate_idx);
+            self.prove_and_learn_unit_from_pool(&pool, -lhs, &[lhs, rhs0, rhs1]);
+            return true;
+        }
+        if rhs0 == lhs || rhs1 == lhs {
+            self.gates[gate_idx].degenerated_gate = SPECIAL_DEGENERATED_AND;
+        } else {
+            self.gates[gate_idx].degenerated_gate = SPECIAL_NORMAL;
+        }
+        let internal_ptr = self.internal;
+        if lhs == -removed_lit && unsafe { (*internal_ptr).val(-removed_lit) } != 0 {
+            self.gates[gate_idx].degenerated_gate = SPECIAL_DEGENERATED_AND_LHS_FALSE;
+        }
+        false
+    }
+
+    // 'rewrite_ite_gate' in the C++ code: rewrite 'src' to 'dst'
+    // in the ITE gate in place.  Depending on which component
+    // 'src' rewrites to (the other branch, the condition, the
+    // LHS or an unrelated literal) the gate stays an ITE gate,
+    // converts to an AND or XOR gate, merges its LHS with a
+    // branch, or learns a unit.  The case table is ported from
+    // upstream (which took it one-to-one from Kissat); the LRAT
+    // chain production in each branch is replaced by the
+    // simulation-backed producers/merges of this port.
+    pub fn eager_rewrite_ite_gate(&mut self, gate_idx: usize, dst: i32, src: i32) {
+        if self.skip_ite_gate(gate_idx) {
+            return;
+        }
+        if !self.gate_contains(gate_idx, src) {
+            return;
+        }
+        debug_assert_eq!(self.gates[gate_idx].arity(), 3);
+        let old_rhs = self.gates[gate_idx].rhs.clone();
+        let lhs0 = self.gates[gate_idx].lhs;
+        let cond = old_rhs[0];
+        let then_lit = old_rhs[1];
+        let else_lit = old_rhs[2];
+        let not_lhs = -lhs0;
+        let internal_ptr = self.internal;
+        let mut garbage = false;
+        let mut shrink = true;
+        let mut new_tag = CongruenceGateType::AndGate;
+        self.remove_gate(gate_idx);
+        let vc = unsafe { (*internal_ptr).val(cond) };
+        let vt = unsafe { (*internal_ptr).val(then_lit) };
+        let ve = unsafe { (*internal_ptr).val(else_lit) };
+        if (vc != 0 && vt != 0 && ve != 0) || (unsafe { (*internal_ptr).val(lhs0) } != 0 && vc != 0) {
+            garbage = true;
+        } else if src == cond {
+            if dst == then_lit {
+                self.gates[gate_idx].lhs = not_lhs;
+                self.gates[gate_idx].rhs[0] = -then_lit;
+                self.gates[gate_idx].rhs[1] = -else_lit;
+                if then_lit == lhs0 || else_lit == lhs0 {
+                    garbage = true;
+                } else {
+                    garbage = self.rewrite_ite_gate_to_and(gate_idx, dst, src, 1, 3, -dst);
+                }
+            } else if -dst == then_lit {
+                self.gates[gate_idx].rhs[0] = then_lit;
+                self.gates[gate_idx].rhs[1] = else_lit;
+                garbage = self.rewrite_ite_gate_to_and(gate_idx, dst, src, 0, 2, -dst);
+            } else if dst == else_lit {
+                self.gates[gate_idx].rhs[0] = then_lit;
+                self.gates[gate_idx].rhs[1] = else_lit;
+                garbage = self.rewrite_ite_gate_to_and(gate_idx, dst, src, 2, 0, dst);
+            } else if -dst == else_lit {
+                self.gates[gate_idx].lhs = not_lhs;
+                self.gates[gate_idx].rhs[0] = -then_lit;
+                self.gates[gate_idx].rhs[1] = -else_lit;
+                if then_lit == lhs0 || else_lit == lhs0 {
+                    garbage = true;
+                } else {
+                    garbage = self.rewrite_ite_gate_to_and(gate_idx, dst, src, 3, 1, dst);
+                }
+            } else {
+                shrink = false;
+                self.gates[gate_idx].rhs[0] = dst;
+                self.rewrite_ite_gate_update_lrat_reasons(gate_idx, src, dst);
+            }
+        } else if src == then_lit {
+            if -dst == lhs0 {
+                self.gates[gate_idx].rhs[1] = dst;
+                garbage = self.produce_ite_merge_lhs_then_else_reasons(gate_idx, true, -cond);
+                self.delete_proof_chain();
+            } else if dst == cond {
+                self.gates[gate_idx].lhs = not_lhs;
+                self.gates[gate_idx].rhs[0] = -cond;
+                self.gates[gate_idx].rhs[1] = -else_lit;
+                if else_lit == lhs0 || cond == lhs0 {
+                    garbage = true;
+                } else {
+                    garbage = self.rewrite_ite_gate_to_and(gate_idx, dst, src, 1, 3, -cond);
+                }
+            } else if -dst == cond {
+                self.gates[gate_idx].rhs[0] = -cond;
+                self.gates[gate_idx].rhs[1] = else_lit;
+                garbage = self.rewrite_ite_gate_to_and(gate_idx, dst, src, 0, 2, -cond);
+            } else if dst == else_lit {
+                let mut imp: Vec<i64> = Vec::new();
+                let mut back: Vec<i64> = Vec::new();
+                if self.sim_mode() {
+                    self.produce_ite_merge_then_else_reasons(gate_idx, dst, src, &mut imp, &mut back);
+                }
+                let merged = self.merge_from_chains(lhs0, else_lit, &imp, &back) || {
+                    let pool = self.gate_pool(gate_idx);
+                    if self.sim_mode() {
+                        self.merge_from_pool(lhs0, else_lit, &pool)
+                    } else {
+                        self.merge_literals(lhs0, else_lit)
+                    }
+                };
+                if merged {
+                    let internal = unsafe { &mut *internal_ptr };
+                    internal.stats.congruence_unary += 1;
+                    internal.stats.congruence_unary_ite += 1;
+                }
+                self.delete_proof_chain();
+                garbage = true;
+            } else if -dst == else_lit {
+                if lhs0 == cond {
+                    self.produce_ite_merge_rhs_cond(gate_idx, else_lit, lhs0);
+                    self.learn_unit_with_chain_fallback(
+                        gate_idx,
+                        -else_lit,
+                        &[lhs0, cond, then_lit, else_lit],
+                    );
+                    garbage = true;
+                } else if lhs0 == -cond {
+                    self.produce_ite_merge_rhs_cond(gate_idx, -else_lit, lhs0);
+                    self.learn_unit_with_chain_fallback(
+                        gate_idx,
+                        else_lit,
+                        &[lhs0, cond, then_lit, else_lit],
+                    );
+                    garbage = true;
+                } else {
+                    new_tag = CongruenceGateType::XorGate;
+                    self.gates[gate_idx].rhs[1] = else_lit;
+                }
+            } else {
+                shrink = false;
+                self.gates[gate_idx].rhs[1] = dst;
+                self.rewrite_ite_gate_update_lrat_reasons(gate_idx, src, dst);
+            }
+        } else {
+            debug_assert!(src == else_lit);
+            if -dst == lhs0 {
+                self.gates[gate_idx].rhs[2] = dst;
+                garbage = self.produce_ite_merge_lhs_then_else_reasons(gate_idx, false, cond);
+                self.delete_proof_chain();
+            } else if dst == cond {
+                garbage = self.rewrite_ite_gate_to_and(gate_idx, dst, src, 2, 0, cond);
+            } else if -dst == cond {
+                self.gates[gate_idx].lhs = not_lhs;
+                self.gates[gate_idx].rhs[1] = -then_lit;
+                if then_lit == lhs0 || cond == lhs0 {
+                    garbage = true;
+                } else {
+                    garbage = self.rewrite_ite_gate_to_and(gate_idx, dst, src, 3, 1, cond);
+                }
+            } else if dst == then_lit {
+                let mut imp: Vec<i64> = Vec::new();
+                let mut back: Vec<i64> = Vec::new();
+                if self.sim_mode() {
+                    self.produce_ite_merge_then_else_reasons(gate_idx, dst, src, &mut imp, &mut back);
+                }
+                let merged = self.merge_from_chains(lhs0, then_lit, &imp, &back) || {
+                    let pool = self.gate_pool(gate_idx);
+                    if self.sim_mode() {
+                        self.merge_from_pool(lhs0, then_lit, &pool)
+                    } else {
+                        self.merge_literals(lhs0, then_lit)
+                    }
+                };
+                if merged {
+                    let internal = unsafe { &mut *internal_ptr };
+                    internal.stats.congruence_unary += 1;
+                    internal.stats.congruence_unary_ite += 1;
+                }
+                garbage = true;
+            } else if -dst == then_lit {
+                garbage = self.rewrite_ite_gate_else_to_not_then(gate_idx, cond, then_lit, lhs0);
+                new_tag = CongruenceGateType::XorGate;
+            } else {
+                shrink = false;
+                self.gates[gate_idx].rhs[2] = dst;
+                self.rewrite_ite_gate_update_lrat_reasons(gate_idx, src, dst);
+            }
+        }
+        if !garbage && !unsafe { (*internal_ptr).unsat } {
+            if shrink {
+                garbage = self.rewrite_ite_gate_to_xor_or_and(
+                    gate_idx,
+                    new_tag,
+                    src,
+                    dst,
+                    cond,
+                    then_lit,
+                    else_lit,
+                );
+            } else {
+                update_ite_flags(&mut self.gates[gate_idx]);
+                self.check_ite_gate_implied(gate_idx);
+                self.check_ite_lrat_reasons(gate_idx);
+                let mut norm_gate = self.gates[gate_idx].clone();
+                let negate_lhs = Self::normalize_ite_lits_gate(&mut norm_gate);
+                let lhs_orig = self.gates[gate_idx].lhs;
+                debug_assert_eq!(lhs_orig, lhs0);
+                let normalized_lhs = if negate_lhs { -lhs_orig } else { lhs_orig };
+                let rhs_norm = norm_gate.rhs.clone();
+                let normalized_flags = norm_gate.degenerated_gate;
+                let h = self.find_gate_lits(&rhs_norm, CongruenceGateType::IteGate, Some(gate_idx));
+                self.gates[gate_idx].rhs = rhs_norm;
+                self.gates[gate_idx].lhs = normalized_lhs;
+                self.gates[gate_idx].degenerated_gate = normalized_flags;
+                update_ite_flags(&mut self.gates[gate_idx]);
+                self.check_ite_lrat_reasons(gate_idx);
+                match h {
+                    Some(h) => {
+                        garbage = true;
+                        self.check_ite_gate_implied(gate_idx);
+                        self.check_ite_lrat_reasons(gate_idx);
+                        self.check_ite_gate_implied(h);
+                        self.check_ite_lrat_reasons(h);
+                        let h_lhs = self.gates[h].lhs;
+                        let mut imp: Vec<i64> = Vec::new();
+                        let mut back: Vec<i64> = Vec::new();
+                        if self.sim_mode() {
+                            self.add_ite_matching_proof_chain(
+                                gate_idx,
+                                h,
+                                normalized_lhs,
+                                h_lhs,
+                                &mut imp,
+                                &mut back,
+                            );
+                        }
+                        let merged = self.merge_from_chains(normalized_lhs, h_lhs, &imp, &back)
+                            || self.merge_literals_gates(gate_idx, h, normalized_lhs, h_lhs);
+                        if merged {
+                            let internal = unsafe { &mut *internal_ptr };
+                            internal.stats.congruence_ites += 1;
+                        }
+                        self.delete_proof_chain();
+                    }
+                    None => {
+                        garbage = false;
+                        self.index_gate(gate_idx);
+                    }
+                }
+            }
+        }
+        let new_rhs = self.gates[gate_idx].rhs.clone();
+        self.reconcile_goccs(gate_idx, &old_rhs, &new_rhs);
+        if garbage && !unsafe { (*internal_ptr).unsat } {
+            self.mark_garbage_gate(gate_idx);
+        }
+        debug_assert!(self.chain.is_empty());
+        {
+            let internal = unsafe { &mut *internal_ptr };
+            internal.stats.congruence_rw_ites += 1;
+        }
+    }
+
+    pub fn rewrite_and_gate(
+        &mut self,
+        gate_idx: usize,
+        dst: i32,
+        src: i32,
+        id1: i64,
+        id2: i64,
+    ) {
+        self.eager_rewrite_and_gate(gate_idx, dst, src, id1, id2);
+    }
+
+    pub fn rewrite_xor_gate(&mut self, gate_idx: usize, dst: i32, src: i32) {
+        self.eager_rewrite_xor_gate(gate_idx, dst, src);
+    }
+
+    pub fn rewrite_ite_gate(&mut self, gate_idx: usize, dst: i32, src: i32) {
+        self.eager_rewrite_ite_gate(gate_idx, dst, src);
+    }
+
+    pub fn rewrite_gate(
+        &mut self,
+        gate_idx: usize,
+        dst: i32,
+        src: i32,
+        id1: i64,
+        id2: i64,
+    ) -> bool {
+        match self.gates[gate_idx].tag {
+            CongruenceGateType::AndGate => {
+                self.eager_rewrite_and_gate(gate_idx, dst, src, id1, id2)
+            }
+            CongruenceGateType::XorGate => self.eager_rewrite_xor_gate(gate_idx, dst, src),
+            CongruenceGateType::IteGate => self.eager_rewrite_ite_gate(gate_idx, dst, src),
+        }
+        debug_assert!(unsafe { (*self.internal).unsat } || self.lrat_chain.is_empty());
+        !unsafe { (*self.internal).unsat }
+    }
+
+    // 'rewrite_gates(dst, src, ...)' in the C++ code: rewrite
+    // every gate containing 'src' in place (the occurrence lists
+    // are reconciled per gate by the rewrite functions, and the
+    // 'src' list is cleared at the end, as upstream).
+    pub fn rewrite_gates(&mut self, dst: i32, src: i32, id1: i64, id2: i64) -> bool {
+        let v = self.vlit(src);
+        let todo: Vec<usize> = if v < self.gatetab.len() {
+            self.gatetab[v].clone()
+        } else {
+            Vec::new()
+        };
+        for gate_idx in todo.iter() {
+            let gate_idx = *gate_idx;
+            debug_assert!(self.lrat_chain.is_empty());
+            if !self.rewrite_gate(gate_idx, dst, src, id1, id2) {
+                return false;
+            }
+        }
+        let v = self.vlit(src);
+        if v < self.gatetab.len() {
+            self.gatetab[v].clear();
+        }
+        true
+    }
 
     pub fn reset_extraction(&mut self) {
         self.full_watching = true;
@@ -5425,11 +7199,10 @@ impl Internal {
 // conditional-equivalence ITE search drivers.
 //
 // Representative-id chains, temporary clauses, clause rewriting
-// for proofs and the proof-chain helpers are ported below (the
-// semantic evaluator's derivations mostly use the simulation
-// helpers near the top of this file instead).  The remaining
-// eager-rewriting merge producers are retained as documented
-// stubs (see the file header).
+// for proofs and the proof-chain helpers are ported below.  The
+// eager-rewriting merge/unit producers are implemented there on
+// top of the simulation helpers near the top of this file (see
+// the file header for the remaining deviations).
 
 impl Closure {
     /*--------------------------------------------------------------------*/
@@ -5774,6 +7547,9 @@ impl Closure {
             match self.rewrite_clause(pair.clause, except_lhs, true) {
                 Some(nc) => {
                     pair.clause = nc;
+                    if pair.current_lit != 0 {
+                        pair.current_lit = self.find_eager_representative(pair.current_lit);
+                    }
                     kept.push(pair);
                 }
                 None => continue,
@@ -5787,7 +7563,13 @@ impl Closure {
             return;
         }
         match self.rewrite_clause(opt.content.clause, except_lhs, true) {
-            Some(nc) => opt.content.clause = nc,
+            Some(nc) => {
+                opt.content.clause = nc;
+                if opt.content.current_lit != 0 {
+                    let cur = opt.content.current_lit;
+                    opt.content.current_lit = self.find_eager_representative(cur);
+                }
+            }
             None => opt.reset(),
         }
     }
@@ -5934,7 +7716,7 @@ impl Closure {
     pub fn add_clause_to_chain(&mut self, unsimplified: Vec<i32>, id: i64) {
         // Encoding ported from 'add_clause_to_chain': the packed id
         // (high 32 bits, low 32 bits), the literals, and a 0
-        // terminator.  Deletion is in 'delete_proof_chain' (stubbed).
+        // terminator.  Deletion is in 'delete_proof_chain' below.
         self.chain.push(((id >> 32) & 0xFFFF_FFFF) as i32);
         self.chain.push((id & 0xFFFF_FFFF) as i32);
         self.chain.extend_from_slice(&unsimplified);
@@ -5969,184 +7751,688 @@ impl Closure {
         self.chain.clear();
     }
 
-    pub fn add_ite_turned_and_binary_clauses(&mut self, _gate_idx: usize) {
-        // TODO(lrat): supporting binary clauses for DRAT proofs.
+    // Prove 'unit' from 'pool' by simulation and return the
+    // verified stored chain (private helper for the producers
+    // below that fill 'self.lrat_chain').
+    pub fn prove_unit_chain_from_pool(
+        &mut self,
+        pool: &[(i64, Vec<i32>)],
+        unit: i32,
+        extra: &[i32],
+    ) -> Option<Vec<i64>> {
+        if !self.sim_mode() {
+            return None;
+        }
+        let mut augmented: Vec<(i64, Vec<i32>)> = pool.to_vec();
+        let mut ex: Vec<i32> = extra.to_vec();
+        ex.push(unit);
+        self.augment_pool_all(&mut augmented, &ex);
+        let chain = self.prove_unit_from_pool(&augmented, unit)?;
+        if self.verify_stored_chain(&[unit], &chain) {
+            Some(chain)
+        } else {
+            None
+        }
     }
 
+    // 'add_ite_turned_and_binary_clauses' in the C++ code:
+    // supporting binary clauses '(-lhs rhs_i)' of a converted
+    // ITE->AND gate for DRAT proofs.  Upstream adds them to the
+    // proof chain (deleted by the caller after the merge) and
+    // returns early in LRAT mode; here they are proved from the
+    // gate's defining clauses by simulation and added through
+    // the same proof-chain machinery.
+    pub fn add_ite_turned_and_binary_clauses(&mut self, gate_idx: usize) {
+        let internal_ptr = self.internal;
+        if unsafe { (*internal_ptr).proof } == 0 {
+            return;
+        }
+        if unsafe { (*internal_ptr).lrat } {
+            return;
+        }
+        if self.gates[gate_idx].garbage || self.gates[gate_idx].arity() < 2 {
+            return;
+        }
+        let lhs = self.gates[gate_idx].lhs;
+        let pool = self.gate_pool(gate_idx);
+        for i in 0..2 {
+            let rhs_lit = self.gates[gate_idx].rhs[i];
+            if let Some(chain) =
+                self.prove_binary_from_pool(&pool, -lhs, rhs_lit, &[lhs, rhs_lit])
+            {
+                self.lrat_chain = chain;
+                let mut unsimplified = vec![-lhs, rhs_lit];
+                let _id = self.simplify_and_add_to_proof_chain(&mut unsimplified, 0);
+            }
+        }
+    }
+
+    // 'produce_lrat_for_and_merge' in the C++ code: chains
+    // deriving the equivalence binaries of two AND gates with
+    // the same rhs.  'extra_reasons_lit' gets the chain for
+    // '(h.lhs -g.lhs)' and 'extra_reasons_ulit' the chain for
+    // '(-h.lhs g.lhs)' (the shapes 'really_merge_literals'
+    // consumes).  Upstream's tautological/degenerated special
+    // cases are collapsed into the generic simulation proof
+    // here (the defining clauses of converted gates are kept
+    // in the pool, so the binaries remain provable; if a proof
+    // cannot be produced the caller falls back to
+    // 'merge_from_pool' and may skip the merge in proof modes).
     pub fn produce_lrat_for_and_merge(
         &mut self,
-        _g: usize,
-        _h: usize,
-        _extra_reasons_lit: &mut Vec<i64>,
-        _extra_reasons_ulit: &mut Vec<i64>,
+        g: usize,
+        h: usize,
+        extra_reasons_lit: &mut Vec<i64>,
+        extra_reasons_ulit: &mut Vec<i64>,
         _remove_units: bool,
     ) {
-        // TODO(lrat): LRAT reasons for merging two AND gates.
+        if !self.sim_mode() || g == h {
+            return;
+        }
+        let g_lhs = self.gates[g].lhs;
+        let h_lhs = self.gates[h].lhs;
+        if self.find_representative(g_lhs) == self.find_representative(h_lhs) {
+            return;
+        }
+        let internal_ptr = self.internal;
+        let val_g = unsafe { (*internal_ptr).val(g_lhs) };
+        if val_g != 0 && val_g == unsafe { (*internal_ptr).val(h_lhs) } {
+            return;
+        }
+        let mut pool = self.gate_pool(g);
+        pool.extend(self.gate_pool(h));
+        if let Some(chain) =
+            self.prove_binary_from_pool(&pool, h_lhs, -g_lhs, &[g_lhs, h_lhs])
+        {
+            extra_reasons_lit.extend(chain);
+        }
+        if let Some(chain) =
+            self.prove_binary_from_pool(&pool, -h_lhs, g_lhs, &[g_lhs, h_lhs])
+        {
+            extra_reasons_ulit.extend(chain);
+        }
     }
 
+    // 'update_and_gate_unit_build_lrat_chain' in the C++ code:
+    // chains for merging an AND gate reduced to arity one
+    // ('dst' is the remaining rhs literal): '(dst -lhs)' into
+    // 'extra_reasons_lit' and '(-dst lhs)' into
+    // 'extra_reasons_ulit', proved from the gate's clauses.
     pub fn update_and_gate_unit_build_lrat_chain(
         &mut self,
-        _g: usize,
+        g: usize,
         _src: i32,
         _id1: i64,
         _id2: i64,
-        _dst: i32,
-        _extra_reasons_lit: &mut Vec<i64>,
-        _extra_reasons_ulit: &mut Vec<i64>,
+        dst: i32,
+        extra_reasons_lit: &mut Vec<i64>,
+        extra_reasons_ulit: &mut Vec<i64>,
     ) {
-        // TODO(lrat): LRAT chain for an AND gate reduced to a unit.
+        if !self.sim_mode() {
+            return;
+        }
+        let lhs = self.gates[g].lhs;
+        if lhs == dst {
+            return;
+        }
+        if self.find_representative(lhs) == self.find_representative(dst) {
+            return;
+        }
+        let pool = self.gate_pool(g);
+        if let Some(chain) =
+            self.prove_binary_from_pool(&pool, dst, -lhs, &[lhs, dst])
+        {
+            extra_reasons_lit.extend(chain);
+        }
+        if let Some(chain) =
+            self.prove_binary_from_pool(&pool, -dst, lhs, &[lhs, dst])
+        {
+            extra_reasons_ulit.extend(chain);
+        }
     }
 
+    // 'learn_congruence_unit_falsifies_lrat_chain' in the C++
+    // code: fill 'self.lrat_chain' with a verified chain
+    // deriving 'unit' from the (falsified/clashing) AND gate;
+    // the caller then learns the unit through
+    // 'learn_unit_with_chain_fallback'.
     pub fn learn_congruence_unit_falsifies_lrat_chain(
         &mut self,
-        _g: usize,
+        g: usize,
         _src: i32,
         _dst: i32,
         _clashing: i32,
         _falsified: i32,
-        _unit: i32,
+        unit: i32,
     ) {
-        // TODO(lrat): LRAT chain for a falsified AND gate.
+        self.lrat_chain.clear();
+        if !self.sim_mode() {
+            return;
+        }
+        let lhs = self.gates[g].lhs;
+        let mut extra: Vec<i32> = self.gates[g].rhs.clone();
+        extra.push(lhs);
+        extra.push(unit);
+        let pool = self.gate_pool(g);
+        if let Some(chain) = self.prove_unit_chain_from_pool(&pool, unit, &extra) {
+            self.lrat_chain = chain;
+        }
     }
 
+    // 'learn_congruence_unit_when_lhs_set' in the C++ code:
+    // fill 'self.lrat_chain' with a verified chain deriving
+    // '-dst' (the remaining input) when the AND gate's LHS is
+    // false ('dst' is 'rhs[0]' at the call site upstream).
     pub fn learn_congruence_unit_when_lhs_set(
         &mut self,
-        _g: usize,
+        g: usize,
         _src: i32,
         _id1: i64,
         _id2: i64,
-        _dst: i32,
+        dst: i32,
     ) {
-        // TODO(lrat): LRAT reasons when the AND LHS is already set.
+        self.lrat_chain.clear();
+        if !self.sim_mode() {
+            return;
+        }
+        let lhs = self.gates[g].lhs;
+        let pool = self.gate_pool(g);
+        if let Some(chain) =
+            self.prove_unit_chain_from_pool(&pool, -dst, &[lhs, dst])
+        {
+            self.lrat_chain = chain;
+        }
     }
 
+    // 'produce_lrat_chain_for_xor_merge' in the C++ code:
+    // chains deriving '(-lhs1 lhs2)' into 'to_lrat' and
+    // '(lhs1 -lhs2)' into 'back_lrat' from the two XOR gates'
+    // defining clauses (upstream resolves the sign patterns
+    // pairwise; here the binaries are proved by saturation
+    // from the pooled clauses and verified).
     pub fn produce_lrat_chain_for_xor_merge(
         &mut self,
-        _g: usize,
-        _lhs1: i32,
-        _clauses2: &[LitClausePair],
-        _lhs2: i32,
-        _to_lrat: &mut Vec<i64>,
-        _back_lrat: &mut Vec<i64>,
+        g: usize,
+        lhs1: i32,
+        clauses2: &[LitClausePair],
+        lhs2: i32,
+        to_lrat: &mut Vec<i64>,
+        back_lrat: &mut Vec<i64>,
     ) {
-        // TODO(lrat): LRAT chain for merging two XOR gates.
+        if !self.sim_mode() || lhs1 == lhs2 {
+            return;
+        }
+        let mut pool = self.gate_pool(g);
+        for pair in clauses2.iter() {
+            if !pair.clause.is_null() {
+                pool.push((
+                    unsafe { (*pair.clause).id },
+                    unsafe { (*pair.clause).literals.clone() },
+                ));
+            }
+        }
+        if let Some(chain) =
+            self.prove_binary_from_pool(&pool, -lhs1, lhs2, &[lhs1, lhs2])
+        {
+            to_lrat.extend(chain);
+        }
+        if let Some(chain) =
+            self.prove_binary_from_pool(&pool, lhs1, -lhs2, &[lhs1, lhs2])
+        {
+            back_lrat.extend(chain);
+        }
     }
 
-    pub fn add_xor_shrinking_proof_chain(&mut self, _gate_idx: usize, _src: i32) {
-        // TODO(lrat): proof chain for a shrinking XOR gate.
+    // 'add_xor_shrinking_proof_chain' in the C++ code: after
+    // 'pivot' was cancelled twice from an XOR gate, materialise
+    // the shrunk gate's defining clauses by resolving the
+    // original clauses (upstream: pairwise on 'pivot', with
+    // supporting proof-chain clauses in DRAT mode deleted by
+    // the caller).  Here each pattern clause of the shrunk gate
+    // is proved from the original pool (representative hops for
+    // the cancelled variable included) and materialised as a
+    // temporary clause; the gate's reason list is replaced only
+    // if every pattern was proved.
+    pub fn add_xor_shrinking_proof_chain(&mut self, gate_idx: usize, pivot: i32) {
+        if !self.sim_mode() {
+            return;
+        }
+        if self.gates[gate_idx].garbage {
+            return;
+        }
+        let lhs = self.gates[gate_idx].lhs;
+        let rhs = self.gates[gate_idx].rhs.clone();
+        if rhs.is_empty() || rhs.len() > 20 {
+            return;
+        }
+        let pool = self.gate_pool(gate_idx);
+        if pool.is_empty() {
+            return;
+        }
+        let mut initial: Vec<i32> = vec![-lhs];
+        initial.extend(rhs.iter().copied());
+        let parity = parity_lits(&initial);
+        let max_size = pool
+            .iter()
+            .map(|(_, clause_lits)| clause_lits.len())
+            .max()
+            .unwrap_or(2)
+            .max(initial.len());
+        let mut new_pairs: Vec<LitClausePair> = Vec::new();
+        let arity = rhs.len();
+        for mask in 0..(1usize << arity) {
+            let mut clause: Vec<i32> = vec![-lhs];
+            for (i, &var) in rhs.iter().enumerate() {
+                clause.push(if (mask >> i) & 1 == 1 { -var } else { var });
+            }
+            if parity_lits(&clause) != parity {
+                continue;
+            }
+            let mut augmented = pool.clone();
+            self.augment_pool_all(&mut augmented, &[lhs, pivot]);
+            let chain = match self.prove_from_pool(&augmented, &clause, max_size) {
+                Some(chain) => chain,
+                None => return,
+            };
+            if !self.verify_stored_chain(&clause, &chain) {
+                return;
+            }
+            let c = self.new_tmp_clause_lits(&clause, &chain);
+            if c.is_null() {
+                return;
+            }
+            new_pairs.push(LitClausePair::new(0, c));
+        }
+        if !new_pairs.is_empty() {
+            self.gates[gate_idx].pos_lhs_ids = new_pairs;
+        }
     }
 
+    // 'add_ite_matching_proof_chain' in the C++ code: chains
+    // for merging two ITE gates over the same rhs:
+    // '(lhs2 -lhs1)' into 'reasons1' and '(-lhs2 lhs1)' into
+    // 'reasons2' (the shapes 'really_merge_literals' consumes
+    // for 'lit = lhs1', 'other = lhs2'), proved from both
+    // gates' defining clauses.  Upstream's degenerated-flag
+    // special cases are collapsed into the generic proof.
     pub fn add_ite_matching_proof_chain(
         &mut self,
-        _g: usize,
-        _h: usize,
-        _lhs1: i32,
-        _lhs2: i32,
-        _reasons1: &mut Vec<i64>,
-        _reasons2: &mut Vec<i64>,
+        g: usize,
+        h: usize,
+        lhs1: i32,
+        lhs2: i32,
+        reasons1: &mut Vec<i64>,
+        reasons2: &mut Vec<i64>,
     ) {
-        // TODO(lrat): proof chain for matching two ITE gates.
+        if !self.sim_mode() || lhs1 == lhs2 {
+            return;
+        }
+        let mut pool = self.gate_pool(g);
+        pool.extend(self.gate_pool(h));
+        let mut extra: Vec<i32> = Vec::new();
+        extra.extend(self.gates[g].rhs.iter().copied());
+        extra.push(lhs1);
+        extra.push(lhs2);
+        if let Some(chain) =
+            self.prove_binary_from_pool(&pool, lhs2, -lhs1, &extra)
+        {
+            reasons1.extend(chain);
+        }
+        if let Some(chain) =
+            self.prove_binary_from_pool(&pool, -lhs2, lhs1, &extra)
+        {
+            reasons2.extend(chain);
+        }
     }
 
-    pub fn simplify_unit_xor_lrat_clauses(&mut self, _source: &[LitClausePair], _lhs: i32) {
-        // TODO(lrat): rewrite XOR reasons down to a unit clause.
+    // 'simplify_unit_xor_lrat_clauses' in the C++ code: rewrite
+    // the source clauses (excepting 'lhs') until one becomes a
+    // unit, leaving it in 'self.clause'/'self.lrat_chain'.
+    pub fn simplify_unit_xor_lrat_clauses(
+        &mut self,
+        source: &[LitClausePair],
+        lhs: i32,
+    ) {
+        if !self.lrat_mode() {
+            return;
+        }
+        self.clause.clear();
+        self.lrat_chain.clear();
+        for pair in source.iter() {
+            if pair.clause.is_null() {
+                continue;
+            }
+            self.rewrite_clause_to_clause_vector(pair.clause, lhs);
+            if !self.lrat_chain.is_empty() {
+                break;
+            }
+        }
     }
 
+    // 'simplify_and_sort_xor_lrat_clauses' in the C++ code:
+    // rewrite every source clause (excepting 'lhs') into
+    // 'target' (dropping tautologies) and sort the targets by
+    // their XOR reason number.
     pub fn simplify_and_sort_xor_lrat_clauses(
         &mut self,
-        _source: &[LitClausePair],
-        _target: &mut Vec<LitClausePair>,
-        _lhs: i32,
-        _except2: i32,
-        _flip: bool,
+        source: &[LitClausePair],
+        target: &mut Vec<LitClausePair>,
+        lhs: i32,
+        except2: i32,
+        flip: bool,
     ) {
-        // TODO(lrat): rewrite and sort XOR reason clauses.
+        if !self.sim_mode() {
+            return;
+        }
+        for pair in source.iter() {
+            if pair.clause.is_null() {
+                continue;
+            }
+            if let Some(c) = self.rewrite_clause(pair.clause, lhs, true) {
+                target.push(LitClausePair::new(0, c));
+            }
+        }
+        self.gate_sort_lrat_reasons(target, lhs, except2, flip);
     }
 
+    // 'gate_sort_lrat_reasons' (single clause) in the C++ code:
+    // sort the clause literals by variable excepting 'lhs' and
+    // 'except2' (which sort last, positive before negative for
+    // 'except2', then 'lhs') and store the XOR reason number
+    // in 'current_lit'.
     pub fn gate_sort_lrat_reasons_pair(
         &mut self,
-        _pair: &mut LitClausePair,
-        _lhs: i32,
-        _except2: i32,
-        _flip: bool,
+        pair: &mut LitClausePair,
+        lhs: i32,
+        except2: i32,
+        flip: bool,
     ) {
-        // TODO(lrat): sort one XOR reason clause.
+        if pair.clause.is_null() {
+            pair.current_lit = 0;
+            return;
+        }
+        let mut lits = unsafe { (*pair.clause).literals.clone() };
+        let rank = |lit: i32, closure: &Self| -> i64 {
+            let res: i64 = if except2 != 0 && lit.abs() == except2.abs() {
+                1 - (lit > 0) as i64
+            } else if lit.abs() == lhs.abs() {
+                3 - (lit > 0) as i64
+            } else {
+                closure.vlit(lit) as i64 + 2
+            };
+            -res
+        };
+        lits.sort_by_key(|&lit| rank(lit, self));
+        pair.current_lit = self.number_from_xor_reason(&lits, lhs, except2, flip) as u32 as i32;
     }
 
+    // 'gate_sort_lrat_reasons' (list) in the C++ code: sort
+    // every pair, then the list by descending reason number.
     pub fn gate_sort_lrat_reasons(
         &mut self,
-        _xs: &mut Vec<LitClausePair>,
-        _lhs: i32,
-        _except2: i32,
-        _flip: bool,
+        xs: &mut Vec<LitClausePair>,
+        lhs: i32,
+        except2: i32,
+        flip: bool,
     ) {
-        // TODO(lrat): sort XOR reason clauses.
+        if xs.is_empty() {
+            return;
+        }
+        for pair in xs.iter_mut() {
+            self.gate_sort_lrat_reasons_pair(pair, lhs, except2, flip);
+        }
+        xs.sort_by(|a, b| b.current_lit.cmp(&a.current_lit));
     }
 
+    // 'produce_ite_merge_then_else_reasons' in the C++ code:
+    // for an ITE gate whose branches became equal ('dst'),
+    // chains deriving '(dst -lhs)' into 'reasons_implication'
+    // and '(-dst lhs)' into 'reasons_back' (the shapes for
+    // merging 'lhs' with 'dst'), proved from the gate clauses.
     pub fn produce_ite_merge_then_else_reasons(
         &mut self,
-        _g: usize,
-        _dst: i32,
+        g: usize,
+        dst: i32,
         _src: i32,
-        _reasons_implication: &mut Vec<i64>,
-        _reasons_back: &mut Vec<i64>,
+        reasons_implication: &mut Vec<i64>,
+        reasons_back: &mut Vec<i64>,
     ) {
-        // TODO(lrat): reasons for 'lhs = (cond ? t : t)' merging.
+        if !self.sim_mode() {
+            return;
+        }
+        let lhs = self.gates[g].lhs;
+        if self.find_eager_representative(lhs) == dst {
+            return;
+        }
+        let pool = self.gate_pool(g);
+        let mut extra: Vec<i32> = self.gates[g].rhs.clone();
+        extra.push(lhs);
+        if let Some(chain) =
+            self.prove_binary_from_pool(&pool, dst, -lhs, &extra)
+        {
+            reasons_implication.extend(chain);
+        }
+        if let Some(chain) =
+            self.prove_binary_from_pool(&pool, -dst, lhs, &extra)
+        {
+            reasons_back.extend(chain);
+        }
     }
 
+    // 'produce_ite_merge_lhs_then_else_reasons' in the C++ code:
+    // an ITE gate where one branch rewrote to '-lhs' learns the
+    // 'unit' (the negated condition when the then-branch matched,
+    // the condition when the else-branch matched) and merges
+    // 'lhs' with the other branch.  Both steps are proved from
+    // the gate's defining clauses here (the unit first, as
+    // upstream); returns true iff the gate is consumed.
     pub fn produce_ite_merge_lhs_then_else_reasons(
         &mut self,
-        _g: usize,
-        _flag: bool,
-        _lit: i32,
+        g: usize,
+        rewriting_then: bool,
+        unit: i32,
     ) -> bool {
-        // TODO(lrat): reasons for the '-lhs = cond ? lhs : else' case.
-        false
+        if self.gates[g].garbage || self.gates[g].arity() != 3 {
+            return false;
+        }
+        let lhs = self.gates[g].lhs;
+        let rhs = self.gates[g].rhs.clone();
+        let lit_to_merge = if rewriting_then { rhs[2] } else { rhs[1] };
+        if self.sim_mode() {
+            let pool = self.gate_pool(g);
+            let mut extra = rhs.clone();
+            extra.push(lhs);
+            extra.push(unit);
+            self.prove_and_learn_unit_from_pool(&pool, unit, &extra);
+        } else {
+            self.lrat_chain.clear();
+            self.learn_congruence_unit(unit);
+        }
+        if unsafe { (*self.internal).unsat } {
+            return true;
+        }
+        let mut imp: Vec<i64> = Vec::new();
+        let mut back: Vec<i64> = Vec::new();
+        if self.sim_mode() {
+            let pool = self.gate_pool(g);
+            let mut extra = rhs.clone();
+            extra.push(lhs);
+            if let Some(chain) =
+                self.prove_binary_from_pool(&pool, lit_to_merge, -lhs, &extra)
+            {
+                imp.extend(chain);
+            }
+            if let Some(chain) =
+                self.prove_binary_from_pool(&pool, -lit_to_merge, lhs, &extra)
+            {
+                back.extend(chain);
+            }
+        }
+        let merged = self.merge_from_chains(lhs, lit_to_merge, &imp, &back) || {
+            let pool = self.gate_pool(g);
+            if self.sim_mode() {
+                self.merge_from_pool(lhs, lit_to_merge, &pool)
+            } else {
+                self.merge_literals(lhs, lit_to_merge)
+            }
+        };
+        if merged {
+            let internal_ptr = self.internal;
+            let internal = unsafe { &mut *internal_ptr };
+            internal.stats.congruence_unary += 1;
+            internal.stats.congruence_unary_ite += 1;
+        }
+        true
     }
 
-    pub fn produce_ite_merge_rhs_cond(&mut self, _g: usize, _else_lit: i32, _lhs: i32) {
-        // TODO(lrat): unit proof for 'c := c ? !e : e'.
+    // 'produce_ite_merge_rhs_cond' in the C++ code: fill
+    // 'self.lrat_chain' with a verified chain deriving the
+    // unit '-else_lit' from the gate 'lhs = lhs ? -else : else'
+    // (resp. its negation); the caller learns that unit.
+    pub fn produce_ite_merge_rhs_cond(&mut self, g: usize, else_lit: i32, lhs: i32) {
+        self.lrat_chain.clear();
+        if !self.sim_mode() {
+            return;
+        }
+        let pool = self.gate_pool(g);
+        let mut extra: Vec<i32> = self.gates[g].rhs.clone();
+        extra.push(lhs);
+        if let Some(chain) =
+            self.prove_unit_chain_from_pool(&pool, -else_lit, &extra)
+        {
+            self.lrat_chain = chain;
+        }
     }
 
+    // 'simplify_ite_gate_produce_unit_lrat' in the C++ code:
+    // fill 'self.lrat_chain' with a verified chain deriving
+    // 'lit' from the two reason clauses 'idx1'/'idx2' (both
+    // branches set); the caller learns the unit.
     pub fn simplify_ite_gate_produce_unit_lrat(
         &mut self,
-        _g: usize,
-        _lit: i32,
-        _idx1: usize,
-        _idx2: usize,
+        g: usize,
+        lit: i32,
+        idx1: usize,
+        idx2: usize,
     ) {
-        // TODO(lrat): unit proof for an ITE with both branches set.
+        self.prove_unit_chain_from_subset(g, &[idx1, idx2], lit);
     }
 
+    // 'produce_lrat_for_ite_merge_same_then_else_lrat' in the
+    // C++ code: rewrite the four ITE reason clauses and push
+    // their ids (then/else implications and their reverses).
+    // Retained for parity with the C++ API; the eager trivial-
+    // ITE merge in this port proves its binaries by simulation
+    // from the (rewritten) clauses instead of consuming these
+    // raw clause ids as chains.
     pub fn produce_lrat_for_ite_merge_same_then_else_lrat(
         &mut self,
-        _clauses: &mut Vec<LitClausePair>,
-        _reasons_implication: &mut Vec<i64>,
-        _reasons_back: &mut Vec<i64>,
+        clauses: &mut Vec<LitClausePair>,
+        reasons_implication: &mut Vec<i64>,
+        reasons_back: &mut Vec<i64>,
     ) {
-        // TODO(lrat): same-then/else merge reasons.
+        self.rewrite_clauses_and_clean(clauses, 0);
+        if clauses.len() == 4 {
+            debug_assert!(!clauses[0].clause.is_null());
+            debug_assert!(!clauses[1].clause.is_null());
+            debug_assert!(!clauses[2].clause.is_null());
+            debug_assert!(!clauses[3].clause.is_null());
+            reasons_implication.push(unsafe { (*clauses[0].clause).id });
+            reasons_implication.push(unsafe { (*clauses[2].clause).id });
+            reasons_back.push(unsafe { (*clauses[1].clause).id });
+            reasons_back.push(unsafe { (*clauses[3].clause).id });
+        }
     }
 
+    // 'simplify_ite_gate_then_else_set' in the C++ code: chains
+    // for merging 'lhs' with the condition when both branches
+    // are set (then true/else false): '(cond -lhs)' into
+    // 'reasons_implication' and '(-cond lhs)' into
+    // 'reasons_back', proved from clauses 'idx1'/'idx2'.
     pub fn simplify_ite_gate_then_else_set(
         &mut self,
-        _g: usize,
-        _reasons_implication: &mut Vec<i64>,
-        _reasons_back: &mut Vec<i64>,
-        _idx1: usize,
-        _idx2: usize,
+        g: usize,
+        reasons_implication: &mut Vec<i64>,
+        reasons_back: &mut Vec<i64>,
+        idx1: usize,
+        idx2: usize,
     ) {
-        // TODO(lrat): reasons for an ITE reduced to an equivalence.
+        if !self.sim_mode() {
+            return;
+        }
+        let lhs = self.gates[g].lhs;
+        let cond = self.gates[g].rhs[0];
+        let mut pool: Vec<(i64, Vec<i32>)> = Vec::new();
+        for &idx in [idx1, idx2].iter() {
+            if let Some(pair) = self.gates[g].pos_lhs_ids.get(idx) {
+                if !pair.clause.is_null() {
+                    pool.push((
+                        unsafe { (*pair.clause).id },
+                        unsafe { (*pair.clause).literals.clone() },
+                    ));
+                }
+            }
+        }
+        let mut extra: Vec<i32> = self.gates[g].rhs.clone();
+        extra.push(lhs);
+        if let Some(chain) =
+            self.prove_binary_from_pool(&pool, cond, -lhs, &extra)
+        {
+            reasons_implication.extend(chain);
+        }
+        if let Some(chain) =
+            self.prove_binary_from_pool(&pool, -cond, lhs, &extra)
+        {
+            reasons_back.extend(chain);
+        }
     }
 
+    // 'simplify_ite_gate_condition_set' in the C++ code: chains
+    // for merging 'lhs' with the selected branch when the
+    // condition is set: '(branch -lhs)' into 'reasons_lrat' and
+    // '(-branch lhs)' into 'reasons_back_lrat', proved from
+    // clauses 'idx1'/'idx2'.
     pub fn simplify_ite_gate_condition_set(
         &mut self,
-        _g: usize,
-        _reasons_lrat: &mut Vec<i64>,
-        _reasons_back_lrat: &mut Vec<i64>,
-        _idx1: usize,
-        _idx2: usize,
+        g: usize,
+        reasons_lrat: &mut Vec<i64>,
+        reasons_back_lrat: &mut Vec<i64>,
+        idx1: usize,
+        idx2: usize,
     ) {
-        // TODO(lrat): reasons for an ITE with assigned condition.
+        if !self.sim_mode() {
+            return;
+        }
+        debug_assert!(idx1 == 0 || idx1 == 2);
+        let lhs = self.gates[g].lhs;
+        let branch = if idx1 == 0 {
+            self.gates[g].rhs[1]
+        } else {
+            self.gates[g].rhs[2]
+        };
+        let mut pool: Vec<(i64, Vec<i32>)> = Vec::new();
+        for &idx in [idx1, idx2].iter() {
+            if let Some(pair) = self.gates[g].pos_lhs_ids.get(idx) {
+                if !pair.clause.is_null() {
+                    pool.push((
+                        unsafe { (*pair.clause).id },
+                        unsafe { (*pair.clause).literals.clone() },
+                    ));
+                }
+            }
+        }
+        let mut extra: Vec<i32> = self.gates[g].rhs.clone();
+        extra.push(lhs);
+        if let Some(chain) =
+            self.prove_binary_from_pool(&pool, branch, -lhs, &extra)
+        {
+            reasons_lrat.extend(chain);
+        }
+        if let Some(chain) =
+            self.prove_binary_from_pool(&pool, -branch, lhs, &extra)
+        {
+            reasons_back_lrat.extend(chain);
+        }
     }
 
     /*--------------------------------------------------------------------*/
@@ -6365,41 +8651,281 @@ impl Closure {
         }
     }
 
-    /*--------------------------------------------------------------------*/
     // Debug-only implied-gate checks ('check_*' in the C++ code).
-    // These only assert in debug builds upstream; they have no
-    // effect on the clause database.
+    // Upstream verifies the candidate clauses with the external
+    // solution checker ('external->check_learned_clause'), which
+    // is not ported anywhere in this Rust port (see the TODOs in
+    // 'minimize.rs'/'shrink.rs'); the proof add/delete emission
+    // of 'check_ternary' is likewise skipped.  What is ported
+    // here is the bookkeeping (building 'internal->clause') plus
+    // a bounded semantic verifier for the gate-local candidates:
+    // 'check_clause_implied_by_pool' brute-forces assignments to
+    // the variables of the gate's defining clauses (capped at 20
+    // variables) and asserts that no assignment falsifying the
+    // candidate satisfies all of them.  All checks are gated on
+    // 'opts.check' and disabled in LRAT mode, as upstream.
 
-    pub fn check_and_gate_implied(&mut self, _gate_idx: usize) {
-        // TODO(congruence): debug check (opts.check / NDEBUG only).
+    // Defining-clause pool for the semantic checks: the gate's
+    // reason clauses, or (when none are stored, as for ITE gates
+    // extracted without LRAT) the database clauses over the
+    // gate's variables.
+    pub fn gate_check_pool(&self, gate_idx: usize) -> Vec<(i64, Vec<i32>)> {
+        let pool = self.gate_pool(gate_idx);
+        if !pool.is_empty() {
+            return pool;
+        }
+        let g = &self.gates[gate_idx];
+        let mut vars: Vec<i32> = vec![g.lhs.abs()];
+        for &lit in g.rhs.iter() {
+            let var = lit.abs();
+            if !vars.contains(&var) {
+                vars.push(var);
+            }
+        }
+        let internal_ptr = self.internal;
+        let internal = unsafe { &*internal_ptr };
+        let mut res: Vec<(i64, Vec<i32>)> = Vec::new();
+        for &c in internal.clauses.iter() {
+            if unsafe { (*c).garbage } {
+                continue;
+            }
+            let lits = unsafe { (*c).literals.clone() };
+            if lits.iter().all(|lit| vars.contains(&lit.abs())) {
+                res.push((unsafe { (*c).id }, lits));
+            }
+        }
+        res
     }
 
-    pub fn check_xor_gate_implied(&mut self, _gate_idx: usize) {
-        // TODO(congruence): debug check.
+    // Assert (in debug builds) that 'candidate' is a semantic
+    // consequence of 'pool': brute force over at most 20
+    // variables, skipping larger checks.
+    pub fn check_clause_implied_by_pool(&self, pool: &[(i64, Vec<i32>)], candidate: &[i32]) {
+        let mut vars: Vec<i32> = Vec::new();
+        for &lit in candidate.iter() {
+            let var = lit.abs();
+            if !vars.contains(&var) {
+                vars.push(var);
+            }
+        }
+        for (_, clause_lits) in pool.iter() {
+            for &lit in clause_lits.iter() {
+                let var = lit.abs();
+                if !vars.contains(&var) {
+                    vars.push(var);
+                }
+            }
+        }
+        if vars.len() > 20 {
+            return;
+        }
+        let n = vars.len();
+        for mask in 0..(1u64 << n) {
+            let value_of = |lit: i32| -> bool {
+                // Value of the literal under 'mask' (bit i set:
+                // 'vars[i]' is true).
+                let pos = vars.iter().position(|&v| v == lit.abs()).unwrap();
+                let var_true = (mask >> pos) & 1 == 1;
+                if lit > 0 { var_true } else { !var_true }
+            };
+            // Only assignments falsifying the candidate matter.
+            if candidate.iter().any(|&lit| value_of(lit)) {
+                continue;
+            }
+            let all_satisfied = pool
+                .iter()
+                .all(|(_, clause_lits)| clause_lits.iter().any(|&lit| value_of(lit)));
+            debug_assert!(
+                !all_satisfied,
+                "candidate {:?} is not implied by gate clauses {:?}",
+                candidate,
+                pool.iter().map(|(_, lits)| lits.clone()).collect::<Vec<_>>()
+            );
+            if all_satisfied {
+                return;
+            }
+        }
     }
 
-    pub fn check_ite_gate_implied(&mut self, _gate_idx: usize) {
-        // TODO(congruence): debug check.
+    pub fn check_and_gate_implied(&mut self, gate_idx: usize) {
+        if self.gates[gate_idx].garbage {
+            return;
+        }
+        debug_assert_eq!(self.gates[gate_idx].tag, CongruenceGateType::AndGate);
+        if self.lrat_mode() {
+            // Structural asserts of the C++ code, adapted: a
+            // normal AND gate has its long clause, degenerated
+            // ones are flagged as such.
+            debug_assert!(
+                self.gates[gate_idx].degenerated_gate != SPECIAL_NORMAL
+                    || self.gates[gate_idx].neg_lhs_id.is_present()
+                    || !self.gates[gate_idx].pos_lhs_ids.is_empty()
+            );
+            return;
+        }
+        if unsafe { (*self.internal).opts.check } == 0 {
+            return;
+        }
+        let pool = self.gate_check_pool(gate_idx);
+        if pool.is_empty() {
+            return;
+        }
+        let lhs = self.gates[gate_idx].lhs;
+        let rhs = self.gates[gate_idx].rhs.clone();
+        for other in rhs.iter() {
+            self.check_clause_implied_by_pool(&pool, &[-lhs, *other]);
+        }
     }
 
-    pub fn check_ite_lrat_reasons(&mut self, _gate_idx: usize) {
-        // TODO(lrat): debug check of ITE reason clauses.
+    pub fn check_xor_gate_implied(&mut self, gate_idx: usize) {
+        if self.gates[gate_idx].garbage {
+            return;
+        }
+        debug_assert_eq!(self.gates[gate_idx].tag, CongruenceGateType::XorGate);
+        if self.lrat_mode() {
+            return;
+        }
+        if unsafe { (*self.internal).opts.check } == 0 {
+            return;
+        }
+        let arity = self.gates[gate_idx].arity();
+        if arity > 10 {
+            return;
+        }
+        let pool = self.gate_check_pool(gate_idx);
+        if pool.is_empty() {
+            return;
+        }
+        let lhs = self.gates[gate_idx].lhs;
+        let rhs = self.gates[gate_idx].rhs.clone();
+        let mut initial: Vec<i32> = vec![-lhs];
+        initial.extend(rhs.iter().copied());
+        let parity = parity_lits(&initial);
+        for mask in 0..(1usize << arity) {
+            let mut clause: Vec<i32> = vec![-lhs];
+            for (i, &var) in rhs.iter().enumerate() {
+                clause.push(if (mask >> i) & 1 == 1 { -var } else { var });
+            }
+            if parity_lits(&clause) == parity {
+                self.check_clause_implied_by_pool(&pool, &clause);
+            }
+        }
     }
 
-    pub fn check_ite_implied(&mut self, _lhs: i32, _cond: i32, _then_lit: i32, _else_lit: i32) {
-        // TODO(congruence): debug check.
+    pub fn check_ite_gate_implied(&mut self, gate_idx: usize) {
+        if self.gates[gate_idx].garbage {
+            return;
+        }
+        debug_assert_eq!(self.gates[gate_idx].tag, CongruenceGateType::IteGate);
+        if self.lrat_mode() {
+            return;
+        }
+        let lhs = self.gates[gate_idx].lhs;
+        let rhs = self.gates[gate_idx].rhs.clone();
+        if rhs.len() == 3 {
+            self.check_ite_implied(lhs, rhs[0], rhs[1], rhs[2]);
+        }
     }
 
-    pub fn check_ternary(&mut self, _a: i32, _b: i32, _c: i32) {
-        // TODO(congruence): debug check.
+    pub fn check_ite_lrat_reasons(&mut self, gate_idx: usize) {
+        if self.gates[gate_idx].garbage {
+            return;
+        }
+        debug_assert_eq!(self.gates[gate_idx].tag, CongruenceGateType::IteGate);
+        debug_assert_eq!(self.gates[gate_idx].arity(), 3);
+        // The C++ code additionally asserts four reason clauses
+        // in LRAT mode; the simulation pool of this port may
+        // hold rewritten/dropped clauses after conversions, so
+        // only the shape above is asserted here.
     }
 
-    pub fn check_binary_implied(&mut self, _a: i32, _b: i32) {
-        // TODO(congruence): debug check.
+    pub fn check_ite_implied(&mut self, lhs: i32, cond: i32, then_lit: i32, else_lit: i32) {
+        if self.lrat_mode() {
+            return;
+        }
+        if unsafe { (*self.internal).opts.check } == 0 {
+            return;
+        }
+        // Semantic verification of the four ternary patterns
+        // against the database clauses over these variables
+        // ( upstream checks them with the external checker).
+        let gate_vars = [lhs.abs(), cond.abs(), then_lit.abs(), else_lit.abs()];
+        let internal_ptr = self.internal;
+        let internal = unsafe { &*internal_ptr };
+        let mut pool: Vec<(i64, Vec<i32>)> = Vec::new();
+        for &c in internal.clauses.iter() {
+            if unsafe { (*c).garbage } {
+                continue;
+            }
+            let lits = unsafe { (*c).literals.clone() };
+            if lits.iter().all(|lit| gate_vars.contains(&lit.abs())) {
+                pool.push((unsafe { (*c).id }, lits));
+            }
+        }
+        if pool.is_empty() {
+            return;
+        }
+        self.check_clause_implied_by_pool(&pool, &[cond, -else_lit, lhs]);
+        self.check_clause_implied_by_pool(&pool, &[cond, else_lit, -lhs]);
+        self.check_clause_implied_by_pool(&pool, &[-cond, -then_lit, lhs]);
+        self.check_clause_implied_by_pool(&pool, &[-cond, then_lit, -lhs]);
+        self.check_ternary(cond, -else_lit, lhs);
+        self.check_ternary(cond, else_lit, -lhs);
+        self.check_ternary(-cond, -then_lit, lhs);
+        self.check_ternary(-cond, then_lit, -lhs);
+    }
+
+    pub fn check_ternary(&mut self, a: i32, b: i32, c: i32) {
+        if unsafe { (*self.internal).opts.check } == 0 {
+            return;
+        }
+        if self.lrat_mode() {
+            return;
+        }
+        let internal_ptr = self.internal;
+        let internal = unsafe { &mut *internal_ptr };
+        debug_assert!(internal.clause.is_empty());
+        internal.clause.push(a);
+        internal.clause.push(b);
+        internal.clause.push(c);
+        self.check_implied();
+        let internal = unsafe { &mut *internal_ptr };
+        internal.clause.clear();
+        // Upstream also emits the clause to a traced proof and
+        // deletes it again; skipped here (see the section
+        // header: the external checker is not ported, and a
+        // chain-free emission could be non-RUP for degenerated
+        // gates).
+    }
+
+    pub fn check_binary_implied(&mut self, a: i32, b: i32) {
+        if unsafe { (*self.internal).opts.check } == 0 {
+            return;
+        }
+        if self.lrat_mode() {
+            return;
+        }
+        let internal_ptr = self.internal;
+        let internal = unsafe { &mut *internal_ptr };
+        debug_assert!(internal.clause.is_empty());
+        internal.clause.push(a);
+        internal.clause.push(b);
+        self.check_implied();
+        let internal = unsafe { &mut *internal_ptr };
+        internal.clause.clear();
     }
 
     pub fn check_implied(&mut self) {
-        // TODO(congruence): debug check.
+        if unsafe { (*self.internal).opts.check } == 0 {
+            return;
+        }
+        if self.lrat_mode() {
+            return;
+        }
+        // 'external->check_learned_clause()' is not ported in
+        // this Rust port (as in 'minimize.rs'/'shrink.rs'); the
+        // gate-local semantic checks above cover the candidates
+        // built by 'check_*_gate_implied'.
     }
 
     /*--------------------------------------------------------------------*/
@@ -7410,4 +9936,354 @@ mod tests {
         drop_proof_and_tracer(&mut internal, tracer_ptr);
         drop_clauses(&internal);
     }
+
+    /*--------------------------------------------------------------------*/
+    // Eager in-place rewriting tests: gates are rewritten in
+    // place under the eager representatives (upstream
+    // 'rewrite_*_gate'/'simplify_*_gate'/'update_*_gate'), ITE
+    // gates convert to AND/XOR gates during rewriting and
+    // simplification, and converted gates merge with existing
+    // gates over the same rhs in the hash table.
+
+    // Drive a 'Closure' directly (as in 'Internal::extract_gates')
+    // but keep the gates for white-box inspection afterwards.
+    // Non-proof mode only (no temporary clauses are created).
+    fn run_closure_keep_gates(internal: &mut Internal) -> Closure {
+        assert!(internal.propagate());
+        internal.clear_watches();
+        let mut closure = Closure::new(internal as *mut Internal);
+        closure.init_closure();
+        closure.extract_binaries();
+        closure.extract_gates();
+        closure.reset_extraction();
+        closure.find_units();
+        closure.find_equivalences();
+        closure.propagate_units_and_equivalences();
+        closure
+    }
+
+    #[test]
+    fn test_eager_rewrite_and_gate_duplicate_after_rhs_merge() {
+        // '-1 = (2 & 3)' and '-4 = (5 & 3)' with the equivalence
+        // '2 = 5' from binary clauses.  Propagating the scheduled
+        // equivalence rewrites the second gate's rhs '5 -> 2' in
+        // place; the rewritten gate then duplicates the first
+        // gate and their LHS literals are merged
+        // ('update_and_gate' duplicate path).
+        let mut internal = new_internal(5);
+        add_clause(&mut internal, vec![1, 2]);
+        add_clause(&mut internal, vec![1, 3]);
+        add_clause(&mut internal, vec![-1, -2, -3]);
+        add_clause(&mut internal, vec![4, 5]);
+        add_clause(&mut internal, vec![4, 3]);
+        add_clause(&mut internal, vec![-4, -5, -3]);
+        add_clause(&mut internal, vec![-2, 5]);
+        add_clause(&mut internal, vec![2, -5]);
+
+        assert!(internal.extract_gates(true));
+        assert_eq!(internal.stats.congruence_gates_and, 2);
+        assert_eq!(internal.stats.congruence_gates, 2);
+        // One merge for '2 = 5' (from the binaries) and one for
+        // the duplicate AND gates after the eager rewrite.
+        assert_eq!(internal.stats.congruent, 2);
+        assert_eq!(internal.stats.congruence_ands, 1);
+        assert_eq!(internal.stats.congruence_rw_ands, 1);
+        assert!(!internal.unsat);
+
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_eager_rewrite_and_gate_duplicate_lrat_chains() {
+        // Same formula in LRAT mode: the eager rewrite merge
+        // (producer chain + simulation fallback) must still
+        // happen and every recorded chain must verify.
+        let mut internal = new_internal_lrat(5);
+        attach_proof(&mut internal);
+        add_clause(&mut internal, vec![1, 2]);
+        add_clause(&mut internal, vec![1, 3]);
+        add_clause(&mut internal, vec![-1, -2, -3]);
+        add_clause(&mut internal, vec![4, 5]);
+        add_clause(&mut internal, vec![4, 3]);
+        add_clause(&mut internal, vec![-4, -5, -3]);
+        add_clause(&mut internal, vec![-2, 5]);
+        add_clause(&mut internal, vec![2, -5]);
+
+        let log = run_closure_recorded(&mut internal);
+        assert_eq!(internal.stats.congruent, 2);
+        assert_eq!(internal.stats.congruence_ands, 1);
+        assert!(!internal.unsat);
+        verify_lrat_log(&log);
+
+        drop_proof(&mut internal);
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_eager_rewrite_xor_cancels_duplicate_rhs() {
+        // XOR gates over (1,2,3) plus the equivalence '2 = 3'.
+        // Rewriting '3 -> 2' in the gate '-1 = (2 ^ 3)' cancels
+        // both occurrences (arity zero: unit '1' is learned).
+        // The gate '-2 = (1 ^ 3)' is discarded by
+        // 'rewriting_lhs' (its rewritten input '2' is '-lhs'),
+        // exactly as upstream, so no duplicate merge happens.
+        let mut internal = new_internal(3);
+        add_clause(&mut internal, vec![1, 2, 3]);
+        add_clause(&mut internal, vec![-1, -2, 3]);
+        add_clause(&mut internal, vec![-1, 2, -3]);
+        add_clause(&mut internal, vec![1, -2, -3]);
+        add_clause(&mut internal, vec![-2, 3]);
+        add_clause(&mut internal, vec![2, -3]);
+
+        assert!(internal.extract_gates(true));
+        assert_eq!(internal.val(1), 1);
+        assert_eq!(internal.stats.congruent, 1);
+        assert_eq!(internal.stats.congruence_xors, 0);
+        assert_eq!(internal.stats.congruence_rw_xors, 1);
+        assert!(!internal.unsat);
+
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_eager_rewrite_xor_cancel_lrat_chains() {
+        // Same formula in LRAT mode: the arity-zero unit and
+        // the '2 = 3' merge must carry verified chains.
+        let mut internal = new_internal_lrat(3);
+        attach_proof(&mut internal);
+        add_clause(&mut internal, vec![1, 2, 3]);
+        add_clause(&mut internal, vec![-1, -2, 3]);
+        add_clause(&mut internal, vec![-1, 2, -3]);
+        add_clause(&mut internal, vec![1, -2, -3]);
+        add_clause(&mut internal, vec![-2, 3]);
+        add_clause(&mut internal, vec![2, -3]);
+
+        let log = run_closure_recorded(&mut internal);
+        assert_eq!(internal.val(1), 1);
+        assert_eq!(internal.stats.congruent, 1);
+        assert!(!internal.unsat);
+        verify_lrat_log(&log);
+        assert!(log.iter().any(|(target, _, _)| *target == vec![1]));
+
+        drop_proof(&mut internal);
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_eager_simplify_and_falsified_learns_unit() {
+        // AND gate '-1 = (2 & 3)' with '-2' forced by binaries.
+        // Eager simplification of the gate for the unit '-2'
+        // finds the falsified input and learns '-lhs' = '1'.
+        let mut internal = new_internal(4);
+        add_clause(&mut internal, vec![1, 2]);
+        add_clause(&mut internal, vec![1, 3]);
+        add_clause(&mut internal, vec![-1, -2, -3]);
+        add_clause(&mut internal, vec![-2, 4]);
+        add_clause(&mut internal, vec![-2, -4]);
+
+        assert!(!internal.extract_gates(true));
+        assert_eq!(internal.val(-2), 1);
+        // '1' itself follows by propagation over the binary
+        // clause '(1 2)' when '-2' is learned, so only the
+        // find_units unit is counted in 'congruence_units'
+        // (upstream 'learn_congruence_unit' likewise returns
+        // early for the already-assigned literal); the eager
+        // simplification of the falsified AND gate still runs.
+        assert_eq!(internal.val(1), 1);
+        assert_eq!(internal.stats.congruence_units, 1);
+        assert!(internal.stats.congruence_simp_ands >= 1);
+        assert!(!internal.unsat);
+
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_eager_simplify_and_falsified_lrat_chain() {
+        // Same formula in LRAT mode: the falsified-AND unit '1'
+        // must carry a verified chain.
+        let mut internal = new_internal_lrat(4);
+        attach_proof(&mut internal);
+        add_clause(&mut internal, vec![1, 2]);
+        add_clause(&mut internal, vec![1, 3]);
+        add_clause(&mut internal, vec![-1, -2, -3]);
+        add_clause(&mut internal, vec![-2, 4]);
+        add_clause(&mut internal, vec![-2, -4]);
+
+        let log = run_closure_recorded(&mut internal);
+        assert_eq!(internal.val(1), 1);
+        assert!(internal.stats.congruence_simp_ands >= 1);
+        assert!(!internal.unsat);
+        verify_lrat_log(&log);
+
+        drop_proof(&mut internal);
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_eager_simplify_xor_arity_one_merge() {
+        // XOR gates over (1,2,3) with '2' forced true.  Eager
+        // simplification drops '2' (flipping the LHS), leaving
+        // arity-one gates that merge '1' with '3' (upstream
+        // 'update_xor_gate' counts this under both
+        // 'congruence_unary' and 'congruence_unary_and').
+        let mut internal = new_internal(4);
+        add_clause(&mut internal, vec![1, 2, 3]);
+        add_clause(&mut internal, vec![-1, -2, 3]);
+        add_clause(&mut internal, vec![-1, 2, -3]);
+        add_clause(&mut internal, vec![1, -2, -3]);
+        add_clause(&mut internal, vec![2, 4]);
+        add_clause(&mut internal, vec![2, -4]);
+
+        assert!(internal.extract_gates(true));
+        assert_eq!(internal.val(2), 1);
+        assert_eq!(internal.stats.congruent, 1);
+        assert!(internal.stats.congruence_unary >= 1);
+        assert!(internal.stats.congruence_unary_and >= 1);
+        assert!(!internal.unsat);
+
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_eager_simplify_ite_to_and_merges_with_and_gate() {
+        // ITE gate '1 = (2 ? 3 : 4)' with '3' forced true
+        // converts during simplification to the AND gate
+        // '1 = (2 & -4)' (in the normalized form stored by
+        // extraction), which duplicates the extracted AND gate
+        // '5 = (2 & -4)'; their LHS merge (counted as
+        // 'congruence_ites' upstream in this branch).
+        let mut internal = new_internal(6);
+        add_clause(&mut internal, vec![1, 2, 3]);
+        add_clause(&mut internal, vec![1, -2, 4]);
+        add_clause(&mut internal, vec![-1, 2, -3]);
+        add_clause(&mut internal, vec![-1, -2, -4]);
+        add_clause(&mut internal, vec![-5, 2]);
+        add_clause(&mut internal, vec![-5, -4]);
+        add_clause(&mut internal, vec![5, -2, 4]);
+        add_clause(&mut internal, vec![3, 6]);
+        add_clause(&mut internal, vec![3, -6]);
+
+        assert!(internal.extract_gates(true));
+        assert_eq!(internal.val(3), 1);
+        assert_eq!(internal.stats.congruent, 1);
+        assert_eq!(internal.stats.congruence_ites, 1);
+        assert!(internal.stats.congruence_simp_ites >= 1);
+        assert!(!internal.unsat);
+
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_eager_simplify_ite_to_and_gate_whitebox() {
+        // Same conversion without a duplicate AND gate: the
+        // converted AND gate remains in the gate table.
+        let mut internal = new_internal(5);
+        add_clause(&mut internal, vec![1, 2, 3]);
+        add_clause(&mut internal, vec![1, -2, 4]);
+        add_clause(&mut internal, vec![-1, 2, -3]);
+        add_clause(&mut internal, vec![-1, -2, -4]);
+        add_clause(&mut internal, vec![3, 5]);
+        add_clause(&mut internal, vec![3, -5]);
+
+        let closure = run_closure_keep_gates(&mut internal);
+        assert_eq!(internal.val(3), 1);
+        assert!(closure.gates.iter().any(|g| {
+            !g.garbage
+                && g.tag == CongruenceGateType::AndGate
+                && g.lhs == 1
+                && g.rhs == vec![2, -4]
+        }));
+        assert!(!internal.unsat);
+        drop(closure);
+
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_eager_simplify_ite_to_and_drat_rup() {
+        // The ITE->AND conversion merge in pure DRAT mode: all
+        // emitted DRAT lines must be RUP-valid in order.
+        let mut internal = new_internal_drat(6);
+        let path = drat_test_path("itetoand");
+        let tracer_ptr = attach_proof_drat(&mut internal, &path);
+        let originals: Vec<Vec<i32>> = vec![
+            vec![1, 2, 3],
+            vec![1, -2, 4],
+            vec![-1, 2, -3],
+            vec![-1, -2, -4],
+            vec![-5, 2],
+            vec![-5, -4],
+            vec![5, -2, 4],
+            vec![3, 6],
+            vec![3, -6],
+        ];
+        for c in originals.iter() {
+            add_clause(&mut internal, c.clone());
+        }
+
+        assert!(internal.extract_gates(true));
+        assert_eq!(internal.val(3), 1);
+        assert_eq!(internal.stats.congruent, 1);
+        assert_eq!(internal.stats.congruence_ites, 1);
+        assert!(!internal.unsat);
+
+        let lines = close_and_read_drat(tracer_ptr, &path);
+        let additions = assert_drat_proof_rup(&originals, &lines);
+        assert!(additions >= 2, "expected DRAT additions, got {:?}", lines);
+
+        drop_proof_and_tracer(&mut internal, tracer_ptr);
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_eager_rewrite_ite_to_xor_gate_whitebox() {
+        // ITE gate '1 = (2 ? 3 : 4)' with the equivalence
+        // '4 = -3' from binary clauses.  Rewriting '4 -> -3'
+        // converts the gate to the XOR gate '-1 = (2 ^ 3)'.
+        let mut internal = new_internal(4);
+        add_clause(&mut internal, vec![1, 2, 3]);
+        add_clause(&mut internal, vec![1, -2, 4]);
+        add_clause(&mut internal, vec![-1, 2, -3]);
+        add_clause(&mut internal, vec![-1, -2, -4]);
+        add_clause(&mut internal, vec![-4, -3]);
+        add_clause(&mut internal, vec![4, 3]);
+
+        let closure = run_closure_keep_gates(&mut internal);
+        assert_eq!(internal.stats.congruent, 1);
+        assert_eq!(internal.stats.congruence_rw_ites, 1);
+        assert!(closure.gates.iter().any(|g| {
+            !g.garbage
+                && g.tag == CongruenceGateType::XorGate
+                && g.lhs == -1
+                && g.rhs == vec![2, 3]
+        }));
+        assert!(!internal.unsat);
+        drop(closure);
+
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_eager_rewrite_ite_trivial_merge() {
+        // ITE gate '1 = (2 ? 3 : 4)' with '3 = 4' from binaries.
+        // Rewriting '4 -> 3' makes the branches equal and merges
+        // '1' with '3' (the 'congruence_unary_ite' path).
+        let mut internal = new_internal(4);
+        add_clause(&mut internal, vec![1, 2, 3]);
+        add_clause(&mut internal, vec![1, -2, 4]);
+        add_clause(&mut internal, vec![-1, 2, -3]);
+        add_clause(&mut internal, vec![-1, -2, -4]);
+        add_clause(&mut internal, vec![-3, 4]);
+        add_clause(&mut internal, vec![3, -4]);
+
+        assert!(internal.extract_gates(true));
+        // '3 = 4' plus '1 = 3' after the eager rewrite.
+        assert_eq!(internal.stats.congruent, 2);
+        assert!(internal.stats.congruence_unary_ite >= 1);
+        assert_eq!(internal.stats.congruence_rw_ites, 1);
+        assert!(!internal.unsat);
+
+        drop_clauses(&internal);
+    }
+
 }

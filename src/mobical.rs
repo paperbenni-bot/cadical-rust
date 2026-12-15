@@ -85,10 +85,14 @@
 //    timeout, and the shared struct carries two small extensions:
 //    'executed_resets' (the Rust 'executed_calls' counter) and a
 //    failure-message buffer plus result code (upstream's parent only
-//    receives the exit status/signal).  The full
-//    'CADICAL_STATISTICS' table is not ported: only the statistics
-//    the Rust 'Solver' exposes through 'get_statistic_value' (the
-//    ten names in 'STAT_NAMES') are summed.  Forking is unavailable
+//    receives the exit status/signal).  The shared struct mirrors
+//    the full upstream 'CADICAL_STATISTICS' table (all 342
+//    non-'api_*' counters in upstream order; the 69 tracing-only
+//    'api_*' counters of 'statistics.hpp' have no fields in the
+//    Rust 'Stats' struct) plus scalar MOBICAL_MEMORY /
+//    MOBICAL_TERMINATE records at the end.  The ten legacy
+//    'get_statistic_value' alias sums are still maintained in the
+//    local hash maps (derived from the full-name sums).  Forking is unavailable
 //    off Linux or if the mapping fails, falling back to in-process
 //    execution (no limits).  Forked executions are serialized with a
 //    process-wide lock, as forking a multi-threaded process is only
@@ -128,19 +132,75 @@
 //    with 'delay == false' and asserts in debug builds).
 //    Propagator objects are created per trace execution (inside
 //    the forked child for 'fork_and_execute'), never shared.
-//  * 'MOBICAL_MEMORY' malloc hooks / leak tracking and
-//    'MOBICAL_TERMINATE' terminator fuzzing are not ported; the
-//    'max_alloc'/'leak_alloc'/'terminate' calls and the corresponding
-//    '--no-*' switches are accepted and executed as no-ops, and no such
-//    calls are generated (as in a non-MOBICAL_MEMORY build, the random
-//    draws for them are still consumed).
-//  * API tracing ('--trace'), 'trace_proof'/'flush_proof_trace'/
-//    'close_proof_trace', 'dump', 'traverse_*', 'write_extension' have
-//    no 'Solver' counterpart (see solver.rs header) and are counted
-//    no-ops.  'read_dimacs' is implemented on top of the local DIMACS
-//    parser, 'write_dimacs' writes the clauses tracked by the executor,
-//    'read_solution' parses a solution file and checks it against the
-//    tracked clauses, and 'copy' uses 'Solver::copy'.
+//  * 'MOBICAL_MEMORY' / 'MOBICAL_TERMINATE' fuzzing IS implemented
+//    as a documented subset (upstream enables it at build time via
+//    'configure --memory-fuzzing' = '-DMOBICAL_MEMORY'; this port
+//    has no such build flag, so the equivalent runtime switches are
+//    the environment variables 'MOBICAL_MEMORY' resp.
+//    'MOBICAL_TERMINATE', parsed by 'parse_fuzz_env', default off
+//    like a default upstream build; '--no-bad-alloc' /
+//    '--no-leak-alloc' / '--no-terminator' still disable them).
+//    'max_alloc'/'leak_alloc'/'terminate' calls are generated and
+//    accepted in traces exactly as in the upstream fuzzing builds
+//    (the reader rejects them when disabled, with the upstream
+//    messages), and executed through the mobical-level state
+//    machine in 'MemoryFuzzState': 'max_alloc' arms a byte budget
+//    over the executor's own clause allocations, whose exhaustion
+//    counts one 'oom', records the failing call index (plus a
+//    'std::backtrace' stack) in the shared struct and ignores all
+//    further calls except 'reset', exactly as upstream's caught
+//    'bad_alloc' path; 'leak_alloc' tracks those allocations until
+//    'reset' frees them (so no leak is ever reported by this
+//    subset -- there are no false positives); 'terminate' is fully
+//    implemented through 'Solver::connect_terminator' with the
+//    upstream decrement-to-zero semantics.  NOT ported: upstream's
+//    process-wide 'malloc'/'realloc'/'free' interposition hooks
+//    (a 'preinit_array' + 'dlsym(RTLD_NEXT)' failing/leak-tracking
+//    allocator).  Rust allocations cannot fail by returning null
+//    (the allocation-failure handler aborts), so solver-internal
+//    allocation failures cannot be injected soundly from within
+//    'mobical.rs'; only allocations the mobical executor itself
+//    makes (tracked clause literals, 4 bytes each as a proxy for
+//    the solver's 'Vec<i32>' clause storage) are accounted.  A
+//    crash after a forced failure still maps to codes 3/4/5 in
+//    forked execution (child exit-code adjustment + shared
+//    signal-call records), as upstream's SIGUSR1/SIGUSR2/SIGTSTP.
+//  * API tracing ('--trace') IS implemented mobical-side: the Rust
+//    'Solver' has no 'trace_api_calls' facility (see solver.rs
+//    header), so the executor records the traced line of every
+//    solver API call it actually attempts (upstream 'TRACE' macro
+//    formats in legacy/src/solver.cpp, with external literals
+//    after extend-mapping), writes 'init' when tracing is enabled
+//    right after 'init' executes (and not the preceding
+//    'set log 1'), and 'reset' when the solver is dropped.  The
+//    same writer is used for the upstream
+//    'CADICAL_API_TRACE'/'CADICALAPITRACE' environment variables
+//    (opened by 'Mobical::new'; upstream opens it in the 'Solver'
+//    constructor with a single-instance guard -- here each
+//    'Mobical' truncates that file, a documented deviation).
+//    Propagator callbacks are traced in the 'extprop.cpp' formats
+//    when the solver option 'exttracecalls' is set (its default).
+//    Deviations: calls the mobical executor itself catches
+//    (contract guards) are not traced (in the upstream EXCEPTIONS
+//    build the 'TRACE' line would precede the caught exception),
+//    and nested solver calls made inside 'write_dimacs' /
+//    'write_extension' / 'copy' are traced as the two
+//    'traverse_*' lines upstream's implementations emit.
+//    'trace_proof'/'flush_proof_trace'/'close_proof_trace' use
+//    'Solver::trace_proof' & friends (exist in this port), 'dump'
+//    mirrors 'Internal::dump' to stdout, 'traverse_clauses' /
+//    'traverse_constraint' mirror the upstream traversals with a
+//    discarding mock iterator (as upstream's Mock*Iterator),
+//    'traverse_witnesses_*' use 'Internal::traverse_witnesses_*'
+//    plus the non-frozen/frozen unit handling of
+//    'Solver::traverse_*', and 'write_extension' writes the
+//    backward witness traversal to the named file (as
+//    'Solver::write_extension').  'read_dimacs' is implemented on
+//    top of the local DIMACS parser (upstream's 'read_dimacs' has
+//    its 'TRACE' commented out, so it produces no trace line),
+//    'write_dimacs' writes the clauses tracked by the executor,
+//    'read_solution' parses a solution file and checks it against
+//    the tracked clauses, and 'copy' uses 'Solver::copy'.
 //  * Model checking is always on in the executor (C++ relies on the
 //    solver's internal 'check' option for this).  Replaying
 //    test/trace/reg*.trace through this port passes all 79 traces
@@ -150,7 +210,20 @@
 //    weakened by elimination/decomposition/sweeping/blocking; both
 //    are fixed, see the regression tests in 'solver.rs' and
 //    'test_replay_reg_traces_model_check' below).
-//  * Signal handling (Ctrl-C) is not ported.
+//  * Signal handling (Ctrl-C) IS implemented on top of
+//    'crate::signal::Signal': 'Mobical::main' installs the mobical
+//    as the 'Handler' (upstream 'Signal::set(this)' in
+//    'Mobical::main') and re-raises a received SIGINT/SIGTERM
+//    after printing statistics (upstream end-of-main).  The
+//    handler records the signal and, outside random mode and
+//    outside shrinking, marks a started-but-unfinished
+//    single-trace run as failed and re-raises immediately
+//    (upstream 'Mobical::catch_signal'); execution and shrinking
+//    loops poll 'interrupted' and stop.  In forked children the
+//    child signal handlers replace the mobical handler; the
+//    parent kills a still-running child on SIGINT/SIGTERM
+//    (upstream relies on the terminal sending the signal to the
+//    whole foreground process group).
 //  * 'Mobical::die' exits the process in C++; here errors are reported
 //    on stderr and 'main' returns 1 ('--help'/'--version'/'--build'
 //    still return 0), so the function is usable from tests.
@@ -312,8 +385,10 @@ const DEFAULT_TIME_LIMIT: i64 = 10;
 const DEFAULT_SPACE_LIMIT: i64 = 1024;
 
 use crate::config::Config;
+use crate::extend::WitnessIterator;
 use crate::random::Random;
-use crate::solver::{ExternalPropagator, FixedAssignmentListener, Solver, State};
+use crate::signal::{Handler, Signal};
+use crate::solver::{ExternalPropagator, FixedAssignmentListener, Solver, State, Terminator};
 use crate::terminal::Terminal;
 use crate::util::{is_color_option, is_no_color_option, parse_int_str, percent};
 use std::cell::RefCell;
@@ -1456,6 +1531,16 @@ impl Trace {
     /// Trace text ('Trace::print'): seed/status header comments, then
     /// numbered calls.  `code` is 0 for ok, 1..6 for C++ failure kinds.
     pub fn to_text(&self, code: i32, replay: bool) -> String {
+        self.to_text_with_records(code, replay, None)
+    }
+
+    /// 'Trace::print' with the MOBICAL_MEMORY / MOBICAL_TERMINATE
+    /// annotations and backtrace footers (upstream prints a
+    /// demangled C++ backtrace there; this subset prints the
+    /// captured Rust backtrace, one '# ' line per frame line; the
+    /// leak footer is unreachable in the subset as every tracked
+    /// allocation is freed by 'reset', see the header comment).
+    pub fn to_text_with_records(&self, code: i32, replay: bool, mob: Option<&Mobical>) -> String {
         let mut out = String::new();
         if self.seed != 0 {
             out.push_str(&format!("# seed: {}\n", self.seed));
@@ -1478,14 +1563,71 @@ impl Trace {
                 out.push_str("# ---------------------------------------------------------------\n");
             }
         }
+        let rec = |sel: fn(&Mobical) -> i64| mob.map(sel).unwrap_or(0);
+        let bad_alloc_idx = rec(|m| m.bad_alloc_call_index);
         for (i, c) in self.calls.iter().enumerate() {
-            out.push_str(&format!("{} {}\n", i, c.to_line(replay)));
+            let one_based = i as i64 + 1;
+            if let Some(m) = mob {
+                if m.leak_alloc_call_index != 0 && m.leak_alloc_call_index == one_based {
+                    out.push_str("# V---------------------------------------------------------------------- leak alloc: leaked allocation\n");
+                }
+                if m.bad_alloc_call_index == one_based && one_based != 0 {
+                    out.push_str("# V---------------------------------------------------------------------- bad alloc: failed allocation\n");
+                }
+                if m.bad_alloc_signal_call_index == one_based && one_based != 0 {
+                    out.push_str("# V---------------------------------------------------------------------- bad alloc: crashed / assertion\n");
+                }
+                if m.terminate_call_index == one_based && one_based != 0 {
+                    out.push_str("# V---------------------------------------------------------------------- terminate: termination requested\n");
+                }
+                if m.terminate_signal_call_index == one_based && one_based != 0 {
+                    out.push_str("# V---------------------------------------------------------------------- terminate: crashed / assertion\n");
+                }
+            }
+            out.push_str(&format!("{} {}", i, c.to_line(replay)));
+            if bad_alloc_idx != 0 && bad_alloc_idx < one_based && c.typ != CallType::Reset {
+                out.push_str(" # <----------- ignored");
+            }
+            out.push('\n');
+        }
+        if let Some(m) = mob {
+            fn push_stack(out: &mut String, stack: &Option<String>) {
+                if let Some(stack) = stack {
+                    for line in stack.lines() {
+                        out.push_str(&format!("# {}\n", line));
+                    }
+                }
+            }
+            if m.bad_alloc_call_index > 0 {
+                out.push_str("# ---------------------------------------------------\n");
+                out.push_str("# Memory was tried to be allocated here:\n");
+                push_stack(&mut out, &m.memory_bad_alloc_stack);
+                out.push_str("#\n");
+            }
+            if m.bad_alloc_signal_call_index > 0 {
+                out.push_str("# ---------------------------------------------------\n");
+                out.push_str("# A crash / assertion happened here:\n");
+                push_stack(&mut out, &m.memory_bad_alloc_stack);
+                out.push_str("#\n");
+            }
+            if m.terminate_call_index > 0 {
+                out.push_str("# ---------------------------------------------------\n");
+                out.push_str("# CaDiCal was tried to be terminated here:\n");
+                push_stack(&mut out, &m.memory_terminate_stack);
+                out.push_str("#\n");
+            }
+            if m.terminate_signal_call_index > 0 {
+                out.push_str("# ---------------------------------------------------\n");
+                out.push_str("# A crash / assertion happened here:\n");
+                push_stack(&mut out, &m.memory_terminate_stack);
+                out.push_str("#\n");
+            }
         }
         out
     }
 
     pub fn write_path(&self, mob: &Mobical, path: &str, code: i32) -> Result<(), String> {
-        let text = self.to_text(code, mob.donot.mock_propagator);
+        let text = self.to_text_with_records(code, mob.donot.mock_propagator, Some(mob));
         if path == "-" {
             print!("{}", text);
             let _ = std::io::stdout().flush();
@@ -1511,13 +1653,30 @@ impl Trace {
         self.observed_vars.clear();
         let mut random = Random::from_seed(seed);
 
-        // Consume the MOBICAL_MEMORY / MOBICAL_TERMINATE draws of the
-        // C++ generator (no such calls are generated here, see header).
-        let _mallocall = random.pick_int(0, 2);
-        let _mallocallsize = random.pick_log(100, 1_000_000);
-        let _leakallocall = random.pick_int(0, 2);
-        let _terminatecall = random.pick_int(0, 2);
-        let _terminatecallsize = random.pick_log(10, 10_000);
+        // The MOBICAL_MEMORY / MOBICAL_TERMINATE draws of the C++
+        // generator, in the same order; the calls are generated
+        // only when the corresponding fuzzing is enabled (upstream
+        // fuzzing builds; here the MOBICAL_MEMORY /
+        // MOBICAL_TERMINATE environment, see the header).
+        let mallocall = random.pick_int(0, 2);
+        let mallocallsize = random.pick_log(100, 1_000_000);
+        let leakallocall = random.pick_int(0, 2);
+        let terminatecall = random.pick_int(0, 2);
+        let terminatecallsize = random.pick_log(10, 10_000);
+
+        if mob.bad_alloc && mallocall == 0 {
+            let mut c = Call::new(CallType::MaxAlloc);
+            c.val = mallocallsize as i32;
+            self.push(c);
+        }
+        if mob.leak_alloc && leakallocall == 0 {
+            self.push(Call::new(CallType::LeakAlloc));
+        }
+        if mob.terminator && terminatecall == 0 {
+            let mut c = Call::new(CallType::Terminate);
+            c.val = terminatecallsize as i32;
+            self.push(c);
+        }
 
         self.push(Call::init());
 
@@ -2360,7 +2519,8 @@ impl Trace {
         let mut prop_state = PropExecState::default();
 
         for i in 0..self.calls.len() {
-            if mob.interrupted {
+            if mob.interrupted || Signal::interrupted() {
+                mob.interrupted = true;
                 break;
             }
             // Take the call out by index through a fresh clone header:
@@ -2372,6 +2532,15 @@ impl Trace {
             // 'solve') are skipped.
             if call.executed {
                 continue;
+            }
+            prop_state.fuzz.borrow_mut().current_call_index = (i + 1) as i64;
+            // MOBICAL_MEMORY: after a forced allocation failure only
+            // the 'reset' call (deallocation) is still executed.
+            if prop_state.fuzz.borrow().bad_failed && call.typ != CallType::Reset {
+                continue;
+            }
+            if call.typ == CallType::Reset {
+                prop_state.fuzz.borrow_mut().deallocated = true;
             }
             if call.typ == CallType::Set && mob.mopts.get_fixed(&call.name) {
                 call.executed = true;
@@ -2398,6 +2567,26 @@ impl Trace {
             self.calls[i] = call.clone();
             if let Err(msg) = res {
                 mob.failure_message = Some(msg);
+                // MOBICAL_MEMORY / MOBICAL_TERMINATE: a crash after
+                // a forced failure / termination request records
+                // the signal call index (upstream child handler).
+                let f = prop_state.fuzz.borrow();
+                if f.bad_failed {
+                    mob.bad_alloc_signal_call_index = f.current_call_index;
+                    if let Some(p) = mob.shared_ptr() {
+                        unsafe {
+                            (*p).bad_alloc_signal_call_index = f.current_call_index;
+                        }
+                    }
+                }
+                if f.terminator.borrow().fired {
+                    mob.terminate_signal_call_index = f.current_call_index;
+                    if let Some(p) = mob.shared_ptr() {
+                        unsafe {
+                            (*p).terminate_signal_call_index = f.current_call_index;
+                        }
+                    }
+                }
                 return 1;
             }
             if call.typ == CallType::Connect && mob.donot.mock_propagator {
@@ -2446,6 +2635,24 @@ impl Trace {
         if mob.summary != 0 {
             if let Some(s) = solver.as_ref() {
                 mob.add_statistics(s);
+            }
+        }
+        // A solver destroyed here (no 'reset' call) traces 'reset'
+        // in its destructor, as upstream.
+        if solver.is_some() && mob.api_tracing() {
+            mob.trace_api("reset");
+        }
+        {
+            let f = prop_state.fuzz.borrow();
+            let cell = f.terminator.borrow();
+            if cell.fired && mob.terminate_call_index == 0 {
+                mob.terminate_call_index = cell.call_index;
+            }
+            if mob.memory_terminate_stack.is_none() {
+                mob.memory_terminate_stack = cell.stack.clone();
+            }
+            if f.bad_failed && mob.bad_alloc_call_index == 0 {
+                mob.bad_alloc_call_index = f.current_call_index;
             }
         }
         0
@@ -3302,10 +3509,115 @@ pub const MF_CB_HAS_EXTERNAL_CLAUSE: i32 = 6;
 pub const MF_CB_ADD_EXTERNAL_CLAUSE_LIT: i32 = 7;
 pub const MF_CB_ADD_REASON_CLAUSE_LIT: i32 = 8;
 
-#[derive(Default)]
 struct PropExecState {
     mock: Option<Rc<RefCell<MockInner>>>,
     replay: Option<Rc<RefCell<ReplayInner>>>,
+    /// MOBICAL_MEMORY / MOBICAL_TERMINATE execution state (see the
+    /// header comment for the implemented subset).
+    fuzz: Rc<RefCell<MemoryFuzzState>>,
+}
+
+impl Default for PropExecState {
+    fn default() -> Self {
+        PropExecState {
+            mock: None,
+            replay: None,
+            fuzz: Rc::new(RefCell::new(MemoryFuzzState::default())),
+        }
+    }
+}
+
+/// Per-execution MOBICAL_MEMORY / MOBICAL_TERMINATE state
+/// ('Trace::memory_bad_alloc' & friends / 'Trace::limit_terminate'
+/// in C++, plus the current 1-based call index).
+#[derive(Default)]
+struct MemoryFuzzState {
+    /// 'max_alloc' budget in bytes (0 = off), cumulative size counted.
+    bad_alloc_limit: i64,
+    bad_alloc_size: i64,
+    bad_failed: bool,
+    /// 'leak_alloc' tracking of executor allocations (call index,
+    /// size); freed (cleared) by 'reset'.
+    leak_tracking: bool,
+    leak_allocs: Vec<(i64, i64)>,
+    /// A 'reset' call has been executed (upstream 'deallocated').
+    deallocated: bool,
+    /// 1-based index of the call currently executing
+    /// ('Trace::trace_call_index').
+    current_call_index: i64,
+    /// Terminator cell shared with the connected solver terminator.
+    terminator: Rc<RefCell<TerminatorCell>>,
+}
+
+#[derive(Default)]
+struct TerminatorCell {
+    enabled: bool,
+    remaining: i64,
+    call_index: i64,
+    fired: bool,
+    stack: Option<String>,
+}
+
+/// 'Trace' as a 'Terminator' (upstream 'connect_terminator(this)'):
+/// 'terminate()' decrements the remaining count of the
+/// 'terminate' call and requests termination once it reaches 0.
+struct MobicalTerminator {
+    cell: Rc<RefCell<TerminatorCell>>,
+    shared_addr: usize,
+}
+
+impl Terminator for MobicalTerminator {
+    fn terminate(&mut self) -> bool {
+        let mut cell = self.cell.borrow_mut();
+        if !cell.enabled || cell.remaining == 0 {
+            return false;
+        }
+        cell.remaining -= 1;
+        if cell.remaining > 0 {
+            return false;
+        }
+        cell.fired = true;
+        if cell.stack.is_none() {
+            cell.stack = Some(std::backtrace::Backtrace::force_capture().to_string());
+        }
+        if self.shared_addr != 0 {
+            unsafe {
+                let p = self.shared_addr as *mut SharedStats;
+                (*p).terminate_call_index = cell.call_index;
+            }
+        }
+        true
+    }
+}
+
+/// Account `bytes` of executor allocation for the MOBICAL_MEMORY
+/// subset: bad-alloc budget exhaustion (records the failing call,
+/// increments 'oom', captures a stack) and leak tracking.
+fn fuzz_account(mob: &mut Mobical, fuzz: &Rc<RefCell<MemoryFuzzState>>, bytes: i64) {
+    if bytes <= 0 {
+        return;
+    }
+    let mut f = fuzz.borrow_mut();
+    if f.leak_tracking {
+        let idx = f.current_call_index;
+        f.leak_allocs.push((idx, bytes));
+    }
+    if f.bad_alloc_limit > 0 && !f.bad_failed {
+        f.bad_alloc_size += bytes;
+        if f.bad_alloc_size > f.bad_alloc_limit {
+            f.bad_failed = true;
+            let idx = f.current_call_index;
+            mob.oom_count += 1;
+            mob.bad_alloc_call_index = idx;
+            mob.memory_bad_alloc_stack = Some(std::backtrace::Backtrace::force_capture().to_string());
+            if let Some(p) = mob.shared_ptr() {
+                unsafe {
+                    (*p).oom += 1;
+                    (*p).bad_alloc_call_index = idx;
+                }
+            }
+        }
+    }
 }
 
 /// Whether 'elit' is marked in the internal 'witness' map
@@ -4060,6 +4372,10 @@ fn mock_notify_backtrack(shared: &MockShared, solver: &mut Solver, new_level: us
 struct MockPropagator {
     shared: MockShared,
     solver: *mut Solver,
+    /// For API-trace callback recording ('extprop.cpp'); raw as
+    /// the solver pointer above, valid during the execution that
+    /// connected this propagator.
+    mob: *mut Mobical,
 }
 
 impl MockPropagator {
@@ -4068,33 +4384,63 @@ impl MockPropagator {
     }
 }
 
+impl MockPropagator {
+    /// Record a callback interaction line ('extprop.cpp'
+    /// LOG_INTERACTION_* macros) if tracing with 'exttracecalls'.
+    fn trace_ext(&mut self, line: String) {
+        unsafe {
+            let mob = &mut *self.mob;
+            let solver: &Solver = &*self.solver;
+            mob.trace_api_ext(solver, &line);
+        }
+    }
+}
+
 impl ExternalPropagator for MockPropagator {
     fn notify_assignment(&mut self, lits: &[i32]) {
         mock_notify_assignment(&self.shared, self.solver_mut(), lits);
+        if !lits.is_empty() {
+            self.trace_ext(format!("notify_assignment_batch {}", lits.len()));
+        }
     }
     fn notify_new_decision_level(&mut self) {
         mock_notify_new_decision_level(&self.shared, self.solver_mut());
+        let level = self.shared.borrow().level;
+        self.trace_ext(format!("notify_new_decision_level {}", level));
     }
     fn notify_backtrack(&mut self, new_level: usize) {
         mock_notify_backtrack(&self.shared, self.solver_mut(), new_level);
+        self.trace_ext(format!("notify_backtrack {}", new_level));
     }
     fn cb_check_found_model(&mut self, _model: &[i32]) -> bool {
-        mock_cb_check_found_model(&self.shared, self.solver_mut())
+        let res = mock_cb_check_found_model(&self.shared, self.solver_mut());
+        self.trace_ext(format!("cb_check_found_model {}", res as i32));
+        res
     }
     fn cb_decide(&mut self) -> i32 {
-        mock_cb_decide(&self.shared, self.solver_mut())
+        let res = mock_cb_decide(&self.shared, self.solver_mut());
+        self.trace_ext(format!("cb_decide {}", res));
+        res
     }
     fn cb_propagate(&mut self) -> i32 {
-        mock_cb_propagate(&self.shared, self.solver_mut())
+        let res = mock_cb_propagate(&self.shared, self.solver_mut());
+        self.trace_ext(format!("cb_propagate {}", res));
+        res
     }
     fn cb_add_reason_clause_lit(&mut self, propagated_lit: i32) -> i32 {
-        mock_cb_add_reason_clause_lit(&self.shared, self.solver_mut(), propagated_lit)
+        let res = mock_cb_add_reason_clause_lit(&self.shared, self.solver_mut(), propagated_lit);
+        self.trace_ext(format!("cb_add_reason_clause_lit {} {}", propagated_lit, res));
+        res
     }
     fn cb_has_external_clause(&mut self, is_forgettable: &mut bool) -> bool {
-        mock_cb_has_external_clause(&self.shared, self.solver_mut(), is_forgettable)
+        let res = mock_cb_has_external_clause(&self.shared, self.solver_mut(), is_forgettable);
+        self.trace_ext(format!("cb_has_external_clause {} {}", res as i32, *is_forgettable as i32));
+        res
     }
     fn cb_add_external_clause_lit(&mut self) -> i32 {
-        mock_cb_add_external_clause_lit(&self.shared, self.solver_mut())
+        let res = mock_cb_add_external_clause_lit(&self.shared, self.solver_mut());
+        self.trace_ext(format!("cb_add_external_clause_lit {}", res));
+        res
     }
 }
 
@@ -4203,6 +4549,21 @@ impl ReplayPropagator {
     }
 }
 
+impl ReplayPropagator {
+    /// Record a callback interaction line ('extprop.cpp'
+    /// LOG_INTERACTION_* macros) if tracing with 'exttracecalls'.
+    fn trace_ext(&self, line: String) {
+        let inner = self.inner.borrow();
+        if let Some(ctx) = inner.ctx {
+            unsafe {
+                if let Some(solver) = &*ctx.solver_opt {
+                    (*ctx.mob).trace_api_ext(solver, &line);
+                }
+            }
+        }
+    }
+}
+
 impl ExternalPropagator for ReplayPropagator {
     fn notify_assignment(&mut self, lits: &[i32]) {
         let c = self.next_matching(CallType::NotifyAssignment);
@@ -4217,10 +4578,14 @@ impl ExternalPropagator for ReplayPropagator {
         } else if c.val as usize != lits.len() {
             panic!("expected {} assignments, not {}", c.val, lits.len());
         }
+        if !lits.is_empty() {
+            self.trace_ext(format!("notify_assignment_batch {}", lits.len()));
+        }
     }
 
     fn notify_new_decision_level(&mut self) {
-        let _ = self.next_matching(CallType::NotifyLevel);
+        let c = self.next_matching(CallType::NotifyLevel);
+        self.trace_ext(format!("notify_new_decision_level {}", c.val));
     }
 
     fn notify_backtrack(&mut self, new_level: usize) {
@@ -4228,19 +4593,26 @@ impl ExternalPropagator for ReplayPropagator {
         if new_level as i64 != c.val as i64 {
             panic!("expected backtrack level {} does not match {}", c.val, new_level);
         }
+        self.trace_ext(format!("notify_backtrack {}", new_level));
     }
 
     fn cb_check_found_model(&mut self, _model: &[i32]) -> bool {
         let c = self.next_matching(CallType::CbCheckModel);
-        c.res != 0
+        let res = c.res != 0;
+        self.trace_ext(format!("cb_check_found_model {}", res as i32));
+        res
     }
 
     fn cb_decide(&mut self) -> i32 {
-        self.next_matching(CallType::CbDecide).arg
+        let res = self.next_matching(CallType::CbDecide).arg;
+        self.trace_ext(format!("cb_decide {}", res));
+        res
     }
 
     fn cb_propagate(&mut self) -> i32 {
-        self.next_matching(CallType::CbPropagate).arg
+        let res = self.next_matching(CallType::CbPropagate).arg;
+        self.trace_ext(format!("cb_propagate {}", res));
+        res
     }
 
     fn cb_add_reason_clause_lit(&mut self, propagated_lit: i32) -> i32 {
@@ -4251,18 +4623,292 @@ impl ExternalPropagator for ReplayPropagator {
                 c.arg, propagated_lit
             );
         }
-        c.val
+        let res = c.val;
+        self.trace_ext(format!("cb_add_reason_clause_lit {} {}", propagated_lit, res));
+        res
     }
 
     fn cb_has_external_clause(&mut self, is_forgettable: &mut bool) -> bool {
         let c = self.next_matching(CallType::CbHasClause);
         *is_forgettable = c.val != 0;
-        c.res != 0
+        let res = c.res != 0;
+        self.trace_ext(format!("cb_has_external_clause {} {}", res as i32, *is_forgettable as i32));
+        res
     }
 
     fn cb_add_external_clause_lit(&mut self) -> i32 {
-        self.next_matching(CallType::CbAddClause).arg
+        let res = self.next_matching(CallType::CbAddClause).arg;
+        self.trace_ext(format!("cb_add_external_clause_lit {}", res));
+        res
     }
+}
+
+/*------------------------------------------------------------------------*/
+// 'dump_cnf' / 'traverse_*' / 'write_extension' helpers: the Rust
+// 'Solver' has no such public methods, so these mirror
+// 'Internal::dump', 'Internal::traverse_clauses' /
+// 'Internal::traverse_constraint' and 'Solver::traverse_*' /
+// 'Solver::write_extension' (legacy/src/internal.cpp,
+// legacy/src/solver.cpp) on the merged 'Internal' accessed through
+// the public 'Solver::internal' pointer, with discarding mock
+// iterators exactly as upstream's MockClauseIterator /
+// MockWitnessIterator.
+
+fn mobical_elit_internal(internal: &crate::internal::Internal, elit: i32) -> i32 {
+    if elit == 0 || elit.unsigned_abs() as i32 > internal.ext_max_var {
+        return 0;
+    }
+    let idx = elit.unsigned_abs() as usize;
+    if idx >= internal.e2i.len() {
+        0
+    } else {
+        internal.e2i[idx]
+    }
+}
+
+fn mobical_elit_frozen(internal: &crate::internal::Internal, elit: i32) -> bool {
+    let ilit = mobical_elit_internal(internal, elit);
+    ilit != 0 && internal.frozen(ilit)
+}
+
+fn mobical_elit_fixed(internal: &crate::internal::Internal, elit: i32) -> i32 {
+    if elit == 0 || elit.unsigned_abs() as i32 > internal.ext_max_var {
+        return 0;
+    }
+    let iunsigned = mobical_elit_internal(internal, elit);
+    if iunsigned == 0 {
+        return 0;
+    }
+    let ilit = if elit < 0 { -iunsigned } else { iunsigned };
+    internal.fixed(ilit)
+}
+
+/// 'Internal::dump': header with the internal max var and the
+/// count (fixed units + non-garbage clauses + assumptions), then
+/// fixed units, clauses (internal literals), assumptions, all to
+/// stdout.
+fn dump_solver_cnf(solver: &Solver) {
+    let internal: &crate::internal::Internal = unsafe { &*solver.internal };
+    let mut out = String::new();
+    let mut m = internal.assumptions.len() as i64;
+    let mut fixed_units: Vec<i32> = Vec::new();
+    for idx in 1..=internal.max_var {
+        let tmp = internal.fixed(idx);
+        if tmp != 0 {
+            m += 1;
+            fixed_units.push(if tmp < 0 { -idx } else { idx });
+        }
+    }
+    let mut clause_lines: Vec<String> = Vec::new();
+    for c in internal.clauses.clone() {
+        let clause = unsafe { &*c };
+        if clause.garbage {
+            continue;
+        }
+        m += 1;
+        let mut line = String::new();
+        for lit in &clause.literals {
+            line.push_str(&format!("{} ", lit));
+        }
+        line.push_str("0\n");
+        clause_lines.push(line);
+    }
+    out.push_str(&format!("p cnf {} {}\n", internal.max_var, m));
+    for u in fixed_units {
+        out.push_str(&format!("{} 0\n", u));
+    }
+    for l in clause_lines {
+        out.push_str(&l);
+    }
+    for a in &internal.assumptions {
+        out.push_str(&format!("{} 0\n", a));
+    }
+    print!("{}", out);
+    let _ = std::io::stdout().flush();
+}
+
+/// 'Solver::traverse_clauses' with a discarding mock iterator:
+/// frozen units first, then the irredundant internal clauses
+/// (externalized, satisfied clauses skipped), as in
+/// 'solver_collect_clauses' in solver.rs.
+fn traverse_clauses_mock(solver: &Solver) {
+    let internal: &crate::internal::Internal = unsafe { &*solver.internal };
+    let mut clauses: Vec<Vec<i32>> = Vec::new();
+    if internal.unsat {
+        clauses.push(Vec::new());
+    } else {
+        for idx in 1..=internal.ext_max_var {
+            if !mobical_elit_frozen(internal, idx) {
+                continue;
+            }
+            let tmp = mobical_elit_fixed(internal, idx);
+            if tmp == 0 {
+                continue;
+            }
+            clauses.push(vec![if tmp < 0 { -idx } else { idx }]);
+        }
+        for c in internal.clauses.clone() {
+            let clause = unsafe { &*c };
+            if clause.garbage || clause.redundant {
+                continue;
+            }
+            let mut satisfied = false;
+            let mut eclause: Vec<i32> = Vec::new();
+            for ilit in &clause.literals {
+                let tmp = internal.fixed(*ilit);
+                if tmp > 0 {
+                    satisfied = true;
+                    break;
+                }
+                if tmp < 0 {
+                    continue;
+                }
+                if ((*ilit).unsigned_abs() as usize) < internal.i2e.len()
+                    && internal.i2e[(*ilit).unsigned_abs() as usize] != 0
+                {
+                    eclause.push(internal.externalize(*ilit));
+                }
+            }
+            if !satisfied {
+                clauses.push(eclause);
+            }
+        }
+    }
+    // MockClauseIterator::clause returns true and discards.
+    let total: usize = clauses.iter().map(|c| c.len()).sum();
+    let _ = total;
+}
+
+/// 'Internal::traverse_constraint' with a discarding mock iterator.
+fn traverse_constraint_mock(solver: &Solver) {
+    let internal: &crate::internal::Internal = unsafe { &*solver.internal };
+    if internal.constraint.is_empty() && !internal.unsat_constraint {
+        return;
+    }
+    if internal.unsat {
+        return; // the mock iterator accepts the empty clause
+    }
+    let mut eclause: Vec<i32> = Vec::new();
+    let mut satisfied = false;
+    for ilit in &internal.constraint {
+        let tmp = internal.fixed(*ilit);
+        if tmp > 0 {
+            satisfied = true;
+            break;
+        }
+        if tmp < 0 {
+            continue;
+        }
+        eclause.push(internal.externalize(*ilit));
+    }
+    let _ = (eclause, satisfied);
+}
+
+/// Mock 'WitnessIterator' ('MockWitnessIterator' in C++).
+struct MockWitnessSink {
+    count: usize,
+}
+
+impl WitnessIterator for MockWitnessSink {
+    fn witness(&mut self, clause: &[i32], witness: &[i32], _id: i64) -> bool {
+        let _ = (clause.len(), witness.len());
+        self.count += 1;
+        true
+    }
+}
+
+/// Non-frozen root units as witnesses ('External::
+/// traverse_all_non_frozen_units_as_witnesses').
+fn non_frozen_units_as_witnesses(
+    internal: &crate::internal::Internal,
+    sink: &mut dyn WitnessIterator,
+) {
+    if internal.unsat {
+        return;
+    }
+    for idx in 1..=internal.ext_max_var {
+        if mobical_elit_frozen(internal, idx) {
+            continue;
+        }
+        let tmp = mobical_elit_fixed(internal, idx);
+        if tmp == 0 {
+            continue;
+        }
+        let unit = if tmp < 0 { -idx } else { idx };
+        if !sink.witness(&[unit], &[unit], 0) {
+            return;
+        }
+    }
+}
+
+/// 'Solver::traverse_witnesses_backward' / '_forward' with a
+/// discarding mock iterator (units first for backward, last for
+/// forward, as upstream).
+fn traverse_witnesses_mock(solver: &mut Solver, forward: bool) {
+    let ptr = solver.internal;
+    let mut sink = MockWitnessSink { count: 0 };
+    if forward {
+        unsafe { &mut *ptr }.traverse_witnesses_forward(&mut sink);
+        let internal: &crate::internal::Internal = unsafe { &*ptr };
+        non_frozen_units_as_witnesses(internal, &mut sink);
+    } else {
+        {
+            let internal: &crate::internal::Internal = unsafe { &*ptr };
+            non_frozen_units_as_witnesses(internal, &mut sink);
+        }
+        unsafe { &mut *ptr }.traverse_witnesses_backward(&mut sink);
+    }
+    let _ = sink.count;
+}
+
+/// 'Solver::write_extension': non-frozen units, then the backward
+/// witness traversal, written as 'clause 0 witness 0' lines
+/// ('WitnessWriter' in legacy/src/solver.cpp).
+fn write_extension_to_path(solver: &mut Solver, path: &str) -> Result<(), String> {
+    struct ExtensionSink {
+        text: String,
+        wishes: usize,
+    }
+    impl ExtensionSink {
+        fn write_entry(&mut self, clause: &[i32], witness: &[i32]) -> bool {
+            for &lit in clause {
+                self.text.push_str(&format!("{} ", lit));
+            }
+            self.text.push_str("0 ");
+            for &lit in witness {
+                self.text.push_str(&format!("{} ", lit));
+            }
+            self.text.push_str("0\n");
+            self.wishes += 1;
+            true
+        }
+    }
+    impl WitnessIterator for ExtensionSink {
+        fn witness(&mut self, clause: &[i32], witness: &[i32], _id: i64) -> bool {
+            self.write_entry(clause, witness)
+        }
+    }
+    let mut sink = ExtensionSink { text: String::new(), wishes: 0 };
+    {
+        let internal: &crate::internal::Internal = unsafe { &*solver.internal };
+        if !internal.unsat {
+            for idx in 1..=internal.ext_max_var {
+                if mobical_elit_frozen(internal, idx) {
+                    continue;
+                }
+                let tmp = mobical_elit_fixed(internal, idx);
+                if tmp == 0 {
+                    continue;
+                }
+                let unit = if tmp < 0 { -idx } else { idx };
+                sink.write_entry(&[unit], &[unit]);
+            }
+        }
+    }
+    let ptr = solver.internal;
+    let _ = unsafe { &mut *ptr }.traverse_witnesses_backward(&mut sink);
+    let _ = sink.wishes;
+    write_text_file(path, &sink.text)
 }
 
 fn execute_one(
@@ -4292,10 +4938,25 @@ fn execute_one(
             *map_opt = Some(ExtendMap::new());
             tracked.clear();
             current.clear();
+            prop.fuzz.borrow_mut().leak_allocs.clear();
             if mob.add_set_log_to_true {
                 if let Some(s) = solver_opt.as_mut() {
                     let _ = s.set("log", 1);
                 }
+            }
+            // Upstream enables tracing right after 'init' executes
+            // ('trace_api_calls' writes the 'init' line), before
+            // the fixed options are forced; the preceding
+            // 'set log 1' is not traced.
+            mob.trace_api("init");
+            // MOBICAL_TERMINATE: connect the terminator (never
+            // disconnected, as upstream).
+            if mob.terminator {
+                let cell = prop.fuzz.borrow().terminator.clone();
+                solver_opt.as_mut().unwrap().connect_terminator(Box::new(MobicalTerminator {
+                    cell,
+                    shared_addr: mob.shared_addr,
+                }));
             }
             apply_fixed_options(
                 mob,
@@ -4310,6 +4971,11 @@ fn execute_one(
                     mob.add_statistics(s);
                 }
             }
+            // The solver destructor traces 'reset' (upstream
+            // 'Solver::~Solver') while the trace file is open.
+            if solver_opt.is_some() {
+                mob.trace_api("reset");
+            }
             *solver_opt = None;
             *map_opt = None;
             // A propagator still connected at 'reset' is dropped
@@ -4319,24 +4985,46 @@ fn execute_one(
             prop.replay = None;
             tracked.clear();
             current.clear();
+            // MOBICAL_MEMORY subset: the executor allocations freed
+            // here are exactly the tracked ones, so no leak remains.
+            prop.fuzz.borrow_mut().leak_allocs.clear();
+            return Ok(());
+        }
+        CallType::MaxAlloc => {
+            if catching && !mob.bad_alloc {
+                caught(mob, call);
+                return Ok(());
+            }
+            let mut f = prop.fuzz.borrow_mut();
+            f.bad_alloc_limit = call.val as i64;
+            f.bad_alloc_size = 0;
+            f.bad_failed = false;
+            return Ok(());
+        }
+        CallType::LeakAlloc => {
+            if catching && !mob.leak_alloc {
+                caught(mob, call);
+                return Ok(());
+            }
+            let mut f = prop.fuzz.borrow_mut();
+            f.leak_tracking = true;
+            f.leak_allocs.clear();
+            return Ok(());
+        }
+        CallType::Terminate => {
+            if catching && !mob.terminator {
+                caught(mob, call);
+                return Ok(());
+            }
+            let f = prop.fuzz.borrow();
+            let mut cell = f.terminator.borrow_mut();
+            cell.enabled = true;
+            cell.remaining = call.val as i64;
+            cell.call_index = f.current_call_index;
+            cell.fired = false;
             return Ok(());
         }
         _ => {}
-    }
-
-    // Unsupported (memory / proof-trace / dump / traverse) calls:
-    // counted no-ops, see the header comment.  The propagator
-    // calls are handled in the main match below.
-    if matches!(
-        call.typ,
-        CallType::MaxAlloc | CallType::LeakAlloc
-            | CallType::Terminate | CallType::TraceProof | CallType::FlushProofTrace
-            | CallType::CloseProofTrace | CallType::Dump | CallType::TraverseClauses
-            | CallType::TraverseConstraint | CallType::TraverseWitnessesBackward
-            | CallType::TraverseWitnessesForward | CallType::WriteExtension
-    ) {
-        caught(mob, call);
-        return Ok(());
     }
 
     if solver_opt.is_none() || map_opt.is_none() {
@@ -4364,6 +5052,7 @@ fn execute_one(
                 caught(mob, call);
                 return Ok(());
             }
+            mob.trace_api(&format!("set {} {}", call.name, call.val));
             if !solver.set(&call.name.clone(), call.val) {
                 caught(mob, call);
             }
@@ -4376,6 +5065,7 @@ fn execute_one(
                 caught(mob, call);
                 return Ok(());
             }
+            mob.trace_api(&format!("configure {}", call.name));
             if !solver.configure(&call.name.clone()) {
                 caught(mob, call);
             }
@@ -4391,17 +5081,34 @@ fn execute_one(
                 return Ok(());
             }
             if ok {
+                mob.trace_api(&format!("limit {} {}", call.name, call.large_val));
                 solver.limit(&call.name.clone(), call.large_val as i32);
             }
         }
-        CallType::Optimize => solver.optimize(call.val),
-        CallType::Vars => call.res = solver.vars() as i64,
-        CallType::Active => call.res = solver.active() as i64,
-        CallType::Redundant => call.res = solver.redundant(),
-        CallType::Irredundant => call.res = solver.irredundant(),
+        CallType::Optimize => {
+            mob.trace_api(&format!("optimize {}", call.val));
+            solver.optimize(call.val);
+        }
+        CallType::Vars => {
+            mob.trace_api("vars");
+            call.res = solver.vars() as i64;
+        }
+        CallType::Active => {
+            mob.trace_api("active");
+            call.res = solver.active() as i64;
+        }
+        CallType::Redundant => {
+            mob.trace_api("redundant");
+            call.res = solver.redundant();
+        }
+        CallType::Irredundant => {
+            mob.trace_api("irredundant");
+            call.res = solver.irredundant();
+        }
         CallType::Resize => {
             if call.arg >= 0 {
                 map.extend_map_to(call.arg);
+                mob.trace_api(&format!("resize {}", call.arg));
                 solver.resize(call.arg);
             } else if catching {
                 caught(mob, call);
@@ -4412,6 +5119,7 @@ fn execute_one(
                 if !mob.donot.extend_map {
                     map.extend_map_by(solver, call.arg);
                 }
+                mob.trace_api(&format!("declare_vars {}", call.arg));
                 solver.declare_more_variables(call.arg);
             } else if catching {
                 caught(mob, call);
@@ -4421,17 +5129,22 @@ fn execute_one(
             if !mob.donot.extend_map {
                 map.extend_map_by(solver, 1);
             }
+            mob.trace_api("declare_var");
             solver.declare_one_more_variable();
         }
         CallType::Phase => {
             let lit = map_arg(mob, call, solver, map, true);
             if valid_lit(lit) || catching {
-                if valid_lit(lit) { solver.phase(lit); }
+                if valid_lit(lit) {
+                    mob.trace_api(&format!("phase {}", lit));
+                    solver.phase(lit);
+                }
             }
         }
         CallType::UnPhase => {
             let lit = map_arg(mob, call, solver, map, false);
             if valid_lit(lit) {
+                mob.trace_api(&format!("unphase {}", lit));
                 solver.unphase(lit);
             }
         }
@@ -4446,7 +5159,14 @@ fn execute_one(
                 caught(mob, call);
                 return Ok(());
             }
+            mob.trace_api(&format!("add {}", lit));
+            let bytes = if lit != 0 {
+                4
+            } else {
+                tracked.last().map(|c| 4 * c.len() as i64 + 8).unwrap_or(8)
+            };
             solver.add(lit);
+            fuzz_account(mob, &prop.fuzz, bytes);
         }
         CallType::Constrain => {
             let lit = map_arg(mob, call, solver, map, true);
@@ -4454,7 +5174,11 @@ fn execute_one(
                 caught(mob, call);
                 return Ok(());
             }
+            mob.trace_api(&format!("constrain {}", lit));
             solver.constrain(lit);
+            if lit != 0 {
+                fuzz_account(mob, &prop.fuzz, 4);
+            }
         }
         CallType::Assume => {
             let lit = map_arg(mob, call, solver, map, true);
@@ -4469,6 +5193,7 @@ fn execute_one(
                 caught(mob, call);
                 return Ok(());
             }
+            mob.trace_api(&format!("assume {}", lit));
             solver.assume(lit);
         }
         CallType::ResetAssumptions => {
@@ -4476,6 +5201,7 @@ fn execute_one(
                 caught(mob, call);
                 return Ok(());
             }
+            mob.trace_api("reset_assumptions");
             solver.reset_assumptions();
         }
         CallType::Solve => {
@@ -4483,6 +5209,7 @@ fn execute_one(
                 caught(mob, call);
                 return Ok(());
             }
+            mob.trace_api("solve");
             call.res = solver.solve() as i64;
             check_model_after_solve(solver, tracked)?;
         }
@@ -4491,6 +5218,7 @@ fn execute_one(
                 caught(mob, call);
                 return Ok(());
             }
+            mob.trace_api(&format!("simplify {}", call.arg));
             call.res = solver.simplify(call.arg) as i64;
             check_model_after_solve(solver, tracked)?;
         }
@@ -4499,6 +5227,7 @@ fn execute_one(
                 caught(mob, call);
                 return Ok(());
             }
+            mob.trace_api("propagate_assumptions");
             // C++ discards the result of 'propagate'.
             let _ = solver.propagate();
             check_model_after_solve(solver, tracked)?;
@@ -4509,6 +5238,7 @@ fn execute_one(
                 return Ok(());
             }
             let mut entrailed: Vec<i32> = Vec::new();
+            mob.trace_api("implied");
             solver.implied(&mut entrailed);
         }
         CallType::Lookahead => {
@@ -4516,6 +5246,7 @@ fn execute_one(
                 caught(mob, call);
                 return Ok(());
             }
+            mob.trace_api("lookahead");
             call.res = solver.lookahead() as i64;
             check_model_after_solve(solver, tracked)?;
         }
@@ -4525,6 +5256,7 @@ fn execute_one(
                 return Ok(());
             }
             // 'res' holds the min depth (C++ bug-compatible).
+            mob.trace_api(&format!("generate_cubes {} {}", call.arg, call.res as i32));
             let _ = solver.generate_cubes(call.arg, call.res as i32);
             check_model_after_solve(solver, tracked)?;
         }
@@ -4534,6 +5266,7 @@ fn execute_one(
                 caught(mob, call);
                 return Ok(());
             }
+            mob.trace_api(&format!("val {} 1", lit));
             call.res = solver.val(lit, true) as i64;
         }
         CallType::Flip => {
@@ -4542,6 +5275,7 @@ fn execute_one(
                 caught(mob, call);
                 return Ok(());
             }
+            mob.trace_api(&format!("flip {}", lit));
             call.res = solver.flip(lit) as i64;
         }
         CallType::Flippable => {
@@ -4550,6 +5284,7 @@ fn execute_one(
                 caught(mob, call);
                 return Ok(());
             }
+            mob.trace_api(&format!("flippable {}", lit));
             call.res = solver.flippable(lit) as i64;
         }
         CallType::Failed => {
@@ -4558,6 +5293,7 @@ fn execute_one(
                 caught(mob, call);
                 return Ok(());
             }
+            mob.trace_api(&format!("failed {}", lit));
             call.res = solver.failed(lit) as i64;
         }
         CallType::Fixed => {
@@ -4569,6 +5305,7 @@ fn execute_one(
                 }
                 return Err("invalid literal for 'fixed'".to_string());
             }
+            mob.trace_api(&format!("fixed {}", lit));
             call.res = solver.fixed(lit) as i64;
         }
         CallType::Conclude => {
@@ -4576,6 +5313,7 @@ fn execute_one(
                 caught(mob, call);
                 return Ok(());
             }
+            mob.trace_api("conclude");
             solver.conclude();
         }
         CallType::Freeze => {
@@ -4584,6 +5322,7 @@ fn execute_one(
                 caught(mob, call);
                 return Ok(());
             }
+            mob.trace_api(&format!("freeze {}", lit));
             solver.freeze(lit);
         }
         CallType::Melt => {
@@ -4592,6 +5331,7 @@ fn execute_one(
                 caught(mob, call);
                 return Ok(());
             }
+            mob.trace_api(&format!("melt {}", lit));
             solver.melt(lit);
         }
         CallType::Frozen => {
@@ -4603,9 +5343,13 @@ fn execute_one(
                 }
                 return Err("invalid literal for 'frozen'".to_string());
             }
+            mob.trace_api(&format!("frozen {}", lit));
             call.res = solver.frozen(lit) as i64;
         }
-        CallType::Stats => solver.statistics(),
+        CallType::Stats => {
+            mob.trace_api("stats");
+            solver.statistics();
+        }
         CallType::ReadDimacs => {
             let path = call.name.clone();
             let text = match read_text_file(&path) {
@@ -4636,12 +5380,16 @@ fn execute_one(
                     let m = if mob.donot.extend_map { lit } else { map.map_arg(solver, lit, true) };
                     current.push(m);
                     solver.add(m);
+                    fuzz_account(mob, &prop.fuzz, 4);
                 }
                 tracked.push(std::mem::take(current));
                 solver.add(0);
             }
         }
         CallType::WriteDimacs => {
+            mob.trace_api(&format!("write_dimacs {} {}", call.name, call.arg));
+            mob.trace_api("traverse_clauses");
+            mob.trace_api("traverse_clauses");
             let path = call.name.clone();
             let mut out = String::new();
             let nv = (solver.vars().max(call.arg)).max(0) as usize;
@@ -4661,6 +5409,7 @@ fn execute_one(
             }
         }
         CallType::ReadSolution => {
+            mob.trace_api(&format!("read_solution {}", call.name));
             let path = call.name.clone();
             let text = match read_text_file(&path) {
                 Ok(t) => t,
@@ -4698,6 +5447,9 @@ fn execute_one(
                 caught(mob, call);
                 return Ok(());
             }
+            mob.trace_api("copy");
+            mob.trace_api("traverse_clauses");
+            mob.trace_api("traverse_witnesses_forward");
             let mut other = Solver::new();
             solver.copy(&mut other);
         }
@@ -4724,12 +5476,15 @@ fn execute_one(
                     trace: std::ptr::null_mut(),
                 };
                 let inner = Rc::new(RefCell::new(ReplayInner { actions: Vec::new(), current: 0, ctx: Some(ctx) }));
+                mob.trace_api("connect_external_propagator");
                 solver.connect_external_propagator(Box::new(ReplayPropagator { inner: inner.clone() }));
                 prop.replay = Some(inner);
             } else {
                 let shared: MockShared = Rc::new(RefCell::new(MockInner::new(mob.donot.catching)));
                 let solver_ptr = solver as *mut Solver;
-                solver.connect_external_propagator(Box::new(MockPropagator { shared: shared.clone(), solver: solver_ptr }));
+                mob.trace_api("connect_external_propagator");
+                solver.connect_external_propagator(Box::new(MockPropagator { shared: shared.clone(), solver: solver_ptr, mob: mob as *mut Mobical }));
+                mob.trace_api("connect_fixed_listener");
                 solver.connect_fixed_listener(Box::new(MockFixedListener { shared: shared.clone() }));
                 mock_collect_prev_fixed(&shared, solver);
                 prop.mock = Some(shared);
@@ -4742,13 +5497,16 @@ fn execute_one(
             }
             if mob.donot.mock_propagator {
                 if solver.propagator_connected() && prop.replay.is_some() {
+                    mob.trace_api("disconnect_external_propagator");
                     solver.disconnect_external_propagator();
                     prop.replay = None;
                 } else if !catching {
                     return Err("can not disconnect propagator without a connected propagator".to_string());
                 }
             } else if solver.propagator_connected() && prop.mock.is_some() {
+                mob.trace_api("disconnect_fixed_listener");
                 solver.disconnect_fixed_listener();
+                mob.trace_api("disconnect_external_propagator");
                 solver.disconnect_external_propagator();
                 prop.mock = None;
             } else if !catching {
@@ -4769,10 +5527,12 @@ fn execute_one(
                     caught(mob, call);
                     return Ok(());
                 }
+                mob.trace_api(&format!("observe {}", lit));
                 solver.add_observed_var(lit);
             } else if solver.propagator_connected() {
                 match prop.mock.clone() {
                     Some(shared) => {
+                        mob.trace_api(&format!("observe {}", lit));
                         mock_add_observed(&shared, solver, lit);
                     }
                     None => {
@@ -4804,10 +5564,12 @@ fn execute_one(
                     caught(mob, call);
                     return Ok(());
                 }
+                mob.trace_api(&format!("unobserve {}", lit));
                 solver.remove_observed_var(lit);
             } else if solver.propagator_connected() {
                 match prop.mock.clone() {
                     Some(shared) => {
+                        mob.trace_api(&format!("unobserve {}", lit));
                         mock_remove_observed(&shared, solver, lit);
                     }
                     None => {
@@ -4835,10 +5597,12 @@ fn execute_one(
                     caught(mob, call);
                     return Ok(());
                 }
+                mob.trace_api("reset_observed");
                 solver.reset_observed_vars();
             } else if solver.propagator_connected() {
                 match prop.mock.clone() {
                     Some(shared) => {
+                        mob.trace_api("reset_observed");
                         mock_reset_observed(&shared, solver);
                     }
                     None => {
@@ -4865,6 +5629,7 @@ fn execute_one(
                 }
                 return Err("invalid literal for 'is_witness'".to_string());
             }
+            mob.trace_api(&format!("is_witness {}", lit));
             call.res = ext_is_witness(solver, lit) as i64;
         }
         CallType::Observed => {
@@ -4876,6 +5641,7 @@ fn execute_one(
                 }
                 return Err("invalid literal for 'observed'".to_string());
             }
+            mob.trace_api(&format!("observed {}", lit));
             call.res = solver.observed(lit) as i64;
         }
         CallType::IsDecision => {
@@ -4887,6 +5653,7 @@ fn execute_one(
                 }
                 return Err("invalid literal for 'is_decision'".to_string());
             }
+            mob.trace_api(&format!("is_decision {}", lit));
             call.res = solver.is_decision(lit) as i64;
         }
         CallType::ForceBacktrack => {
@@ -4898,6 +5665,7 @@ fn execute_one(
                 && lvl < solver_level(solver)
                 && solver_forced_backt_allowed(solver);
             if allowed {
+                mob.trace_api(&format!("force_backtrack {}", lvl));
                 solver.force_backtrack(lvl);
             } else if catching {
                 caught(mob, call);
@@ -4914,6 +5682,7 @@ fn execute_one(
                 && !solver_force_no_backtrack(solver)
                 && solver.observed(lit);
             if allowed {
+                mob.trace_api(&format!("force_unassign {}", lit));
                 call.res = solver.force_unassign(lit) as i64;
             } else if catching {
                 caught(mob, call);
@@ -4976,8 +5745,86 @@ fn execute_one(
                 return Err(format!("'{}' without replay propagator", call.keyword()));
             }
         }
+        CallType::Dump => {
+            mob.trace_api("dump");
+            dump_solver_cnf(solver);
+        }
+        CallType::TraceProof => {
+            if catching && state != State::Configuring {
+                caught(mob, call);
+                return Ok(());
+            }
+            if state != State::Configuring {
+                return Err("can only start proof tracing right after initialization".to_string());
+            }
+            if solver.proof_trace_open() {
+                if catching {
+                    caught(mob, call);
+                    return Ok(());
+                }
+                return Err("proof trace already open".to_string());
+            }
+            mob.trace_api(&format!("trace_proof {}", call.name));
+            // Upstream ignores the false-on-open-failure result
+            // (it connects a null-file tracer); the Rust solver
+            // connects nothing, and flush/close below then take
+            // the caught path.
+            let _ = solver.trace_proof(&call.name.clone());
+        }
+        CallType::FlushProofTrace => {
+            if solver.proof_trace_open() {
+                mob.trace_api("flush_proof_trace");
+                solver.flush_proof_trace(false);
+            } else if catching {
+                caught(mob, call);
+                return Ok(());
+            } else {
+                return Err("proof is not traced".to_string());
+            }
+        }
+        CallType::CloseProofTrace => {
+            if solver.proof_trace_open() {
+                mob.trace_api("close_proof_trace");
+                solver.close_proof_trace(false);
+            } else if catching {
+                caught(mob, call);
+                return Ok(());
+            } else {
+                return Err("proof is not traced".to_string());
+            }
+        }
+        CallType::TraverseClauses => {
+            mob.trace_api("traverse_clauses");
+            traverse_clauses_mock(solver);
+        }
+        CallType::TraverseConstraint => {
+            mob.trace_api("traverse_constraint");
+            traverse_constraint_mock(solver);
+        }
+        CallType::TraverseWitnessesBackward => {
+            mob.trace_api("traverse_witnesses_backward");
+            traverse_witnesses_mock(solver, false);
+        }
+        CallType::TraverseWitnessesForward => {
+            mob.trace_api("traverse_witnesses_forward");
+            traverse_witnesses_mock(solver, true);
+        }
+        CallType::WriteExtension => {
+            mob.trace_api(&format!("write_extension {}", call.name));
+            mob.trace_api("traverse_witnesses_backward");
+            match write_extension_to_path(solver, &call.name.clone()) {
+                Ok(()) => {}
+                Err(e) => {
+                    if catching {
+                        caught(mob, call);
+                        return Ok(());
+                    }
+                    return Err(format!("'write_extension {}': {}", call.name, e));
+                }
+            }
+        }
         _ => {
-            // Init/Reset/unsupported handled above.
+            // Init/Reset/memory calls handled above.
             caught(mob, call);
         }
     }
@@ -4993,6 +5840,7 @@ fn apply_fixed_options(mob: &mut Mobical, solver: &mut Solver, map: &mut ExtendM
         // `set` only works in the configuring state; after init /
         // configure we are (still) there, so this cannot panic.
         if solver.state() == State::Configuring {
+            mob.trace_api(&format!("set {} {}", name, val));
             solver.set(name, *val);
         }
         if name == "factorcheck" {
@@ -5669,11 +6517,22 @@ pub fn parse_trace_str(text: &str, mob: &mut Mobical) -> Result<Trace, String> {
             "flush_proof_trace" => { no_extra("flush_proof_trace", first)?; c = Some(Call::new(CallType::FlushProofTrace)); }
             "close_proof_trace" => { no_extra("close_proof_trace", first)?; c = Some(Call::new(CallType::CloseProofTrace)); }
             "max_alloc" => {
+                if !mob.bad_alloc {
+                    return Err(err("Trace contains a 'max_alloc' call (run without '--no-bad-alloc')".to_string(), lineno));
+                }
                 let v = int_arg(first, "max_alloc")?;
                 c = Some(Call::with_name_val(CallType::MaxAlloc, "", v));
             }
-            "leak_alloc" => c = Some(Call::new(CallType::LeakAlloc)),
+            "leak_alloc" => {
+                if !mob.leak_alloc {
+                    return Err(err("Trace contains a 'leak_alloc' call (run without '--no-leak-alloc')".to_string(), lineno));
+                }
+                c = Some(Call::new(CallType::LeakAlloc));
+            }
             "terminate" => {
+                if !mob.terminator {
+                    return Err(err("Trace contains a 'terminate' call (run without '--no-terminate')".to_string(), lineno));
+                }
                 let v = int_arg(first, "terminate")?;
                 c = Some(Call::with_name_val(CallType::Terminate, "", v));
             }
@@ -5842,9 +6701,79 @@ pub fn parse_trace_str(text: &str, mob: &mut Mobical) -> Result<Trace, String> {
 // 'mmap').  Linux only; elsewhere 'fork_and_execute' falls back to
 // in-process execution.  See the header comment for the deviations.
 
-/// Solver statistic names summed into the summary / shared struct
-/// (the only ones the Rust 'Solver' exposes here).
-pub const STAT_NAMES: [&str; 10] = [
+/// Solver statistic names summed into the summary / shared struct:
+/// the full upstream 'CADICAL_STATISTICS' table of
+/// 'statistics.hpp' in upstream order, excluding the 69
+/// tracing-only 'api_*' counters (the Rust 'Stats' struct has no
+/// 'api_*' fields; cf. stats.rs header).  Every name has a
+/// same-named 'i64' field in the Rust 'Stats' struct (verified
+/// against src/stats.rs: 342 fields, the only extra being the
+/// non-statistic 'walk_minimum').
+pub const STAT_NAMES: [&str; 342] = [
+    "backbone_phases", "backbone_probes", "backbone_rounds", "backbone_units", "backtracked", "blocked",
+    "blocked_candidates", "blocked_pure_clauses", "blocked_pure_literals", "blocked_resolutions", "blockings", "clause_improved_glue",
+    "clause_promoted_tier1", "clause_promoted_tier2", "clause_recompute_glue", "clauses", "clauses_irredundant", "clauses_now_irr",
+    "clauses_now_red", "clauses_now_total", "clauses_redundant", "collected", "collections", "compacts",
+    "condition_active", "condition_candidates", "conditioned", "conditioned_assign", "conditioned_autarky", "conditioned_cond",
+    "conditioned_initial", "conditionings", "condition_pre_assign", "condition_pre_autarky", "condition_pre_cond", "condition_propagated",
+    "conflicts", "conflicts_chrono", "congruence_ands", "congruence_dummy_ands", "congruence_gates", "congruence_gates_and",
+    "congruence_gates_ite", "congruence_gates_xor", "congruence_ites", "congruence_rounds", "congruence_rw_ands", "congruence_rw_ites",
+    "congruence_rw_xors", "congruence_simp_ands", "congruence_simp_ites", "congruence_simplified", "congruence_simp_xors", "congruence_subsumed",
+    "congruence_trite", "congruence_unary", "congruence_unary_and", "congruence_unary_ite", "congruence_units", "congruence_xors",
+    "congruent", "cover_asymmetric", "cover_blocked", "coverings", "cover_total", "decision_random",
+    "decision_random_phase", "decisions", "decision_searched", "decompositions", "deduplicated", "deduplicate_init",
+    "deduplicate_rounds", "deduplicate_unary", "deduplications", "eager_subsumed", "eager_subsumptions", "eliminate_and",
+    "eliminate_complete", "eliminated", "eliminated_and", "eliminated_defs", "eliminate_def_check", "eliminate_def_success",
+    "eliminate_def_ticks", "eliminate_def_unit", "eliminated_equivalent", "eliminated_ite", "eliminated_xor", "eliminate_equivalence",
+    "eliminate_fast_phases", "eliminate_fast_rounds", "eliminate_gates", "eliminate_ite", "eliminate_otf_str", "eliminate_otf_sub",
+    "eliminate_phases", "eliminate_resolved", "eliminate_strength_bw", "eliminate_substituted", "eliminate_subsumed_bw", "eliminate_tried",
+    "eliminate_tried_res", "eliminate_xor", "eliminations", "extensions", "extended", "extend_clause_blocked",
+    "extend_clause_read", "exttointchecked", "exttointswitched", "factor_added_clauses", "factor_added_literals", "factored",
+    "factored_and", "factored_eliminated", "factored_ite", "factored_xor", "factorings", "factor_removed_irr",
+    "factor_removed_lits", "factor_removed_red", "failed_literals", "flush_hyper", "flushings", "flush_learned",
+    "garbage_bytes", "garbage_clauses", "garbage_literals", "hbr_redundant", "hbrs", "hbr_sizes",
+    "hbr_subsuming", "ilb_reuse_assumptions", "ilb_reuse_levels", "ilb_reuse_literals", "ilb_success", "ilb_triggers",
+    "incremental_decay", "inprobingphases", "inprobingsuccess", "instantiated", "instantiate_tried", "instantiations",
+    "irredundant_literals", "learned_binaries", "learned_clauses", "learned_literals", "learned_units", "lucky",
+    "lucky_backward_one", "lucky_backward_zero", "lucky_constant_one", "lucky_constant_zero", "lucky_forward_one", "lucky_forward_zero",
+    "lucky_random", "lucky_tried", "lucky_units", "mark_block", "mark_elim", "mark_factor",
+    "mark_subsume", "mark_ternary", "minimized", "otfs_strengthened", "otfs_subsumed", "preprocessings",
+    "probed", "probe_failed_literals", "probingrounds", "propagations", "propagations_backbone", "propagations_cover",
+    "propagations_inst", "propagations_probe", "propagations_search", "propagations_transred", "propagations_vivify", "recomputed_tiers",
+    "reduced", "reductions", "rephased", "rephased_best", "rephased_flipped", "rephased_inverted",
+    "rephased_original", "rephased_random", "rephased_walk", "restart", "restart_levels", "restart_stable",
+    "restorations", "restored_clauses", "restored_literals", "restore_defrags", "reused", "reused_levels",
+    "reused_stable", "scores_rescored", "scores_shuffled", "searches", "sections", "shrunken",
+    "shrunken_minimize", "stable_conflicts", "stable_phases_current", "stable_phases_total", "strengthened", "subsume_checks",
+    "subsume_checks_binary", "subsumed", "subsumed_irredundant", "subsumed_redundant", "subsume_phases", "subsume_rounds",
+    "subsume_tried", "sweepings", "sweep_bb_fixed", "sweep_bb_flip", "sweep_bb_flipped", "sweep_bb_solved",
+    "sweep_bb_solved_sat", "sweep_bb_solved_to", "sweep_bb_solved_unsat", "sweep_clauses", "sweep_completed", "sweep_depth",
+    "sweep_environment", "sweep_eq", "sweep_eq_flip", "sweep_eq_flipped", "sweep_eq_solved", "sweep_eq_solved_sat",
+    "sweep_eq_solved_to", "sweep_eq_solved_unsat", "sweep_solved", "sweep_solved_sat", "sweep_solved_to", "sweep_solved_unsat",
+    "sweep_units", "sweep_variables", "ternary", "ternary_htrs", "ternary_htrs_binary", "ternary_htrs_ternary",
+    "ternary_resolutions", "ticks", "ticks_backbone", "ticks_elim", "ticks_fastelim", "ticks_factor",
+    "ticks_probe", "ticks_search_stable", "ticks_search_unstable", "ticks_sweep", "ticks_ternary", "ticks_vivify",
+    "ticks_walk", "ticks_walk_break", "ticks_walk_flip", "ticks_walk_flip_broke", "ticks_walk_flip_wl", "ticks_walk_pick",
+    "transitive_clauses", "transitive_rounds", "transitive_units", "up_cb", "up_cb_add", "up_cb_check_model",
+    "up_cb_decide", "up_cb_decided", "up_cb_decide_force_bt", "up_cb_prop", "up_cb_prop_assign", "up_cb_prop_clash",
+    "up_cb_prop_explain", "up_learn", "up_learn_conflict", "up_learn_elevating", "up_learn_empty", "up_learn_lazy_elevate",
+    "up_learn_out_of_order", "up_learn_propagating", "up_learn_satisfied", "up_learn_unit", "variables_extension", "variables_original",
+    "vars", "vars_active", "vars_all_elim", "vars_all_elim_fast", "vars_all_fixed", "vars_all_pure",
+    "vars_all_substituted", "vars_bumped", "vars_declared", "vars_inactive", "vars_now_eliminated", "vars_now_fixed",
+    "vars_now_pure", "vars_now_substituted", "vars_reactivated", "vars_unused", "vivifications", "vivified",
+    "vivified_irr", "vivified_tier1", "vivified_tier2", "vivified_tier3", "vivify_checks", "vivify_decisions",
+    "vivify_demote", "vivify_flushed", "vivify_implied", "vivify_instantiated", "vivify_reused", "vivify_scheduled",
+    "vivify_strength", "vivify_strength_irr", "vivify_strength_tier1", "vivify_strength_tier2", "vivify_strength_tier3", "vivify_subsumed",
+    "vivify_subsumed_irr", "vivify_subsumed_red", "vivify_units", "walk", "walk_broken", "walk_flips",
+    "walk_flips_reducing", "walk_flips_sideways", "walk_flips_transfer", "walk_improved", "walk_warmup", "walk_warmup_conflicts",
+    "walk_warmup_decision", "walk_warmup_dummy", "walk_warmup_propagate", "weakened", "weakened_cube_cls", "weakened_lengths",
+];
+
+/// The ten legacy alias sums of the earlier port (the names
+/// 'Solver::get_statistic_value' accepts), still maintained in
+/// the local hash maps from the full-name sums (see
+/// 'refresh_legacy_stat_aliases').
+pub const LEGACY_STAT_NAMES: [&str; 10] = [
     "conflicts",
     "decisions",
     "ticks",
@@ -5857,11 +6786,370 @@ pub const STAT_NAMES: [&str; 10] = [
     "substituted",
 ];
 
+/// The value of solver statistic `name` ('Mobical::add_statistics'
+/// in C++ reads 'solver->internal->stats.NAME' for every
+/// 'CADICAL_STATISTICS' entry; here through the public
+/// 'Solver::internal' pointer, as 'solver.rs' has no full-table
+/// accessor).  Unknown names yield 0.
+fn solver_statistic_field_value(solver: &Solver, name: &str) -> i64 {
+    if solver.internal.is_null() {
+        return 0;
+    }
+    let internal: &crate::internal::Internal = unsafe { &*solver.internal };
+    match name {
+
+        "backbone_phases" => internal.stats.backbone_phases,
+        "backbone_probes" => internal.stats.backbone_probes,
+        "backbone_rounds" => internal.stats.backbone_rounds,
+        "backbone_units" => internal.stats.backbone_units,
+        "backtracked" => internal.stats.backtracked,
+        "blocked" => internal.stats.blocked,
+        "blocked_candidates" => internal.stats.blocked_candidates,
+        "blocked_pure_clauses" => internal.stats.blocked_pure_clauses,
+        "blocked_pure_literals" => internal.stats.blocked_pure_literals,
+        "blocked_resolutions" => internal.stats.blocked_resolutions,
+        "blockings" => internal.stats.blockings,
+        "clause_improved_glue" => internal.stats.clause_improved_glue,
+        "clause_promoted_tier1" => internal.stats.clause_promoted_tier1,
+        "clause_promoted_tier2" => internal.stats.clause_promoted_tier2,
+        "clause_recompute_glue" => internal.stats.clause_recompute_glue,
+        "clauses" => internal.stats.clauses,
+        "clauses_irredundant" => internal.stats.clauses_irredundant,
+        "clauses_now_irr" => internal.stats.clauses_now_irr,
+        "clauses_now_red" => internal.stats.clauses_now_red,
+        "clauses_now_total" => internal.stats.clauses_now_total,
+        "clauses_redundant" => internal.stats.clauses_redundant,
+        "collected" => internal.stats.collected,
+        "collections" => internal.stats.collections,
+        "compacts" => internal.stats.compacts,
+        "condition_active" => internal.stats.condition_active,
+        "condition_candidates" => internal.stats.condition_candidates,
+        "conditioned" => internal.stats.conditioned,
+        "conditioned_assign" => internal.stats.conditioned_assign,
+        "conditioned_autarky" => internal.stats.conditioned_autarky,
+        "conditioned_cond" => internal.stats.conditioned_cond,
+        "conditioned_initial" => internal.stats.conditioned_initial,
+        "conditionings" => internal.stats.conditionings,
+        "condition_pre_assign" => internal.stats.condition_pre_assign,
+        "condition_pre_autarky" => internal.stats.condition_pre_autarky,
+        "condition_pre_cond" => internal.stats.condition_pre_cond,
+        "condition_propagated" => internal.stats.condition_propagated,
+        "conflicts" => internal.stats.conflicts,
+        "conflicts_chrono" => internal.stats.conflicts_chrono,
+        "congruence_ands" => internal.stats.congruence_ands,
+        "congruence_dummy_ands" => internal.stats.congruence_dummy_ands,
+        "congruence_gates" => internal.stats.congruence_gates,
+        "congruence_gates_and" => internal.stats.congruence_gates_and,
+        "congruence_gates_ite" => internal.stats.congruence_gates_ite,
+        "congruence_gates_xor" => internal.stats.congruence_gates_xor,
+        "congruence_ites" => internal.stats.congruence_ites,
+        "congruence_rounds" => internal.stats.congruence_rounds,
+        "congruence_rw_ands" => internal.stats.congruence_rw_ands,
+        "congruence_rw_ites" => internal.stats.congruence_rw_ites,
+        "congruence_rw_xors" => internal.stats.congruence_rw_xors,
+        "congruence_simp_ands" => internal.stats.congruence_simp_ands,
+        "congruence_simp_ites" => internal.stats.congruence_simp_ites,
+        "congruence_simplified" => internal.stats.congruence_simplified,
+        "congruence_simp_xors" => internal.stats.congruence_simp_xors,
+        "congruence_subsumed" => internal.stats.congruence_subsumed,
+        "congruence_trite" => internal.stats.congruence_trite,
+        "congruence_unary" => internal.stats.congruence_unary,
+        "congruence_unary_and" => internal.stats.congruence_unary_and,
+        "congruence_unary_ite" => internal.stats.congruence_unary_ite,
+        "congruence_units" => internal.stats.congruence_units,
+        "congruence_xors" => internal.stats.congruence_xors,
+        "congruent" => internal.stats.congruent,
+        "cover_asymmetric" => internal.stats.cover_asymmetric,
+        "cover_blocked" => internal.stats.cover_blocked,
+        "coverings" => internal.stats.coverings,
+        "cover_total" => internal.stats.cover_total,
+        "decision_random" => internal.stats.decision_random,
+        "decision_random_phase" => internal.stats.decision_random_phase,
+        "decisions" => internal.stats.decisions,
+        "decision_searched" => internal.stats.decision_searched,
+        "decompositions" => internal.stats.decompositions,
+        "deduplicated" => internal.stats.deduplicated,
+        "deduplicate_init" => internal.stats.deduplicate_init,
+        "deduplicate_rounds" => internal.stats.deduplicate_rounds,
+        "deduplicate_unary" => internal.stats.deduplicate_unary,
+        "deduplications" => internal.stats.deduplications,
+        "eager_subsumed" => internal.stats.eager_subsumed,
+        "eager_subsumptions" => internal.stats.eager_subsumptions,
+        "eliminate_and" => internal.stats.eliminate_and,
+        "eliminate_complete" => internal.stats.eliminate_complete,
+        "eliminated" => internal.stats.eliminated,
+        "eliminated_and" => internal.stats.eliminated_and,
+        "eliminated_defs" => internal.stats.eliminated_defs,
+        "eliminate_def_check" => internal.stats.eliminate_def_check,
+        "eliminate_def_success" => internal.stats.eliminate_def_success,
+        "eliminate_def_ticks" => internal.stats.eliminate_def_ticks,
+        "eliminate_def_unit" => internal.stats.eliminate_def_unit,
+        "eliminated_equivalent" => internal.stats.eliminated_equivalent,
+        "eliminated_ite" => internal.stats.eliminated_ite,
+        "eliminated_xor" => internal.stats.eliminated_xor,
+        "eliminate_equivalence" => internal.stats.eliminate_equivalence,
+        "eliminate_fast_phases" => internal.stats.eliminate_fast_phases,
+        "eliminate_fast_rounds" => internal.stats.eliminate_fast_rounds,
+        "eliminate_gates" => internal.stats.eliminate_gates,
+        "eliminate_ite" => internal.stats.eliminate_ite,
+        "eliminate_otf_str" => internal.stats.eliminate_otf_str,
+        "eliminate_otf_sub" => internal.stats.eliminate_otf_sub,
+        "eliminate_phases" => internal.stats.eliminate_phases,
+        "eliminate_resolved" => internal.stats.eliminate_resolved,
+        "eliminate_strength_bw" => internal.stats.eliminate_strength_bw,
+        "eliminate_substituted" => internal.stats.eliminate_substituted,
+        "eliminate_subsumed_bw" => internal.stats.eliminate_subsumed_bw,
+        "eliminate_tried" => internal.stats.eliminate_tried,
+        "eliminate_tried_res" => internal.stats.eliminate_tried_res,
+        "eliminate_xor" => internal.stats.eliminate_xor,
+        "eliminations" => internal.stats.eliminations,
+        "extensions" => internal.stats.extensions,
+        "extended" => internal.stats.extended,
+        "extend_clause_blocked" => internal.stats.extend_clause_blocked,
+        "extend_clause_read" => internal.stats.extend_clause_read,
+        "exttointchecked" => internal.stats.exttointchecked,
+        "exttointswitched" => internal.stats.exttointswitched,
+        "factor_added_clauses" => internal.stats.factor_added_clauses,
+        "factor_added_literals" => internal.stats.factor_added_literals,
+        "factored" => internal.stats.factored,
+        "factored_and" => internal.stats.factored_and,
+        "factored_eliminated" => internal.stats.factored_eliminated,
+        "factored_ite" => internal.stats.factored_ite,
+        "factored_xor" => internal.stats.factored_xor,
+        "factorings" => internal.stats.factorings,
+        "factor_removed_irr" => internal.stats.factor_removed_irr,
+        "factor_removed_lits" => internal.stats.factor_removed_lits,
+        "factor_removed_red" => internal.stats.factor_removed_red,
+        "failed_literals" => internal.stats.failed_literals,
+        "flush_hyper" => internal.stats.flush_hyper,
+        "flushings" => internal.stats.flushings,
+        "flush_learned" => internal.stats.flush_learned,
+        "garbage_bytes" => internal.stats.garbage_bytes,
+        "garbage_clauses" => internal.stats.garbage_clauses,
+        "garbage_literals" => internal.stats.garbage_literals,
+        "hbr_redundant" => internal.stats.hbr_redundant,
+        "hbrs" => internal.stats.hbrs,
+        "hbr_sizes" => internal.stats.hbr_sizes,
+        "hbr_subsuming" => internal.stats.hbr_subsuming,
+        "ilb_reuse_assumptions" => internal.stats.ilb_reuse_assumptions,
+        "ilb_reuse_levels" => internal.stats.ilb_reuse_levels,
+        "ilb_reuse_literals" => internal.stats.ilb_reuse_literals,
+        "ilb_success" => internal.stats.ilb_success,
+        "ilb_triggers" => internal.stats.ilb_triggers,
+        "incremental_decay" => internal.stats.incremental_decay,
+        "inprobingphases" => internal.stats.inprobingphases,
+        "inprobingsuccess" => internal.stats.inprobingsuccess,
+        "instantiated" => internal.stats.instantiated,
+        "instantiate_tried" => internal.stats.instantiate_tried,
+        "instantiations" => internal.stats.instantiations,
+        "irredundant_literals" => internal.stats.irredundant_literals,
+        "learned_binaries" => internal.stats.learned_binaries,
+        "learned_clauses" => internal.stats.learned_clauses,
+        "learned_literals" => internal.stats.learned_literals,
+        "learned_units" => internal.stats.learned_units,
+        "lucky" => internal.stats.lucky,
+        "lucky_backward_one" => internal.stats.lucky_backward_one,
+        "lucky_backward_zero" => internal.stats.lucky_backward_zero,
+        "lucky_constant_one" => internal.stats.lucky_constant_one,
+        "lucky_constant_zero" => internal.stats.lucky_constant_zero,
+        "lucky_forward_one" => internal.stats.lucky_forward_one,
+        "lucky_forward_zero" => internal.stats.lucky_forward_zero,
+        "lucky_random" => internal.stats.lucky_random,
+        "lucky_tried" => internal.stats.lucky_tried,
+        "lucky_units" => internal.stats.lucky_units,
+        "mark_block" => internal.stats.mark_block,
+        "mark_elim" => internal.stats.mark_elim,
+        "mark_factor" => internal.stats.mark_factor,
+        "mark_subsume" => internal.stats.mark_subsume,
+        "mark_ternary" => internal.stats.mark_ternary,
+        "minimized" => internal.stats.minimized,
+        "otfs_strengthened" => internal.stats.otfs_strengthened,
+        "otfs_subsumed" => internal.stats.otfs_subsumed,
+        "preprocessings" => internal.stats.preprocessings,
+        "probed" => internal.stats.probed,
+        "probe_failed_literals" => internal.stats.probe_failed_literals,
+        "probingrounds" => internal.stats.probingrounds,
+        "propagations" => internal.stats.propagations,
+        "propagations_backbone" => internal.stats.propagations_backbone,
+        "propagations_cover" => internal.stats.propagations_cover,
+        "propagations_inst" => internal.stats.propagations_inst,
+        "propagations_probe" => internal.stats.propagations_probe,
+        "propagations_search" => internal.stats.propagations_search,
+        "propagations_transred" => internal.stats.propagations_transred,
+        "propagations_vivify" => internal.stats.propagations_vivify,
+        "recomputed_tiers" => internal.stats.recomputed_tiers,
+        "reduced" => internal.stats.reduced,
+        "reductions" => internal.stats.reductions,
+        "rephased" => internal.stats.rephased,
+        "rephased_best" => internal.stats.rephased_best,
+        "rephased_flipped" => internal.stats.rephased_flipped,
+        "rephased_inverted" => internal.stats.rephased_inverted,
+        "rephased_original" => internal.stats.rephased_original,
+        "rephased_random" => internal.stats.rephased_random,
+        "rephased_walk" => internal.stats.rephased_walk,
+        "restart" => internal.stats.restart,
+        "restart_levels" => internal.stats.restart_levels,
+        "restart_stable" => internal.stats.restart_stable,
+        "restorations" => internal.stats.restorations,
+        "restored_clauses" => internal.stats.restored_clauses,
+        "restored_literals" => internal.stats.restored_literals,
+        "restore_defrags" => internal.stats.restore_defrags,
+        "reused" => internal.stats.reused,
+        "reused_levels" => internal.stats.reused_levels,
+        "reused_stable" => internal.stats.reused_stable,
+        "scores_rescored" => internal.stats.scores_rescored,
+        "scores_shuffled" => internal.stats.scores_shuffled,
+        "searches" => internal.stats.searches,
+        "sections" => internal.stats.sections,
+        "shrunken" => internal.stats.shrunken,
+        "shrunken_minimize" => internal.stats.shrunken_minimize,
+        "stable_conflicts" => internal.stats.stable_conflicts,
+        "stable_phases_current" => internal.stats.stable_phases_current,
+        "stable_phases_total" => internal.stats.stable_phases_total,
+        "strengthened" => internal.stats.strengthened,
+        "subsume_checks" => internal.stats.subsume_checks,
+        "subsume_checks_binary" => internal.stats.subsume_checks_binary,
+        "subsumed" => internal.stats.subsumed,
+        "subsumed_irredundant" => internal.stats.subsumed_irredundant,
+        "subsumed_redundant" => internal.stats.subsumed_redundant,
+        "subsume_phases" => internal.stats.subsume_phases,
+        "subsume_rounds" => internal.stats.subsume_rounds,
+        "subsume_tried" => internal.stats.subsume_tried,
+        "sweepings" => internal.stats.sweepings,
+        "sweep_bb_fixed" => internal.stats.sweep_bb_fixed,
+        "sweep_bb_flip" => internal.stats.sweep_bb_flip,
+        "sweep_bb_flipped" => internal.stats.sweep_bb_flipped,
+        "sweep_bb_solved" => internal.stats.sweep_bb_solved,
+        "sweep_bb_solved_sat" => internal.stats.sweep_bb_solved_sat,
+        "sweep_bb_solved_to" => internal.stats.sweep_bb_solved_to,
+        "sweep_bb_solved_unsat" => internal.stats.sweep_bb_solved_unsat,
+        "sweep_clauses" => internal.stats.sweep_clauses,
+        "sweep_completed" => internal.stats.sweep_completed,
+        "sweep_depth" => internal.stats.sweep_depth,
+        "sweep_environment" => internal.stats.sweep_environment,
+        "sweep_eq" => internal.stats.sweep_eq,
+        "sweep_eq_flip" => internal.stats.sweep_eq_flip,
+        "sweep_eq_flipped" => internal.stats.sweep_eq_flipped,
+        "sweep_eq_solved" => internal.stats.sweep_eq_solved,
+        "sweep_eq_solved_sat" => internal.stats.sweep_eq_solved_sat,
+        "sweep_eq_solved_to" => internal.stats.sweep_eq_solved_to,
+        "sweep_eq_solved_unsat" => internal.stats.sweep_eq_solved_unsat,
+        "sweep_solved" => internal.stats.sweep_solved,
+        "sweep_solved_sat" => internal.stats.sweep_solved_sat,
+        "sweep_solved_to" => internal.stats.sweep_solved_to,
+        "sweep_solved_unsat" => internal.stats.sweep_solved_unsat,
+        "sweep_units" => internal.stats.sweep_units,
+        "sweep_variables" => internal.stats.sweep_variables,
+        "ternary" => internal.stats.ternary,
+        "ternary_htrs" => internal.stats.ternary_htrs,
+        "ternary_htrs_binary" => internal.stats.ternary_htrs_binary,
+        "ternary_htrs_ternary" => internal.stats.ternary_htrs_ternary,
+        "ternary_resolutions" => internal.stats.ternary_resolutions,
+        "ticks" => internal.stats.ticks,
+        "ticks_backbone" => internal.stats.ticks_backbone,
+        "ticks_elim" => internal.stats.ticks_elim,
+        "ticks_fastelim" => internal.stats.ticks_fastelim,
+        "ticks_factor" => internal.stats.ticks_factor,
+        "ticks_probe" => internal.stats.ticks_probe,
+        "ticks_search_stable" => internal.stats.ticks_search_stable,
+        "ticks_search_unstable" => internal.stats.ticks_search_unstable,
+        "ticks_sweep" => internal.stats.ticks_sweep,
+        "ticks_ternary" => internal.stats.ticks_ternary,
+        "ticks_vivify" => internal.stats.ticks_vivify,
+        "ticks_walk" => internal.stats.ticks_walk,
+        "ticks_walk_break" => internal.stats.ticks_walk_break,
+        "ticks_walk_flip" => internal.stats.ticks_walk_flip,
+        "ticks_walk_flip_broke" => internal.stats.ticks_walk_flip_broke,
+        "ticks_walk_flip_wl" => internal.stats.ticks_walk_flip_wl,
+        "ticks_walk_pick" => internal.stats.ticks_walk_pick,
+        "transitive_clauses" => internal.stats.transitive_clauses,
+        "transitive_rounds" => internal.stats.transitive_rounds,
+        "transitive_units" => internal.stats.transitive_units,
+        "up_cb" => internal.stats.up_cb,
+        "up_cb_add" => internal.stats.up_cb_add,
+        "up_cb_check_model" => internal.stats.up_cb_check_model,
+        "up_cb_decide" => internal.stats.up_cb_decide,
+        "up_cb_decided" => internal.stats.up_cb_decided,
+        "up_cb_decide_force_bt" => internal.stats.up_cb_decide_force_bt,
+        "up_cb_prop" => internal.stats.up_cb_prop,
+        "up_cb_prop_assign" => internal.stats.up_cb_prop_assign,
+        "up_cb_prop_clash" => internal.stats.up_cb_prop_clash,
+        "up_cb_prop_explain" => internal.stats.up_cb_prop_explain,
+        "up_learn" => internal.stats.up_learn,
+        "up_learn_conflict" => internal.stats.up_learn_conflict,
+        "up_learn_elevating" => internal.stats.up_learn_elevating,
+        "up_learn_empty" => internal.stats.up_learn_empty,
+        "up_learn_lazy_elevate" => internal.stats.up_learn_lazy_elevate,
+        "up_learn_out_of_order" => internal.stats.up_learn_out_of_order,
+        "up_learn_propagating" => internal.stats.up_learn_propagating,
+        "up_learn_satisfied" => internal.stats.up_learn_satisfied,
+        "up_learn_unit" => internal.stats.up_learn_unit,
+        "variables_extension" => internal.stats.variables_extension,
+        "variables_original" => internal.stats.variables_original,
+        "vars" => internal.stats.vars,
+        "vars_active" => internal.stats.vars_active,
+        "vars_all_elim" => internal.stats.vars_all_elim,
+        "vars_all_elim_fast" => internal.stats.vars_all_elim_fast,
+        "vars_all_fixed" => internal.stats.vars_all_fixed,
+        "vars_all_pure" => internal.stats.vars_all_pure,
+        "vars_all_substituted" => internal.stats.vars_all_substituted,
+        "vars_bumped" => internal.stats.vars_bumped,
+        "vars_declared" => internal.stats.vars_declared,
+        "vars_inactive" => internal.stats.vars_inactive,
+        "vars_now_eliminated" => internal.stats.vars_now_eliminated,
+        "vars_now_fixed" => internal.stats.vars_now_fixed,
+        "vars_now_pure" => internal.stats.vars_now_pure,
+        "vars_now_substituted" => internal.stats.vars_now_substituted,
+        "vars_reactivated" => internal.stats.vars_reactivated,
+        "vars_unused" => internal.stats.vars_unused,
+        "vivifications" => internal.stats.vivifications,
+        "vivified" => internal.stats.vivified,
+        "vivified_irr" => internal.stats.vivified_irr,
+        "vivified_tier1" => internal.stats.vivified_tier1,
+        "vivified_tier2" => internal.stats.vivified_tier2,
+        "vivified_tier3" => internal.stats.vivified_tier3,
+        "vivify_checks" => internal.stats.vivify_checks,
+        "vivify_decisions" => internal.stats.vivify_decisions,
+        "vivify_demote" => internal.stats.vivify_demote,
+        "vivify_flushed" => internal.stats.vivify_flushed,
+        "vivify_implied" => internal.stats.vivify_implied,
+        "vivify_instantiated" => internal.stats.vivify_instantiated,
+        "vivify_reused" => internal.stats.vivify_reused,
+        "vivify_scheduled" => internal.stats.vivify_scheduled,
+        "vivify_strength" => internal.stats.vivify_strength,
+        "vivify_strength_irr" => internal.stats.vivify_strength_irr,
+        "vivify_strength_tier1" => internal.stats.vivify_strength_tier1,
+        "vivify_strength_tier2" => internal.stats.vivify_strength_tier2,
+        "vivify_strength_tier3" => internal.stats.vivify_strength_tier3,
+        "vivify_subsumed" => internal.stats.vivify_subsumed,
+        "vivify_subsumed_irr" => internal.stats.vivify_subsumed_irr,
+        "vivify_subsumed_red" => internal.stats.vivify_subsumed_red,
+        "vivify_units" => internal.stats.vivify_units,
+        "walk" => internal.stats.walk,
+        "walk_broken" => internal.stats.walk_broken,
+        "walk_flips" => internal.stats.walk_flips,
+        "walk_flips_reducing" => internal.stats.walk_flips_reducing,
+        "walk_flips_sideways" => internal.stats.walk_flips_sideways,
+        "walk_flips_transfer" => internal.stats.walk_flips_transfer,
+        "walk_improved" => internal.stats.walk_improved,
+        "walk_warmup" => internal.stats.walk_warmup,
+        "walk_warmup_conflicts" => internal.stats.walk_warmup_conflicts,
+        "walk_warmup_decision" => internal.stats.walk_warmup_decision,
+        "walk_warmup_dummy" => internal.stats.walk_warmup_dummy,
+        "walk_warmup_propagate" => internal.stats.walk_warmup_propagate,
+        "weakened" => internal.stats.weakened,
+        "weakened_cube_cls" => internal.stats.weakened_cube_cls,
+        "weakened_lengths" => internal.stats.weakened_lengths,
+        _ => 0,
+    }
+}
+
 /// Shared statistics layout, mirroring upstream 'struct Shared'
-/// (without the MOBICAL_MEMORY / MOBICAL_TERMINATE arrays and with
-/// the ten Rust-exposed statistics instead of 'CADICAL_STATISTICS').
-/// Two extension fields at the end ('executed_resets', 'result' and
-/// the failure-message buffer) are documented in the header.
+/// (with the full 'CADICAL_STATISTICS' sums/counts, scalar
+/// MOBICAL_MEMORY / MOBICAL_TERMINATE records instead of the
+/// upstream backtrace/leak arrays, and the extension fields
+/// 'executed_resets', 'result' and the failure-message buffer
+/// documented in the header).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SharedStats {
@@ -5883,6 +7171,15 @@ pub struct SharedStats {
     pub result: i64,
     /// Extension: NUL-terminated child failure message (<=255 bytes).
     pub failure_message: [u8; 256],
+    /// MOBICAL_MEMORY subset records (upstream 'Shared::bad_alloc').
+    pub bad_alloc_call_index: i64,
+    pub bad_alloc_signal_call_index: i64,
+    pub leak_alloc_call_index: i64,
+    pub leak_alloc_count: i64,
+    /// MOBICAL_TERMINATE subset records (upstream
+    /// 'Shared::limit_terminate').
+    pub terminate_call_index: i64,
+    pub terminate_signal_call_index: i64,
 }
 
 impl SharedStats {
@@ -5903,6 +7200,12 @@ impl SharedStats {
             executed_resets: 0,
             result: 0,
             failure_message: [0; 256],
+            bad_alloc_call_index: 0,
+            bad_alloc_signal_call_index: 0,
+            leak_alloc_call_index: 0,
+            leak_alloc_count: 0,
+            terminate_call_index: 0,
+            terminate_signal_call_index: 0,
         }
     }
 }
@@ -6300,6 +7603,23 @@ fn merge_shared_delta(mob: &mut Mobical, before: &SharedStats) -> (i64, i64) {
             mob.failure_message = Some(msg);
         }
     }
+    if after.bad_alloc_call_index != 0 {
+        mob.bad_alloc_call_index = after.bad_alloc_call_index;
+    }
+    if after.bad_alloc_signal_call_index != 0 {
+        mob.bad_alloc_signal_call_index = after.bad_alloc_signal_call_index;
+    }
+    if after.leak_alloc_call_index != 0 {
+        mob.leak_alloc_call_index = after.leak_alloc_call_index;
+        mob.leak_alloc_count = after.leak_alloc_count;
+    }
+    if after.terminate_call_index != 0 {
+        mob.terminate_call_index = after.terminate_call_index;
+    }
+    if after.terminate_signal_call_index != 0 {
+        mob.terminate_signal_call_index = after.terminate_signal_call_index;
+    }
+    mob.refresh_legacy_stat_aliases();
     (memout_delta, timeout_delta)
 }
 
@@ -6372,6 +7692,7 @@ fn fork_and_execute_impl(tmp: &mut Trace, mob: &mut Mobical) -> i32 {
         CHILD_TIME_LIMIT.store(mob.time_limit, Relaxed);
         CHILD_SPACE_LIMIT.store(mob.space_limit, Relaxed);
         apply_child_rlimits(mob.time_limit, mob.space_limit);
+        Signal::reset();
         install_child_signal_handlers();
         let (saved_out, saved_err, null_fd) = unsafe {
             let so = dup(1);
@@ -6384,7 +7705,15 @@ fn fork_and_execute_impl(tmp: &mut Trace, mob: &mut Mobical) -> i32 {
             }
             (so, se, nf)
         };
-        let code = tmp.execute(mob);
+        let mut code = tmp.execute(mob);
+        // MOBICAL_MEMORY / MOBICAL_TERMINATE: a crash after a
+        // forced failure / termination request exits with the
+        // upstream custom codes 3 (SIGUSR1) / 5 (SIGTSTP).
+        if code != 0 && mob.bad_alloc_signal_call_index != 0 {
+            code = 3;
+        } else if code != 0 && mob.terminate_signal_call_index != 0 {
+            code = 5;
+        }
         unsafe {
             let p = mob.shared_addr as *mut SharedStats;
             if mob.shared_addr != 0 {
@@ -6467,8 +7796,16 @@ fn fork_and_execute_impl(tmp: &mut Trace, mob: &mut Mobical) -> i32 {
             break;
         } else if other == 0 {
             let now = Instant::now();
-            if !timed_out {
-                if let Some(dl) = deadline {
+            if !timed_out && term_sent_at.is_none() {
+                if Signal::interrupted() {
+                    // Ctrl-C reached the parent: terminate the
+                    // child (upstream relies on the signal going
+                    // to the whole foreground process group).
+                    unsafe {
+                        kill(child, SIGTERM);
+                    }
+                    term_sent_at = Some(now);
+                } else if let Some(dl) = deadline {
                     if now >= dl {
                         timed_out = true;
                         unsafe {
@@ -6477,7 +7814,8 @@ fn fork_and_execute_impl(tmp: &mut Trace, mob: &mut Mobical) -> i32 {
                         term_sent_at = Some(now);
                     }
                 }
-            } else if !kill_sent {
+            }
+            if term_sent_at.is_some() && !kill_sent {
                 if let Some(t0) = term_sent_at {
                     if now.duration_since(t0) >= Duration::from_secs(1) {
                         kill_sent = true;
@@ -6647,6 +7985,90 @@ pub struct Mobical {
     /// (upstream 'Shared *shared'), 0 if unavailable.  Owned by this
     /// 'Mobical' and unmapped on drop.
     pub shared_addr: usize,
+    /// API trace output ('Solver::trace_api_calls' in upstream):
+    /// every attempted solver API call is recorded here in the
+    /// upstream 'TRACE' formats while set.  Set by '--trace' in
+    /// 'main' or from the 'CADICAL_API_TRACE' environment variable
+    /// in 'new'.
+    pub trace_file: Option<std::fs::File>,
+    /// MOBICAL_MEMORY records (upstream 'Shared::bad_alloc' /
+    /// 'Shared::leak_alloc' scalars of the implemented subset).
+    pub bad_alloc_call_index: i64,
+    pub bad_alloc_signal_call_index: i64,
+    pub leak_alloc_call_index: i64,
+    pub leak_alloc_count: i64,
+    pub memory_bad_alloc_stack: Option<String>,
+    /// MOBICAL_TERMINATE records (upstream
+    /// 'Shared::limit_terminate' scalars).
+    pub terminate_call_index: i64,
+    pub terminate_signal_call_index: i64,
+    pub memory_terminate_stack: Option<String>,
+}
+
+/// Parse a MOBICAL_MEMORY / MOBICAL_TERMINATE fuzzing switch: the
+/// upstream fuzzing builds are compile-time ('-DMOBICAL_MEMORY' via
+/// 'configure --memory-fuzzing'); this port uses the environment
+/// variable of the same name instead.  Enabled iff set to a
+/// non-empty value other than '0'/'false'/'no'/'off'.
+pub fn parse_fuzz_env(v: Option<&str>) -> bool {
+    match v {
+        None => false,
+        Some(s) => {
+            let t = s.trim();
+            !t.is_empty()
+                && t != "0"
+                && !t.eq_ignore_ascii_case("false")
+                && !t.eq_ignore_ascii_case("no")
+                && !t.eq_ignore_ascii_case("off")
+        }
+    }
+}
+
+/// The upstream 'CADICAL_API_TRACE' (fallback
+/// 'CADICALAPITRACE') environment variable of 'Solver::Solver',
+/// as a pure function of the two values (present-but-empty is
+/// kept: upstream would fail to open it).
+pub fn parse_api_trace_env(primary: Option<&str>, fallback: Option<&str>) -> Option<String> {
+    primary.or(fallback).map(|s| s.to_string())
+}
+
+/// Open the API trace file named by the environment (upstream
+/// opens it with 'w' in the 'Solver' constructor); 'None' if
+/// unset or not openable.
+fn api_trace_env_file() -> Option<std::fs::File> {
+    let path = parse_api_trace_env(
+        std::env::var("CADICAL_API_TRACE").ok().as_deref(),
+        std::env::var("CADICALAPITRACE").ok().as_deref(),
+    )?;
+    std::fs::File::create(&path).ok()
+}
+
+impl Handler for Mobical {
+    /// 'Mobical::catch_signal' (upstream 'Handler' interface): record
+    /// the signal; outside random mode and outside shrinking the
+    /// single-trace run counts as failed if it produced no result
+    /// yet, handlers are reset and the signal re-raised.
+    fn catch_signal(&mut self, sig: i32) {
+        Signal::set_received(sig);
+        self.interrupted = true;
+        if !self.has_mode(Mode::Random) && !self.shrinking {
+            if self.executed_traces > 0 && self.failed_traces == 0 && self.ok_traces == 0 {
+                debug_assert!(
+                    self.has_mode(Mode::Input) || self.has_mode(Mode::Seed),
+                    "signal in unexpected mode {}",
+                    self.mode_bits
+                );
+                self.failed_traces = 1;
+            }
+            Signal::reset();
+            extern "C" {
+                fn raise(sig: i32) -> i32;
+            }
+            unsafe {
+                raise(sig);
+            }
+        }
+    }
 }
 
 impl Mobical {
@@ -6669,9 +8091,13 @@ impl Mobical {
             summary: -1,
             time_limit: DEFAULT_TIME_LIMIT,
             space_limit: DEFAULT_SPACE_LIMIT,
-            bad_alloc: true,
-            leak_alloc: true,
-            terminator: true,
+            // Upstream fuzzing builds default these to true (only
+            // compiled with '-DMOBICAL_MEMORY' /
+            // '-DMOBICAL_TERMINATE'); the port defaults to a
+            // non-fuzzing build unless the environment enables it.
+            bad_alloc: parse_fuzz_env(std::env::var("MOBICAL_MEMORY").ok().as_deref()),
+            leak_alloc: parse_fuzz_env(std::env::var("MOBICAL_MEMORY").ok().as_deref()),
+            terminator: parse_fuzz_env(std::env::var("MOBICAL_TERMINATE").ok().as_deref()),
             terminal: Terminal::new(2),
             call_executed: vec![0; CallType::COUNT],
             call_caught: vec![0; CallType::COUNT],
@@ -6695,6 +8121,15 @@ impl Mobical {
             failure_message: None,
             warnings: Vec::new(),
             shared_addr: create_shared_mapping(),
+            trace_file: api_trace_env_file(),
+            bad_alloc_call_index: 0,
+            bad_alloc_signal_call_index: 0,
+            leak_alloc_call_index: 0,
+            leak_alloc_count: 0,
+            memory_bad_alloc_stack: None,
+            terminate_call_index: 0,
+            terminate_signal_call_index: 0,
+            memory_terminate_stack: None,
         }
     }
 
@@ -6759,6 +8194,29 @@ impl Mobical {
             res += digit;
         }
         Some(res)
+    }
+
+    /// Record one API trace line ('Solver::trace_api_call': the
+    /// line plus a flush per call), if tracing is active.
+    fn trace_api(&mut self, line: &str) {
+        if let Some(f) = self.trace_file.as_mut() {
+            use std::io::Write as _;
+            let _ = writeln!(f, "{}", line);
+            let _ = f.flush();
+        }
+    }
+
+    /// Record a propagator-callback trace line ('extprop.cpp'):
+    /// only if the solver option 'exttracecalls' is set (upstream
+    /// checks it for every callback interaction).
+    fn trace_api_ext(&mut self, solver: &Solver, line: &str) {
+        if self.trace_file.is_some() && solver.get("exttracecalls") != 0 {
+            self.trace_api(line);
+        }
+    }
+
+    fn api_tracing(&self) -> bool {
+        self.trace_file.is_some()
     }
 
     /// Pointer to the shared statistics mapping, if any.
@@ -6839,9 +8297,39 @@ impl Mobical {
         }
     }
 
+    /// Recompute the ten legacy 'get_statistic_value' alias sums
+    /// from the full-name sums (aliases: 'ticks' =
+    /// ticks_search_unstable + ticks_search_stable, 'propagations'
+    /// = propagations_search, 'clauses' = clauses_now_total,
+    /// 'redundant' = clauses_now_red, 'irredundant' =
+    /// clauses_now_irr, 'fixed' = vars_all_fixed, 'eliminated' =
+    /// vars_all_elim + vars_all_elim_fast, 'substituted' =
+    /// vars_all_substituted; 'conflicts'/'decisions' are their own
+    /// full fields).
+    fn refresh_legacy_stat_aliases(&mut self) {
+        let get = |this: &Mobical, n: &str| this.stats_sum.get(n).copied().unwrap_or(0);
+        let ticks = get(self, "ticks_search_unstable") + get(self, "ticks_search_stable");
+        let eliminated = get(self, "vars_all_elim") + get(self, "vars_all_elim_fast");
+        let aliases: [(&str, i64); 10] = [
+            ("conflicts", get(self, "conflicts")),
+            ("decisions", get(self, "decisions")),
+            ("ticks", ticks),
+            ("propagations", get(self, "propagations_search")),
+            ("clauses", get(self, "clauses_now_total")),
+            ("redundant", get(self, "clauses_now_red")),
+            ("irredundant", get(self, "clauses_now_irr")),
+            ("fixed", get(self, "vars_all_fixed")),
+            ("eliminated", eliminated),
+            ("substituted", get(self, "vars_all_substituted")),
+        ];
+        for (name, v) in aliases {
+            self.stats_sum.insert(name.to_string(), v);
+        }
+    }
+
     pub fn add_statistics(&mut self, solver: &Solver) {
         for (idx, name) in STAT_NAMES.iter().enumerate() {
-            let v = solver.get_statistic_value(name);
+            let v = solver_statistic_field_value(solver, name);
             *self.stats_sum.entry(name.to_string()).or_insert(0) += v;
             if v != 0 {
                 *self.stats_count.entry(name.to_string()).or_insert(0) += 1;
@@ -6855,6 +8343,7 @@ impl Mobical {
                 }
             }
         }
+        self.refresh_legacy_stat_aliases();
     }
 
     fn rounded_percent(a: i64, b: i64) -> i64 {
@@ -6890,17 +8379,32 @@ impl Mobical {
         let summary = self.summary == 1 || (self.summary == -1 && self.failed_traces == 0);
         if summary && self.executed_traces > 0 {
             eprintln!("{}--- [ summary ] -------------------------------------------------------------", self.prefix_string());
-            for name in ["conflicts", "decisions", "ticks", "propagations", "clauses", "redundant", "irredundant", "fixed", "eliminated", "substituted"] {
+            // Upstream 'print_stat' for every 'CADICAL_STATISTICS'
+            // entry (plain layout, no colors): name padded so the
+            // primary sum ends near column 55, then the count and
+            // the percentage of executed traces (upstream's
+            // secondary is 'shared->executed'; here
+            // 'executed_traces' counts the same executions).
+            for name in STAT_NAMES {
+                let primary = self.stats_sum.get(name).copied().unwrap_or(0);
+                let inc = self.stats_count.get(name).copied().unwrap_or(0);
+                let relative = Mobical::rounded_percent(inc, self.executed_traces);
+                let p_len = primary.to_string().len();
+                let i_len = inc.to_string().len();
+                let r_len = relative.to_string().len();
+                let offset1 = 55usize.saturating_sub(name.len()).saturating_sub(p_len);
+                let offset2 = 10usize.saturating_sub(i_len);
+                let offset3 = 4usize.saturating_sub(r_len);
                 eprintln!(
-                    "{}{}: {:>15} {:>10} ({:.0}%)",
+                    "{}{}:{}{} {}{} {}{}%",
                     self.prefix_string(),
                     name,
-                    self.stats_sum.get(name).copied().unwrap_or(0),
-                    self.stats_count.get(name).copied().unwrap_or(0),
-                    percent(
-                        self.stats_count.get(name).copied().unwrap_or(0) as f64,
-                        self.executed_traces as f64
-                    )
+                    " ".repeat(offset1),
+                    primary,
+                    " ".repeat(offset2),
+                    inc,
+                    " ".repeat(offset3),
+                    relative
                 );
             }
             eprintln!("{}--- [ calls ] ---------------------------------------------------------------", self.prefix_string());
@@ -6966,7 +8470,29 @@ impl Mobical {
     /// for compatibility, with) the program name; see `mobical_main`.
     pub fn main(&mut self, args: Vec<String>) -> i32 {
         let argv = strip_program_name(args);
-        match self.main_inner(&argv) {
+        // Upstream 'Signal::set(this)' before executing traces;
+        // installed here so every exit path ('die' included)
+        // resets and re-raises below.
+        Signal::set(self as *mut dyn Handler);
+        let result = self.main_inner(&argv);
+        let sig = Signal::received();
+        let reraise = Signal::interrupted();
+        Signal::reset();
+        if reraise && result.is_ok() {
+            if (self.terminal.connected && self.has_mode(Mode::Random))
+                || self.shrinking
+                || self.running
+            {
+                eprintln!();
+            }
+            extern "C" {
+                fn raise(sig: i32) -> i32;
+            }
+            unsafe {
+                raise(sig);
+            }
+        }
+        match result {
             Ok(code) => code,
             Err(msg) => {
                 eprintln!("mobical: error: {}", msg);
@@ -7041,9 +8567,6 @@ impl Mobical {
             } else if arg == "--trace" {
                 tracing = true;
                 self.donot.shrink_atall = true;
-                if !self.quiet {
-                    eprintln!("mobical: warning: '--trace' (API tracing) is not supported in this port; the trace is executed and copied");
-                }
             } else if arg == "--do-not-catch" {
                 self.donot.catching = true;
             } else if arg == "--do-not-extend-map" {
@@ -7481,13 +9004,22 @@ impl Mobical {
             }
 
             if tracing {
-                // API tracing is not supported (see header); execute
-                // and write the (unshrunken) trace as a fallback.
+                // Upstream: execute directly (no fork, no shrink)
+                // with the solver tracing API calls to <output>
+                // ('Trace::execute(FILE *)'); here the executor
+                // records the calls itself (see the header).
+                let out = output_path.clone().unwrap_or_default();
+                let file = std::fs::File::create(&out)
+                    .map_err(|e| format!("could not open '{}': {}", out, e))?;
+                self.trace_file = Some(file);
                 self.executed_traces += 1;
                 res = trace.execute(self);
-                self.ok_traces += 1;
-                trace.write_path(self, &output_path.clone().unwrap_or_default(), res)
-                    .map_err(|e| e)?;
+                self.trace_file = None;
+                if res == 0 {
+                    self.ok_traces += 1;
+                } else {
+                    self.failed_traces += 1;
+                }
             } else if output_path.is_some() {
                 let out = output_path.clone().unwrap();
                 if !self.donot.execute {
@@ -8501,6 +10033,341 @@ mod tests {
                 assert!(c.executed, "replay action '{}' not consumed", c.to_line(true));
             }
         }
+    }
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("mobical-test-{}-{}", std::process::id(), tag))
+    }
+
+    #[test]
+    fn test_api_trace_records_calls() {
+        // '--trace' recording: the executor writes the upstream
+        // Solver 'TRACE' lines (init on trace enable, reset on
+        // solver destruction, external literals after mapping).
+        let text = "\
+0 init
+1 set check 1
+2 add 1
+3 add 0
+4 add -1
+5 add 2
+6 add 0
+7 solve 10
+8 val 1 1
+9 dump
+10 stats
+11 reset
+";
+        let path = temp_path("api-trace.trace");
+        let _ = std::fs::remove_file(&path);
+        let mut mob = quiet_mobical();
+        mob.trace_file = Some(std::fs::File::create(&path).unwrap());
+        let mut trace = parse_trace_str(text, &mut mob).unwrap();
+        assert_eq!(trace.execute(&mut mob), 0, "traced execution failed: {:?}", mob.failure_message);
+        mob.trace_file = None;
+        let traced = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let lines: Vec<&str> = traced.lines().collect();
+        assert_eq!(
+            lines,
+            ["init", "set check 1", "add 1", "add 0", "add -1", "add 2", "add 0", "solve", "val 1 1", "dump", "stats", "reset"]
+        );
+        // The traced file replays through the mobical reader.
+        let mut mob2 = quiet_mobical();
+        let mut trace2 = parse_trace_str(&traced, &mut mob2).unwrap();
+        assert_eq!(trace2.execute(&mut mob2), 0, "replaying API trace failed: {:?}", mob2.failure_message);
+    }
+
+    #[test]
+    fn test_api_trace_main_mode() {
+        // '--trace <input> <output>': output is the API trace of
+        // the executed input trace, not a numbered mobical copy.
+        let input = temp_path("api-trace-input.trace");
+        let output = temp_path("api-trace-output.trace");
+        std::fs::write(&input, "0 init\n1 add 1\n2 add 0\n3 solve 10\n4 reset\n").unwrap();
+        let mut mob = Mobical::new();
+        let code = mob.main(vec![
+            "-q".to_string(),
+            "--trace".to_string(),
+            input.to_str().unwrap().to_string(),
+            output.to_str().unwrap().to_string(),
+        ]);
+        assert_eq!(code, 0);
+        assert!(mob.trace_file.is_none());
+        let traced = std::fs::read_to_string(&output).unwrap();
+        let _ = std::fs::remove_file(&input);
+        let _ = std::fs::remove_file(&output);
+        assert!(traced.starts_with("init\n"), "no init line: {:?}", traced);
+        assert!(traced.contains("\nadd 1\n"), "no add line: {:?}", traced);
+        assert!(traced.contains("\nsolve\n"), "no solve line: {:?}", traced);
+        assert!(traced.ends_with("reset\n"), "no reset line: {:?}", traced);
+        assert!(!traced.contains("# status"), "looks like a mobical copy: {:?}", traced);
+    }
+
+    #[test]
+    fn test_dump_traverse_proof_and_extension_execute() {
+        // dump / traverse_* / write_extension / trace_proof /
+        // flush / close execute against the solver (upstream
+        // Mock iterators discard; the files are really written).
+        let proof = temp_path("proof.drat");
+        let ext = temp_path("extension.txt");
+        let _ = std::fs::remove_file(&proof);
+        let _ = std::fs::remove_file(&ext);
+        let text = format!(
+            "\
+0 init
+1 trace_proof {}
+2 add 1
+3 add 2
+4 add 0
+5 add 1
+6 add -2
+7 add 0
+8 add -1
+9 add 2
+10 add 0
+11 add -1
+12 add -2
+13 add 0
+14 solve 20
+15 dump
+16 traverse_clauses
+17 traverse_constraint
+18 traverse_witnesses_backward
+19 traverse_witnesses_forward
+20 write_extension {}
+21 flush_proof_trace
+22 close_proof_trace
+23 reset
+",
+            proof.display(),
+            ext.display()
+        );
+        let mut mob = quiet_mobical();
+        let mut trace = parse_trace_str(&text, &mut mob).unwrap();
+        assert_eq!(trace.execute(&mut mob), 0, "execution failed: {:?}", mob.failure_message);
+        assert!(proof.is_file(), "proof file not created");
+        assert!(ext.is_file(), "extension file not created");
+        let _ = std::fs::remove_file(&proof);
+        let _ = std::fs::remove_file(&ext);
+    }
+
+    #[test]
+    fn test_mobical_memory_env_and_generation() {
+        assert!(!parse_fuzz_env(None));
+        assert!(parse_fuzz_env(Some("1")));
+        assert!(parse_fuzz_env(Some("yes")));
+        assert!(!parse_fuzz_env(Some("")));
+        assert!(!parse_fuzz_env(Some("0")));
+        assert!(!parse_fuzz_env(Some("false")));
+        assert_eq!(parse_api_trace_env(Some("a"), Some("b")), Some("a".to_string()));
+        assert_eq!(parse_api_trace_env(None, Some("b")), Some("b".to_string()));
+        assert_eq!(parse_api_trace_env(None, None), None);
+
+        // Generation is gated by the fuzzing switches.
+        let mut mob = quiet_mobical();
+        mob.bad_alloc = true;
+        mob.leak_alloc = true;
+        mob.terminator = true;
+        let (mut found_max, mut found_term) = (false, false);
+        for seed in 0..64u64 {
+            let mut t = Trace::new(0, seed);
+            t.generate(&mob, 0, seed);
+            if t.calls.iter().any(|c| c.typ == CallType::MaxAlloc) {
+                found_max = true;
+            }
+            if t.calls.iter().any(|c| c.typ == CallType::Terminate) {
+                found_term = true;
+            }
+            if found_max && found_term {
+                break;
+            }
+        }
+        assert!(found_max, "no max_alloc generated in 64 seeds");
+        assert!(found_term, "no terminate generated in 64 seeds");
+
+        let mut mob2 = quiet_mobical();
+        mob2.bad_alloc = false;
+        mob2.leak_alloc = false;
+        mob2.terminator = false;
+        for seed in 0..16u64 {
+            let mut t = Trace::new(0, seed);
+            t.generate(&mob2, 0, seed);
+            assert!(
+                !t.calls.iter().any(|c| matches!(
+                    c.typ,
+                    CallType::MaxAlloc | CallType::LeakAlloc | CallType::Terminate
+                )),
+                "fuzzing call generated while disabled (seed {})",
+                seed
+            );
+        }
+
+        // Reader gating with the upstream messages.
+        let mut mob3 = quiet_mobical();
+        mob3.bad_alloc = false;
+        let err = parse_trace_str("0 max_alloc 5\n1 init\n2 reset\n", &mut mob3).unwrap_err();
+        assert!(err.contains("'max_alloc'"), "unexpected error: {}", err);
+        mob3.bad_alloc = true;
+        assert!(parse_trace_str("0 max_alloc 5\n1 init\n2 reset\n", &mut mob3).is_ok());
+    }
+
+    #[test]
+    fn test_mobical_memory_bad_alloc_and_terminate_execute() {
+        // A 1-byte budget fails on the first tracked allocation:
+        // 'oom' is counted, later calls except 'reset' are ignored.
+        let mut trace = Trace::new(0, 0);
+        let mut max = Call::new(CallType::MaxAlloc);
+        max.val = 1;
+        trace.calls.push(max);
+        trace.calls.push(Call::init());
+        trace.calls.push(Call::add_lit(1));
+        trace.calls.push(Call::add_lit(0));
+        trace.calls.push(Call::add_lit(-1));
+        trace.calls.push(Call::add_lit(0));
+        trace.calls.push(Call::solve_res(20));
+        trace.calls.push(Call::reset());
+        let mut mob = quiet_mobical();
+        mob.bad_alloc = true;
+        assert_eq!(trace.execute(&mut mob), 0, "bad-alloc trace failed: {:?}", mob.failure_message);
+        assert!(mob.oom_count >= 1, "oom not counted");
+        assert!(mob.bad_alloc_call_index >= 1, "bad alloc call not recorded");
+        let solve = trace.calls.iter().find(|c| c.typ == CallType::Solve).unwrap();
+        assert!(!solve.executed, "solve after bad alloc must be ignored");
+        let reset = trace.calls.iter().find(|c| c.typ == CallType::Reset).unwrap();
+        assert!(reset.executed, "reset after bad alloc must run");
+
+        // leak_alloc: tracked allocations are freed by reset, so
+        // the subset reports no leak (no false positives).
+        let mut trace2 = Trace::new(0, 0);
+        trace2.calls.push(Call::new(CallType::LeakAlloc));
+        trace2.calls.push(Call::init());
+        trace2.calls.push(Call::add_lit(1));
+        trace2.calls.push(Call::add_lit(0));
+        trace2.calls.push(Call::solve_res(10));
+        trace2.calls.push(Call::reset());
+        let mut mob2 = quiet_mobical();
+        mob2.leak_alloc = true;
+        assert_eq!(trace2.execute(&mut mob2), 0, "leak trace failed: {:?}", mob2.failure_message);
+        assert_eq!(mob2.leak_alloc_call_index, 0);
+        assert_eq!(mob2.oom_count, 0);
+
+        // The terminator callback itself: decrement to zero, fire
+        // once, then stay quiet (upstream 'Trace::terminate').
+        let cell = Rc::new(RefCell::new(TerminatorCell {
+            enabled: true,
+            remaining: 2,
+            call_index: 7,
+            fired: false,
+            stack: None,
+        }));
+        let mut term = MobicalTerminator { cell: cell.clone(), shared_addr: 0 };
+        assert!(!term.terminate());
+        assert!(term.terminate());
+        assert!(!term.terminate());
+        assert!(cell.borrow().fired);
+        assert_eq!(cell.borrow().call_index, 7);
+
+        // A 'terminate' call in a trace executes (the solver may
+        // or may not poll it before finishing this tiny formula).
+        let mut trace3 = Trace::new(0, 0);
+        let mut term_call = Call::new(CallType::Terminate);
+        term_call.val = 1;
+        trace3.calls.push(term_call);
+        trace3.calls.push(Call::init());
+        trace3.calls.push(Call::add_lit(1));
+        trace3.calls.push(Call::add_lit(0));
+        trace3.calls.push(Call::solve_res(10));
+        trace3.calls.push(Call::reset());
+        let mut mob3 = quiet_mobical();
+        mob3.terminator = true;
+        assert_eq!(trace3.execute(&mut mob3), 0, "terminate trace failed: {:?}", mob3.failure_message);
+    }
+
+    #[test]
+    fn test_shared_stats_full_table() {
+        assert_eq!(STAT_NAMES.len(), 342);
+        assert!(STAT_NAMES.contains(&"conflicts"));
+        assert!(STAT_NAMES.contains(&"walk"));
+        assert!(STAT_NAMES.contains(&"clauses_now_total"));
+        assert!(!STAT_NAMES.iter().any(|n| n.starts_with("api_")));
+
+        // In-process: every full-name sum key is present.
+        let mut solver = Solver::new();
+        solver.add(1);
+        solver.add(0);
+        assert_eq!(solver.solve(), 10);
+        let mut mob = quiet_mobical();
+        mob.add_statistics(&solver);
+        assert!(mob.stats_sum.contains_key("walk"), "full table not summed: {:?}", mob.stats_sum.keys().take(5).collect::<Vec<_>>());
+        assert!(mob.stats_sum.get("vars").copied().unwrap_or(0) >= 1);
+        // Legacy aliases are derived from the full sums.
+        assert_eq!(mob.stats_sum["redundant"], mob.stats_sum["clauses_now_red"]);
+        assert_eq!(
+            mob.stats_sum["ticks"],
+            mob.stats_sum["ticks_search_unstable"] + mob.stats_sum["ticks_search_stable"]
+        );
+        assert_eq!(
+            mob.stats_sum["eliminated"],
+            mob.stats_sum["vars_all_elim"] + mob.stats_sum["vars_all_elim_fast"]
+        );
+
+        // Fork mode: full-field sums are merged from the child.
+        // Pigeonhole (5 pigeons, 4 holes) with lucky phases disabled
+        // so the child actually makes CDCL decisions worth merging.
+        let mut lines: Vec<String> = vec!["init".to_string(), "set lucky 0".to_string()];
+        let var = |p: i32, h: i32| p * 4 + h + 1;
+        for p in 0..5 {
+            for h in 0..4 {
+                lines.push(format!("add {}", var(p, h)));
+            }
+            lines.push("add 0".to_string());
+        }
+        for h in 0..4 {
+            for p in 0..5 {
+                for q in (p + 1)..5 {
+                    lines.push(format!("add {}", -var(p, h)));
+                    lines.push(format!("add {}", -var(q, h)));
+                    lines.push("add 0".to_string());
+                }
+            }
+        }
+        lines.push("solve 20".to_string());
+        lines.push("reset".to_string());
+        let text: Vec<String> = lines.iter().enumerate().map(|(i, l)| format!("{} {}", i, l)).collect();
+        let text = text.join("\n");
+        let mut mob2 = quiet_mobical();
+        mob2.summary = 1;
+        let mut trace = parse_trace_str(&text, &mut mob2).unwrap();
+        assert_eq!(trace.fork_and_execute(&mut mob2), 0, "fork failed: {:?}", mob2.failure_message);
+        assert!(mob2.stats_sum.get("decisions").copied().unwrap_or(0) > 0, "decisions not merged from child");
+        assert!(mob2.stats_sum.contains_key("searches"), "searches missing after fork merge");
+        assert_eq!(mob2.stats_sum["clauses"], mob2.stats_sum["clauses_now_total"]);
+    }
+
+    #[test]
+    fn test_signal_handler_interrupted() {
+        // Random mode: the handler records the signal without
+        // re-raising; the executor then stops at the next call.
+        let mut mob = quiet_mobical();
+        mob.mode_bits = Mode::Random as i32;
+        mob.shrinking = false;
+        mob.catch_signal(2);
+        assert!(mob.interrupted);
+        assert_eq!(Signal::received(), 2);
+        assert!(Signal::interrupted());
+        Signal::reset();
+        assert!(!Signal::interrupted());
+
+        Signal::set_received(15);
+        let mut trace = Trace::new(0, 0);
+        trace.calls.push(Call::init());
+        trace.calls.push(Call::add_lit(1));
+        let mut mob2 = quiet_mobical();
+        assert_eq!(trace.execute(&mut mob2), 0);
+        assert!(mob2.interrupted, "executor did not sync the signal state");
+        assert_eq!(mob2.call_executed[CallType::Init.index()], 0, "calls ran after signal");
+        Signal::reset();
     }
 
     #[test]
