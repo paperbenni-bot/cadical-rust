@@ -1,20 +1,114 @@
-// Ported from legacy/src/walk.cpp and legacy/src/walk.hpp
+// Ported from legacy/src/walk.cpp and legacy/src/walk.hpp.
+//
+// This file also contains the port of legacy/src/ddfw.cpp, which is the
+// upstream successor of the deleted legacy/src/walk_full_occs.cpp (the
+// full-occurrence walk).  Upstream `rephase_walk` now calls
+// `walk_ddfw()` when `opts.walkalgo == 1` (the new default) and `walk()`
+// otherwise; the Rust `Options`/`Stats` structs have not been updated to
+// the new flattened field names yet, so following the style of the other
+// already-ported modules (e.g. `ternary.rs`, `backbone.rs`) the new
+// flattened C++ names are mapped onto the existing Rust fields:
+//   stats.walk (count)          -> stats.walk.count
+//   stats.walk_minimum          -> stats.walk.minimum
+//   stats.walk_improved         -> stats.walk.improved
+//   stats.walk_flips            -> stats.walk.flips
+//   stats.walk_broken           -> stats.walk.broken
+//   stats.ticks_walk_break      -> stats.ticks.walkbreak
+//   stats.ticks_walk_pick       -> stats.ticks.walkpick
+//   stats.ticks_walk_flip       -> stats.ticks.walkflip
+//   stats.ticks_walk_flip_broke -> stats.ticks.walkflipbroken
+//   stats.ticks_walk_flip_wl    -> stats.ticks.walkflipWL
+//   stats.ticks_walk            -> stats.ticks.walk
+//   stats.ticks_search_unstable/stable -> stats.ticks.search[0]/[1]
+//   stats.clauses_now_irr       -> stats.current.irredundant
+//   stats.vars_all_fixed        -> stats.all.fixed
+// The total `stats.ticks` accumulator and the ddfw-only counters
+// `walk_flips_reducing` / `walk_flips_sideways` / `walk_flips_transfer`
+// have no counterpart in the Rust `Stats` struct and are not updated
+// (as in the other ported modules).  `opts.walkalgo`, `opts.walkddfwstrat`
+// and `opts.walkbinarylimit` also do not exist in the Rust `Options`
+// struct yet: the binary-literal limit uses the new default of 31 bits
+// (i.e. the release-mode limit of the C++ code) and the ddfw weight
+// strategy uses the new default `WALK_DDFW_STRAT == 4` (TaSSAT).
+//
+// For compatibility with the existing caller in `rephase.rs`, the legacy
+// names `walk_full_occs`, `walk_full_occs_round`,
+// `walk_full_occs_save_minimum` and `WalkerFO` are kept as thin aliases
+// of the `walk_ddfw*` implementation.
+//
+// Deviations following the other ported modules:
+//  * `MODE_SCOPE_WALK`/`PROFILE_SCOPE` are not macros here: `walk()` and
+//    `walk_ddfw()` save the mode bits, add `Mode::Walk` (keeping
+//    `Mode::Search` set, as `MODE_SCOPE_WALK` does) and restore the saved
+//    bits on every exit path.
+//  * Debug-only (`NDEBUG`) bookkeeping in C++ (`current_best_model`,
+//    the `check_*` assertions of the ddfw walker except for the parts
+//    ported under `cfg(debug_assertions)`) is skipped or only checked in
+//    debug builds.  In particular the ddfw `walk_ddfw_save_minimum`
+//    debug block which writes `phases.saved` is not reproduced.
+//  * `force_phase_messages` has no Rust field; the `localsearching`
+//    handling around the QUIET-only phase messages is skipped.
+//  * Watch lists being iterated (in `walk_break_value` and in the
+//    second half of `walk_flip_lit`) are taken out of `wtab` with
+//    `mem::take` and put back (or dropped, where C++ clears the list),
+//    as in `propagate.rs`, instead of being iterated in place.
+//  * Watch lists of clauses are manipulated through raw literal
+//    pointers exactly as in C++ (the clause literals are a `Vec` here),
+//    and literal snapshots are cloned where a `&mut Internal` is needed
+//    while iterating a clause.
+//  * A made binary clause is re-watched with its real clause pointer
+//    instead of the `dummy_binary` placeholder used in non-LOGGING C++
+//    builds; the resulting watch has the same literal, blocking literal
+//    and binary size.
 
 use crate::clause::Clause;
-use crate::internal::Internal;
+use crate::internal::{Internal, Mode};
 use crate::random::Random;
+use crate::watch::Watch;
 
+/*------------------------------------------------------------------------*/
+
+// A binary clause compressed into the broken-clause list: the first
+// literal is stored as its unsigned literal code (`vlit`, 31 bits in
+// C++, see `walkbinarylimit`), the second literal verbatim.  If a
+// literal code does not fit, the clause is stored as a plain clause
+// pointer instead, exactly as in `ClauseOrBinary` in walk.hpp/walk.cpp.
+
+#[derive(Clone, Copy)]
 pub struct TaggedBinary {
-    pub lit: i32,
+    pub first_literal: u32,
     pub other: i32,
+    /// The clause this tagged binary was taken from (debug/logging in
+    /// C++, kept unconditionally here).
+    pub d: *mut Clause,
+}
+
+fn u2i(code: u32) -> i32 {
+    // Inverse of `Internal::vlit`: positive literals get even codes,
+    // negative literals odd codes.
+    let idx = (code / 2) as i32;
+    if code % 2 == 1 {
+        -idx
+    } else {
+        idx
+    }
 }
 
 impl TaggedBinary {
     pub fn new() -> Self {
-        TaggedBinary { lit: 0, other: 0 }
+        TaggedBinary {
+            first_literal: 0,
+            other: 0,
+            d: std::ptr::null_mut(),
+        }
+    }
+
+    pub fn lit(&self, _internal: &Internal) -> i32 {
+        u2i(self.first_literal)
     }
 }
 
+#[derive(Clone, Copy)]
 pub enum ClauseOrBinary {
     Clause(*mut Clause),
     Binary(TaggedBinary),
@@ -28,29 +122,2762 @@ impl ClauseOrBinary {
     pub fn clause(&self) -> *mut Clause {
         match self {
             ClauseOrBinary::Clause(c) => *c,
-            _ => std::ptr::null_mut(),
+            _ => panic!("ClauseOrBinary is not a clause"),
         }
     }
+
+    pub fn tagged_binary(&self) -> &TaggedBinary {
+        match self {
+            ClauseOrBinary::Binary(b) => b,
+            _ => panic!("ClauseOrBinary is not a tagged binary"),
+        }
+    }
+
+    /// `ClauseOrBinary (Internal *, Clause *)` in C++: a binary clause
+    /// whose first (or, failing that, second) literal fits is stored as
+    /// a `TaggedBinary`, everything else as a plain clause pointer.
+    pub fn from_clause_internal(internal: &Internal, c: *mut Clause) -> Self {
+        if unsafe { (*c).size } == 2 {
+            // `walkbinarylimit` defaults to 31, which is the release
+            // limit used unconditionally in the C++ code.
+            const LIMIT: usize = 1 << 31;
+            let lits = unsafe { (*c).literals.clone() };
+            let lit1 = internal.vlit(lits[0]);
+            if lit1 < LIMIT {
+                return ClauseOrBinary::Binary(TaggedBinary {
+                    first_literal: lit1 as u32,
+                    other: lits[1],
+                    d: c,
+                });
+            }
+            let lit2 = internal.vlit(lits[1]);
+            if lit2 < LIMIT {
+                return ClauseOrBinary::Binary(TaggedBinary {
+                    first_literal: lit2 as u32,
+                    other: lits[0],
+                    d: c,
+                });
+            }
+        }
+        ClauseOrBinary::Clause(c)
+    }
+
+    /// `ClauseOrBinary (Clause *)` in C++ (non-binary clauses only).
+    pub fn from_clause(c: *mut Clause) -> Self {
+        assert!(unsafe { (*c).size } != 2);
+        ClauseOrBinary::Clause(c)
+    }
+
+    /// `ClauseOrBinary (Internal *, Clause *, int lit, int other)` in
+    /// C++: store the binary clause given by its two literals, falling
+    /// back to a plain clause pointer if neither literal fits.
+    pub fn from_binary_parts(internal: &Internal, c: *mut Clause, lit: i32, other: i32) -> Self {
+        assert!(lit != other);
+        assert!(unsafe { (*c).size } == 2);
+        const LIMIT: usize = 1 << 31;
+        let lit1 = internal.vlit(lit);
+        if lit1 < LIMIT {
+            return ClauseOrBinary::Binary(TaggedBinary {
+                first_literal: lit1 as u32,
+                other,
+                d: c,
+            });
+        }
+        let lit2 = internal.vlit(other);
+        if lit2 < LIMIT {
+            return ClauseOrBinary::Binary(TaggedBinary {
+                first_literal: lit2 as u32,
+                other: lit,
+                d: c,
+            });
+        }
+        ClauseOrBinary::Clause(c)
+    }
+}
+
+/*------------------------------------------------------------------------*/
+
+// Random walk local search based on 'ProbSAT' ideas.
+//
+// We (based on the Master project from Leah Hohl) tried to ticks
+// local search similarly to the other parts of the solver with
+// limited success however.
+//
+// On the problem `ncc_none_5047_6_3_3_3_0_435991723', the broken part
+// of walk_flip is very cheap and should not be counted in ticks, but
+// on various other problems `9pipe_k' it is very important to ticks
+// this part too.
+
+// These are in essence the CB values from Adrian Balint's thesis.  They
+// denote the inverse 'cb' of the base 'b' of the (probability) weight
+// 'b^-i' for picking a literal with the break value 'i' (first column is
+// the 'size', second the 'CB' value).
+
+const CBVALS: [[f64; 2]; 6] = [
+    [0.0, 2.00],
+    [3.0, 2.50],
+    [4.0, 2.85],
+    [5.0, 3.70],
+    [6.0, 5.10],
+    [7.0, 7.40], // Adrian has '5.4', but '7.4' looks better.
+];
+
+// We interpolate the CB values for uniform random SAT formula to the non
+// integer situation of average clause size by piecewise linear functions.
+//
+//   y2 - y1
+//   ------- * (x - x1) + y1
+//   x2 - x1
+//
+// where 'x' is the average size of clauses and 'y' the CB value.
+
+fn fitcbval(size: f64) -> f64 {
+    let ncbvals = CBVALS.len();
+    let mut i = 0usize;
+    while i + 2 < ncbvals && (CBVALS[i][0] > size || CBVALS[i + 1][0] < size) {
+        i += 1;
+    }
+    let (x2, x1) = (CBVALS[i + 1][0], CBVALS[i][0]);
+    let y2 = CBVALS[i + 1][1];
+    let y1 = CBVALS[i][1];
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    assert!(dx != 0.0);
+    let res = dy * (size - x1) / dx + y1;
+    assert!(res > 0.0);
+    res
 }
 
 pub struct Walker {
     pub internal: *mut Internal,
-    pub random: Random,
-    pub ticks: i64,
-    pub limit: i64,
+    pub random: Random,                 // local random number generator
+    pub ticks: i64,                     // ticks to approximate run time
+    pub limit: i64,                     // limit on number of propagations
+    pub broken: Vec<ClauseOrBinary>,    // currently unsatisfied clauses
+    pub epsilon: f64,                   // smallest considered score
+    pub table: Vec<f64>,                // break value to score table
+    pub scores: Vec<f64>,               // scores of candidate literals
+    pub flips: Vec<i32>, // remember the flips compared to the last best saved model
+    pub best_trail_pos: i32,
+    pub minimum: usize,
+    pub best_values: Vec<i8>, // best model stored so far
 }
 
 impl Walker {
     pub fn new(internal: *mut Internal, limit: i64) -> Self {
+        assert!(!internal.is_null());
+        let (seed, walk_count, max_var) = unsafe {
+            (
+                (*internal).opts.seed,
+                (*internal).stats.walk.count,
+                (*internal).max_var,
+            )
+        };
+        let mut random = Random::from_seed(seed as u64); // global random seed
+        random.add(walk_count as u64); // different seed every time
+        let nvars = if max_var > 0 { max_var as usize } else { 0 };
         Walker {
             internal,
-            random: Random::new(),
+            random,
             ticks: 0,
             limit,
+            broken: Vec::new(),
+            epsilon: -1.0,
+            table: Vec::new(),
+            scores: Vec::new(),
+            flips: Vec::with_capacity(nvars / 4),
+            best_trail_pos: -1,
+            minimum: usize::MAX,
+            best_values: vec![0; nvars + 1],
+        }
+    }
+
+    pub fn populate_table(&mut self, internal: &Internal, size: f64) {
+        // This is the magic constant in ProbSAT (also called 'CB'), which we pick
+        // according to the average size every second invocation and otherwise
+        // just the default '2.0', which turns into the base '0.5'.
+        let use_size_based_cb = internal.stats.walk.count & 1 != 0;
+        let cb = if use_size_based_cb { fitcbval(size) } else { 2.0 };
+        assert!(cb != 0.0);
+        let base = 1.0 / cb; // scores are 'base^0,base^1,base^2,...
+
+        let mut next = 1.0f64;
+        while next != 0.0 {
+            self.epsilon = next;
+            let epsilon = next;
+            self.table.push(epsilon);
+            next = epsilon * base;
+        }
+
+        crate::PHASE!(
+            "walk",
+            internal.stats.walk.count,
+            "CB {} with inverse {} as base and table size {}",
+            cb,
+            base,
+            self.table.len()
+        );
+    }
+
+    // The scores are tabulated for faster computation (to avoid 'pow').
+
+    pub fn score(&self, i: u32) -> f64 {
+        let res = if (i as usize) < self.table.len() {
+            self.table[i as usize]
+        } else {
+            self.epsilon
+        };
+        res
+    }
+
+    // for efficiency, storing the model each time an improvement is
+    // found is too costly. Instead we store some of the flips since
+    // last time and the position of the best model found so far.
+    //
+    // Once that buffer is full, we save the last best assignment. This is
+    // particularly important at the beginning where every or nearly every
+    // flip improves the current assignment.
+
+    // Push the literal on the buffer of flipped literals
+    pub fn push_flipped(&mut self, internal: &Internal, flipped: i32) {
+        assert!(flipped != 0);
+        if self.best_trail_pos < 0 {
+            return;
+        }
+
+        let size_trail = self.flips.len();
+        let limit = (internal.max_var / 4 + 1) as usize;
+        if size_trail < limit {
+            self.flips.push(flipped);
+            return;
+        }
+
+        if self.best_trail_pos != 0 {
+            self.save_walker_trail(internal, true);
+            self.flips.push(flipped);
+        } else {
+            self.flips.clear();
+            self.best_trail_pos = -1;
+        }
+    }
+
+    // save the best assignment found so far, if any was found
+    pub fn save_walker_trail(&mut self, _internal: &Internal, keep: bool) {
+        assert!(self.best_trail_pos != -1);
+        assert!((self.best_trail_pos as usize) <= self.flips.len());
+        let best = self.best_trail_pos as usize;
+        let kept = self.flips.len() - best;
+
+        for k in 0..best {
+            let lit = self.flips[k];
+            assert!(lit != 0);
+            let value = crate::util::sign(lit) as i8;
+            let idx = lit.unsigned_abs() as usize;
+            self.best_values[idx] = value;
+        }
+        if !keep {
+            return;
+        }
+
+        self.flips.copy_within(best.., 0);
+        self.flips.truncate(kept);
+        self.best_trail_pos = 0;
+    }
+
+    // finally export the final minimum
+    pub fn save_final_minimum(&mut self, internal: &mut Internal, old_init_minimum: usize) {
+        assert!(self.minimum <= old_init_minimum);
+        if self.minimum == old_init_minimum {
+            return;
+        }
+
+        if self.best_trail_pos == 0 || self.best_trail_pos == -1 {
+            // minimum already saved
+        } else {
+            self.save_walker_trail(internal, false);
+        }
+
+        internal.stats.walk.improved += 1;
+        for idx in 1..=internal.max_var {
+            let val = self.best_values[idx as usize];
+            if val != 0 {
+                internal.phases.saved[idx as usize] = val;
+            } else {
+                assert!(!internal.active(idx));
+            }
+        }
+        let mut best = std::mem::take(&mut internal.phases.best);
+        internal.copy_phases(&mut best);
+        internal.phases.best = best;
+        let mut prev = std::mem::take(&mut internal.phases.prev);
+        internal.copy_phases(&mut prev);
+        internal.phases.prev = prev;
+    }
+}
+
+/*------------------------------------------------------------------------*/
+
+impl Internal {
+    // `watch_binary_literal` in C++ (inlined in internal.hpp).  The
+    // Rust `Watch::new` derives the size from the clause, so binary
+    // watches are pushed directly with size 2 here.
+    fn walk_watch_binary_literal(&mut self, lit: i32, blit: i32, c: *mut Clause) {
+        assert!(lit != blit);
+        let ws = self.watches(lit);
+        ws.push(Watch {
+            clause: c,
+            blit,
+            size: 2,
+        });
+        crate::LOG!(c, "watch binary {} blit {} in", lit, blit);
+    }
+
+    // `decide_and_propagate_all_assumptions` in legacy/src/warmup.cpp.
+    // The Rust `warmup.rs` port predates this helper (it has its own
+    // decide loop), so it is kept here as a private walk helper.
+    fn walk_decide_and_propagate_all_assumptions(&mut self, set_literals: &mut Vec<i32>) -> i32 {
+        assert!(!self.private_steps);
+        let mut res = 0i32;
+        let last_assumption_level = self.assumptions.len()
+            + if self.constraint.is_empty() { 0 } else { 1 };
+        if last_assumption_level == 0 {
+            return res;
+        }
+        while res == 0 {
+            if self.unsat {
+                res = 20;
+            } else if self.unsat_constraint {
+                res = 20;
+            } else if !self.propagate() {
+                // let analyze run to get failed assumptions
+                if !self.unsat {
+                    self.analyze();
+                } else {
+                    break;
+                }
+            } else if self.satisfied() {
+                break;
+            } else {
+                if self.level as usize >= last_assumption_level {
+                    break;
+                }
+                self.notify_assignments();
+                res = self.decide();
+            }
+        }
+
+        if self.unsat || self.unsat_constraint {
+            res = 20;
+        }
+
+        set_literals.clear();
+        set_literals.extend_from_slice(&self.trail);
+        if res == 0 {
+            // we need to repropagate now due to out-of-order units and renotify
+            // them
+            self.backtrack(0);
+            if self.propagated < self.trail.len() && !self.propagate() {
+                crate::LOG!("empty clause after root level propagation");
+                self.learn_empty_clause();
+                res = 20;
+            }
+        } else {
+            assert!(res == 20);
+            self.notify_assignments();
+        }
+        res
+    }
+
+    pub fn walk_pick_clause(&mut self, walker: &mut Walker) -> ClauseOrBinary {
+        self.require_mode(Mode::Walk);
+        assert!(!walker.broken.is_empty());
+        let mut size = walker.broken.len();
+        if size > i32::MAX as usize {
+            size = i32::MAX as usize;
+        }
+        let pos = walker.random.pick_int(0, size as i32 - 1);
+        walker.broken[pos as usize]
+    }
+
+    /*------------------------------------------------------------------------*/
+
+    // Compute the number of clauses which would be become unsatisfied if 'lit'
+    // is flipped and set to false.  This is called the 'break-count' of 'lit'.
+
+    pub fn walk_break_value(&mut self, lit: i32, ticks: &mut i64) -> u32 {
+        self.require_mode(Mode::Walk);
+        // PROFILE_SCOPE (walkbreak): profiling is not ported yet.
+        assert!(self.val(lit) > 0);
+        let oldticks = *ticks;
+        let mut local_ticks = oldticks;
+
+        let mut res = 0u32; // The computed break-count of 'lit'.
+        let widx = self.vlit(lit);
+        let mut ws = std::mem::take(&mut self.wtab[widx]);
+        local_ticks += 1 + self.cache_lines_of(ws.len(), std::mem::size_of::<Watch>());
+
+        for wi in 0..ws.len() {
+            let w = ws[wi];
+            assert!(w.blit != lit);
+            if self.val(w.blit) > 0 {
+                continue;
+            }
+            if w.binary() {
+                res += 1;
+                continue;
+            }
+
+            let c = w.clause;
+            local_ticks += 1;
+
+            assert!(lit == unsafe { *(*c).literals.as_ptr() });
+
+            // Now try to find a second satisfied literal starting at 'literals[1]'
+            // shifting all the traversed literals to right by one position in order
+            // to move such a second satisfying literal to 'literals[1]'.  This move
+            // to front strategy improves the chances to find the second satisfying
+            // literal earlier in subsequent break-count computations.
+            let lits = unsafe { (*c).literals.as_mut_ptr() };
+            let size = unsafe { (*c).size } as usize;
+            let mut i = 1usize;
+            let mut prev = 0i32;
+            while i != size {
+                let other = unsafe { *lits.add(i) };
+                unsafe {
+                    *lits.add(i) = prev;
+                }
+                i += 1;
+                prev = other;
+                if self.val(other) < 0 {
+                    continue;
+                }
+
+                // Found 'other' as second satisfying literal.
+                ws[wi].blit = other; // Update 'blit'
+                unsafe {
+                    *lits.add(1) = other;
+                } // and move to front.
+                break;
+            }
+
+            if i != size {
+                continue; // Double satisfied!
+            }
+
+            // Otherwise restore literals (undo shift to the right).
+            while i != 1 {
+                i -= 1;
+                let other = unsafe { *lits.add(i) };
+                unsafe {
+                    *lits.add(i) = prev;
+                }
+                prev = other;
+            }
+            res += 1; // Literal 'lit' single satisfies clause 'c'.
+        }
+        self.wtab[widx] = ws;
+        self.stats.ticks.walkbreak += local_ticks - oldticks;
+        *ticks += local_ticks - oldticks;
+
+        res
+    }
+
+    /*------------------------------------------------------------------------*/
+
+    // Given an unsatisfied clause 'c', in which we want to flip a literal, we
+    // first determine the exponential score based on the break-count of its
+    // literals and then sample the literals based on these scores.  The CB
+    // value is smaller than one and thus the score is exponentially decreasing
+    // with the break-count increasing.  The sampling works as in 'ProbSAT' and
+    // 'YalSAT' by summing up the scores and then picking a random limit in the
+    // range of zero to the sum, then summing up the scores again and picking
+    // the first literal which reaches the limit.  Note, that during incremental
+    // SAT solving we can not flip assumed variables.  Those are assigned at
+    // decision level one, while the other variables are assigned at two.
+    //
+    // The C++ overloads for a clause and for a tagged binary are merged
+    // into this helper (plus the two public wrappers below); the clause
+    // variant adds one tick up front, the binary variant does not.
+
+    fn walk_pick_lit_from_lits(
+        &mut self,
+        walker: &mut Walker,
+        lits: &[i32],
+        plus_one_tick: bool,
+    ) -> i32 {
+        assert!(walker.scores.is_empty());
+        let old = walker.ticks;
+        if plus_one_tick {
+            walker.ticks += 1;
+        }
+        let mut sum = 0.0f64;
+        for &lit in lits {
+            assert!(self.active(lit));
+            if self.var(lit).level == 1 {
+                continue;
+            }
+            assert!(self.active(lit));
+            let tmp = self.walk_break_value(-lit, &mut walker.ticks);
+            let score = walker.score(tmp);
+            walker.scores.push(score);
+            sum += score;
+        }
+        assert!(!walker.scores.is_empty());
+        assert!(walker.scores.len() <= lits.len());
+        let lim = sum * walker.random.generate_double();
+        let mut i = 0usize;
+        let mut res;
+        loop {
+            assert!(i != lits.len());
+            res = lits[i];
+            i += 1;
+            if self.var(res).level > 1 {
+                break;
+            }
+        }
+        let mut score_sum = walker.scores[0];
+        let mut j = 1usize;
+        while score_sum <= lim && i != lits.len() {
+            res = lits[i];
+            i += 1;
+            if self.var(res).level == 1 {
+                continue;
+            }
+            score_sum += walker.scores[j];
+            j += 1;
+        }
+        walker.scores.clear();
+        self.stats.ticks.walkpick += walker.ticks - old;
+        res
+    }
+
+    pub fn walk_pick_lit_clause(&mut self, walker: &mut Walker, c: *mut Clause) -> i32 {
+        let lits = unsafe { (*c).literals.clone() };
+        self.walk_pick_lit_from_lits(walker, &lits, true)
+    }
+
+    pub fn walk_pick_lit_binary(&mut self, walker: &mut Walker, c: TaggedBinary) -> i32 {
+        let clause = [c.lit(self), c.other];
+        self.walk_pick_lit_from_lits(walker, &clause, false)
+    }
+
+    pub fn walk_pick_lit(&mut self, walker: &mut Walker, c: ClauseOrBinary) -> i32 {
+        if c.is_binary() {
+            self.walk_pick_lit_binary(walker, *c.tagged_binary())
+        } else {
+            self.walk_pick_lit_clause(walker, c.clause())
+        }
+    }
+
+    /*------------------------------------------------------------------------*/
+
+    // flips a literal unless we run out of ticks.
+    pub fn walk_flip_lit(&mut self, walker: &mut Walker, lit: i32) -> bool {
+        self.require_mode(Mode::Walk);
+        // PROFILE_SCOPE (walkflip): profiling is not ported yet.
+        let old = walker.ticks;
+        let mut ticks = old;
+        assert!(self.val(lit) < 0);
+
+        // First flip the literal value.
+        let tmp = crate::util::sign(lit) as i8;
+        let idx = lit.unsigned_abs() as i32;
+        self.set_val(idx, tmp);
+        assert!(self.val(lit) > 0);
+
+        let neg_lit = -lit;
+        let limit = walker.limit;
+
+        // Then remove 'c' and all other now satisfied (made) clauses.
+        {
+            // Simply go over all unsatisfied (broken) clauses.
+            let broken_size = walker.broken.len();
+            ticks += 1 + self.cache_lines_of(broken_size, std::mem::size_of::<ClauseOrBinary>());
+
+            let mut j = 0usize;
+            let mut i = 0usize;
+            while i != broken_size {
+                let tagged = walker.broken[i];
+                walker.broken[j] = tagged;
+                j += 1;
+                i += 1;
+
+                if tagged.is_binary() {
+                    let b = *tagged.tagged_binary();
+                    let clit = b.lit(self);
+                    let other = b.other;
+                    assert!(self.val(clit) < 0 || self.val(other) < 0);
+                    if clit == lit || other == lit {
+                        let second_lit = clit ^ lit ^ other;
+                        // Placeholder clause does not matter in C++
+                        // (LOG-only uses the real clause); watch with
+                        // the real clause here.
+                        self.walk_watch_binary_literal(lit, second_lit, b.d);
+                        ticks += 1;
+                        j -= 1;
+                    }
+                    continue;
+                }
+
+                // now the expansive part
+                let d = tagged.clause();
+                ticks += 1;
+                let literals = unsafe { (*d).literals.as_mut_ptr() };
+                let mut prev = 0i32;
+                // Find 'lit' in 'd'.
+                let size = unsafe { (*d).size };
+                let mut k = 0i32;
+                while k < size {
+                    let other = unsafe { *literals.add(k as usize) };
+                    assert!(self.active(other));
+                    unsafe {
+                        *literals.add(k as usize) = prev;
+                    }
+                    prev = other;
+                    k += 1;
+                    if other == lit {
+                        break;
+                    }
+                    assert!(self.val(other) < 0);
+                }
+                // If 'lit' is in 'd' then move it to the front to watch it.
+                if prev == lit {
+                    unsafe {
+                        *literals.add(0) = lit;
+                    }
+                    let l0 = unsafe { *literals.add(0) };
+                    let l1 = unsafe { *literals.add(1) };
+                    self.watch_literal(l0, l1, d);
+                    ticks += 1;
+                    j -= 1;
+                } else {
+                    // Otherwise the clause is not satisfied, undo shift.
+                    let mut m = size - 1;
+                    while m >= 0 {
+                        let other = unsafe { *literals.add(m as usize) };
+                        unsafe {
+                            *literals.add(m as usize) = prev;
+                        }
+                        prev = other;
+                        m -= 1;
+                    }
+                }
+            }
+            walker.broken.truncate(j);
+            if ticks > limit {
+                walker.ticks = ticks;
+                return false;
+            }
+        }
+
+        self.stats.ticks.walkflipbroken += ticks - old;
+
+        let old_after_broken = ticks;
+
+        // Finally add all new unsatisfied (broken) clauses.
+        {
+            let neg_idx = self.vlit(neg_lit);
+            let ws = std::mem::take(&mut self.wtab[neg_idx]);
+            let ws_size = ws.len();
+            ticks += 1 + self.cache_lines_of(ws_size, std::mem::size_of::<Watch>());
+
+            let mut wi = 0usize;
+            while wi != ws_size {
+                let w = ws[wi];
+                wi += 1;
+                let d = w.clause;
+                let binary = w.binary();
+                if binary {
+                    let other = w.blit;
+                    assert!(other != neg_lit);
+                    let other_val = self.val(other);
+                    if other_val > 0 {
+                        self.walk_watch_binary_literal(other, neg_lit, d);
+                        ticks += 1;
+                        continue;
+                    }
+                    walker
+                        .broken
+                        .push(ClauseOrBinary::from_binary_parts(self, d, neg_lit, other));
+                    ticks += 1;
+                    continue;
+                }
+
+                if ticks > limit {
+                    // Put the watch list back before aborting (the
+                    // taken-out list is cleared only on the success
+                    // path, as in C++).
+                    self.wtab[neg_idx] = ws;
+                    walker.ticks = ticks;
+                    return false;
+                }
+                // now the expansive part
+                assert!(unsafe { (*d).size } != 2);
+                ticks += 1;
+                let literals = unsafe { (*d).literals.as_mut_ptr() };
+                let mut replacement = 0i32;
+                let mut prev = neg_lit;
+                assert!(unsafe { (*d).size } == w.size);
+                let size = unsafe { (*d).size };
+                assert!(unsafe { *literals } == neg_lit);
+
+                let mut k = 1i32;
+                while k < size {
+                    let other = unsafe { *literals.add(k as usize) };
+                    assert!(self.active(other));
+                    unsafe {
+                        *literals.add(k as usize) = prev; // shift all to right
+                    }
+                    prev = other;
+                    let other_val = self.val(other);
+                    if other_val < 0 {
+                        k += 1;
+                        continue;
+                    }
+                    replacement = other; // satisfying literal
+                    break;
+                }
+                if replacement != 0 {
+                    assert!(neg_lit != replacement);
+                    unsafe {
+                        *literals.add(1) = neg_lit;
+                        *literals.add(0) = replacement;
+                    }
+                    self.watch_literal(replacement, neg_lit, d);
+                    ticks += 1;
+                } else {
+                    let mut m = size - 1;
+                    while m > 0 {
+                        let other = unsafe { *literals.add(m as usize) };
+                        unsafe {
+                            *literals.add(m as usize) = prev;
+                        }
+                        prev = other;
+                        m -= 1;
+                    }
+                    assert!(unsafe { *literals } == neg_lit);
+                    walker.broken.push(ClauseOrBinary::from_clause(d));
+                    ticks += 1;
+                }
+            }
+
+            // `ws.clear()` in C++: the taken-out list is dropped.
+        }
+        walker.ticks = ticks;
+        self.stats.ticks.walkflipWL += ticks - old_after_broken;
+        self.stats.ticks.walkflip += ticks - old;
+        true
+    }
+
+    /*------------------------------------------------------------------------*/
+
+    // Check whether to save the current phases as new global minimum.
+
+    pub fn walk_save_minimum(&mut self, walker: &mut Walker) {
+        let broken = walker.broken.len();
+        if broken >= walker.minimum {
+            return;
+        }
+        if broken as i64 <= self.stats.walk.minimum {
+            self.stats.walk.minimum = broken as i64;
+            crate::VERBOSE!(3, "new global minimum {}", broken);
+        } else {
+            crate::VERBOSE!(3, "new walk minimum {}", broken);
+        }
+
+        walker.minimum = broken;
+
+        if walker.best_trail_pos == -1 {
+            crate::VERBOSE!(3, "saving the new walk minimum {}", broken);
+            for idx in 1..=self.max_var {
+                let tmp = self.val(idx);
+                if tmp != 0 {
+                    walker.best_values[idx as usize] = tmp;
+                } else {
+                    assert!(!self.active(idx));
+                }
+            }
+            walker.best_trail_pos = 0;
+        } else {
+            walker.best_trail_pos = walker.flips.len() as i32;
+            crate::LOG!("new best trail position {}", walker.best_trail_pos);
+        }
+    }
+
+    /*------------------------------------------------------------------------*/
+
+    pub fn walk_round(&mut self, limit: i64, prev: bool) -> i32 {
+        self.stats.walk.count += 1;
+        let mut propagated: Vec<i32> = Vec::new();
+        let mut failed = false; // Inconsistent assumptions?
+        let res0 = self.walk_decide_and_propagate_all_assumptions(&mut propagated);
+        if res0 != 0 {
+            return res0;
+        }
+
+        // Remove all fixed variables first (assigned at decision level zero).
+        if self.last.collect.fixed < self.stats.all.fixed {
+            self.garbage_collection();
+        }
+
+        self.clear_watches();
+
+        crate::PHASE!(
+            "walk",
+            self.stats.walk.count,
+            "random walk limit of {} ticks",
+            limit
+        );
+
+        // Instantiate data structures for this local search round.
+        let mut walker = Walker::new(self as *mut Internal, limit);
+
+        self.level = 1; // Assumed variables assigned at level 1.
+
+        if self.assumptions.is_empty() {
+            crate::LOG!("no assumptions so assigning all variables to decision phase");
+        } else {
+            crate::LOG!("assigning assumptions to their forced phase first");
+            let propagated_trail = self.trail.clone();
+
+            for lit in propagated_trail {
+                let tmp0 = self.val(lit);
+                if tmp0 > 0 {
+                    continue;
+                }
+                assert!(tmp0 == 0);
+                if !self.active(lit) {
+                    continue;
+                }
+                let tmp = crate::util::sign(lit) as i8;
+                let idx = lit.unsigned_abs() as i32;
+                crate::LOG!("initial assign {} to assumption phase", lit);
+                self.set_val(idx, tmp);
+                assert!(self.level == 1);
+                self.var_mut(idx).level = 1;
+            }
+            if !failed {
+                crate::LOG!("now assigning remaining variables to their decision phase");
+            }
+        }
+
+        self.level = 2; // All other non assumed variables assigned at level 2.
+
+        if !failed {
+            // warmup stores the result in phases, not in target
+            let target = if self.opts.warmup != 0 {
+                false
+            } else {
+                self.stable || self.opts.target == 2
+            };
+            for idx in 1..=self.max_var {
+                if !self.active(idx) {
+                    continue;
+                }
+                if self.val(idx) != 0 {
+                    assert!(self.var(idx).level == 1);
+                    continue;
+                }
+                let mut tmp = 0i32;
+                if prev {
+                    tmp = self.phases.prev[idx as usize] as i32;
+                }
+                if tmp == 0 {
+                    tmp = crate::util::sign(self.decide_phase(idx, target));
+                }
+                assert!(tmp == 1 || tmp == -1);
+                self.set_val(idx, tmp as i8);
+                assert!(self.level == 2);
+                self.var_mut(idx).level = 2;
+                crate::LOG!("initial assign {} to decision phase", idx);
+            }
+
+            crate::LOG!("watching satisfied and registering broken clauses");
+
+            let mut size_sum = 0.0f64;
+            let mut n = 0i64;
+            let clauses = self.clauses.clone();
+            for &c in clauses.iter() {
+                if unsafe { (*c).garbage } {
+                    continue;
+                }
+                if unsafe { (*c).redundant } {
+                    let redundant = unsafe { (*c).redundant };
+                    let csize = unsafe { (*c).size };
+                    let hyper = unsafe { (*c).hyper };
+                    if self.opts.walkredundant == 1 && csize == 2 && !hyper {
+                        crate::LOG!(c, "importing binary clause");
+                    } else if self.opts.walkredundant == 0 {
+                        continue;
+                    }
+                    let _ = redundant;
+                    if !self.likely_to_be_kept_clause(c) {
+                        continue;
+                    }
+                }
+
+                let mut satisfiable = false; // contains not only assumptions
+                let mut satisfied = 0i32; // clause satisfied?
+
+                let lits_ptr = unsafe { (*c).literals.as_mut_ptr() };
+                size_sum += unsafe { (*c).size } as f64;
+                n += 1;
+                let csize = unsafe { (*c).size };
+
+                // Move to front satisfied literals and determine whether there
+                // is at least one (non-assumed) literal that can be flipped.
+                let mut i = 0i32;
+                while satisfied < 2 && i < csize {
+                    let lit = unsafe { *lits_ptr.add(i as usize) };
+                    assert!(self.active(lit)); // Due to garbage collection.
+                    if self.val(lit) > 0 {
+                        let front = unsafe { *lits_ptr.add(satisfied as usize) };
+                        unsafe {
+                            *lits_ptr.add(satisfied as usize) = lit;
+                            *lits_ptr.add(i as usize) = front;
+                        }
+                        if satisfied == 0 {
+                            crate::LOG!("first satisfying literal {}", lit);
+                        }
+                        satisfied += 1;
+                    } else if !satisfiable && self.var(lit).level > 1 {
+                        crate::LOG!("non-assumption potentially satisfying literal {}", lit);
+                        satisfiable = true;
+                    }
+                    i += 1;
+                }
+
+                if satisfied == 0 && !satisfiable {
+                    crate::LOG!(c, "due to assumptions unsatisfiable");
+                    crate::LOG!("stopping local search since assumptions falsify a clause");
+                    failed = true;
+                    break;
+                }
+
+                if satisfied != 0 {
+                    crate::LOG!(c, "pushing to satisfied");
+                    let l0 = unsafe { *lits_ptr.add(0) };
+                    let l1 = unsafe { *lits_ptr.add(1) };
+                    if csize == 2 {
+                        self.walk_watch_binary_literal(l0, l1, c);
+                    } else {
+                        self.watch_literal(l0, l1, c);
+                    }
+                } else {
+                    assert!(satisfiable); // at least one non-assumed variable ...
+                    crate::LOG!(c, "broken");
+                    assert!(unsafe { (*c).size } == csize);
+                    if csize == 2 {
+                        walker
+                            .broken
+                            .push(ClauseOrBinary::from_clause_internal(self, c));
+                    } else {
+                        walker.broken.push(ClauseOrBinary::from_clause(c));
+                    }
+                }
+            }
+
+            let average_size = crate::util::relative(size_sum, n as f64);
+            walker.populate_table(self, average_size);
+            crate::PHASE!(
+                "walk",
+                self.stats.walk.count,
+                "{} clauses average size {} over {} variables",
+                n,
+                average_size,
+                self.active()
+            );
+        }
+
+        assert!(failed || !walker.table.is_empty());
+
+        let res;
+        if !failed {
+            let mut broken = walker.broken.len();
+            let initial_minimum = broken;
+
+            crate::PHASE!(
+                "walk",
+                self.stats.walk.count,
+                "starting with {} unsatisfied clauses",
+                broken
+            );
+
+            self.walk_save_minimum(&mut walker);
+            assert!(self.stats.walk.minimum <= walker.minimum as i64);
+
+            let mut minimum = broken;
+            #[allow(unused_assignments)]
+            let mut flips: i64 = 0;
+            while !self.terminated_asynchronously()
+                && !walker.broken.is_empty()
+                && walker.ticks < walker.limit
+            {
+                flips += 1;
+                self.stats.walk.flips += 1;
+                self.stats.walk.broken += broken as i64;
+                let c = self.walk_pick_clause(&mut walker);
+                let lit = self.walk_pick_lit(&mut walker, c);
+                let finished = self.walk_flip_lit(&mut walker, lit);
+                if !finished {
+                    break;
+                }
+                walker.push_flipped(self, lit);
+                broken = walker.broken.len();
+                crate::LOG!("now have {} broken clauses in total", broken);
+                if broken >= minimum {
+                    continue;
+                }
+                minimum = broken;
+                crate::VERBOSE!(
+                    3,
+                    "new phase minimum {} after {} flips",
+                    minimum,
+                    flips
+                );
+                self.walk_save_minimum(&mut walker);
+            }
+
+            walker.save_final_minimum(self, initial_minimum);
+            let _ = flips; // only used by the (no-op) PHASE macro below
+
+            crate::PHASE!(
+                "walk",
+                self.stats.walk.count,
+                "minimum {} in {} flips and {} ticks",
+                minimum,
+                flips,
+                walker.ticks
+            );
+
+            if minimum > 0 {
+                crate::LOG!("minimum {} non-zero thus potentially continue", minimum);
+                res = 0;
+            } else {
+                crate::LOG!("minimum is zero thus stop local search");
+                res = 10;
+            }
+        } else {
+            res = 20;
+
+            crate::PHASE!(
+                "walk",
+                self.stats.walk.count,
+                "aborted due to inconsistent assumptions"
+            );
+        }
+
+        for idx in 1..=self.max_var {
+            if self.active(idx) {
+                self.set_val(idx, 0);
+            }
+        }
+
+        assert!(self.level == 2);
+        self.level = 0;
+
+        self.clear_watches();
+        self.connect_watches(false);
+
+        self.stats.ticks.walk += walker.ticks;
+        res
+    }
+
+    fn walk_inner(&mut self) {
+        self.backtrack(0);
+        if self.propagated < self.trail.len() && !self.propagate() {
+            crate::LOG!("empty clause after root level propagation");
+            self.learn_empty_clause();
+            return;
+        }
+
+        let mut res = 0;
+        if self.opts.warmup != 0 {
+            res = self.warmup();
+        }
+        if res != 0 {
+            crate::LOG!("stopping walk due to warmup");
+            return;
+        }
+        let ticks = self.stats.ticks.search[0] + self.stats.ticks.search[1];
+        let mut limit = ticks - self.last.walk.ticks;
+
+        self.last.walk.ticks = ticks;
+        limit = (limit as f64 * 1e-3 * self.opts.walkeffort as f64) as i64;
+        if limit < self.opts.walkmineff as i64 {
+            limit = self.opts.walkmineff as i64;
+        }
+        // local search is very cache friendly, so we actually really go over a
+        // lot of ticks
+        if limit > 1_000i64 * self.opts.walkmaxeff as i64 {
+            crate::MSG!("reached maximum efficiency {}", limit);
+            limit = 1_000i64 * self.opts.walkmaxeff as i64;
+        }
+        crate::VERBOSE!(
+            2,
+            "walk scheduling: last {} current {} delta {}",
+            self.last.walk.ticks,
+            ticks,
+            limit
+        );
+        let _ = self.walk_round(limit, false);
+    }
+
+    pub fn walk(&mut self) {
+        // MODE_SCOPE_WALK (WALK): requires Search, adds Walk and
+        // asserts !preprocessing, restoring the saved mode on exit.
+        self.require_mode(Mode::Search);
+        assert!(!self.preprocessing);
+        let saved_mode = self.mode;
+        self.set_mode(Mode::Walk);
+        // PROFILE_SCOPE_WALK (walk): profiling is not ported yet.
+        self.walk_inner();
+        self.mode = saved_mode;
+    }
+}
+
+/*------------------------------------------------------------------------*/
+
+// DDFW walk with full occurrence lists: port of legacy/src/ddfw.cpp,
+// the upstream successor of walk_full_occs.cpp.  See the file header
+// for the mapping of the new flattened option/statistic names.
+
+// `walkddfwstrat` defaults to 4 (TaSSAT) in the new options; the field
+// does not exist in the Rust `Options` struct yet.
+const WALK_DDFW_STRAT: i32 = 4;
+
+pub type PositionType = u32;
+pub const DDFW_INVALID_POSITION: PositionType = u32::MAX;
+
+// This is the core structure representing positions in the array of values.
+#[derive(Clone, Copy)]
+pub struct DDFWTagged {
+    pub counter_pos: PositionType,
+    /// Debug/logging only in C++; kept unconditionally here.
+    pub c: *mut Clause,
+}
+
+impl DDFWTagged {
+    pub fn new(d: *mut Clause, pos: PositionType) -> Self {
+        DDFWTagged {
+            counter_pos: pos,
+            c: d,
         }
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct DDFWCompactBinary {
+    pub lit: i32,
+    pub other: i32,
+}
+
+// This is the main structure containing all informations about any
+// clause: its weight, the critical variable (if any), the number of
+// true literals, and the position in the array of broken clauses.
+#[derive(Clone, Copy)]
+pub struct DDFWCounter {
+    pub clause: *mut Clause,
+    pub binary_clause: DDFWCompactBinary,
+    /// Only useful for debugging or logging in C++; kept here.
+    pub always_clause: *mut Clause,
+    pub weight: f64,
+    pub critical_var: u32, // critical literal if any
+    pub binary: bool,
+    pub count: u32, // number of true literals
+    pub pos: PositionType, // pos in the broken clauses
+}
+
+impl DDFWCounter {
+    fn initialize_binary(&mut self, d: *mut Clause) {
+        assert!(!d.is_null());
+        if unsafe { (*d).size } == 2 {
+            self.binary = true;
+            let lits = unsafe { (*d).literals.clone() };
+            self.binary_clause = DDFWCompactBinary {
+                lit: lits[0],
+                other: lits[1],
+            };
+        } else {
+            self.binary = false;
+        }
+        self.always_clause = d;
+        assert!(self.binary || d == self.always_clause);
+    }
+
+    pub fn new(count: u32, pos: PositionType, critical_var: u32, d: *mut Clause, w: f64) -> Self {
+        let mut counter = DDFWCounter {
+            clause: d,
+            binary_clause: DDFWCompactBinary::default(),
+            always_clause: std::ptr::null_mut(),
+            weight: w,
+            critical_var,
+            binary: false,
+            count,
+            pos,
+        };
+        counter.initialize_binary(d);
+        counter
+    }
+
+    pub fn new_with_invalid_pos(count: u32, d: *mut Clause, w: f64) -> Self {
+        Self::new(count, DDFW_INVALID_POSITION, 0, d, w)
+    }
+
+    pub fn satisfied(&self) -> bool {
+        self.count != 0
+    }
+}
+
+pub struct WalkerDDFW {
+    pub internal: *mut Internal,
+    pub random: Random,              // local random number generator
+    pub ticks: i64,                  // ticks to approximate run time
+    pub limit: i64,                  // limit on number of propagations
+    pub broken: Vec<DDFWTagged>,     // currently unsatisfied clauses
+    pub var_weights: Vec<(f64, f64)>, // unsat, sat
+    pub flips: Vec<i32>, // remember the flips compared to the last best saved model
+    pub best_trail_pos: i32,
+    pub minimum: usize,
+    pub best_values: Vec<i8>, // best model stored so far
+    // counts the number of transferred weight in order to estimate how
+    // much the imprecision accumulated (debug only in C++)
+    pub transferred_weights: f64,
+    // variables appearing in a broken clause, called uvars in the paper
+    pub vars_in_broken: Vec<i32>,
+    pub position_vars_in_broken: Vec<PositionType>,
+    pub noccs_vars_in_broken: Vec<u32>,
+    pub last_searched_vars_in_broken: usize,
+    // for sideways jumps, we remember all the literals that have no
+    // impact on the overall cost
+    pub no_gain_literals: Vec<i32>,
+    // the core part: the weights
+    pub weight_clause_info: Vec<DDFWCounter>,
+    // walk occurrences
+    pub woccs: Vec<Vec<DDFWTagged>>,
+}
+
+impl WalkerDDFW {
+    // yal-lin uses 8.0.
+    pub const BASE_WEIGHT: f64 = 100.0;
+    pub const INVALID_POSITION: PositionType = DDFW_INVALID_POSITION;
+
+    pub fn new(internal: *mut Internal, limit: i64) -> Self {
+        assert!(!internal.is_null());
+        let (seed, walk_count, max_var, irredundant) = unsafe {
+            (
+                (*internal).opts.seed,
+                (*internal).stats.walk.count,
+                (*internal).max_var,
+                (*internal).stats.current.irredundant,
+            )
+        };
+        let mut random = Random::from_seed(seed as u64); // global random seed
+        random.add(walk_count as u64); // different seed every time
+        let nvars = if max_var > 0 { max_var as usize } else { 0 };
+        WalkerDDFW {
+            internal,
+            random,
+            ticks: 0,
+            limit,
+            broken: Vec::new(),
+            var_weights: Vec::new(),
+            flips: Vec::with_capacity(nvars / 4),
+            best_trail_pos: -1,
+            minimum: usize::MAX,
+            best_values: vec![0; nvars + 1],
+            transferred_weights: 0.0,
+            vars_in_broken: Vec::new(),
+            position_vars_in_broken: Vec::new(),
+            noccs_vars_in_broken: Vec::new(),
+            last_searched_vars_in_broken: 0,
+            no_gain_literals: Vec::new(),
+            weight_clause_info: Vec::with_capacity(1 + irredundant.max(0) as usize),
+            woccs: vec![Vec::new(); 2 * nvars + 2],
+        }
+    }
+
+    pub fn occs(&mut self, internal: &Internal, lit: i32) -> &mut Vec<DDFWTagged> {
+        let idx = internal.vlit(lit);
+        assert!(idx < self.woccs.len());
+        &mut self.woccs[idx]
+    }
+
+    pub fn occs_ref(&self, internal: &Internal, lit: i32) -> &Vec<DDFWTagged> {
+        let idx = internal.vlit(lit);
+        assert!(idx < self.woccs.len());
+        &self.woccs[idx]
+    }
+
+    pub fn critical_sat_weight_ref(&self, internal: &Internal, lit: i32) -> f64 {
+        let idx = internal.vidx(lit) as usize;
+        assert!(idx < self.var_weights.len());
+        self.var_weights[idx].1
+    }
+
+    pub fn critical_sat_weight_mut(&mut self, internal: &Internal, lit: i32) -> &mut f64 {
+        let idx = internal.vidx(lit) as usize;
+        assert!(idx < self.var_weights.len());
+        &mut self.var_weights[idx].1
+    }
+
+    pub fn critical_unsat_weight_ref(&self, internal: &Internal, lit: i32) -> f64 {
+        let idx = internal.vidx(lit) as usize;
+        assert!(idx < self.var_weights.len());
+        self.var_weights[idx].0
+    }
+
+    pub fn critical_unsat_weight_mut(&mut self, internal: &Internal, lit: i32) -> &mut f64 {
+        let idx = internal.vidx(lit) as usize;
+        assert!(idx < self.var_weights.len());
+        &mut self.var_weights[idx].0
+    }
+
+    pub fn uvar_count_ref(&self, internal: &Internal, lit: i32) -> u32 {
+        let idx = internal.vidx(lit) as usize;
+        assert!(idx < self.noccs_vars_in_broken.len());
+        self.noccs_vars_in_broken[idx]
+    }
+
+    pub fn uvar_count_mut(&mut self, internal: &Internal, lit: i32) -> &mut u32 {
+        let idx = internal.vidx(lit) as usize;
+        assert!(idx < self.noccs_vars_in_broken.len());
+        &mut self.noccs_vars_in_broken[idx]
+    }
+
+    pub fn clause_info(&mut self, pos: PositionType) -> &mut DDFWCounter {
+        assert!((pos as usize) < self.weight_clause_info.len());
+        &mut self.weight_clause_info[pos as usize]
+    }
+
+    pub fn clause_info_ref(&self, pos: PositionType) -> &DDFWCounter {
+        assert!((pos as usize) < self.weight_clause_info.len());
+        &self.weight_clause_info[pos as usize]
+    }
+
+    pub fn connect_clause(&mut self, internal: &Internal, lit: i32, clause: *mut Clause, pos: PositionType) {
+        assert!((pos as usize) < self.weight_clause_info.len());
+        assert!(self.clause_info_ref(pos).binary || self.clause_info_ref(pos).clause == clause);
+        crate::LOG!(clause, "connecting clause on {} with already in occurrences {}", lit, self.occs_ref(internal, lit).len());
+        self.occs(internal, lit).push(DDFWTagged::new(clause, pos));
+    }
+
+    pub fn connect_clause_all(&mut self, internal: &Internal, clause: *mut Clause, pos: PositionType) {
+        assert!((pos as usize) < self.weight_clause_info.len());
+        assert!(self.clause_info_ref(pos).binary || self.clause_info_ref(pos).clause == clause);
+        let lits = unsafe { (*clause).literals.clone() };
+        for lit in lits {
+            self.connect_clause(internal, lit, clause, pos);
+        }
+    }
+
+    pub fn add_uvar(&mut self, internal: &Internal, lit: i32) {
+        let idx = internal.vidx(lit);
+        if internal.var(lit).level == 1 {
+            return;
+        }
+        if self.uvar_count_ref(internal, lit) == 0 {
+            self.position_vars_in_broken[idx as usize] = self.vars_in_broken.len() as PositionType;
+            self.vars_in_broken.push(idx);
+        }
+        *self.uvar_count_mut(internal, lit) += 1;
+    }
+
+    pub fn remove_uvar(&mut self, internal: &Internal, lit: i32) {
+        if internal.var(lit).level == 1 {
+            return;
+        }
+        assert!(self.uvar_count_ref(internal, lit) >= 1);
+        if self.uvar_count_ref(internal, lit) == 1 {
+            let pos = self.position_vars_in_broken[internal.vidx(lit) as usize];
+            assert!((pos as usize) < self.vars_in_broken.len());
+            assert!(self.vars_in_broken[pos as usize] == lit);
+            let replacement = *self.vars_in_broken.last().unwrap();
+            self.vars_in_broken[pos as usize] = replacement;
+            self.vars_in_broken.pop();
+            self.position_vars_in_broken[replacement as usize] = pos;
+        }
+        *self.uvar_count_mut(internal, lit) -= 1;
+    }
+
+    // for an explanation, please refer to the comment in walk.cpp
+
+    // Push the literal on the buffer of flipped literals
+    pub fn push_flipped(&mut self, internal: &Internal, flipped: i32) {
+        assert!(flipped != 0);
+        if self.best_trail_pos < 0 {
+            return;
+        }
+
+        let size_trail = self.flips.len();
+        let limit = (internal.max_var / 4 + 1) as usize;
+        if size_trail < limit {
+            self.flips.push(flipped);
+            return;
+        }
+
+        if self.best_trail_pos != 0 {
+            self.save_walker_trail(internal, true);
+            self.flips.push(flipped);
+        } else {
+            self.flips.clear();
+            self.best_trail_pos = -1;
+        }
+    }
+
+    // save the best assignment found so far in the flip buffer, if any was
+    // found
+    pub fn save_walker_trail(&mut self, _internal: &Internal, keep: bool) {
+        assert!(self.best_trail_pos != -1);
+        assert!((self.best_trail_pos as usize) <= self.flips.len());
+        let best = self.best_trail_pos as usize;
+        let kept = self.flips.len() - best;
+
+        for k in 0..best {
+            let lit = self.flips[k];
+            assert!(lit != 0);
+            let value = crate::util::sign(lit) as i8;
+            let idx = lit.unsigned_abs() as usize;
+            self.best_values[idx] = value;
+        }
+        if !keep {
+            return;
+        }
+
+        self.flips.copy_within(best.., 0);
+        self.flips.truncate(kept);
+        self.best_trail_pos = 0;
+    }
+
+    // export the best model from walk to the main solver
+    pub fn save_final_minimum(&mut self, internal: &mut Internal, old_init_minimum: usize) {
+        assert!(self.minimum <= old_init_minimum);
+        if self.minimum == old_init_minimum {
+            return;
+        }
+        crate::VERBOSE!(3, "saving the final walk minimum {}", self.minimum);
+
+        if self.best_trail_pos == 0 || self.best_trail_pos == -1 {
+            // minimum already saved
+        } else {
+            self.save_walker_trail(internal, false);
+        }
+
+        internal.stats.walk.improved += 1;
+        for idx in 1..=internal.max_var {
+            let val = self.best_values[idx as usize];
+            if val != 0 {
+                internal.phases.saved[idx as usize] = val;
+            } else {
+                assert!(!internal.active(idx));
+            }
+        }
+        let mut prev = std::mem::take(&mut internal.phases.prev);
+        internal.copy_phases(&mut prev);
+        internal.phases.prev = prev;
+    }
+
+    /*------------------------------------------------------------------------*/
+
+    pub fn make_clause(&mut self, internal: &mut Internal, t: DDFWTagged, lit: i32) {
+        assert!(internal.val(lit) > 0);
+        assert!((t.counter_pos as usize) < self.weight_clause_info.len());
+        let old_critical = self.clause_info_ref(t.counter_pos).critical_var;
+        self.clause_info(t.counter_pos).critical_var ^= internal.vidx(lit) as u32;
+        let old_count = {
+            let d = self.clause_info(t.counter_pos);
+            let oc = d.count;
+            d.count += 1;
+            oc
+        };
+        if old_count != 0 {
+            crate::LOG!(t.c, "already made with counter {}", self.clause_info_ref(t.counter_pos).count);
+            assert!(self.clause_info_ref(t.counter_pos).pos == Self::INVALID_POSITION);
+            if old_count == 1 {
+                let weight = self.clause_info_ref(t.counter_pos).weight;
+                *self.critical_sat_weight_mut(internal, old_critical as i32) -= weight;
+            }
+            return;
+        }
+        crate::LOG!(t.c, "make");
+        assert!(self.clause_info_ref(t.counter_pos).pos != Self::INVALID_POSITION);
+        assert!((self.clause_info_ref(t.counter_pos).pos as usize) < self.broken.len());
+        self.ticks += 1;
+        let last = *self.broken.last().unwrap();
+        let pos = self.clause_info_ref(t.counter_pos).pos;
+        assert!((pos as usize) < self.broken.len());
+        self.broken[pos as usize] = last;
+        // the order is important
+        self.clause_info(last.counter_pos).pos = pos;
+        self.clause_info(t.counter_pos).pos = Self::INVALID_POSITION;
+        self.broken.pop();
+
+        self.ticks += 1;
+        let counter = *self.clause_info_ref(t.counter_pos);
+        let lits: Vec<i32> = if counter.binary {
+            vec![counter.binary_clause.lit, counter.binary_clause.other]
+        } else {
+            self.ticks += 1;
+            unsafe { (*counter.clause).literals.clone() }
+        };
+        for l in lits {
+            let idx = internal.vidx(l);
+            self.remove_uvar(internal, idx);
+            *self.critical_unsat_weight_mut(internal, l) -= counter.weight;
+        }
+        assert!(self.clause_info_ref(t.counter_pos).critical_var == internal.vidx(lit) as u32);
+        *self.critical_sat_weight_mut(internal, lit) += counter.weight;
+    }
+
+    pub fn make_clauses_along_occurrences(&mut self, internal: &mut Internal, lit: i32) {
+        let occs = self.occs_ref(internal, lit).clone();
+        crate::LOG!("making clauses with {} along {} occurrences", lit, occs.len());
+        assert!(internal.val(lit) > 0);
+        let mut made = 0usize;
+        self.ticks += 1 + internal.cache_lines_of(occs.len(), std::mem::size_of::<*mut Clause>());
+
+        for c in occs {
+            self.make_clause(internal, c, lit);
+            made += 1;
+        }
+        crate::LOG!("made {} clauses by flipping {}, still {} broken", made, lit, self.broken.len());
+        let _ = made;
+    }
+
+    pub fn make_clauses(&mut self, internal: &mut Internal, lit: i32) {
+        // PROFILE_SCOPE (walkflipWL): profiling is not ported yet.
+        let old = self.ticks;
+        self.make_clauses_along_occurrences(internal, lit);
+        internal.stats.ticks.walkflipWL += self.ticks - old;
+    }
+
+    pub fn break_clauses(&mut self, internal: &mut Internal, lit: i32) {
+        // PROFILE_SCOPE (walkflipbroken): profiling is not ported yet.
+        let old = self.ticks;
+        crate::LOG!("breaking clauses on {}", lit);
+        // Finally add all new unsatisfied (broken) clauses.
+
+        let ws = self.occs_ref(internal, lit).clone();
+        self.ticks += 1 + internal.cache_lines_of(ws.len(), std::mem::size_of::<*mut Clause>());
+
+        crate::LOG!("trying to break {} clauses", ws.len());
+
+        for w in ws {
+            let pos = w.counter_pos;
+            assert!((pos as usize) < self.weight_clause_info.len());
+            let old_critical = self.clause_info_ref(pos).critical_var;
+            self.clause_info(pos).critical_var ^= internal.vidx(lit) as u32;
+            crate::LOG!(w.c, "trying to break");
+            let new_count = {
+                let d = self.clause_info(pos);
+                assert!(d.count >= 1);
+                d.count -= 1;
+                d.count
+            };
+            let weight = self.clause_info_ref(pos).weight;
+            // new critical
+            if new_count == 1 {
+                let critical = self.clause_info_ref(pos).critical_var;
+                *self.critical_sat_weight_mut(internal, critical as i32) += weight;
+                continue;
+            }
+            // still satisfied
+            if new_count != 0 {
+                continue;
+            }
+            crate::LOG!(w.c, "new broken clause with weight {}", weight);
+            *self.critical_sat_weight_mut(internal, old_critical as i32) -= weight;
+            let new_pos = self.broken.len() as PositionType;
+            self.clause_info(pos).pos = new_pos;
+            self.broken.push(w);
+            let counter = *self.clause_info_ref(pos);
+            let lits: Vec<i32> = if counter.binary {
+                vec![counter.binary_clause.lit, counter.binary_clause.other]
+            } else {
+                self.ticks += 1;
+                unsafe { (*counter.clause).literals.clone() }
+            };
+            for l in lits {
+                self.add_uvar(internal, l);
+                *self.critical_unsat_weight_mut(internal, l) += weight;
+            }
+        }
+        crate::LOG!("broken clauses by flipping {}", lit);
+        internal.stats.ticks.walkflipbroken += self.ticks - old;
+    }
+
+    pub fn walk_ddfw_flip_lit(&mut self, internal: &mut Internal, lit: i32) {
+        internal.require_mode(Mode::Walk);
+        // PROFILE_SCOPE (walkflip): profiling is not ported yet.
+        crate::LOG!("flipping assign {}", lit);
+        assert!(internal.val(lit) < 0);
+        assert!(internal.active(lit));
+        let old = self.ticks;
+
+        // First flip the literal value.
+        let tmp = crate::util::sign(lit) as i8;
+        let idx = lit.unsigned_abs() as i32;
+        internal.set_val(idx, tmp);
+        assert!(internal.val(lit) > 0);
+
+        self.make_clauses(internal, lit);
+        self.break_clauses(internal, -lit);
+
+        internal.stats.ticks.walkflip += self.ticks - old;
+    }
+
+    /*------------------------------------------------------------------------*/
+    // babywalk does not filter out here that the weights are <= 0.
+
+    pub fn satisfied_maximum_weight_neighbor(
+        &mut self,
+        internal: &Internal,
+        c: &DDFWCounter,
+    ) -> PositionType {
+        crate::LOG!(c.always_clause, "searching for maximum weight neighbor of");
+        let mut max_clause = Self::INVALID_POSITION;
+        let mut max_weight = 0.0f64;
+        let lits: Vec<i32> = if c.binary {
+            vec![c.binary_clause.lit, c.binary_clause.other]
+        } else {
+            self.ticks += 1;
+            unsafe { (*c.clause).literals.clone() }
+        };
+        for lit in lits {
+            self.ticks += 1 + internal.cache_lines_of(
+                self.occs_ref(internal, lit).len(),
+                std::mem::size_of::<*mut Clause>(),
+            );
+            let occs = self.occs_ref(internal, lit).clone();
+            for tag in occs {
+                assert!((tag.counter_pos as usize) < self.weight_clause_info.len());
+                let neighbor = *self.clause_info_ref(tag.counter_pos);
+                if !neighbor.satisfied() {
+                    continue;
+                }
+                if neighbor.weight >= max_weight {
+                    max_clause = tag.counter_pos;
+                    max_weight = neighbor.weight;
+                }
+            }
+        }
+        max_clause
+    }
+
+    pub fn random_satisfied_big_weight_clause(&mut self, w_0: f64) -> PositionType {
+        assert!(!self.weight_clause_info.is_empty());
+        let mut max_clause = Self::INVALID_POSITION;
+        while max_clause == Self::INVALID_POSITION {
+            let pos = self.random.pick_int(0, self.weight_clause_info.len() as i32 - 1);
+            assert!((pos as usize) < self.weight_clause_info.len());
+            let c = *self.clause_info_ref(pos as PositionType);
+            if !c.satisfied() {
+                continue;
+            }
+            crate::LOG!("searching at position {} with weight {} < {}", pos, c.weight, w_0);
+            if c.weight < w_0 {
+                continue;
+            }
+            max_clause = pos as PositionType;
+            assert!(max_clause != Self::INVALID_POSITION);
+            break;
+        }
+        max_clause
+    }
+
+    // side remark: we assume that there is a variable to flip without loss. In
+    // yal-lin, the functions also handles the case there is no such variable,
+    // but the assumptions is checked before the function call.
+    pub fn do_sideways_jump(&mut self, internal: &mut Internal) {
+        assert!(!self.no_gain_literals.is_empty());
+        let pos = self.random.pick_int(0, self.no_gain_literals.len() as i32 - 1);
+        let lit = self.no_gain_literals[pos as usize];
+        self.walk_ddfw_flip_lit(internal, lit);
+        self.push_flipped(internal, lit);
+        internal.stats.walk.flips += 1;
+        internal.stats.walk.broken += self.broken.len() as i64;
+        // stats.walk_flips_sideways has no counterpart in the Rust
+        // Stats struct yet.
+    }
+
+    pub fn transfer_weights(&mut self, internal: &mut Internal) {
+        // PROFILE_SCOPE (walktransferweights): profiling is not ported yet.
+        crate::LOG!("transferring weights");
+        // In TaSSAT, the value is different in each thread by taking a value
+        // between 10% + thread_id / number_of_threads.
+        let strat = WALK_DDFW_STRAT;
+        let cspt = if strat != 3 { 0.1 } else { 0.01 }; // probability to choose random satisfied clause
+        const C_BIG: f64 = 2.0; // big weight increase factor
+        const C_SMALL: f64 = 1.0; // small weight increase factor
+
+        self.transferred_weights += self.broken.len() as f64;
+
+        // stats.walk_flips_transfer has no counterpart in the Rust
+        // Stats struct yet.
+        self.ticks += 1 + internal.cache_lines_of(self.broken.len(), std::mem::size_of::<DDFWTagged>());
+        let broken_snapshot = self.broken.clone();
+        for c in broken_snapshot {
+            assert!((c.counter_pos as usize) < self.weight_clause_info.len());
+            crate::LOG!(c.c, "transferring weight to");
+            let robber = *self.clause_info_ref(c.counter_pos);
+            let mut robbed_pos = self.satisfied_maximum_weight_neighbor(internal, &robber);
+            let p = self.random.generate_double();
+            if robbed_pos == Self::INVALID_POSITION || p <= cspt {
+                robbed_pos = self.random_satisfied_big_weight_clause(Self::BASE_WEIGHT);
+            }
+            // TODO does this really trigger?
+            if robbed_pos == Self::INVALID_POSITION {
+                continue;
+            }
+            assert!((robbed_pos as usize) < self.weight_clause_info.len());
+            let robbed_weight = self.clause_info_ref(robbed_pos).weight;
+            assert!(robbed_pos != c.counter_pos);
+
+            // coefficients for the weight transfer.
+            let coeff_a: f64;
+            let coeff_c: f64;
+            // this is the linear transfer function from the paper. The original
+            // ddfw implementation had actually coeff_a == 0 and `coeff_c ==
+            // robbed.weight > w_0 ? c_big : c_small` with the inverted small/big!
+            //
+            // The idea of the condition `robbed.weight > w_0` is to initially
+            // transfer more weights and later less.
+            //
+            // One important difference is that Tassat has a different base-weight,
+            // but the authors have decided not to scale the coefficients in the
+            // linear_wt2 function and just use the old coefficients as 2 from a
+            // base weight of 8 is the same as 2 from a base weight of 100.
+            // Therefore, we have decided to scale the weight accordingly.
+            let weight_larger = robbed_weight > Self::BASE_WEIGHT;
+            match strat {
+                0 => {
+                    // lw-itl
+                    coeff_a = if weight_larger { 0.1 } else { 0.05 };
+                    coeff_c = if weight_larger { 2.0 } else { 1.0 };
+                }
+                1 => {
+                    // lw-ite
+                    coeff_a = 0.075;
+                    coeff_c = 1.75 * Self::BASE_WEIGHT / 8.0;
+                }
+                2 => {
+                    // lw-ith, called linear_wt2 in tassat
+                    coeff_a = if weight_larger { 0.05 } else { 0.10 };
+                    coeff_c = (if weight_larger { C_SMALL } else { C_BIG }) * Self::BASE_WEIGHT / 8.0;
+                }
+                3 => {
+                    // original ddfw, not in tassat anymore
+                    coeff_a = 0.0;
+                    coeff_c = (if weight_larger { C_BIG } else { C_SMALL }) * Self::BASE_WEIGHT / 8.0;
+                }
+                _ => {
+                    // tassat
+                    assert!(strat == 4);
+                    if robbed_weight == Self::BASE_WEIGHT {
+                        coeff_a = 1.0; // initpct in the TaSSaT paper
+                        coeff_c = 0.0; // simplified to 0 in the TaSSAT paper
+                    } else {
+                        coeff_a = 0.075; // currpct in the TaSSaT paper
+                        coeff_c = 0.175 * Self::BASE_WEIGHT; // baspct in the TaSSaT paper
+                    }
+                }
+            }
+            let weight_difference = robbed_weight * coeff_a + coeff_c;
+            self.clause_info(c.counter_pos).weight += weight_difference;
+            self.clause_info(robbed_pos).weight -= weight_difference;
+            crate::LOG!(self.clause_info_ref(robbed_pos).always_clause, "transferring weight from");
+            self.update_unsat_weights(internal, c.counter_pos, weight_difference);
+            self.update_sat_weights(internal, robbed_pos, weight_difference);
+        }
+    }
+
+    pub fn update_unsat_weights(&mut self, internal: &Internal, pos: PositionType, weight_difference: f64) {
+        assert!((pos as usize) < self.weight_clause_info.len());
+        let w = *self.clause_info_ref(pos);
+        assert!(w.count == 0);
+        let lits: Vec<i32> = if w.binary {
+            vec![w.binary_clause.lit, w.binary_clause.other]
+        } else {
+            self.ticks += 1;
+            unsafe { (*w.clause).literals.clone() }
+        };
+        for lit in lits {
+            *self.critical_unsat_weight_mut(internal, lit) += weight_difference;
+        }
+    }
+
+    pub fn update_sat_weights(&mut self, internal: &Internal, pos: PositionType, weight_difference: f64) {
+        assert!((pos as usize) < self.weight_clause_info.len());
+        assert!(self.clause_info_ref(pos).count != 0);
+        if self.clause_info_ref(pos).count != 1 {
+            return;
+        }
+        let var = self.clause_info_ref(pos).critical_var;
+        *self.critical_sat_weight_mut(internal, var as i32) -= weight_difference;
+    }
+
+    /*------------------------------------------------------------------------*/
+
+    pub fn check_occs(&self, internal: &Internal) {
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = internal;
+            return;
+        }
+        #[cfg(debug_assertions)]
+        {
+            let mut sat_weights = vec![0.0f64; internal.max_var as usize + 1];
+            let mut unsat_weights = vec![0.0f64; internal.max_var as usize + 1];
+            for idx in 1..=internal.max_var {
+                for lit in [idx, -idx] {
+                    for w in self.occs_ref(internal, lit) {
+                        assert!((w.counter_pos as usize) < self.weight_clause_info.len());
+                    }
+                }
+            }
+
+            let mut unsatisfied = 0u32;
+            for c in self.weight_clause_info.iter() {
+                let mut count = 0u32;
+                let mut xor_lit = 0u32;
+                let mut satisfied = false;
+                for lit in unsafe { (*c.always_clause).literals.clone() } {
+                    if internal.val(lit) > 0 {
+                        count += 1;
+                        xor_lit ^= internal.vidx(lit) as u32;
+                        satisfied = true;
+                    }
+                }
+                assert!(count == c.count);
+                assert!(c.critical_var == xor_lit);
+                if count == 0 {
+                    unsatisfied += 1;
+                }
+                if !satisfied {
+                    assert!((c.pos as usize) < self.broken.len());
+                    assert!(self.broken[c.pos as usize].c == c.always_clause);
+                }
+                if count == 1 {
+                    sat_weights[internal.vidx(xor_lit as i32) as usize] += c.weight;
+                }
+                if count == 0 {
+                    for lit in unsafe { (*c.always_clause).literals.clone() } {
+                        unsat_weights[internal.vidx(lit) as usize] += c.weight;
+                    }
+                }
+            }
+            assert!(self.broken.len() as u32 == unsatisfied);
+
+            // exact values do not work due to rounding issues; see the
+            // explanation in ddfw.cpp.
+            let bound = 0.0001 * (self.transferred_weights + 1.0);
+            for v in 1..=internal.max_var {
+                assert!(
+                    (unsat_weights[internal.vidx(v) as usize]
+                        - self.critical_unsat_weight_ref(internal, v))
+                        .abs()
+                        < bound
+                );
+                assert!(
+                    (sat_weights[internal.vidx(v) as usize]
+                        - self.critical_sat_weight_ref(internal, v))
+                        .abs()
+                        < bound
+                );
+            }
+        }
+    }
+
+    pub fn check_vars_in_broken(&self, internal: &Internal) {
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = internal;
+            return;
+        }
+        #[cfg(debug_assertions)]
+        {
+            let mut count = vec![0usize; internal.max_var as usize + 1];
+            for t in self.broken.iter() {
+                assert!(!t.c.is_null());
+                assert!((t.counter_pos as usize) < self.weight_clause_info.len());
+                assert!(self.clause_info_ref(t.counter_pos).always_clause == t.c);
+                for lit in unsafe { (*t.c).literals.clone() } {
+                    assert!(internal.val(lit) < 0);
+                    count[internal.vidx(lit) as usize] += 1;
+                }
+            }
+            assert!(self.vars_in_broken.len() <= internal.max_var as usize);
+            for v in 1..=internal.max_var {
+                // for assumption, count is not important:
+                if internal.var(v).level == 1 {
+                    continue;
+                }
+                assert!(count[v as usize] == self.uvar_count_ref(internal, v) as usize);
+                if count[v as usize] != 0 {
+                    assert!(
+                        (self.position_vars_in_broken[v as usize] as usize)
+                            < self.vars_in_broken.len()
+                    );
+                    assert!(self.vars_in_broken[self.position_vars_in_broken[v as usize] as usize] == v);
+                }
+            }
+        }
+    }
+
+    pub fn check_broken(&self, internal: &Internal) {
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = internal;
+            return;
+        }
+        #[cfg(debug_assertions)]
+        {
+            for t in self.broken.iter() {
+                assert!(!t.c.is_null());
+                assert!((t.counter_pos as usize) < self.weight_clause_info.len());
+                assert!(self.clause_info_ref(t.counter_pos).always_clause == t.c);
+                for lit in unsafe { (*t.c).literals.clone() } {
+                    assert!(internal.val(lit) < 0);
+                }
+            }
+        }
+    }
+
+    pub fn check_all(&self, internal: &Internal) {
+        self.check_broken(internal);
+        self.check_occs(internal);
+        self.check_vars_in_broken(internal);
+    }
+
+    // In a departure from the yal-lin implementation we remember where we found
+    // a literal for the last time and start from here. Unlike the cache for
+    // propagations, we do not save a quadratic effort, because we have to go
+    // through all literals anyway. However, this is an attempt to flip in a
+    // more fair way (first literals with the same probability as the last
+    // literals), as we pick the first reached minimum.
+    //
+    // Also the only store the literals for sideways jumps (yal-lin and ddfw
+    // only), only when the option is activated.
+    pub fn find_weight_reducing_variable(&mut self, internal: &Internal) -> (i32, f64) {
+        // PROFILE_SCOPE (walkwrv): profiling is not ported yet.
+        let mut weight_reducing_var = 0i32;
+        let mut best_new_satisfied = 0.0f64;
+        let mut loop_iterations = 0i64;
+        let sideways_opt = WALK_DDFW_STRAT < 4;
+        if sideways_opt {
+            self.no_gain_literals.clear();
+        }
+        let mid = if self.last_searched_vars_in_broken < self.vars_in_broken.len() {
+            self.last_searched_vars_in_broken
+        } else {
+            self.vars_in_broken.len()
+        };
+
+        // first segment [mid, end)
+        let first_segment: Vec<i32> = self.vars_in_broken[mid..].to_vec();
+        for (offset, &idx) in first_segment.iter().enumerate() {
+            let it_pos = mid + offset;
+            let lit = if internal.val(idx) > 0 { -idx } else { idx };
+            let flip_gain = self.critical_unsat_weight_ref(internal, lit)
+                - self.critical_sat_weight_ref(internal, lit);
+            crate::LOG!("considering flipping {} gives {}", lit, flip_gain);
+            if flip_gain > best_new_satisfied {
+                best_new_satisfied = flip_gain;
+                weight_reducing_var = idx;
+                loop_iterations += 1;
+                self.last_searched_vars_in_broken = it_pos;
+            } else if sideways_opt && flip_gain == 0.0 {
+                self.no_gain_literals.push(lit);
+            }
+        }
+
+        // second segment [0, mid)
+        let second_segment: Vec<i32> = self.vars_in_broken[..mid].to_vec();
+        for (it_pos, &idx) in second_segment.iter().enumerate() {
+            let lit = if internal.val(idx) > 0 { -idx } else { idx };
+            let flip_gain = self.critical_unsat_weight_ref(internal, lit)
+                - self.critical_sat_weight_ref(internal, lit);
+            crate::LOG!("considering flipping {} gives {}", lit, flip_gain);
+            if flip_gain < 0.0 {
+                continue;
+            }
+            if flip_gain > best_new_satisfied {
+                best_new_satisfied = flip_gain;
+                weight_reducing_var = idx;
+                loop_iterations += 1;
+                self.last_searched_vars_in_broken = it_pos;
+            } else if sideways_opt && flip_gain == 0.0 {
+                self.no_gain_literals.push(lit);
+            }
+        }
+        self.ticks += internal.cache_lines_of(self.vars_in_broken.len(), std::mem::size_of::<i32>())
+            + loop_iterations / 64;
+        if weight_reducing_var != 0 && internal.val(weight_reducing_var) > 0 {
+            weight_reducing_var = -weight_reducing_var;
+        }
+
+        if weight_reducing_var != 0 {
+            crate::LOG!(
+                "deciding to flip {} gives {}",
+                weight_reducing_var,
+                best_new_satisfied
+            );
+        } else {
+            crate::LOG!("no literal to flip");
+        }
+        (weight_reducing_var, best_new_satisfied)
+    }
+
+    /*------------------------------------------------------------------------*/
+
+    // sets up the occurrence lists
+    pub fn import_clauses(&mut self, internal: &mut Internal, failed: &mut bool) -> bool {
+        let nvars = internal.max_var as usize;
+        self.var_weights = vec![(0.0, 0.0); nvars + 1];
+        self.noccs_vars_in_broken = vec![0; nvars + 1];
+        self.position_vars_in_broken = vec![Self::INVALID_POSITION; nvars + 1];
+
+        let clauses = internal.clauses.clone();
+        for &c in clauses.iter() {
+            if unsafe { (*c).garbage } {
+                continue;
+            }
+            if unsafe { (*c).redundant } {
+                if internal.opts.walkredundant == 0 {
+                    continue;
+                }
+                if !internal.likely_to_be_kept_clause(c) {
+                    continue;
+                }
+            }
+            crate::LOG!(c, "checking clause");
+            let mut satisfiable = false; // contains not only assumptions
+            let mut satisfied = 0u32; // clause satisfied?
+
+            let mut lits = unsafe { (*c).literals.clone() };
+            let size = unsafe { (*c).size };
+            let mut critical = 0u32;
+
+            // Move to front satisfied literals and determine whether there
+            // is at least one (non-assumed) literal that can be flipped.
+            for i in 0..size as usize {
+                let lit = lits[i];
+                assert!(internal.active(lit)); // Due to garbage collection.
+                if internal.val(lit) > 0 {
+                    critical ^= internal.vidx(lit) as u32;
+                    lits.swap(satisfied as usize, i);
+                    if satisfied == 0 {
+                        crate::LOG!("first satisfying literal {}", lit);
+                    }
+                    satisfied += 1;
+                } else if !satisfiable && internal.var(lit).level > 1 {
+                    crate::LOG!("non-assumption potentially satisfying literal {}", lit);
+                    satisfiable = true;
+                }
+            }
+            unsafe {
+                (*c).literals = lits;
+            }
+
+            if satisfied == 0 && !satisfiable {
+                crate::LOG!(c, "due to assumptions unsatisfiable");
+                crate::LOG!("stopping local search since assumptions falsify a clause");
+                *failed = true;
+                break;
+            }
+
+            assert!(satisfied <= size as u32);
+            let pos = self.weight_clause_info.len() as PositionType;
+            let cw = DDFWCounter::new(satisfied, Self::INVALID_POSITION, critical, c, Self::BASE_WEIGHT);
+            crate::LOG!(c, "found {} clauses so far, it has {} satisfied literals", pos, satisfied);
+            self.weight_clause_info.push(cw);
+            self.connect_clause_all(internal, c, pos);
+
+            if satisfied == 0 {
+                assert!(satisfiable); // at least one non-assumed variable ...
+                crate::LOG!(c, "broken");
+                assert!((pos as usize) < self.weight_clause_info.len());
+                self.clause_info(pos).pos = self.broken.len() as PositionType;
+                self.broken.push(DDFWTagged::new(c, pos));
+                self.ticks += 1;
+                let clause_lits = unsafe { (*c).literals.clone() };
+                for lit in clause_lits {
+                    *self.critical_unsat_weight_mut(internal, lit) += cw.weight;
+                    self.add_uvar(internal, lit);
+                }
+            } else if satisfied == 1 {
+                *self.critical_sat_weight_mut(internal, critical as i32) += cw.weight;
+            }
+        }
+        true
+    }
+}
+
+// Legacy name of the full-occurrence walker (see file header).
+pub type WalkerFO = WalkerDDFW;
+
 impl Internal {
-    pub fn walk(&mut self) {}
+    /*------------------------------------------------------------------------*/
+
+    // Check whether to save the current phases as new global minimum.
+
+    pub fn walk_ddfw_save_minimum(&mut self, walker: &mut WalkerDDFW) {
+        let broken = walker.broken.len();
+        if broken >= walker.minimum {
+            return;
+        }
+        if broken as i64 <= self.stats.walk.minimum {
+            self.stats.walk.minimum = broken as i64;
+            crate::VERBOSE!(3, "new global minimum {}", broken);
+        } else {
+            crate::VERBOSE!(3, "new walk minimum {}", broken);
+        }
+
+        walker.minimum = broken;
+
+        if walker.best_trail_pos == -1 {
+            crate::VERBOSE!(3, "saving the new walk minimum {}", broken);
+            for idx in 1..=self.max_var {
+                let tmp = self.val(idx);
+                if tmp != 0 {
+                    walker.best_values[idx as usize] = tmp;
+                }
+            }
+            walker.best_trail_pos = 0;
+        } else {
+            walker.best_trail_pos = walker.flips.len() as i32;
+            crate::LOG!("new best trail position {}", walker.best_trail_pos);
+        }
+    }
+
+    /*------------------------------------------------------------------------*/
+
+    pub fn walk_ddfw_round(&mut self, limit: i64, prev: bool) -> i32 {
+        self.stats.walk.count += 1;
+
+        let mut propagated: Vec<i32> = Vec::new();
+        let mut failed = false; // Inconsistent assumptions?
+        let mut res = self.walk_decide_and_propagate_all_assumptions(&mut propagated);
+        if res != 0 {
+            failed = true;
+            let _ = failed;
+            return res;
+        }
+
+        // Remove all fixed variables first (assigned at decision level zero).
+        if self.last.collect.fixed < self.stats.all.fixed {
+            self.garbage_collection();
+        }
+
+        self.reset_watches();
+
+        crate::PHASE!(
+            "walk",
+            self.stats.walk.count,
+            "random walk limit of {} ticks",
+            limit
+        );
+
+        crate::PHASE!(
+            "walk",
+            self.stats.walk.count,
+            "{} clauses over {} variables",
+            self.clauses.len(),
+            self.active()
+        );
+
+        // Instantiate data structures for this local search round.
+        let mut walker = WalkerDDFW::new(self as *mut Internal, limit);
+
+        self.level = 1; // Assumed variables assigned at level 1.
+
+        if self.assumptions.is_empty() {
+            crate::LOG!("no assumptions so assigning all variables to decision phase");
+        } else {
+            crate::LOG!("assigning assumptions and their propagations to their forced phase first");
+            for lit in propagated {
+                let tmp0 = self.val(lit);
+                if tmp0 > 0 {
+                    continue;
+                }
+                assert!(tmp0 == 0);
+                if !self.active(lit) {
+                    continue;
+                }
+                let tmp = crate::util::sign(lit) as i8;
+                let idx = lit.unsigned_abs() as i32;
+                crate::LOG!("initial assign {} to assumption phase", lit);
+                self.set_val(idx, tmp);
+                assert!(self.level == 1);
+                self.var_mut(idx).level = 1;
+            }
+            if !failed {
+                crate::LOG!("now assigning remaining variables to their decision phase");
+            }
+        }
+
+        self.level = 2; // All other non assumed variables assigned at level 2.
+
+        if !failed {
+            let target = if self.opts.warmup != 0 {
+                false
+            } else {
+                self.stable || self.opts.target == 2
+            };
+            for idx in 1..=self.max_var {
+                if !self.active(idx) {
+                    continue;
+                }
+                if self.val(idx) != 0 {
+                    assert!(self.var(idx).level == 1);
+                    continue;
+                }
+                let mut tmp = 0i32;
+                if prev {
+                    tmp = self.phases.prev[idx as usize] as i32;
+                }
+                if tmp == 0 {
+                    tmp = crate::util::sign(self.decide_phase(idx, target));
+                }
+                assert!(tmp == 1 || tmp == -1);
+                self.set_val(idx, tmp as i8);
+                assert!(self.level == 2);
+                self.var_mut(idx).level = 2;
+                walker.best_values[idx as usize] = tmp as i8;
+                crate::LOG!("initial assign {} to decision phase", idx);
+            }
+
+            crate::LOG!("watching satisfied and registering broken clauses");
+        }
+
+        let successfully_imported = walker.import_clauses(self, &mut failed);
+        if !successfully_imported {
+            res = 0;
+        } else if !failed {
+            walker.check_all(self);
+
+            let mut broken = walker.broken.len();
+            let initial_minimum = broken;
+
+            crate::PHASE!(
+                "walk",
+                self.stats.walk.count,
+                "starting with {} unsatisfied clauses ({}% out of {})",
+                broken,
+                crate::util::percent(broken as f64, self.stats.current.irredundant as f64),
+                self.stats.current.irredundant
+            );
+
+            self.walk_ddfw_save_minimum(&mut walker);
+            assert!(self.stats.walk.minimum <= walker.minimum as i64);
+
+            let mut minimum = broken;
+            #[allow(unused_assignments)]
+            let mut flips: i64 = 0;
+            const SIDEWAYS_PERCENT: f64 = 0.15; // probability for sideways flips
+            let sideways_opt = WALK_DDFW_STRAT < 4;
+            while !self.terminated_asynchronously()
+                && !walker.broken.is_empty()
+                && walker.ticks < walker.limit
+            {
+                flips += 1;
+
+                // first check if there is a weight reducing variable
+                let (weight_reducing_lit, weight_reduction) =
+                    walker.find_weight_reducing_variable(self);
+
+                if weight_reducing_lit != 0 && weight_reduction > 0.1 {
+                    // stats.walk_flips_reducing has no counterpart in
+                    // the Rust Stats struct yet.
+                    crate::LOG!("flipping one literal");
+                    walker.walk_ddfw_flip_lit(self, weight_reducing_lit);
+                    walker.push_flipped(self, weight_reducing_lit);
+                    self.stats.walk.flips += 1;
+                    self.stats.walk.broken += broken as i64;
+                    broken = walker.broken.len();
+                    crate::LOG!("now have {} broken clauses in total", broken);
+                    if broken < minimum {
+                        minimum = broken;
+                        crate::VERBOSE!(
+                            3,
+                            "new phase minimum {} after {} flips",
+                            minimum,
+                            flips
+                        );
+                        self.walk_ddfw_save_minimum(&mut walker);
+                    }
+
+                    continue;
+                }
+                // otherwise, do a sideways flip with low probability
+                if sideways_opt {
+                    let perc = walker.random.generate_double();
+                    if !walker.no_gain_literals.is_empty() && perc < SIDEWAYS_PERCENT {
+                        crate::LOG!("sideways flip");
+                        walker.do_sideways_jump(self);
+                        broken = walker.broken.len();
+                        crate::LOG!("now have {} broken clauses in total", broken);
+                        if broken < minimum {
+                            minimum = broken;
+                            crate::VERBOSE!(
+                                3,
+                                "new phase minimum {} after {} flips",
+                                minimum,
+                                flips
+                            );
+                            self.walk_ddfw_save_minimum(&mut walker);
+                        }
+
+                        continue;
+                    }
+                }
+                // transfer weights
+                walker.transfer_weights(self);
+            }
+
+            walker.save_final_minimum(self, initial_minimum);
+            let _ = flips; // only used by the (no-op) PHASE macro below
+
+            crate::PHASE!(
+                "walk",
+                self.stats.walk.count,
+                "minimum {} in {} flips and {} ticks",
+                minimum,
+                flips,
+                walker.ticks
+            );
+
+            if minimum > 0 {
+                crate::LOG!("minimum {} non-zero thus potentially continue", minimum);
+                res = 0;
+            } else {
+                crate::LOG!("minimum is zero thus stop local search");
+                res = 10;
+            }
+        } else {
+            res = 20;
+
+            crate::PHASE!(
+                "walk",
+                self.stats.walk.count,
+                "aborted due to inconsistent assumptions"
+            );
+        }
+
+        for idx in 1..=self.max_var {
+            if self.active(idx) {
+                self.set_val(idx, 0);
+            }
+        }
+
+        assert!(self.level == 2);
+        self.level = 0;
+
+        self.init_watches();
+        self.connect_watches(false);
+
+        self.stats.ticks.walk += walker.ticks;
+        res
+    }
+
+    fn walk_ddfw_inner(&mut self) {
+        self.backtrack(0);
+        if self.propagated < self.trail.len() && !self.propagate() {
+            crate::LOG!("empty clause after root level propagation");
+            self.learn_empty_clause();
+            return;
+        }
+
+        let mut res = 0;
+        if self.opts.warmup != 0 {
+            res = self.warmup();
+        }
+        if res != 0 {
+            crate::LOG!("stopping walk due to warmup");
+            return;
+        }
+        let ticks = self.stats.ticks.search[0] + self.stats.ticks.search[1];
+        let mut limit = ticks - self.last.walk.ticks;
+        crate::VERBOSE!(
+            2,
+            "walk scheduling: last {} current {} delta {}",
+            self.last.walk.ticks,
+            ticks,
+            limit
+        );
+        self.last.walk.ticks = ticks;
+        limit = (limit as f64 * 1e-3 * self.opts.walkeffort as f64) as i64;
+        if limit < self.opts.walkmineff as i64 {
+            limit = self.opts.walkmineff as i64;
+        }
+        // local search is very cache friendly, so we actually really go over a
+        // lot of ticks
+        if limit > 1_000i64 * self.opts.walkmaxeff as i64 {
+            crate::MSG!("reached maximum efficiency {}", limit);
+            limit = 1_000i64 * self.opts.walkmaxeff as i64;
+        }
+        let _ = self.walk_ddfw_round(limit, false);
+    }
+
+    pub fn walk_ddfw(&mut self) {
+        // MODE_SCOPE_WALK (WALK): requires Search, adds Walk and
+        // asserts !preprocessing, restoring the saved mode on exit.
+        self.require_mode(Mode::Search);
+        assert!(!self.preprocessing);
+        let saved_mode = self.mode;
+        self.set_mode(Mode::Walk);
+        // PROFILE_SCOPE_WALK (walk): profiling is not ported yet.
+        self.walk_ddfw_inner();
+        self.mode = saved_mode;
+    }
+
+    /*------------------------------------------------------------------------*/
+    // Legacy full-occurrence names kept for the existing caller in
+    // `rephase.rs` (see the file header).
+
+    pub fn walk_full_occs(&mut self) {
+        self.walk_ddfw()
+    }
+
+    pub fn walk_full_occs_round(&mut self, limit: i64, prev: bool) -> i32 {
+        self.walk_ddfw_round(limit, prev)
+    }
+
+    pub fn walk_full_occs_save_minimum(&mut self, walker: &mut WalkerFO) {
+        self.walk_ddfw_save_minimum(walker)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clause::Clause;
+    use crate::var::Var;
+
+    fn test_internal(max_var: i32) -> Internal {
+        let mut internal = Internal::default();
+        internal.max_var = max_var;
+        internal.vtab = vec![Var::default(); max_var as usize + 1];
+        internal
+    }
+
+    #[test]
+    fn fitcbval_interpolates_and_extrapolates() {
+        assert_eq!(fitcbval(0.0), 2.00);
+        assert_eq!(fitcbval(3.0), 2.50);
+        assert_eq!(fitcbval(4.0), 2.85);
+        assert_eq!(fitcbval(5.0), 3.70);
+        assert_eq!(fitcbval(6.0), 5.10);
+        assert!((fitcbval(3.5) - 2.675).abs() < 1e-12);
+        // beyond the last table entry the last segment is extrapolated
+        assert!((fitcbval(10.0) - (5.10 + 4.0 * (7.40 - 5.10))).abs() < 1e-12);
+    }
+
+    #[test]
+    fn walker_table_default_cb_is_halving() {
+        let mut internal = test_internal(4);
+        // stats.walk.count == 0 (even): default CB 2.0, base 0.5
+        let mut walker = Walker::new(&mut internal as *mut Internal, 100);
+        walker.populate_table(&internal, 3.0);
+        assert_eq!(walker.table[0], 1.0);
+        assert_eq!(walker.table[1], 0.5);
+        assert_eq!(walker.table[10], 0.5f64.powi(10));
+        assert!(walker.epsilon > 0.0);
+        assert_eq!(walker.score(0), 1.0);
+        assert_eq!(walker.score(10_000), walker.epsilon);
+        assert_eq!(walker.minimum, usize::MAX);
+        assert_eq!(walker.best_trail_pos, -1);
+        assert_eq!(walker.best_values.len(), 5);
+    }
+
+    #[test]
+    fn walker_table_size_based_cb_on_odd_round() {
+        let mut internal = test_internal(4);
+        internal.stats.walk.count = 1; // odd: use fitcbval(size)
+        let mut walker = Walker::new(&mut internal as *mut Internal, 100);
+        walker.populate_table(&internal, 3.0); // CB 2.5, base 0.4
+        assert_eq!(walker.table[0], 1.0);
+        assert!((walker.table[1] - 0.4).abs() < 1e-15);
+    }
+
+    #[test]
+    fn walker_save_walker_trail_keep_and_flush() {
+        let mut internal = test_internal(8);
+        let mut walker = Walker::new(&mut internal as *mut Internal, 100);
+        walker.flips = vec![1, -2, 3, -4];
+        walker.best_trail_pos = 2;
+        walker.save_walker_trail(&internal, true);
+        assert_eq!(walker.best_values[1], 1);
+        assert_eq!(walker.best_values[2], -1);
+        assert_eq!(walker.best_values[3], 0);
+        assert_eq!(walker.flips, vec![3, -4]);
+        assert_eq!(walker.best_trail_pos, 0);
+
+        walker.flips = vec![5, -6];
+        walker.best_trail_pos = 1;
+        walker.save_walker_trail(&internal, false);
+        assert_eq!(walker.best_values[5], 1);
+        assert_eq!(walker.flips, vec![5, -6]); // unchanged without keep
+    }
+
+    #[test]
+    fn walker_push_flipped_invalidates_at_trail_limit() {
+        let mut internal = test_internal(4); // trail limit = 4/4 + 1 = 2
+        let mut walker = Walker::new(&mut internal as *mut Internal, 100);
+        walker.best_trail_pos = 0;
+        walker.flips = vec![1, 2];
+        walker.push_flipped(&internal, 3);
+        assert!(walker.flips.is_empty());
+        assert_eq!(walker.best_trail_pos, -1);
+        // further flips are not recorded on the invalid trail
+        walker.push_flipped(&internal, 4);
+        assert!(walker.flips.is_empty());
+    }
+
+    #[test]
+    fn clause_or_binary_tagged_roundtrip() {
+        let internal = test_internal(10);
+        let binary = Box::into_raw(Box::new(Clause::new(1, false, 0, vec![-3, 5])));
+        let cob = ClauseOrBinary::from_clause_internal(&internal, binary);
+        assert!(cob.is_binary());
+        let tagged = cob.tagged_binary();
+        assert_eq!(tagged.lit(&internal), -3);
+        assert_eq!(tagged.other, 5);
+        assert_eq!(tagged.d, binary);
+
+        let cob2 = ClauseOrBinary::from_binary_parts(&internal, binary, 5, -3);
+        assert!(cob2.is_binary());
+        assert_eq!(cob2.tagged_binary().lit(&internal), 5);
+        assert_eq!(cob2.tagged_binary().other, -3);
+
+        let long = Box::into_raw(Box::new(Clause::new(2, false, 0, vec![1, -2, 3])));
+        let cob3 = ClauseOrBinary::from_clause_internal(&internal, long);
+        assert!(!cob3.is_binary());
+        assert_eq!(cob3.clause(), long);
+        assert_eq!(ClauseOrBinary::from_clause(long).clause(), long);
+    }
+
+    #[test]
+    fn ddfw_counter_binary_initialization() {
+        let binary = Box::into_raw(Box::new(Clause::new(1, false, 0, vec![-3, 5])));
+        let counter = DDFWCounter::new(1, DDFW_INVALID_POSITION, 3, binary, WalkerDDFW::BASE_WEIGHT);
+        assert!(counter.binary);
+        assert_eq!(counter.binary_clause.lit, -3);
+        assert_eq!(counter.binary_clause.other, 5);
+        assert_eq!(counter.always_clause, binary);
+        assert!(counter.satisfied());
+
+        let long = Box::into_raw(Box::new(Clause::new(2, false, 0, vec![1, -2, 3])));
+        let counter2 = DDFWCounter::new_with_invalid_pos(0, long, WalkerDDFW::BASE_WEIGHT);
+        assert!(!counter2.binary);
+        assert_eq!(counter2.clause, long);
+        assert!(!counter2.satisfied());
+        assert_eq!(counter2.pos, DDFW_INVALID_POSITION);
+    }
+
+    fn walk_test_internal(max_var: i32) -> Internal {
+        use crate::flags::Flags;
+        let mut internal = Internal::default();
+        let nvars = (max_var + 1) as usize;
+        internal.max_var = max_var;
+        let vals = vec![0i8; 2 * nvars].into_boxed_slice();
+        internal.vals = unsafe { (Box::into_raw(vals) as *mut i8).offset(nvars as isize) };
+        internal.marks = vec![0i8; nvars];
+        internal.ftab = vec![Flags::default(); nvars];
+        for f in internal.ftab.iter_mut() {
+            f.status = Flags::ACTIVE;
+        }
+        internal.vtab = vec![Var::default(); nvars];
+        internal.btab = vec![0; nvars];
+        internal.stab = vec![0.0; nvars];
+        internal.phases.saved = vec![-1i8; nvars];
+        internal.phases.forced = vec![0i8; nvars];
+        internal.phases.target = vec![0i8; nvars];
+        internal.phases.best = vec![0i8; nvars];
+        internal.phases.prev = vec![0i8; nvars];
+        internal.stats.active = max_var as i64;
+        internal.init_watches();
+        internal.set_mode(Mode::Search);
+        internal.set_mode(Mode::Walk);
+        internal
+    }
+
+    fn walk_add_clause(internal: &mut Internal, literals: Vec<i32>) -> *mut Clause {
+        internal.clause_id += 1;
+        let id = internal.clause_id;
+        let c = Box::into_raw(Box::new(Clause::new(id, false, 0, literals)));
+        let size = unsafe { (*c).size };
+        internal.clauses.push(c);
+        internal.stats.current.total += 1;
+        internal.stats.added.total += 1;
+        internal.stats.irrlits += size as i64;
+        internal.stats.current.irredundant += 1;
+        internal.stats.added.irredundant += 1;
+        internal.watch_clause(c);
+        c
+    }
+
+    fn walk_drop_clauses(internal: &mut Internal) {
+        for &c in internal.clauses.iter() {
+            unsafe { drop(Box::from_raw(c)) };
+        }
+        internal.clauses.clear();
+    }
+
+    fn saved_assignment_satisfies_all(internal: &Internal) -> bool {
+        for &c in internal.clauses.iter() {
+            let mut satisfied = false;
+            for lit in unsafe { (*c).literals.clone() } {
+                let var_val = internal.phases.saved[lit.unsigned_abs() as usize];
+                if (lit > 0 && var_val > 0) || (lit < 0 && var_val < 0) {
+                    satisfied = true;
+                }
+            }
+            if !satisfied {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn walk_round_finds_satisfying_assignment() {
+        let mut internal = walk_test_internal(3);
+        walk_add_clause(&mut internal, vec![1, 2]);
+        walk_add_clause(&mut internal, vec![2, 3]);
+        walk_add_clause(&mut internal, vec![1, 3]);
+        // saved phases are all -1 above, so the initial assignment
+        // falsifies all three binary clauses.
+        let res = internal.walk_round(1_000_000, false);
+        assert_eq!(res, 10); // minimum zero thus stop local search
+        assert_eq!(internal.stats.walk.count, 1);
+        assert_eq!(internal.stats.walk.minimum, 0);
+        assert!(internal.stats.walk.flips > 0);
+        assert_eq!(internal.level, 0);
+        for idx in 1..=3 {
+            assert_eq!(internal.val(idx), 0);
+        }
+        assert!(saved_assignment_satisfies_all(&internal));
+        walk_drop_clauses(&mut internal);
+    }
+
+    #[test]
+    fn walk_ddfw_round_finds_satisfying_assignment() {
+        let mut internal = walk_test_internal(3);
+        walk_add_clause(&mut internal, vec![1, 2]);
+        walk_add_clause(&mut internal, vec![2, 3]);
+        walk_add_clause(&mut internal, vec![1, 3]);
+        let res = internal.walk_ddfw_round(1_000_000, false);
+        assert_eq!(res, 10);
+        assert_eq!(internal.stats.walk.count, 1);
+        assert_eq!(internal.stats.walk.minimum, 0);
+        assert!(internal.stats.walk.flips > 0);
+        assert_eq!(internal.level, 0);
+        for idx in 1..=3 {
+            assert_eq!(internal.val(idx), 0);
+        }
+        assert!(saved_assignment_satisfies_all(&internal));
+        walk_drop_clauses(&mut internal);
+    }
+
+    #[test]
+    fn walk_round_on_unsatisfiable_core_keeps_minimum_one() {
+        // All eight sign combinations over three variables: every
+        // assignment falsifies exactly one clause, so the minimum
+        // number of broken clauses is exactly one.
+        let mut internal = walk_test_internal(3);
+        for mask in 0..8 {
+            let lits = vec![
+                if mask & 1 != 0 { 1 } else { -1 },
+                if mask & 2 != 0 { 2 } else { -2 },
+                if mask & 4 != 0 { 3 } else { -3 },
+            ];
+            walk_add_clause(&mut internal, lits);
+        }
+        let res = internal.walk_round(200_000, false);
+        assert_eq!(res, 0); // minimum non-zero thus potentially continue
+        assert_eq!(internal.stats.walk.minimum, 1);
+        assert_eq!(internal.level, 0);
+        for idx in 1..=3 {
+            assert_eq!(internal.val(idx), 0);
+        }
+        assert!(internal.watching());
+        walk_drop_clauses(&mut internal);
+    }
+
+    #[test]
+    fn ddfw_flip_and_transfer_keep_invariants() {
+        // Same unsatisfiable core as above on three variables, plus a
+        // repeated variable clause over a fourth variable.  Drive the
+        // walker manually so the debug `check_all` invariants (broken
+        // list, counters, occurrence lists, uvar list and the
+        // critical-weight bookkeeping) are verified after every flip
+        // and every weight transfer.
+        let mut internal = walk_test_internal(4);
+        for mask in 0..8 {
+            let lits = vec![
+                if mask & 1 != 0 { 1 } else { -1 },
+                if mask & 2 != 0 { 2 } else { -2 },
+                if mask & 4 != 0 { 3 } else { -3 },
+            ];
+            walk_add_clause(&mut internal, lits);
+        }
+        walk_add_clause(&mut internal, vec![1, 2, 4]);
+        walk_add_clause(&mut internal, vec![-1, -4, 3]);
+        for idx in 1..=4 {
+            internal.var_mut(idx).level = 2;
+            internal.set_val(idx, -1);
+        }
+
+        let mut walker = WalkerDDFW::new(&mut internal as *mut Internal, 1_000_000);
+        let mut failed = false;
+        assert!(walker.import_clauses(&mut internal, &mut failed));
+        assert!(!failed);
+        walker.check_all(&internal);
+        assert!(!walker.broken.is_empty());
+
+        let mut flips = 0;
+        let mut transfers = 0;
+        for _ in 0..500 {
+            if walker.broken.is_empty() {
+                break;
+            }
+            let (lit, gain) = walker.find_weight_reducing_variable(&internal);
+            if lit != 0 && gain > 0.1 {
+                walker.walk_ddfw_flip_lit(&mut internal, lit);
+                flips += 1;
+            } else {
+                walker.transfer_weights(&mut internal);
+                transfers += 1;
+            }
+            walker.check_all(&internal);
+        }
+        assert!(flips > 0);
+        assert!(transfers > 0);
+        walk_drop_clauses(&mut internal);
+    }
+
+    #[test]
+    fn ddfw_uvar_add_remove_swaps_with_back() {
+        let mut internal = test_internal(3);
+        let mut walker = WalkerDDFW::new(&mut internal as *mut Internal, 100);
+        walker.noccs_vars_in_broken = vec![0; 4];
+        walker.position_vars_in_broken = vec![DDFW_INVALID_POSITION; 4];
+
+        walker.add_uvar(&internal, -2);
+        walker.add_uvar(&internal, -2);
+        walker.add_uvar(&internal, 3);
+        assert_eq!(walker.vars_in_broken, vec![2, 3]);
+        assert_eq!(walker.uvar_count_ref(&internal, 2), 2);
+        assert_eq!(walker.uvar_count_ref(&internal, -3), 1);
+
+        walker.remove_uvar(&internal, 2);
+        assert_eq!(walker.vars_in_broken, vec![2, 3]);
+        assert_eq!(walker.uvar_count_ref(&internal, 2), 1);
+
+        walker.remove_uvar(&internal, 2);
+        assert_eq!(walker.vars_in_broken, vec![3]);
+        assert_eq!(walker.position_vars_in_broken[3], 0);
+        assert_eq!(walker.uvar_count_ref(&internal, 2), 0);
+    }
 }

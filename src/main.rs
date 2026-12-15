@@ -89,7 +89,6 @@ mod veripbtracer;
 mod version;
 mod vivify;
 mod walk;
-mod walk_full_occs;
 mod warmup;
 
 mod checker;
