@@ -3713,6 +3713,266 @@ mod tests {
         assert_eq!(solver.solve(), 20);
     }
 
+    // Id-aware LRAT validation for the tests below: original
+    // clauses are implicitly numbered 1..=cnf.len() (reserved ids);
+    // every derived line must use a fresh id, every chain id must
+    // reference an earlier clause, and every derived clause must
+    // be RUP/RAT.  With 'chain_restricted' the RUP/RAT check uses
+    // only the clauses named in the line's chain (LRAT chain
+    // semantics, as used by the restore test); otherwise it uses
+    // all clauses known so far (as in the 'clause.rs' LRAT tests),
+    // which is what the decompose equivalence chains require.
+    // Deletion lines are checked for known ids but do not remove
+    // clauses from the known set: restored original clauses are
+    // re-added silently (the LRAT tracer ignores original-clause
+    // notifications), so a restored clause may be referenced by
+    // later chains even if an earlier deletion named it.  If
+    // 'expect_chain_id' is set, some chain must reference that id.
+    fn lrat_check_ids(
+        cnf: &[Vec<i32>],
+        text: &str,
+        chain_restricted: bool,
+        expect_chain_id: Option<i64>,
+    ) {
+        use std::collections::HashMap;
+        let mut clauses: HashMap<i64, Vec<i32>> = HashMap::new();
+        for (i, c) in cnf.iter().enumerate() {
+            clauses.insert(i as i64 + 1, c.clone());
+        }
+        let mut derived = 0usize;
+        let mut empty = 0usize;
+        let mut chain_refs_restored = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            if toks.len() > 1 && toks[1] == "d" {
+                for t in &toks[2..] {
+                    let id: i64 = t.parse().unwrap();
+                    if id == 0 {
+                        break;
+                    }
+                    assert!(
+                        clauses.contains_key(&id),
+                        "LRAT deletion of unknown id {}: {}\nfull proof:\n{}",
+                        id,
+                        line,
+                        text
+                    );
+                }
+                continue;
+            }
+            if toks[0] == "d" {
+                for t in &toks[1..] {
+                    let id: i64 = t.parse().unwrap();
+                    if id == 0 {
+                        break;
+                    }
+                    assert!(
+                        clauses.contains_key(&id),
+                        "LRAT deletion of unknown id {}: {}\nfull proof:\n{}",
+                        id,
+                        line,
+                        text
+                    );
+                }
+                continue;
+            }
+            let nums: Vec<i64> = toks
+                .iter()
+                .map(|t| t.parse::<i64>().expect("bad LRAT token"))
+                .collect();
+            let id = nums[0];
+            assert!(id > 0, "non-positive LRAT id: {}", line);
+            assert!(
+                !clauses.contains_key(&id),
+                "duplicate LRAT id {} (internal clause id differs \
+                 from proof id): {}\nfull proof:\n{}",
+                id,
+                line,
+                text
+            );
+            let z = nums[1..]
+                .iter()
+                .position(|&v| v == 0)
+                .expect("LRAT line lacks clause terminator")
+                + 1;
+            let clause: Vec<i32> = nums[1..z].iter().map(|&v| v as i32).collect();
+            assert_eq!(nums.last(), Some(&0), "LRAT line lacks final 0: {}", line);
+            let chain: &[i64] = if nums.len() > z + 1 {
+                &nums[z + 1..nums.len() - 1]
+            } else {
+                &[]
+            };
+            for &ch in chain {
+                assert!(
+                    clauses.contains_key(&ch.abs()),
+                    "LRAT chain id {} unknown: {}\nfull proof:\n{}",
+                    ch,
+                    line,
+                    text
+                );
+                if Some(ch.abs()) == expect_chain_id {
+                    chain_refs_restored = true;
+                }
+            }
+            let check_clauses: Vec<Vec<i32>> = if chain_restricted {
+                chain
+                    .iter()
+                    .map(|&ch| clauses[&ch.abs()].clone())
+                    .collect()
+            } else {
+                clauses.values().cloned().collect()
+            };
+            assert!(
+                drat_rup(&check_clauses, &clause) || drat_rat(&check_clauses, &clause),
+                "LRAT clause {} {:?} not RUP/RAT w.r.t. {} {:?}\nfull proof:\n{}",
+                id,
+                clause,
+                if chain_restricted { "chain" } else { "known clauses" },
+                chain,
+                text
+            );
+            if clause.is_empty() {
+                empty += 1;
+            }
+            clauses.insert(id, clause);
+            derived += 1;
+        }
+        assert!(derived > 1, "LRAT proof not streamed: {:?}", text);
+        assert_eq!(empty, 1, "expected exactly one empty clause: {:?}", text);
+        if let Some(cid) = expect_chain_id {
+            assert!(
+                chain_refs_restored,
+                "no LRAT chain references clause id {}: {:?}",
+                cid,
+                text
+            );
+        }
+    }
+
+    #[test]
+    fn test_restore_clause_lrat_ids() {
+        // Non-shortened restore: after eliminating variable 1, adding
+        // (1 4) taints the witness -1 without falsifying any literal
+        // of (-1 3), so the clause is restored unchanged.  Upstream
+        // 'finish_added_clause_with_id(id, restore=true)' semantics
+        // require the new internal clause to carry the restored
+        // (original) id 2, matching the proof id; adding the units
+        // (1) and (-3) afterwards then derives the empty clause with
+        // a chain referencing id 2, and the whole LRAT proof must
+        // validate with consistent ids.
+        let cnf: Vec<Vec<i32>> = vec![
+            vec![1, 2],
+            vec![-1, 3],
+            vec![1, 4],
+            vec![1],
+            vec![-3],
+        ];
+        let path = proof_tmp_path("restore_lrat_ids");
+        let _ = std::fs::remove_file(&path);
+        let path_str = path.to_str().unwrap().to_string();
+
+        let mut solver = Solver::new();
+        assert!(solver.set("inprobing", 0));
+        assert!(solver.set("binary", 0));
+        assert!(solver.set("lrat", 1));
+        assert!(solver.trace_proof(&path_str));
+        solver.reserve_ids(cnf.len() as i64);
+        solver.clause(&[1, 2]);
+        solver.clause(&[-1, 3]);
+        assert_eq!(solver.simplify(1), 0);
+        assert!(
+            solver.internal_ref().stats.vars_all_elim
+                + solver.internal_ref().stats.vars_all_elim_fast
+                > 0,
+            "variable 1 was not eliminated during preprocessing"
+        );
+        assert_eq!(solver.solve(), 10);
+        // Taints the witness -1 of (-1 3) without falsifying it.
+        solver.clause(&[1, 4]);
+        assert_eq!(solver.solve(), 10);
+        // Proof-id assertion: the restored clause (-1 3), if still
+        // present as a live clause, must carry its original id 2.
+        for &c in solver.internal_ref().clauses.clone().iter() {
+            if unsafe { (*c).garbage } {
+                continue;
+            }
+            let mut literals = unsafe { (*c).literals.clone() };
+            literals.sort_unstable();
+            if literals == vec![-1, 3] {
+                assert_eq!(
+                    unsafe { (*c).id },
+                    2,
+                    "restored clause (-1 3) carries wrong internal id"
+                );
+            }
+        }
+        solver.clause(&[1]);
+        solver.clause(&[-3]);
+        assert_eq!(solver.solve(), 20);
+        solver.close_proof_trace(false);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        lrat_check_ids(&cnf, &text, true, Some(2));
+    }
+
+    #[test]
+    fn test_decompose_frozen_literal_lrat() {
+        // Solver-level version of the decompose frozen-literal
+        // branch: variable 2 is frozen through the Solver API, the
+        // SCC {1,2,3} is decomposed during simplification, and the
+        // resulting LRAT proof (including the real gate clauses for
+        // the frozen literal and the rewritten clause (1 4)) must
+        // validate with consistent ids once the formula is made
+        // unsatisfiable by the units (-1) and (-4).
+        let cnf: Vec<Vec<i32>> = vec![
+            vec![-1, 2],
+            vec![-2, 3],
+            vec![-3, 1],
+            vec![2, 4],
+            vec![-1],
+            vec![-4],
+        ];
+        let path = proof_tmp_path("decompose_frozen_lrat");
+        let _ = std::fs::remove_file(&path);
+        let path_str = path.to_str().unwrap().to_string();
+
+        let mut solver = Solver::new();
+        assert!(solver.set("inprobing", 0));
+        assert!(solver.set("preprocesslight", 0));
+        assert!(solver.set("quiet", 1));
+        assert!(solver.set("binary", 0));
+        assert!(solver.set("lrat", 1));
+        assert!(solver.trace_proof(&path_str));
+        solver.reserve_ids(cnf.len() as i64);
+        solver.clause(&[-1, 2]);
+        solver.clause(&[-2, 3]);
+        solver.clause(&[-3, 1]);
+        solver.clause(&[2, 4]);
+        solver.freeze(2);
+        // Activate the imported variables with a first (SAT) solve
+        // ('simplify' does not run 'decompose' for this formula:
+        // light preprocessing only decomposes after gate extraction
+        // or sweeping, and both are off here), then run one
+        // decomposition round directly on the internal state.
+        assert_eq!(solver.solve(), 10);
+        // The SAT solve leaves the internal decision level at the
+        // model; 'decompose_round' requires level 0.
+        solver.internal_mut().backtrack_without_updating_phases(0);
+        assert!(solver.internal_mut().decompose_round());
+        assert_eq!(solver.internal_ref().stats.decompositions, 1);
+        solver.clause(&[-1]);
+        solver.clause(&[-4]);
+        assert_eq!(solver.solve(), 20);
+        solver.close_proof_trace(false);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        lrat_check_ids(&cnf, &text, false, None);
+    }
+
     /*------------------------------------------------------------------*/
     // Proof tracing tests.  The DRAT checker below is a small
     // independent RUP/RAT checker (not part of the solver): it

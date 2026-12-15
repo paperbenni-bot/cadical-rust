@@ -498,24 +498,27 @@ impl Internal {
                                 assert!(!decomp.scc.is_empty());
                                 other = decomp.scc.pop().unwrap();
                                 unsafe { dfs_set_min(dfs, self.vlit(other), TRAVERSED) };
-                                if self.frozen(other) {
-                                    decomp.reprs[self.vlit(other)] = other;
-                                } else {
-                                    decomp.reprs[self.vlit(other)] = repr;
-                                    if other != repr {
-                                        decomp.substituted += 1;
-                                        crate::LOG!("literal {} in SCC of {}", other, repr);
-                                        if self.lrat {
-                                            assert!(self.mini_chain.is_empty());
-                                            self.flags_mut(repr).seen = true;
-                                            self.analyzed.push(repr);
-                                            // no need to reverse dfs_chain because this is
-                                            // handled by build_lrat_for_clause.
-                                            let chain =
-                                                self.decompose_analyze_binary_clauses(dfs, other);
-                                            decomp.dfs_chains[self.vlit(other)] = chain;
-                                            self.clear_analyzed_literals();
-                                        }
+                                // Upstream assigns the representative
+                                // unconditionally here (no frozen special
+                                // case); frozen literals are handled in
+                                // the equivalence loop below, where real
+                                // gate clauses are kept instead of proof
+                                // weakenings ('decompose.cpp' lines
+                                // 435-510 in legacy).
+                                decomp.reprs[self.vlit(other)] = repr;
+                                if other != repr {
+                                    decomp.substituted += 1;
+                                    crate::LOG!("literal {} in SCC of {}", other, repr);
+                                    if self.lrat {
+                                        assert!(self.mini_chain.is_empty());
+                                        self.flags_mut(repr).seen = true;
+                                        self.analyzed.push(repr);
+                                        // no need to reverse dfs_chain because this is
+                                        // handled by build_lrat_for_clause.
+                                        let chain =
+                                            self.decompose_analyze_binary_clauses(dfs, other);
+                                        decomp.dfs_chains[self.vlit(other)] = chain;
+                                        self.clear_analyzed_literals();
                                     }
                                 }
                                 if other == parent {
@@ -587,8 +590,13 @@ impl Internal {
         // stack to fix an assignment during 'extend'.
         // It is also necessary to do so for proper IDRUP/LIDRUP/Resolution proofs
         //
+        // For frozen literals we do the replacement (to be able to strengthen and
+        // subsume clauses), but keep the binary clauses. The replacement also
+        // practically make sure that only the representative gets bumped in
+        // various heuristics.  (Upstream comment in 'decompose_round'.)
         let size = 2 * (1 + std::cmp::max(self.max_var, 0) as usize);
         let mut decompose_ids: Vec<i64> = vec![0; size];
+        let mut frozen_binary_reasons: Vec<*mut Clause> = Vec::new();
 
         for idx in 1..=self.max_var {
             if decomp.substituted == 0 {
@@ -606,6 +614,7 @@ impl Internal {
             }
             assert!(!self.flags(other).eliminated());
             assert!(!self.flags(other).substituted());
+            let idx_frozen = self.frozen(idx);
 
             crate::LOG!("marking equivalence of {} and {}", idx, other);
             assert!(self.clause.is_empty());
@@ -617,20 +626,50 @@ impl Internal {
                 assert!(!self.lrat_chain.is_empty());
             }
 
-            self.clause_id += 1;
-            let id1 = self.clause_id;
-            if self.proof != 0 {
-                let proof = self.proof as *mut crate::proof::Proof;
-                let clause = self.clause.clone();
-                let chain = self.lrat_chain.clone();
-                unsafe {
-                    (*proof).add_derived_clause_literals(id1, false, &clause, &chain);
-                    (*proof).weaken_minus(id1, &clause);
+            let id1;
+            if idx_frozen {
+                // Upstream frozen branch: emit the derived clause
+                // (with the id 'new_clause' is about to allocate) but
+                // do not weaken it and do not push it on the extension
+                // stack; instead keep a real, watched gate clause in
+                // the clause database.
+                if self.proof != 0 {
+                    let proof = self.proof as *mut crate::proof::Proof;
+                    let clause = self.clause.clone();
+                    let chain = self.lrat_chain.clone();
+                    unsafe {
+                        (*proof).add_derived_clause_literals(
+                            self.clause_id + 1,
+                            false,
+                            &clause,
+                            &chain,
+                        );
+                    }
+                }
+                let c = self.new_clause(false, 1);
+                self.watch_clause(c);
+                crate::LOG!(c, "new clause for frozen literal {}", idx);
+                unsafe { (*c).gate = true };
+                id1 = unsafe { (*c).id };
+                assert_eq!(id1, self.clause_id);
+                frozen_binary_reasons.push(c);
+            } else {
+                self.clause_id += 1;
+                id1 = self.clause_id;
+                if self.proof != 0 {
+                    let proof = self.proof as *mut crate::proof::Proof;
+                    let clause = self.clause.clone();
+                    let chain = self.lrat_chain.clone();
+                    unsafe {
+                        (*proof).add_derived_clause_literals(id1, false, &clause, &chain);
+                        (*proof).weaken_minus(id1, &clause);
+                    }
+                }
+                if self.external != 0 {
+                    self.push_binary_clause_on_extension(id1, -idx, other);
                 }
             }
-            if self.external != 0 {
-                self.push_binary_clause_on_extension(id1, -idx, other);
-            }
+            assert!(id1 != 0);
 
             decompose_ids[self.vlit(-idx)] = id1;
 
@@ -645,20 +684,48 @@ impl Internal {
                 self.build_lrat_for_clause(&decomp.dfs_chains, false);
                 assert!(!self.lrat_chain.is_empty());
             }
-            self.clause_id += 1;
-            let id2 = self.clause_id;
-            if self.proof != 0 {
-                let proof = self.proof as *mut crate::proof::Proof;
-                let clause = self.clause.clone();
-                let chain = self.lrat_chain.clone();
-                unsafe {
-                    (*proof).add_derived_clause_literals(id2, false, &clause, &chain);
-                    (*proof).weaken_minus(id2, &clause);
+            let id2;
+            if idx_frozen {
+                // Upstream frozen branch (second direction): derived
+                // proof line only (no weaken, no extension push), and
+                // a real watched gate clause.
+                if self.proof != 0 {
+                    let proof = self.proof as *mut crate::proof::Proof;
+                    let clause = self.clause.clone();
+                    let chain = self.lrat_chain.clone();
+                    unsafe {
+                        (*proof).add_derived_clause_literals(
+                            self.clause_id + 1,
+                            false,
+                            &clause,
+                            &chain,
+                        );
+                    }
+                }
+                let c = self.new_clause(false, 1);
+                self.watch_clause(c);
+                crate::LOG!(c, "new clause for frozen literal {}", idx);
+                id2 = unsafe { (*c).id };
+                assert_eq!(id2, self.clause_id);
+                unsafe { (*c).gate = true };
+                frozen_binary_reasons.push(c);
+            } else {
+                self.clause_id += 1;
+                id2 = self.clause_id;
+                if self.proof != 0 {
+                    let proof = self.proof as *mut crate::proof::Proof;
+                    let clause = self.clause.clone();
+                    let chain = self.lrat_chain.clone();
+                    unsafe {
+                        (*proof).add_derived_clause_literals(id2, false, &clause, &chain);
+                        (*proof).weaken_minus(id2, &clause);
+                    }
+                }
+                if self.external != 0 {
+                    self.push_binary_clause_on_extension(id2, idx, -other);
                 }
             }
-            if self.external != 0 {
-                self.push_binary_clause_on_extension(id2, idx, -other);
-            }
+            assert!(id2 != 0);
             decompose_ids[self.vlit(idx)] = id2;
             // TODO: tracer->notify_equivalence (eidx, eother); the Rust port
             // does not have a common tracer base object yet.
@@ -709,6 +776,12 @@ impl Internal {
             assert!(self.lrat_chain.is_empty());
             assert!(self.analyzed.is_empty());
             let mut satisfied = false;
+            // Gate clauses (in particular the frozen equivalence
+            // clauses created above) are not rewritten; their
+            // 'gate' flag is cleared again after this loop.
+            if unsafe { (*c).gate } {
+                continue;
+            }
 
             for k in 0..size {
                 if satisfied {
@@ -867,6 +940,11 @@ impl Internal {
                 if !self.active(idx) {
                     continue;
                 }
+                // Frozen equivalence clauses are real gate clauses
+                // and must not be deleted from the proof.
+                if self.frozen(idx) {
+                    continue;
+                }
                 let id1 = decompose_ids[self.vlit(-idx)];
                 if id1 == 0 {
                     continue;
@@ -891,6 +969,10 @@ impl Internal {
                 unsafe { (*proof).delete_clause(id2, false, &clause) };
                 self.clause.clear();
             }
+        }
+
+        for &c in frozen_binary_reasons.iter() {
+            unsafe { (*c).gate = false };
         }
 
         if !self.unsat && !postponed_garbage.is_empty() {
@@ -938,7 +1020,7 @@ impl Internal {
             }
             assert!(!self.flags(other).eliminated());
             assert!(!self.flags(other).substituted());
-            if !self.flags(other).fixed() {
+            if !self.flags(other).fixed() && !self.frozen(idx) {
                 self.mark_substituted(idx);
             }
         }
@@ -951,6 +1033,9 @@ impl Internal {
             self.unsat || (decomp.substituted > 0 && (new_unit || new_binary_clause));
         let verbose = if self.opts.reportall == 0 && !success { 1 } else { 0 };
         self.report('d', verbose);
+        if success {
+            self.new_binary_since_dedup = true;
+        }
 
         // STOP_SIMPLIFIER (decompose, DECOMP): time profiling is not ported
         // yet.
@@ -1085,6 +1170,54 @@ mod tests {
             assert_eq!(literals, vec![1, 4]);
         }
         assert_eq!(num_clauses, 1);
+    }
+
+    #[test]
+    fn test_decompose_frozen_literal_gate_clauses() {
+        // Upstream frozen-literal branch of 'decompose_round': with
+        // variable 2 frozen, the replacement by the representative 1
+        // still happens in ordinary clauses (so (2 4) becomes (1 4)
+        // and 3 is substituted by 1), but the equivalences of the
+        // frozen literal are kept as real watched gate clauses
+        // instead of weakened proof-only clauses, and the frozen
+        // variable is not marked substituted.
+        let mut internal = new_internal(4);
+        internal.lrat = true;
+        let nvars = (4 + 1) as usize;
+        internal.unit_clauses_idx = vec![0; 2 * nvars];
+        add_clause(&mut internal, vec![-1, 2]);
+        add_clause(&mut internal, vec![-2, 3]);
+        add_clause(&mut internal, vec![-3, 1]);
+        add_clause(&mut internal, vec![2, 4]);
+        internal.freeze(2);
+        assert!(internal.frozen(2));
+
+        assert!(internal.decompose_round());
+        assert!(!internal.unsat);
+
+        // Frozen variable 2 stays active and is not substituted;
+        // non-frozen variable 3 is substituted by representative 1.
+        assert!(internal.flags(2).active());
+        assert!(!internal.flags(2).substituted());
+        assert!(internal.flags(3).substituted());
+        assert!(internal.flags(1).active());
+
+        let mut live: Vec<Vec<i32>> = Vec::new();
+        for &c in internal.clauses.clone().iter() {
+            if unsafe { (*c).garbage } {
+                continue;
+            }
+            // The 'gate' flags of the frozen equivalence clauses
+            // must have been cleared again at the end of the round.
+            assert!(!unsafe { (*c).gate });
+            let mut literals = unsafe { (*c).literals.clone() };
+            literals.sort_unstable();
+            live.push(literals);
+        }
+        live.sort();
+        // (2 4) rewritten to (1 4); frozen equivalences (1 -2) and
+        // (2 -1) kept as real clauses; the SCC clauses are garbage.
+        assert_eq!(live, vec![vec![-2, 1], vec![-1, 2], vec![1, 4]]);
     }
 
     /// Differential testing harness.

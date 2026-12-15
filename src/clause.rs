@@ -194,45 +194,31 @@ impl Internal {
     }
 
     /// Allocate a new clause with the literals of the global 'clause'
-    /// ('new_clause' in C++).
+    /// ('new_clause' in C++ with the default 'new_id = 0').
     ///
     /// Upstream 'new_clause(red, glue, new_id)' uses the explicit
     /// 'new_id' when it is non-zero and otherwise allocates
-    /// '++clause_id'.  The only upstream explicit-id caller is
-    /// 'add_new_original_clause' (ported in 'solver.rs' as
-    /// 'solver_add_new_original_clause'), which pre-allocates the
-    /// clause id itself (a reserved original id, or '++clause_id'
-    /// for a shortened clause, whose proof line has already been
-    /// emitted with that id) and then calls this two-argument form.
-    /// To keep proof ids and internal clause ids in sync for that
-    /// caller without changing its call site, a call made while an
-    /// original clause is being added (the 'original' buffer is
-    /// still populated and not yet cleared by the caller) reuses
-    /// the pre-allocated id instead of incrementing again:
-    /// 'clause_id' itself when the clause was shortened (the
-    /// caller already incremented it to the new id, detectable as
-    /// 'original' being longer than the filtered 'clause'), the
-    /// reserved 'original_id' for a non-shortened clause in the
-    /// reserved range, and 'clause_id' for a non-shortened clause
-    /// whose id came from '++clause_id' in 'add_original_lit'.
-    /// All derived-clause callers run with an empty 'original'
-    /// buffer and keep the upstream fresh-id semantics.  (The
-    /// restored-clause path through 'finish_added_clause_with_id'
-    /// passes its old id only via the proof call in 'restore.rs',
-    /// which 'Internal' does not retain, so a non-shortened
-    /// restored clause gets 'clause_id' here instead of its old
-    /// id; see the gap note in 'solver.rs'.)
+    /// '++clause_id' (legacy/src/clause.cpp line 92).  The explicit
+    /// form is used by 'add_new_original_clause' (ported in
+    /// 'solver.rs' as 'solver_add_new_original_clause'), which is
+    /// also the finish path for restored clauses
+    /// ('Internal::finish_added_clause_with_id' with 'restore =
+    /// true' in legacy/src/internal.cpp, called from 'restore.rs'
+    /// here with the clause's original id): it passes the
+    /// pre-allocated / restored id explicitly via
+    /// 'new_clause_with_id' below, so the internal clause id
+    /// always equals the proof id.  In particular a
+    /// non-shortened restored clause carries its restored id,
+    /// while a shortened one carries the fresh '++clause_id' its
+    /// derived proof line was emitted with.  This two-argument
+    /// form therefore always allocates a fresh id, exactly as
+    /// upstream; it must not guess an id from the 'original'
+    /// buffer, since that buffer does not retain the restored
+    /// clause's id and guessing would make the internal id
+    /// differ from the proof id (breaking LRAT chains that
+    /// reference restored clauses).
     pub fn new_clause(&mut self, red: bool, glue: i32) -> *mut Clause {
-        let explicit_id = if self.original.is_empty() {
-            0
-        } else if self.original.len() > self.clause.len() {
-            self.clause_id
-        } else if self.original_id < self.reserved_ids {
-            self.original_id
-        } else {
-            self.clause_id
-        };
-        self.new_clause_with_id(red, glue, explicit_id)
+        self.new_clause_with_id(red, glue, 0)
     }
 
     /// ('new_clause' in C++ with an explicit 'new_id'; zero means
@@ -262,6 +248,10 @@ impl Internal {
             self.stats.irredundant_literals += size as i64;
             self.stats.clauses_now_irr += 1;
             self.stats.clauses_irredundant += 1;
+        }
+
+        if size == 2 {
+            self.new_binary_since_dedup = true;
         }
 
         self.clauses.push(ptr);

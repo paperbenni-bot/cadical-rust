@@ -132,7 +132,15 @@ impl Internal {
         // external clause to the proof (if any), add the clause from
         // 'original' to the clause database, and clear 'original'.
         // The clause-adding part is the solver layer's
-        // 'solver_add_new_original_clause' (see 'solver.rs').
+        // 'solver_add_new_original_clause' (see 'solver.rs'), which
+        // threads 'id' through to 'new_clause_with_id' (upstream
+        // 'new_clause(red, glue, new_id)' with an explicit id): a
+        // non-shortened restored clause therefore carries its
+        // restored id as internal clause id, matching the proof id,
+        // while a shortened clause gets the fresh '++clause_id' its
+        // derived proof line was emitted with.  The id must not be
+        // recovered from the 'original'/'clause' buffers in the
+        // two-argument 'new_clause' (see 'clause.rs').
         if self.proof != 0 {
             let eclause = self.eclause.clone();
             let proof = self.proof as *mut crate::proof::Proof;
