@@ -5,8 +5,13 @@ use crate::internal::Internal;
 
 impl Internal {
     pub fn reset_shrinkable(&mut self) {
-        let shrinkable = self.shrinkable.clone();
-        for &lit in &shrinkable {
+        // Index loop over a snapshot length instead of cloning:
+        // the loop only clears a flag per literal and never pushes
+        // to 'shrinkable' (upstream iterates the vector directly;
+        // the caller clears the vector afterwards).
+        let n = self.shrinkable.len();
+        for i in 0..n {
+            let lit = self.shrinkable[i];
             crate::LOG!("resetting lit {}", lit);
             let f = self.flags_mut(lit);
             assert!(f.shrinkable);
@@ -37,8 +42,13 @@ impl Internal {
             let _ = (blevel, minimized_start);
         }
 
-        let shrinkable = self.shrinkable.clone();
-        for &lit in &shrinkable {
+        // Index loop over a snapshot length instead of cloning:
+        // the loop pushes to 'minimized', never to 'shrinkable', so
+        // the snapshot length and the entries stay exactly as at
+        // entry (upstream iterates the vector directly).
+        let n = self.shrinkable.len();
+        for i in 0..n {
+            let lit = self.shrinkable[i];
             {
                 let f = self.flags_mut(lit);
                 assert!(f.shrinkable);
@@ -243,8 +253,18 @@ impl Internal {
         let reason = self.var(uip).reason as *mut Clause;
         if resolve_large_clauses || unsafe { (*reason).size == 2 } {
             crate::LOG!(reason, "resolving with reason");
-            let c_lits = unsafe { (*reason).literals.clone() };
-            for &lit in &c_lits {
+            // Snapshot ptr+len instead of cloning: 'shrink_literal'
+            // on the other literals only sets flags, pushes to
+            // 'shrinkable' / 'reap', or (recursively, via
+            // 'minimize_literal' / external-reason learning for that
+            // literal) touches that literal's own, different reason
+            // clause -- it never shrinks this reason clause.
+            let (lits_ptr, lits_len) = unsafe {
+                let lits = &(*reason).literals;
+                (lits.as_ptr(), lits.len())
+            };
+            for i in 0..lits_len {
+                let lit = unsafe { *lits_ptr.add(i) };
                 if lit == uip {
                     continue;
                 }
@@ -457,12 +477,10 @@ impl Internal {
                 let rank = !(((v.level as u64) << 32) | (v.trail as u64));
                 pairs.push((rank, lit));
             }
-            crate::radix::msort(
-                self.opts.radixsortlim as usize,
-                &mut pairs,
-                |p| p.0,
-                |a, b| a.0 < b.0,
-            );
+            // Pair specialization (rank already in '.0'); the pairs
+            // vec stays a local alloc as there is no sort scratch
+            // field on 'Internal' ('internal.rs' out of scope here).
+            crate::radix::msort_pairs(self.opts.radixsortlim as usize, &mut pairs);
             for (i, &(_, l)) in pairs.iter().enumerate() {
                 self.clause[i] = l;
             }

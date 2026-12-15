@@ -197,12 +197,12 @@ impl Internal {
                 .zip(bumped.iter())
                 .map(|(&l, &b)| (b as u64, l))
                 .collect();
-            crate::radix::msort(
-                self.opts.radixsortlim as usize,
-                &mut pairs,
-                |p| p.0,
-                |a, b| a.0 < b.0,
-            );
+            // Pair specialization: rank is already in '.0'; the
+            // stable radix sort keeps the relative order of bumped
+            // timestamps that tie.  (No reusable sort scratch field
+            // exists on 'Internal', and 'internal.rs' is out of
+            // scope here, so the pairs vec remains a local alloc.)
+            crate::radix::msort_pairs(self.opts.radixsortlim as usize, &mut pairs);
             for (i, &(_, l)) in pairs.iter().enumerate() {
                 self.analyzed[i] = l;
             }
@@ -227,8 +227,15 @@ impl Internal {
         let mut res = 0;
         self.stats.clause_recompute_glue += 1;
         let stamp = self.stats.clause_recompute_glue;
-        let lits = unsafe { (*c).literals.clone() };
-        for &lit in &lits {
+        // Snapshot ptr+len instead of cloning the literals 'Vec': this
+        // loop makes no call that mutates (or shrinks) the clause, it
+        // only reads variable levels and writes 'gtab'.
+        let (lits_ptr, lits_len) = unsafe {
+            let lits = &(*c).literals;
+            (lits.as_ptr(), lits.len())
+        };
+        for i in 0..lits_len {
+            let lit = unsafe { *lits_ptr.add(i) };
             assert!(self.val(lit) != 0);
             let level = self.var(lit).level;
             assert!(self.gtab[level as usize] <= stamp);
@@ -381,11 +388,23 @@ impl Internal {
         assert!(!reason.is_null());
         assert!(reason != self.external_reason);
         self.bump_clause(reason);
-        let (id, r_lits) = unsafe { ((*reason).id, (*reason).literals.clone()) };
+        let id = unsafe { (*reason).id };
+        // Snapshot ptr+len instead of cloning the literals 'Vec'.
+        // 'analyze_literal' on the other literals cannot shrink this
+        // clause: it only marks literals seen, pushes to 'clause' /
+        // 'analyzed', or (for a literal whose reason is the external
+        // reason) learns that literal's external reason -- a clause
+        // different from this one, since a clause is the reason of
+        // exactly its one implied literal ('lit', which is skipped).
+        let (lits_ptr, lits_len) = unsafe {
+            let lits = &(*reason).literals;
+            (lits.as_ptr(), lits.len())
+        };
         if self.lrat {
             self.lrat_chain.push(id);
         }
-        for &other in &r_lits {
+        for i in 0..lits_len {
+            let other = unsafe { *lits_ptr.add(i) };
             if other != lit {
                 self.analyze_literal(other, open, resolvent_size, antecedent_size);
             }
@@ -437,8 +456,17 @@ impl Internal {
             self.stats.ticks_search_unstable += 1;
         }
         self.stats.ticks += 1;
-        let r_lits = unsafe { (*reason).literals.clone() };
-        for &other in &r_lits {
+        // Snapshot ptr+len instead of cloning: the nested calls below
+        // ('bump_also_reason_literal' and the recursion on '-other')
+        // only mark literals seen and push to 'analyzed'; they never
+        // shrink any clause, and the recursion walks the reason of
+        // 'other' (a different implied literal), not this clause.
+        let (lits_ptr, lits_len) = unsafe {
+            let lits = &(*reason).literals;
+            (lits.as_ptr(), lits.len())
+        };
+        for i in 0..lits_len {
+            let other = unsafe { *lits_ptr.add(i) };
             if other == lit {
                 continue;
             }
@@ -481,8 +509,14 @@ impl Internal {
         let depth_limit = self.opts.bumpreasondepth + self.stable as i32;
         let saved_analyzed = self.analyzed.len();
         let analyzed_limit = saved_analyzed * self.opts.bumpreasonlimit as usize;
-        let clause = self.clause.clone();
-        for &lit in &clause {
+        // Snapshot ptr+len of 'self.clause' instead of cloning it:
+        // 'bump_also_reason_literals' only marks literals seen and
+        // pushes to 'analyzed'; it never pushes to, truncates or
+        // reallocates 'clause', so the snapshot stays valid and the
+        // iterated literals are exactly those present at entry.
+        let (clause_ptr, clause_len) = (self.clause.as_ptr(), self.clause.len());
+        for i in 0..clause_len {
+            let lit = unsafe { *clause_ptr.add(i) };
             if self.analyzed.len() <= analyzed_limit {
                 self.bump_also_reason_literals(-lit, depth_limit, analyzed_limit);
             } else {
@@ -510,7 +544,10 @@ impl Internal {
 
     pub fn clear_unit_analyzed_literals(&mut self) {
         crate::LOG!("clearing {} unit analyzed literals", self.unit_analyzed.len());
-        let unit_analyzed = self.unit_analyzed.clone();
+        // 'mem::take' the vec (zero alloc, capacity retained on
+        // put-back) instead of cloning: the loop only clears flags
+        // and pushes nothing onto 'unit_analyzed'.
+        let mut unit_analyzed = std::mem::take(&mut self.unit_analyzed);
         for &lit in &unit_analyzed {
             assert!(self.flags(lit).seen);
             assert!(self.var(lit).level == 0);
@@ -520,12 +557,15 @@ impl Internal {
             assert!(!f.poison);
             assert!(!f.removable);
         }
-        self.unit_analyzed.clear();
+        unit_analyzed.clear();
+        self.unit_analyzed = unit_analyzed;
     }
 
     pub fn clear_analyzed_literals(&mut self) {
         crate::LOG!("clearing {} analyzed literals", self.analyzed.len());
-        let analyzed = self.analyzed.clone();
+        // 'mem::take' instead of cloning (see above): the loop only
+        // clears flags and pushes nothing onto 'analyzed'.
+        let mut analyzed = std::mem::take(&mut self.analyzed);
         for &lit in &analyzed {
             assert!(self.flags(lit).seen);
             self.flags_mut(lit).seen = false;
@@ -534,18 +574,22 @@ impl Internal {
             assert!(!f.poison);
             assert!(!f.removable);
         }
-        self.analyzed.clear();
+        analyzed.clear();
+        self.analyzed = analyzed;
     }
 
     pub fn clear_analyzed_levels(&mut self) {
         crate::LOG!("clearing {} analyzed levels", self.levels.len());
-        let levels = self.levels.clone();
+        // 'mem::take' instead of cloning (see above): the loop only
+        // resets control frames and pushes nothing onto 'levels'.
+        let mut levels = std::mem::take(&mut self.levels);
         for &l in &levels {
             if (l as usize) < self.control.len() {
                 self.control[l as usize].reset();
             }
         }
-        self.levels.clear();
+        levels.clear();
+        self.levels = levels;
     }
 
     /*------------------------------------------------------------------*/
@@ -579,12 +623,7 @@ impl Internal {
                 let rank = !(((v.level as u64) << 32) | (v.trail as u64));
                 pairs.push((rank, lit));
             }
-            crate::radix::msort(
-                self.opts.radixsortlim as usize,
-                &mut pairs,
-                |p| p.0,
-                |a, b| a.0 < b.0,
-            );
+            crate::radix::msort_pairs(self.opts.radixsortlim as usize, &mut pairs);
             for (i, &(_, l)) in pairs.iter().enumerate() {
                 self.clause[i] = l;
             }
@@ -609,8 +648,14 @@ impl Internal {
         let mut res = 0;
 
         let conflict = self.conflict;
-        let c_lits = unsafe { (*conflict).literals.clone() };
-        for &lit in &c_lits {
+        // Snapshot ptr+len instead of cloning: the loop only reads
+        // variable levels, so the conflict cannot be shrunk here.
+        let (lits_ptr, lits_len) = unsafe {
+            let lits = &(*conflict).literals;
+            (lits.as_ptr(), lits.len())
+        };
+        for i in 0..lits_len {
+            let lit = unsafe { *lits_ptr.add(i) };
             let tmp = self.var(lit).level;
             if tmp == self.level {
                 *forced = lit;
@@ -638,8 +683,16 @@ impl Internal {
 
         *forced = 0;
 
-        let c_lits = unsafe { (*conflict).literals.clone() };
-        for &lit in &c_lits {
+        // Snapshot ptr+len instead of cloning: this counting loop
+        // only reads levels.  The literal reordering below (which
+        // mutates the conflict in place) starts only after it ends,
+        // and re-reads the literals through its own raw pointer.
+        let (lits_ptr, lits_len) = unsafe {
+            let lits = &(*conflict).literals;
+            (lits.as_ptr(), lits.len())
+        };
+        for i in 0..lits_len {
+            let lit = unsafe { *lits_ptr.add(i) };
             let tmp = self.var(lit).level;
             if tmp > res {
                 res = tmp;
@@ -733,7 +786,11 @@ impl Internal {
         if s > t {
             return false;
         }
-        a < b
+        // Upstream tie-break ('score_smaller::operator()' in
+        // legacy/src/internal.hpp): 'return a > b' on equal scores.
+        // This previously read 'a < b' here, diverging from upstream
+        // (and from 'score.rs' / 'restart.rs'); fixed to match.
+        a > b
     }
 
     pub fn determine_actual_backtrack_level(&mut self, jump: i32) -> i32 {
@@ -852,17 +909,25 @@ impl Internal {
             if c == d {
                 continue;
             }
-            let (garbage, redundant, d_lits) = unsafe {
-                ((*d).garbage, (*d).redundant, (*d).literals.clone())
-            };
+            let (garbage, redundant) =
+                unsafe { ((*d).garbage, (*d).redundant) };
             if garbage {
                 continue;
             }
             if !redundant {
                 continue;
             }
+            // Snapshot ptr+len of the candidate instead of cloning:
+            // the inner loop only reads marks, and 'mark_garbage(d)'
+            // below runs only after it has finished (it does not
+            // shrink literal lists in any case).
+            let (d_ptr, d_len) = unsafe {
+                let lits = &(*d).literals;
+                (lits.as_ptr(), lits.len())
+            };
             let mut needed = unsafe { (*c).size };
-            for &lit in &d_lits {
+            for i in 0..d_len {
+                let lit = unsafe { *d_ptr.add(i) };
                 if self.marked_lit(lit) <= 0 {
                     continue;
                 }
@@ -1137,8 +1202,15 @@ impl Internal {
 
             let mut res = 0;
 
-            let r_lits = unsafe { (*reason).literals.clone() };
-            for &other in &r_lits {
+            // Snapshot ptr+len instead of cloning: this inner loop
+            // only reads levels.  'learn_unit_clause' /
+            // 'mark_garbage(reason)' below run after it finishes.
+            let (lits_ptr, lits_len) = unsafe {
+                let lits = &(*reason).literals;
+                (lits.as_ptr(), lits.len())
+            };
+            for i in 0..lits_len {
+                let other = unsafe { *lits_ptr.add(i) };
                 if other == lit {
                     continue;
                 }
@@ -1326,8 +1398,18 @@ impl Internal {
                 && resolvent_size < antecedent_size
             {
                 assert!(reason != self.conflict);
-                let r_lits = unsafe { (*reason).literals.clone() };
-                let other = r_lits[0] ^ r_lits[1] ^ uip;
+                // Only the first two literals are needed, and only
+                // before 'on_the_fly_strengthen' below -- which DOES
+                // shrink/reorder this very clause.  Snapshot those
+                // two values into a scalar first (the exact
+                // pre-call-copy semantics the old clone provided for
+                // the only later use, 'other'); no pointer into the
+                // clause is held across the call.
+                let (first, second) = unsafe {
+                    let lits = &(*reason).literals;
+                    (*lits.as_ptr(), *lits.as_ptr().add(1))
+                };
+                let other = first ^ second ^ uip;
                 assert!(other != uip);
                 reason = self.on_the_fly_strengthen(reason, uip);
                 if self.opts.bump != 0 {

@@ -61,8 +61,17 @@ impl Internal {
             reason = r;
         }
         assert!(reason != self.external_reason);
-        let r_lits = unsafe { (*reason).literals.clone() };
-        for &other in &r_lits {
+        // Snapshot ptr+len instead of cloning: the recursive call
+        // only sets removable/poison flags and pushes to 'minimized';
+        // a nested literal's reason is a different clause (a clause
+        // is the reason of exactly its one implied literal, 'lit',
+        // which is skipped), and nothing here shrinks clauses.
+        let (lits_ptr, lits_len) = unsafe {
+            let lits = &(*reason).literals;
+            (lits.as_ptr(), lits.len())
+        };
+        for i in 0..lits_len {
+            let other = unsafe { *lits_ptr.add(i) };
             if !res {
                 break;
             }
@@ -93,12 +102,10 @@ impl Internal {
             let trail = self.var(lit).trail;
             pairs.push((trail as u64, lit));
         }
-        crate::radix::msort(
-            self.opts.radixsortlim as usize,
-            &mut pairs,
-            |p| p.0,
-            |a, b| a.0 < b.0,
-        );
+        // Pair specialization (rank already in '.0'); the pairs vec
+        // stays a local alloc as there is no sort scratch field on
+        // 'Internal' ('internal.rs' is out of scope here).
+        crate::radix::msort_pairs(self.opts.radixsortlim as usize, &mut pairs);
         for (i, &(_, l)) in pairs.iter().enumerate() {
             self.clause[i] = l;
         }
@@ -188,7 +195,14 @@ impl Internal {
             self.flags_mut(idx).added = true;
             let reason = self.var(idx).reason as *mut Clause;
             assert!(!reason.is_null() && self.flags(idx).removable);
-            let r_lits = unsafe { (*reason).literals.clone() };
+            // Snapshot ptr+len instead of cloning: this loop only
+            // pushes onto the external 'stack'; no clause is mutated
+            // or shrunk while walking the reason graph (proof-
+            // critical ids below are read from the clause itself).
+            let (lits_ptr, lits_len) = unsafe {
+                let lits = &(*reason).literals;
+                (lits.as_ptr(), lits.len())
+            };
             crate::LOG!(
                 reason,
                 "LRAT chain for lit {} at depth {} by going over",
@@ -196,7 +210,8 @@ impl Internal {
                 stack.len()
             );
             stack.push(-idx);
-            for &other in &r_lits {
+            for i in 0..lits_len {
+                let other = unsafe { *lits_ptr.add(i) };
                 if other == idx {
                     continue;
                 }
@@ -208,7 +223,10 @@ impl Internal {
 
     pub fn clear_minimized_literals(&mut self) {
         crate::LOG!("clearing {} minimized literals", self.minimized.len());
-        let minimized = self.minimized.clone();
+        // 'mem::take' instead of cloning (zero alloc, capacity
+        // retained on put-back): the loops only clear flags and
+        // push nothing onto 'minimized'.
+        let mut minimized = std::mem::take(&mut self.minimized);
         for &lit in &minimized {
             let f = self.flags_mut(lit);
             f.poison = false;
@@ -224,6 +242,7 @@ impl Internal {
             f.shrinkable = false;
             f.added = false;
         }
-        self.minimized.clear();
+        minimized.clear();
+        self.minimized = minimized;
     }
 }
