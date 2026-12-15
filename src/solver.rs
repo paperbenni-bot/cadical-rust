@@ -55,22 +55,26 @@
 //    through 'Proof' (which now dispatches to the tracers); in
 //    DRAT-only mode the technique is simply skipped, which is
 //    sound and only loses preprocessing strength.
-//  * Variable activation is eager: there is no 'imports' list in this
-//    port, so a newly internalized variable is marked active (the
-//    C++ 'mark_declared' + 'mark_active' pair folded into one step;
-//    both helpers exist on 'Internal'), enqueued and pushed to the
-//    score heap immediately (at 'internalize' time, as in 'factor.rs'
-//    'init_new_var') instead of at the next 'solve'/'decide' call via
-//    'activating_all_new_imported_literals'.  The externally visible
-//    effect at 'solve' time is the same.
+//  * Variable activation is deferred, as upstream post-3.1.0: a newly
+//    internalized variable is *declared* ('Internal::declare_variable',
+//    status 'DECLARED', queued in 'Internal::imports') and only
+//    *activated* (marked active, enqueued and pushed to the score
+//    heap) by 'Internal::activating_all_new_imported_literals' at the
+//    next 'propagate'/'decide'/'solve' entry (or immediately for the
+//    external-propagator paths in 'External::add'/'phase'/'unphase'/
+//    'add_observed_var').  One deviation remains: internally created
+//    extension variables from 'factor.rs' ('init_new_var') are still
+//    activated eagerly there, bypassing 'imports'.
 //  * The 'varinitswitch'/'varswitchscale' options (the 'ExtToInt'
 //    hash-table switch thresholds) exist in 'options.rs', but the
-//    mapping here is a plain 'Vec', so the special-case update in
-//    'Solver::set' for "varinitswitch" is a no-op.  Likewise the
-//    'varindexorder'/'varprioritizefirst'/'varprioritizeswap' and
-//    'varkeepname' options are not acted on here; internal variables
-//    are numbered sequentially in order of first use and enqueued at
-//    the end, which are the legacy defaults.
+//    mapping here is a plain 'Vec' (the 'ExtToInt' struct in
+//    'exttoint.rs' is standalone), so the special-case update in
+//    'Solver::set' for "varinitswitch" is a no-op.  Likewise
+//    'varkeepname' is not acted on here; internal variables are
+//    numbered sequentially in order of first use.  The
+//    'varindexorder'/'varprioritizefirst'/'varprioritizeswap' options
+//    are acted on in 'activating_all_new_imported_literals'/
+//    'init_enqueue' in 'internal.rs'.
 //  * 'checkfrozen'/'moltentab' (the 'External' molten-literal table)
 //    is kept on 'Solver' itself instead of on 'Internal'.
 //  * 'External::original' (the saved external clauses used only for
@@ -104,7 +108,6 @@ use crate::flags::Flags;
 use crate::internal::Internal;
 use crate::options::Options;
 use crate::queue::Link;
-use crate::var::Var;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(i32)]
@@ -294,9 +297,10 @@ fn solver_reset_extended(internal: &mut Internal) {
 }
 
 /// Enqueue a freshly activated variable at the end of the decision
-/// queue and push it to the score heap ('init_enqueue' in
-/// legacy/src/queue.cpp, default branch; the 'varprioritizeswap'
-/// branch needs an option that 'options.rs' does not have).
+/// queue and push it to the score heap (private copy of the default
+/// branch of 'init_enqueue' in legacy/src/queue.cpp, used by the
+/// immediate 'solver_reactivate' below; deferred activation uses
+/// 'Internal::init_enqueue').
 fn solver_enqueue_new_var(internal: &mut Internal, idx: i32) {
     internal.stats.vars_bumped += 1;
     internal.btab[idx as usize] = internal.stats.vars_bumped;
@@ -307,141 +311,12 @@ fn solver_enqueue_new_var(internal: &mut Internal, idx: i32) {
     }
 }
 
-/// Grow all internal per-variable tables so that indices up to
-/// 'new_max_var' are valid ('Internal::enlarge'/'reserve_vars' in
-/// legacy/src/internal.cpp, allocation part only: 'max_var' and the
-/// variable statistics are updated by 'solver_declare_variable').
-fn solver_enlarge_tables(internal: &mut Internal, new_max_var: i32) {
-    assert!(new_max_var >= 0);
-    let was_first = internal.vsize == 0;
-    let mut new_vsize = if internal.vsize > 0 {
-        internal.vsize
-    } else {
-        1 + new_max_var as usize
-    };
-    while new_vsize <= new_max_var as usize {
-        new_vsize *= 2;
-    }
-
-    // The 'vals' array is accessed with negative indices as well, thus
-    // it is allocated with an offset into the middle of the block
-    // ('enlarge_vals' in C++).
-    if internal.vals.is_null() || new_vsize > internal.vsize {
-        let old_max_var = internal.max_var;
-        let old_vals = internal.vals;
-        let old_vsize = internal.vsize;
-        let mut new_vals_box = vec![0i8; 2 * new_vsize].into_boxed_slice();
-        let new_vals = unsafe { (Box::into_raw(new_vals_box) as *mut i8).add(new_vsize) };
-        if !old_vals.is_null() {
-            for src in 1..=old_max_var {
-                unsafe {
-                    *new_vals.offset(-(src as isize)) = *old_vals.offset(-(src as isize));
-                    *new_vals.offset(src as isize) = *old_vals.offset(src as isize);
-                }
-            }
-            if old_vsize > 0 {
-                unsafe {
-                    let base = old_vals.sub(old_vsize);
-                    let _ = Box::from_raw(std::slice::from_raw_parts_mut(base, 2 * old_vsize));
-                }
-            }
-        }
-        internal.vals = new_vals;
-    }
-    if new_vsize > internal.vsize {
-        internal.vsize = new_vsize;
-    }
-    let nvars = new_vsize;
-    if internal.vtab.len() < nvars {
-        internal.vtab.resize(nvars, Var::default());
-    }
-    if internal.parents.len() < nvars {
-        internal.parents.resize(nvars, 0);
-    }
-    if internal.links.len() < nvars {
-        internal.links.resize(nvars, Link::default());
-    }
-    if internal.btab.len() < nvars {
-        internal.btab.resize(nvars, 0);
-    }
-    if internal.gtab.len() < nvars {
-        internal.gtab.resize(nvars, 0);
-    }
-    if internal.stab.len() < nvars {
-        internal.stab.resize(nvars, 0.0);
-    }
-    if internal.marks.len() < nvars {
-        internal.marks.resize(nvars, 0);
-    }
-    if internal.ftab.len() < nvars {
-        internal.ftab.resize(nvars, Flags::default());
-    }
-    if internal.ptab.len() < 2 * nvars {
-        internal.ptab.resize(2 * nvars, -1);
-    }
-    let saved_phase: i8 = if internal.opts.phase != 0 { 1 } else { -1 };
-    if internal.phases.saved.len() < nvars {
-        internal.phases.saved.resize(nvars, saved_phase);
-    }
-    if internal.phases.forced.len() < nvars {
-        internal.phases.forced.resize(nvars, 0);
-    }
-    if internal.phases.target.len() < nvars {
-        internal.phases.target.resize(nvars, 0);
-    }
-    if internal.phases.best.len() < nvars {
-        internal.phases.best.resize(nvars, 0);
-    }
-    if internal.phases.prev.len() < nvars {
-        internal.phases.prev.resize(nvars, 0);
-    }
-    if internal.lrat || internal.frat {
-        if internal.unit_clauses_idx.len() < 2 * nvars {
-            internal.unit_clauses_idx.resize(2 * nvars, 0);
-        }
-    }
-    // For the first literal we cannot distinguish between not watching
-    // and watching, therefore we resize the watch lists, because we
-    // are watching anyway (as in 'enlarge'/'reserve_vars' in C++).
-    if was_first || internal.watching() {
-        if internal.wtab.len() < 2 * nvars {
-            internal.wtab.resize(2 * nvars, Vec::new());
-        }
-    }
-    if internal.occurring() && internal.otab.len() < 2 * nvars {
-        internal.otab.resize(2 * nvars, Vec::new());
-    }
-    if !internal.ntab.is_empty() && internal.ntab.len() < 2 * nvars {
-        internal.ntab.resize(2 * nvars, 0);
-    }
-    if internal.propagator != 0 && internal.relevanttab.len() < nvars {
-        internal.relevanttab.resize(nvars, 0);
-    }
-}
-
-/// ('Internal::declare_variable' in legacy/src/internal.cpp, with the
-/// eager activation described in the header comment.)
+/// ('Internal::declare_variable' in legacy/src/internal.cpp:
+/// declare the variable and queue it in 'imports' for deferred
+/// activation by 'Internal::activating_all_new_imported_literals'.)
+/// Kept as a wrapper for the 'restore.rs' call site.
 pub(crate) fn solver_declare_variable(internal: &mut Internal, ilit: i32) {
-    assert!(ilit != 0 && ilit != i32::MIN);
-    let idx = ilit.unsigned_abs() as i32;
-    solver_enlarge_tables(internal, idx);
-    if idx >= internal.max_var {
-        let gap = (idx - internal.max_var) as i64;
-        internal.stats.vars_unused += gap;
-        internal.stats.vars_inactive += gap;
-        internal.max_var = idx;
-    }
-    if internal.flags(ilit).status != Flags::UNUSED {
-        return; // already declared (or beyond) in C++ terms
-    }
-    // Mark active (the C++ 'mark_declared' + 'mark_active' pair, folded
-    // into one eager step here), enqueue and push to the score heap.
-    internal.flags_mut(idx).status = Flags::ACTIVE;
-    internal.stats.vars_unused -= 1;
-    internal.stats.vars_inactive -= 1;
-    internal.stats.vars_active += 1;
-    solver_enqueue_new_var(internal, idx);
-    internal.stats.vars += 1;
+    internal.declare_variable(ilit);
 }
 
 /// ('Internal::reactivate' in legacy/src/flags.cpp.)
@@ -481,8 +356,8 @@ fn solver_reserve_external(
 ) {
     assert!(internal.ext_max_var < new_max_var);
     // 'internal->reserve_vars (new_max_var)': allocate the internal
-    // tables, without changing 'max_var'.
-    solver_enlarge_tables(internal, new_max_var);
+    // tables, without changing 'max_var' or activating anything.
+    internal.reserve_vars(new_max_var);
     if internal.lrat || internal.frat {
         let need = 2 * new_max_var as usize + 2;
         if internal.ext_units.len() < need {
@@ -593,8 +468,9 @@ fn solver_internalize(
         && status != Flags::ACTIVE
         && status != Flags::FIXED
     {
-        // Variables are activated eagerly in this port, so only
-        // eliminated/substituted/pure variables reach this branch.
+        // Only eliminated/substituted/pure variables reach this
+        // branch ('DECLARED' ones stay queued in 'imports' until the
+        // next activation).
         solver_reactivate(internal, ilit_unsigned);
     }
     // 'flags.factored = extension' in C++: the Rust 'Flags' has no
@@ -1377,9 +1253,9 @@ impl Solver {
         if elit != 0 {
             crate::LOG!("adding external {} as internal {}", elit, ilit);
         }
-        // 'activating_all_new_imported_literals' for the external
-        // propagator case is a no-op here (eager activation, see the
-        // header comment).
+        if internal.external_prop {
+            internal.activating_all_new_imported_literals();
+        }
         solver_add_original_lit(internal, ilit);
 
         if elit == 0 && (internal.proof != 0 || forgettable) {
@@ -2103,6 +1979,11 @@ impl Solver {
             internal.is_observed[eidx] = true;
             let is_lazy = internal.external_prop_is_lazy;
             internal.add_observed_var(ilit);
+            // 'activating_all_new_imported_literals' at the end of
+            // 'Internal::add_observed_var' in legacy/src/extprop.cpp
+            // (the ported helper in 'external_propagate.rs' does not
+            // declare/activate, so this is done here).
+            internal.activating_all_new_imported_literals();
             let fixed_tmp = solver_fixed_elit(internal, elit);
             (ilit, is_lazy, fixed_tmp)
         };
@@ -2571,7 +2452,17 @@ impl Solver {
                 false,
             )
         };
-        // Eager activation replaces the C++ 'imports' check here.
+        // 'External::phase' in legacy/src/external.cpp: activate any
+        // newly imported variables before setting the forced phase.
+        {
+            let internal = self.internal_mut();
+            if !internal.imports.is_empty() {
+                if internal.extended {
+                    internal.extended = false;
+                }
+                internal.activating_all_new_imported_literals();
+            }
+        }
         solver_phase_internal(self.internal_mut(), ilit);
     }
 
@@ -2598,6 +2489,17 @@ impl Solver {
         } else {
             ilit_unsigned
         };
+        // 'External::unphase' in legacy/src/external.cpp: activate
+        // newly imported variables before clearing the forced phase.
+        {
+            let internal = self.internal_mut();
+            if !internal.imports.is_empty() {
+                if internal.extended {
+                    internal.extended = false;
+                }
+                internal.activating_all_new_imported_literals();
+            }
+        }
         solver_unphase_internal(self.internal_mut(), ilit);
     }
 
@@ -3201,6 +3103,185 @@ mod tests {
         assert_eq!(solver.val(8, true), 8);
         // Declared but unused variables take their default value.
         assert_eq!(solver.val(3, true), -3);
+    }
+
+    #[test]
+    fn test_deferred_activation_before_after_solve() {
+        // Variables used in clauses are only *declared* (queued in
+        // 'imports') until 'solve' is entered; activation happens at
+        // 'solve'/'propagate'/'decide' entry, as upstream.
+        let mut solver = Solver::new();
+        solver.clause(&[1, 2]);
+        solver.clause(&[-1, 2]);
+        assert_eq!(solver.vars(), 2);
+        let internal = solver.internal_ref();
+        assert_eq!(internal.imports, vec![1, 2]);
+        assert!(internal.flags(1).declared());
+        assert!(internal.flags(2).declared());
+        assert_eq!(internal.stats.vars_declared, 2);
+        assert_eq!(internal.stats.vars_active, 0);
+        assert_eq!(internal.stats.vars, 0);
+        assert_eq!(solver.active(), 0);
+
+        assert_eq!(solver.solve(), 10);
+        let internal = solver.internal_ref();
+        assert!(internal.imports.is_empty());
+        assert_eq!(internal.stats.vars_declared, 0);
+        assert_eq!(internal.stats.vars_active, 2);
+        assert_eq!(internal.stats.vars, 2);
+        assert!(internal.flags(1).active() || internal.flags(2).active());
+        assert_eq!(solver.val(2, true), 2);
+    }
+
+    #[test]
+    fn test_deferred_activation_at_propagate_entry() {
+        // 'propagate' (via 'propagate_assumptions') activates newly
+        // imported variables at entry, before propagating.
+        let mut solver = Solver::new();
+        solver.clause(&[1, 2]);
+        solver.clause(&[-1, 2]);
+        assert_eq!(solver.internal_ref().imports, vec![1, 2]);
+        assert_eq!(solver.active(), 0);
+
+        assert_eq!(solver.propagate(), 0);
+        let internal = solver.internal_ref();
+        assert!(internal.imports.is_empty());
+        assert_eq!(internal.stats.vars_declared, 0);
+        assert_eq!(internal.stats.vars_active, 2);
+        assert_eq!(internal.stats.vars, 2);
+
+        assert_eq!(solver.solve(), 10);
+        assert_eq!(solver.val(2, true), 2);
+    }
+
+    #[test]
+    fn test_deferred_activation_at_propagate_and_unit_fixed() {
+        // A unit clause assigns its (still declared) variable fixed
+        // before activation; the root-level propagation triggered by
+        // the unit assignment then activates (and skips) it.  The
+        // second clause loses its falsified literal -1 on addition
+        // and becomes the unit [2], so both variables are already
+        // fixed (and activated/skipped) before 'propagate' is called.
+        let mut solver = Solver::new();
+        solver.clause(&[1]);
+        solver.clause(&[-1, 2]);
+        let internal = solver.internal_ref();
+        assert!(internal.imports.is_empty());
+        assert!(internal.flags(1).fixed());
+        assert!(internal.flags(2).fixed());
+        assert_eq!(internal.stats.vars_now_fixed, 2);
+        assert_eq!(internal.stats.vars_active, 0);
+        assert_eq!(internal.stats.vars_declared, 0);
+        assert_eq!(internal.stats.vars, 2);
+
+        // 'propagate' (via 'propagate_assumptions') finds both
+        // variables already assigned at the root level.
+        assert_eq!(solver.propagate(), 10);
+        let internal = solver.internal_ref();
+        assert!(internal.imports.is_empty());
+        assert_eq!(internal.stats.vars_active, 0);
+        assert_eq!(internal.stats.vars_now_fixed, 2);
+        assert_eq!(internal.stats.vars, 2);
+
+        assert_eq!(solver.solve(), 10);
+        assert_eq!(solver.val(1, true), 1);
+        assert_eq!(solver.val(2, true), 2);
+    }
+
+    #[test]
+    fn test_declare_variables_without_clauses() {
+        // Declaring variables without adding any clause: they stay
+        // 'DECLARED' until solving activates (and assigns) them.
+        let mut solver = Solver::new();
+        assert_eq!(solver.declare_one_more_variable(), 1);
+        assert_eq!(solver.declare_one_more_variable(), 2);
+        assert_eq!(solver.declare_more_variables(2), 4);
+        assert_eq!(solver.vars(), 4);
+        // Only the two explicitly initialized variables were
+        // declared; 'declare_more_variables' only reserves.
+        assert_eq!(solver.internal_ref().imports.len(), 2);
+        assert_eq!(solver.active(), 0);
+        solver.clause(&[3, -4]);
+        assert_eq!(solver.internal_ref().imports.len(), 4);
+        assert_eq!(solver.active(), 0);
+
+        assert_eq!(solver.solve(), 10);
+        assert!(solver.internal_ref().imports.is_empty());
+        assert_eq!(solver.active(), 4);
+        for lit in 1..=4 {
+            let value = solver.val(lit, true);
+            assert!(value == lit || value == -lit);
+        }
+        assert!(solver.val(3, true) == 3 || solver.val(-4, true) == -4);
+    }
+
+    #[test]
+    fn test_incremental_add_after_solve_new_vars() {
+        let mut solver = Solver::new();
+        solver.clause(&[1, 2]);
+        assert_eq!(solver.solve(), 10);
+        assert_eq!(solver.active(), 2);
+
+        // New variables introduced after a successful solve are
+        // declared but not yet activated.
+        solver.clause(&[-1, 3]);
+        solver.clause(&[-3, 4]);
+        let internal = solver.internal_ref();
+        assert_eq!(internal.imports.len(), 2);
+        assert_eq!(internal.stats.vars_declared, 2);
+        assert_eq!(solver.active(), 2);
+
+        assert_eq!(solver.solve(), 10);
+        assert!(solver.internal_ref().imports.is_empty());
+        assert_eq!(solver.internal_ref().stats.vars_declared, 0);
+        // The model satisfies all clauses, including over the new vars.
+        for clause in [[1, 2], [-1, 3], [-3, 4]] {
+            assert!(
+                clause.iter().any(|&lit| solver.val(lit, true) == lit),
+                "model falsifies {:?}",
+                clause
+            );
+        }
+
+        // Incremental units over old and new variables: (1 2) with
+        // both literals falsified is unsatisfiable.
+        solver.clause(&[-1]);
+        solver.clause(&[-2]);
+        assert_eq!(solver.solve(), 20);
+        assert!(solver.inconsistent());
+    }
+
+    #[test]
+    fn test_reserve_vars_large_jump() {
+        // 'reserve_vars' only allocates the tables; 'declare_variable'
+        // on a far-away index accounts for the whole gap as unused.
+        let mut solver = Solver::new();
+        solver.resize(100_000);
+        assert_eq!(solver.vars(), 100_000);
+        {
+            let internal = solver.internal_mut();
+            internal.reserve_vars(100_000);
+            assert!(internal.vsize > 100_000);
+            assert_eq!(internal.max_var, 0);
+            internal.declare_variable(100_000);
+            assert_eq!(internal.max_var, 100_000);
+            assert_eq!(internal.imports, vec![100_000]);
+            assert!(internal.flags(100_000).declared());
+            assert_eq!(internal.stats.vars_declared, 1);
+            assert_eq!(internal.stats.vars_unused, 99_999);
+            assert_eq!(internal.stats.vars_inactive, 100_000);
+            assert_eq!(internal.stats.vars_active, 0);
+
+            internal.activating_all_new_imported_literals();
+            assert!(internal.imports.is_empty());
+            assert!(internal.flags(100_000).active());
+            assert_eq!(internal.stats.vars_declared, 0);
+            assert_eq!(internal.stats.vars_unused, 99_999);
+            assert_eq!(internal.stats.vars_inactive, 99_999);
+            assert_eq!(internal.stats.vars_active, 1);
+            assert_eq!(internal.stats.vars, 1);
+            internal.check_var_stats();
+        }
     }
 
     #[test]

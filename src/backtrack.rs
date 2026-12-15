@@ -17,6 +17,10 @@ impl Internal {
         crate::LOG!("unassign {} @ {}", lit, self.var(lit).level);
         self.num_assigned -= 1;
 
+        // A declared-but-not-yet-activated variable (queued in
+        // 'imports', assigned e.g. as a unit before activation) is
+        // not in the score heap or the decision queue yet, so there
+        // is nothing to reinsert here (as upstream).
         if self.flags(idx).declared() {
             return;
         }

@@ -234,10 +234,10 @@ impl Internal {
         assert!(!self.unsat);
         crate::LOG!("starting propagate");
         // START (propagate): time profiling is not ported yet.
-        // TODO(post-3.1.0): upstream activates newly imported literals here
-        // ('if (!imports.empty ()) activating_all_new_imported_literals ();').
-        // Blocked on the 'imports' field / activation helpers in
-        // 'internal.rs', which are not ported yet.
+        // IPASIR-UP: activate newly imported literals first.
+        if !self.imports.is_empty() {
+            self.activating_all_new_imported_literals();
+        }
 
         // Updating statistics counter in the propagation loops is costly so
         // we delay until propagation ran to completion.

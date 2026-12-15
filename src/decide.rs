@@ -210,10 +210,12 @@ impl Internal {
         if (self.level as usize) < self.assumptions.len() + (self.constraint.len() != 0) as usize {
             return false;
         }
-        // Upstream post-3.1.0: 'stats.vars_unused' (here the pre-rename
-        // 'stats.vars_unused') counts declared-but-not-yet-activated variables,
-        // which do not block satisfiability.  The reserve/declare split in
-        // 'internal.rs' is not ported yet, so this is currently ~0.
+        // Upstream post-3.1.0: 'stats.vars_unused' counts only gap
+        // variables that were never declared (status 'UNUSED' up to
+        // 'max_var'); declared-but-not-yet-activated variables are
+        // counted in 'stats.vars_declared' instead and do not block
+        // satisfiability here (they are activated by 'decide' below
+        // and then decided on).
         let unused = self.stats.vars_unused as usize;
         if self.num_assigned + unused < self.max_var as usize {
             return false;
@@ -241,11 +243,15 @@ impl Internal {
     pub fn decide(&mut self) -> i32 {
         assert!(!self.satisfied());
         // START (decide): time profiling is not ported yet.
-        // TODO(post-3.1.0): upstream activates newly imported literals here
-        // ('if (!imports.empty ()) activating_all_new_imported_literals ();')
-        // and calls the debug-only 'check_queue ()' / 'CHECK_MISSED ()'.
-        // Blocked on 'imports'/'check_queue' in 'internal.rs'/'queue.rs'
-        // (CHECK_MISSED is disabled upstream unless CHECKMISSED is defined).
+        // During interaction with the user propagator, new variables
+        // can be added (for example by 'add_observed_var').
+        if !self.imports.is_empty() {
+            self.activating_all_new_imported_literals();
+        }
+        // The debug-only 'check_queue ()' of upstream (in
+        // legacy/src/queue.cpp, ported in 'internal.rs') is not called
+        // here; 'CHECK_MISSED ()' is disabled upstream unless
+        // 'CHECKMISSED' is defined.
         let mut res = 0i32;
         if (self.level as usize) < self.assumptions.len() {
             let lit = self.assumptions[self.level as usize];

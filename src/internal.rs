@@ -275,6 +275,9 @@ pub struct Internal {
     pub sweep_schedule: Vec<i32>,
     pub sweep_incomplete: bool,
     pub randomized_deciding: u64,
+    /// Imported (declared but not yet activated) variable indices, in
+    /// order of appearance ('imports' in legacy/src/internal.hpp).
+    pub imports: Vec<i32>,
     pub cittent: usize,
     pub num_assigned: usize,
     pub probes: Vec<i32>,
@@ -689,6 +692,363 @@ impl Internal {
         assert!(self.active(lit));
     }
 
+    /*--------------------------------------------------------------------*/
+    // Deferred variable declaration/activation ('reserve_vars',
+    // 'enlarge', 'declare_variable' and
+    // 'activating_all_new_imported_literals' in legacy/src/internal.cpp,
+    // 'init_enqueue'/'check_queue' in legacy/src/queue.cpp; post-3.1.0).
+    //
+    // Variables are first *declared* (status 'DECLARED', queued in
+    // 'imports') by 'declare_variable' and only *activated* (marked
+    // active, enqueued in the VMTF queue and pushed to the score heap)
+    // by 'activating_all_new_imported_literals', which is called from
+    // 'propagate'/'decide'/'solve' when 'imports' is non-empty.
+    //
+    // Deviation: the table allocation performed here resizes the union
+    // of the tables resized by 'enlarge' and 'reserve_vars' in C++
+    // (the latter omits e.g. 'parents'/'links'/'ptab'/'phases.forced',
+    // which 'enlarge' then fills in during activation).  Resizing the
+    // superset in both cases only allocates default-initialized slots
+    // earlier; it is not observable through the API.
+
+    /// Grow all per-variable tables to 'new_vsize' slots (the
+    /// allocation part of 'enlarge'/'reserve_vars', including the
+    /// shifted 'vals' array of 'enlarge_vals').
+    fn resize_var_tables(&mut self, new_vsize: usize) {
+        let was_first = self.vsize == 0;
+        if self.vals.is_null() || new_vsize > self.vsize {
+            let old_max_var = self.max_var;
+            let old_vals = self.vals;
+            let old_vsize = self.vsize;
+            let mut new_vals_box = vec![0i8; 2 * new_vsize].into_boxed_slice();
+            let new_vals =
+                unsafe { (Box::into_raw(new_vals_box) as *mut i8).add(new_vsize) };
+            if !old_vals.is_null() {
+                for src in 1..=old_max_var {
+                    unsafe {
+                        *new_vals.offset(-(src as isize)) = *old_vals.offset(-(src as isize));
+                        *new_vals.offset(src as isize) = *old_vals.offset(src as isize);
+                    }
+                }
+                if old_vsize > 0 {
+                    unsafe {
+                        let base = old_vals.sub(old_vsize);
+                        let _ = Box::from_raw(std::slice::from_raw_parts_mut(
+                            base,
+                            2 * old_vsize,
+                        ));
+                    }
+                }
+            }
+            self.vals = new_vals;
+        }
+        if new_vsize > self.vsize {
+            self.vsize = new_vsize;
+        }
+        let nvars = new_vsize;
+        if self.vtab.len() < nvars {
+            self.vtab.resize(nvars, Var::default());
+        }
+        if self.parents.len() < nvars {
+            self.parents.resize(nvars, 0);
+        }
+        if self.links.len() < nvars {
+            self.links.resize(nvars, Link::default());
+        }
+        if self.btab.len() < nvars {
+            self.btab.resize(nvars, 0);
+        }
+        if self.gtab.len() < nvars {
+            self.gtab.resize(nvars, 0);
+        }
+        if self.stab.len() < nvars {
+            self.stab.resize(nvars, 0.0);
+        }
+        if self.marks.len() < nvars {
+            self.marks.resize(nvars, 0);
+        }
+        if self.ftab.len() < nvars {
+            self.ftab.resize(nvars, Flags::default());
+        }
+        if self.ptab.len() < 2 * nvars {
+            self.ptab.resize(2 * nvars, -1);
+        }
+        let saved_phase: i8 = if self.opts.phase != 0 { 1 } else { -1 };
+        if self.phases.saved.len() < nvars {
+            self.phases.saved.resize(nvars, saved_phase);
+        }
+        if self.phases.forced.len() < nvars {
+            self.phases.forced.resize(nvars, 0);
+        }
+        if self.phases.target.len() < nvars {
+            self.phases.target.resize(nvars, 0);
+        }
+        if self.phases.best.len() < nvars {
+            self.phases.best.resize(nvars, 0);
+        }
+        if self.phases.prev.len() < nvars {
+            self.phases.prev.resize(nvars, 0);
+        }
+        if self.lrat || self.frat {
+            if self.unit_clauses_idx.len() < 2 * nvars {
+                self.unit_clauses_idx.resize(2 * nvars, 0);
+            }
+        }
+        // For the first literal we cannot distinguish between not
+        // watching and watching, therefore we resize the watch lists,
+        // because we are watching anyway (as in 'enlarge'/'reserve_vars'
+        // in C++).
+        if was_first || self.watching() {
+            if self.wtab.len() < 2 * nvars {
+                self.wtab.resize(2 * nvars, Vec::new());
+            }
+        }
+        if self.occurring() && self.otab.len() < 2 * nvars {
+            self.otab.resize(2 * nvars, Vec::new());
+        }
+        if !self.ntab.is_empty() && self.ntab.len() < 2 * nvars {
+            self.ntab.resize(2 * nvars, 0);
+        }
+        if self.propagator != 0 && self.relevanttab.len() < nvars {
+            self.relevanttab.resize(nvars, 0);
+        }
+    }
+
+    /// ('Internal::enlarge' in legacy/src/internal.cpp: enlarge all
+    /// data structures so that variable 'new_max_var' is valid.)
+    pub fn enlarge(&mut self, new_max_var: i32) {
+        assert!(new_max_var >= 0);
+        let mut new_vsize = if self.vsize > 0 {
+            self.vsize
+        } else {
+            1 + new_max_var as usize
+        };
+        while new_vsize <= new_max_var as usize {
+            new_vsize *= 2;
+        }
+        crate::LOG!(
+            "enlarge internal size from {} to new size {}",
+            self.vsize,
+            new_vsize
+        );
+        self.resize_var_tables(new_vsize);
+    }
+
+    /// ('Internal::reserve_vars' in legacy/src/internal.cpp: enlarge
+    /// the tables enough for variable 'new_min_vsize' to be valid
+    /// (for backtracking and watches), without activating anything or
+    /// changing 'max_var'.)
+    pub fn reserve_vars(&mut self, new_min_vsize: i32) {
+        assert!(new_min_vsize >= 0);
+        if (new_min_vsize as usize) < self.vsize {
+            return;
+        }
+        let mut new_vsize = if self.vsize > 0 {
+            2 * self.vsize
+        } else {
+            1 + self.max_var as usize
+        };
+        while new_vsize <= new_min_vsize as usize {
+            new_vsize *= 2;
+        }
+        crate::LOG!(
+            "reserving {} new internal variables, reserved so far: {}",
+            new_vsize as i32 - self.max_var,
+            self.max_var
+        );
+        self.resize_var_tables(new_vsize);
+    }
+
+    /// ('Internal::declare_variable' in legacy/src/internal.cpp:
+    /// declare 'ilit' (status 'DECLARED') and queue it in 'imports'
+    /// for later activation; does not enqueue it anywhere.)
+    pub fn declare_variable(&mut self, ilit: i32) {
+        assert!(ilit != 0 && ilit != i32::MIN);
+        let iidx = ilit.unsigned_abs() as i32;
+        self.reserve_vars(iidx);
+        assert!((iidx as usize) < self.vsize);
+        if iidx >= self.max_var {
+            let gap = (iidx - self.max_var) as i64;
+            self.stats.vars_unused += gap;
+            self.stats.vars_inactive += gap;
+            self.max_var = iidx;
+        }
+        if self.flags(ilit).declared() {
+            return;
+        }
+        crate::LOG!("declaring {}", ilit);
+        self.mark_declared(ilit);
+        let idx = self.vidx(ilit);
+        self.imports.push(idx);
+    }
+
+    /// ('Internal::init_enqueue' in legacy/src/queue.cpp: enqueue a
+    /// freshly activated variable at the beginning ('varprioritizeswap')
+    /// or at the end of the VMTF queue.)
+    pub fn init_enqueue(&mut self, idx: i32) {
+        assert!(self.flags(idx).active() || self.flags(idx).fixed());
+        if self.opts.varprioritizeswap != 0 {
+            crate::LOG!("enqueueing {} at the beginning", idx);
+            self.links[idx as usize].prev = 0;
+            if self.queue.first != 0 {
+                let first = self.queue.first;
+                assert!(self.links[first as usize].prev == 0);
+                self.links[first as usize].prev = idx;
+                self.btab[idx as usize] = self.btab[first as usize] - 1;
+            } else {
+                assert!(self.queue.last == 0);
+                self.queue.last = idx;
+                self.btab[idx as usize] = 0;
+            }
+            assert!(self.btab[idx as usize] <= self.stats.vars_bumped);
+            self.links[idx as usize].next = self.queue.first;
+            self.queue.first = idx;
+            crate::LOG!(
+                "enqueueing {} at the beginning, next: {}, last: {}",
+                idx,
+                self.links[idx as usize].next,
+                self.queue.last
+            );
+            // Due to interactions with IPASIR-UP, update every time.
+            let last = self.queue.last;
+            self.update_queue_unassigned(last);
+        } else {
+            crate::LOG!("enqueueing {} at the end", idx);
+            self.links[idx as usize].next = 0;
+            if self.queue.last != 0 {
+                let last = self.queue.last;
+                assert!(self.links[last as usize].next == 0);
+                self.links[last as usize].next = idx;
+            } else {
+                assert!(self.queue.first == 0);
+                self.queue.first = idx;
+            }
+            self.stats.vars_bumped += 1;
+            self.btab[idx as usize] = self.stats.vars_bumped;
+            self.links[idx as usize].prev = self.queue.last;
+            self.queue.last = idx;
+            let last = self.queue.last;
+            self.update_queue_unassigned(last);
+        }
+    }
+
+    /// ('Internal::check_queue' in legacy/src/queue.cpp; only checked
+    /// in debug builds, as upstream.)
+    pub fn check_queue(&mut self) {
+        #[cfg(debug_assertions)]
+        {
+            let mut seen = vec![false; self.max_var as usize + 1];
+            let mut res = self.queue.first;
+            while res != 0 {
+                let f = self.flags(res);
+                assert!(!f.declared() && !f.unused());
+                seen[res as usize] = true;
+                let next = self.links[res as usize].next;
+                if next == 0 {
+                    break;
+                }
+                assert!(self.links[next as usize].prev == res);
+                assert!(self.btab[next as usize] > self.btab[res as usize]);
+                res = next;
+            }
+            let mut res = self.queue.last;
+            while res != self.queue.unassigned {
+                let f = self.flags(res);
+                assert!(!f.declared() && !f.unused());
+                assert!(self.val(res) != 0);
+                res = self.links[res as usize].prev;
+                assert!(res != 0);
+            }
+            for v in 1..=self.max_var {
+                if self.active(v) {
+                    assert!(seen[v as usize]);
+                }
+            }
+        }
+    }
+
+    /// ('Internal::activating_all_new_imported_literals' in
+    /// legacy/src/internal.cpp: activate all variables queued in
+    /// 'imports' by 'declare_variable'.)
+    pub fn activating_all_new_imported_literals(&mut self) {
+        crate::LOG!(self.imports.as_slice(), "activating all new variables");
+        if self.imports.is_empty() {
+            return;
+        }
+        let new_max_var = if self.opts.varindexorder != 0 {
+            // Sort by external name ('i2e'); internal-only variables
+            // without an external name sort as 0, as they have no
+            // entry in the (merged) table here.
+            let i2e = &self.i2e;
+            self.imports.sort_by(|&l, &o| {
+                let le = if (l as usize) < i2e.len() { i2e[l as usize] } else { 0 };
+                let oe = if (o as usize) < i2e.len() { i2e[o as usize] } else { 0 };
+                le.cmp(&oe)
+            });
+            *self.imports.last().unwrap()
+        } else {
+            *self.imports.iter().max().unwrap()
+        };
+        self.enlarge(new_max_var);
+
+        if self.opts.varprioritizefirst == 0 {
+            self.imports.reverse();
+        }
+
+        let imports = std::mem::take(&mut self.imports);
+        let num_imports = imports.len() as i64;
+        for idx in imports {
+            assert!(idx > 0);
+            if self.flags(idx).unused() {
+                // The user asked for it but did not put the literal in
+                // any clause; we still should declare it (for future
+                // use by the user).
+                self.mark_declared(idx);
+            }
+            if self.flags(idx).fixed() {
+                // For units we do not have to enqueue (in case we
+                // backtracked and already added it).
+                continue;
+            }
+            if self.flags(idx).declared() {
+                self.mark_active(idx);
+            }
+            // Otherwise, reactivating literal.
+            self.init_enqueue(idx);
+            // Due to propagation and backtracking, the literal might
+            // have already been added.
+            if !self.scores.contains(idx as u32) {
+                crate::LOG!("pushing {} to the scores", idx);
+                self.scores.push_back(idx as u32);
+            }
+            assert!(self.scores.contains(idx as u32));
+            assert!(self.flags(idx).active() || self.flags(idx).fixed());
+        }
+
+        self.stats.vars += num_imports;
+        self.check_var_stats();
+        #[cfg(debug_assertions)]
+        {
+            for c in self.clauses.clone() {
+                if unsafe { (*c).garbage } {
+                    continue;
+                }
+                for lit in unsafe { (*c).literals.clone() } {
+                    let f = self.flags(lit);
+                    assert!(f.active() || f.fixed() || f.eliminated());
+                }
+            }
+            for v in 1..=self.max_var {
+                let f = self.flags(v);
+                assert!(f.unused() || self.val(v) != 0 || self.scores.contains(v as u32));
+                if f.unused() {
+                    assert!(!self.scores.contains(v as u32));
+                }
+            }
+            self.check_queue();
+        }
+    }
+
     /// Externalize 'lit' for a callback, returning 0 for variables
     /// without an external name (extension variables, or internal-only
     /// variables of an 'Internal' used without the 'Solver' layer).
@@ -988,6 +1348,7 @@ impl Default for Internal {
             sweep_schedule: Vec::new(),
             sweep_incomplete: false,
             randomized_deciding: 0,
+            imports: Vec::new(),
             cittent: 0,
             num_assigned: 0,
             probes: Vec::new(),
@@ -1038,10 +1399,10 @@ impl Internal {
 // missing as 'Internal' methods in this port.
 //
 // Deviations from the C++ version, following the other ported modules:
-//  * 'activating_all_new_imported_literals' is a no-op here: variables are
-//    activated eagerly when they are internalized by the 'Solver' layer
-//    (see the private copies in 'solver.rs'), and there is no 'imports'
-//    field in this 'Internal' yet.  The call sites are kept as comments.
+//  * 'activating_all_new_imported_literals' is implemented on
+//    'Internal' (see the declaration/activation section above) and
+//    called at the upstream call sites in 'propagate_assumptions',
+//    'solve', 'solve_and_generate_cubes' and 'lookahead' below.
 //  * Profiling scopes ('PROFILE_SCOPE') are not ported.
 //  * 'lim.lucky' has no field in 'limit.rs', so 'run_lucky' in 'solve' is
 //    always true (the C++ default 'lim.lucky == 0' also makes the first
@@ -1780,6 +2141,7 @@ impl Internal {
         }
 
         let mut res = 0;
+        assert!(self.imports.is_empty());
         assert_eq!(self.level, 0);
 
         let mut i = 1;
@@ -1935,8 +2297,7 @@ impl Internal {
 
     /// ('propagate_assumptions' in legacy/src/internal.cpp.)
     pub fn propagate_assumptions(&mut self) -> i32 {
-        // 'activating_all_new_imported_literals' is a no-op here (see the
-        // section header).
+        self.activating_all_new_imported_literals();
         if self.proof != 0 {
             let proof = self.proof as *mut crate::proof::Proof;
             unsafe {
@@ -2078,8 +2439,7 @@ impl Internal {
     pub fn solve(&mut self, preprocess_only: bool) -> i32 {
         assert!(self.clause.is_empty());
         self.stats.searches += 1;
-        // 'activating_all_new_imported_literals' is a no-op here (see the
-        // section header).
+        self.activating_all_new_imported_literals();
         if self.proof != 0 {
             let proof = self.proof as *mut crate::proof::Proof;
             unsafe {
@@ -2181,8 +2541,7 @@ impl Internal {
                 (*proof).solve_query();
             }
         }
-        // 'activating_all_new_imported_literals' is a no-op here (see the
-        // section header).
+        self.activating_all_new_imported_literals();
         if self.external_prop {
             if self.level != 0 {
                 self.backtrack(0);
@@ -2230,8 +2589,7 @@ impl Internal {
                 (*proof).solve_query();
             }
         }
-        // 'activating_all_new_imported_literals' is a no-op here (see the
-        // section header).
+        self.activating_all_new_imported_literals();
         if self.external_prop {
             if self.level != 0 {
                 self.backtrack(0);
