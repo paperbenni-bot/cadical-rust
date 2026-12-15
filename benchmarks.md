@@ -140,6 +140,35 @@ everywhere; LRAT proofs still validate (checked with the C
 `lrat-trim` on php10_9). Raw data:
 `bench/results-optimized3.csv`.
 
+## Final full benchmark
+
+All 202 instances (85 `test/cnf` + 117 generated: random 3-SAT,
+graph coloring, pigeonhole, Tseitin, adders), 60 s timeout,
+peak RSS via `/usr/bin/time -v`:
+
+- **Verdicts agree on all 202** (115 SAT, 84 UNSAT jointly
+  solved; 3 pigeonholes timeout on both — no one-sided timeouts).
+- **Geomean Rust/C++ = 0.971×** (199 jointly solved); on the
+  nontrivial subset (C++ ≥ 0.1 s, n = 19) it is **0.916×** —
+  the Rust port is ~8% faster there. Per family geomeans:
+  rand3-sat 0.955×, pigeonhole 0.966×, test/cnf 0.963×,
+  graph-coloring 0.978×, tseitin 0.952×, adder 1.286× (tiny
+  absolutes). Totals: 50.25 s Rust vs 50.78 s C++.
+- **Memory:** mean RSS ratio 0.77×, max 1.07× — no instance
+  uses anywhere near 2× C++ memory (worst absolute: 17.3 MB
+  Rust vs 17.8 MB C++ on rand3_n250_s1).
+- **No pathological slowdowns:** worst ratios are on sub-second
+  instances (bench adder add128 3.21× = 0.162 s vs 0.051 s;
+  rand3_n250_s9 2.86× = 0.588 s vs 0.205 s, both verified
+  consistent across attempts). The slowest jointly-solved Rust
+  run is rand3_n250_s1 at 16.7 s vs C++ 16.8 s.
+
+Against the faithful baseline on the 85 overlapping `test/cnf`
+instances, Rust improved by a 1.117× geomean (2.17× on the
+≥ 0.1 s subset; aggregate 7.019 s → 2.528 s).
+
+Raw data: `bench/results-final.csv`.
+
 ## Data
 
 - Baseline raw timings: `bench/results-baseline-testcnf-php.csv`
