@@ -1,5 +1,6 @@
 // Ported from legacy/src/elimfast.cpp
 
+#[cfg(test)]
 use crate::clause::Clause;
 use crate::elim::Eliminator;
 use crate::internal::Internal;
@@ -217,7 +218,7 @@ impl Internal {
                     continue;
                 }
                 assert!(!self.lrat || !self.lrat_chain.is_empty());
-                let r = self.elimfast_new_resolved_irredundant_clause();
+                let r = self.new_resolved_irredundant_clause();
                 self.elim_update_added_clause(eliminator, r);
                 eliminator.enqueue(r);
                 self.lrat_chain.clear();
@@ -235,78 +236,12 @@ impl Internal {
 
     /*------------------------------------------------------------------------*/
 
-    // Add a resolved clause during resolution, e.g., bounded variable
-    // elimination, but do not connect its occurrences here
-    // ('new_resolved_irredundant_clause' in C++).
-
-    fn elimfast_new_resolved_irredundant_clause(&mut self) -> *mut Clause {
-        let res = self.new_clause(false, 0);
-        if self.proof != 0 {
-            let proof = self.proof as *mut crate::proof::Proof;
-            unsafe { (*proof).add_derived_clause_clause(res, &self.lrat_chain) };
-        }
-        assert!(!self.watching());
-        res
-    }
-
-    /*------------------------------------------------------------------------*/
-
-    // Mark a variable as eliminated ('mark_eliminated' in 'flags.cpp').
-    //
-    // Note that this helper is a local copy, since the 'flags.cpp' part of the
-    // port does not provide it yet.
-
-    fn elimfast_mark_eliminated(&mut self, lit: i32) {
-        {
-            let f = self.flags_mut(lit);
-            assert!(f.active());
-            f.status = crate::flags::Flags::ELIMINATED;
-        }
-        crate::LOG!("eliminated {}", lit.abs());
-        self.stats.vars_all_elim += 1;
-        self.stats.vars_now_eliminated += 1;
-        self.stats.vars_inactive += 1;
-        assert!(self.stats.vars_active > 0);
-        self.stats.vars_active -= 1;
-        assert!(!self.active(lit));
-        assert!(self.flags(lit).eliminated());
-    }
-
-    /*------------------------------------------------------------------------*/
-
-    // Mark all redundant clauses with eliminated (or pure) variables as garbage
-    // ('mark_redundant_clauses_with_eliminated_variables_as_garbage' in
-    // 'elim.cpp').
-    //
-    // Note that this helper is a local copy, since the 'elim.cpp' part of the
-    // port does not provide it yet.
-
-    fn elimfast_mark_redundant_clauses_with_eliminated_variables_as_garbage(&mut self) {
-        let clauses_len = self.clauses.len();
-        for ci in 0..clauses_len {
-            let c = self.clauses[ci];
-            if unsafe { (*c).garbage() } || !unsafe { (*c).redundant() } {
-                continue;
-            }
-            let mut clean = true;
-            for &lit in unsafe { (*c).lits() } {
-                let f = self.flags(lit);
-                if f.eliminated() {
-                    clean = false;
-                    break;
-                }
-                if f.pure() {
-                    clean = false;
-                    break;
-                }
-            }
-            if !clean {
-                self.mark_garbage(c);
-            }
-        }
-    }
-
-    /*------------------------------------------------------------------------*/
+    // 'new_resolved_irredundant_clause' (canonical in 'clause.rs'),
+    // 'mark_eliminated' (canonical in 'flags.rs') and
+    // 'mark_redundant_clauses_with_eliminated_variables_as_garbage'
+    // (canonical in 'elim.rs') were formerly identical private
+    // 'elimfast_' copies here; the callers below use the canonical
+    // 'Internal' methods directly.
 
     // Try to eliminate 'pivot' by bounded variable elimination.
 
@@ -403,7 +338,7 @@ impl Internal {
                     self.mark_eliminated_clauses_as_garbage(eliminator, pivot, deleted_binary_clause);
                 }
                 if self.active(pivot) {
-                    self.elimfast_mark_eliminated(pivot);
+                    self.mark_eliminated(pivot);
                 }
             } else {
                 crate::LOG!("too many resolvents on {} so not eliminated", pivot);
@@ -595,7 +530,7 @@ impl Internal {
             if self.stats.garbage_literals <= garbage_limit {
                 continue;
             }
-            self.elimfast_mark_redundant_clauses_with_eliminated_variables_as_garbage();
+            self.mark_redundant_clauses_with_eliminated_variables_as_garbage();
             self.garbage_collection();
         }
 
@@ -622,7 +557,7 @@ impl Internal {
         // Mark all redundant clauses with eliminated variables as garbage.
 
         if !self.unsat {
-            self.elimfast_mark_redundant_clauses_with_eliminated_variables_as_garbage();
+            self.mark_redundant_clauses_with_eliminated_variables_as_garbage();
         }
 
         let eliminated = self.stats.vars_all_elim - old_eliminated;

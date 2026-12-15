@@ -40,59 +40,16 @@ impl ProbeNegatedNoccsRank {
 impl Internal {
     /*--------------------------------------------------------------------*/
 
-    // Private helpers which are inlined in 'internal.hpp' in C++ (the
-    // 'propfixed' accessor over 'ptab' and the 'active ()' counter over
-    // 'stats.vars_active').  The Rust port does not (yet) centralize those
-    // accessors in 'internal.rs', so they are provided here.  Probing also
-    // grows 'ptab'/'parents' on demand (as 'factor' does for new
-    // variables), since the tables are otherwise allocated by 'enlarge'.
-
-    fn probe_ensure_ptab(&mut self) {
-        let need = 2 * (std::cmp::max(self.max_var, 0) as usize + 1);
-        if self.ptab.len() < need {
-            self.ptab.resize(need, -1);
-        }
-    }
-
-    fn propfixed_of(&mut self, lit: i32) -> i32 {
-        self.probe_ensure_ptab();
-        let idx = self.vlit(lit);
-        self.ptab[idx]
-    }
-
-    fn set_propfixed(&mut self, lit: i32, value: i32) {
-        self.probe_ensure_ptab();
-        let idx = self.vlit(lit);
-        self.ptab[idx] = value;
-    }
-
-    fn probe_ensure_parents(&mut self) {
-        let need = std::cmp::max(self.max_var, 0) as usize + 1;
-        if self.parents.len() < need {
-            self.parents.resize(need, 0);
-        }
-    }
+    // The 'propfixed' accessor over 'ptab' (inlined in 'internal.hpp'
+    // in C++) and the on-demand growth of 'ptab'/'parents' are
+    // canonical 'Internal' methods in 'internal.rs'
+    // ('propfixed'/'set_propfixed'/'ensure_ptab'/'ensure_parents');
+    // 'new_hyper_binary_resolved_clause' is canonical in 'clause.rs'.
+    // All were formerly private copies here / in 'lookahead.rs'.
 
     /// Number of currently active variables ('active ()' in C++).
     fn probe_active_count(&self) -> i32 {
         self.stats.vars_active as i32
-    }
-
-    // Rust counterpart of 'Internal::new_hyper_binary_resolved_clause' in
-    // legacy/src/clause.cpp, kept here (like the ternary counterpart in
-    // 'ternary.rs') because 'clause.rs' does not provide it yet.
-
-    fn new_hyper_binary_resolved_clause(&mut self, red: bool, glue: i32) -> *mut Clause {
-        // external->check_learned_clause (); not ported yet.
-        let res = self.new_clause(red, glue);
-        if self.proof != 0 {
-            let proof = self.proof as *mut crate::proof::Proof;
-            let chain = self.lrat_chain.clone();
-            unsafe { (*proof).add_derived_clause_clause(res, &chain) };
-        }
-        assert!(self.watching());
-        self.watch_clause(res);
-        res
     }
 
     // Compute the effort limit of the probe phase.  This is the Rust
@@ -147,7 +104,7 @@ impl Internal {
     /*--------------------------------------------------------------------*/
 
     pub fn get_parent_reason_literal(&mut self, lit: i32) -> i32 {
-        self.probe_ensure_parents();
+        self.ensure_parents();
         let idx = self.vidx(lit) as usize;
         let mut res = self.parents[idx];
         if lit < 0 {
@@ -157,7 +114,7 @@ impl Internal {
     }
 
     pub fn set_parent_reason_literal(&mut self, lit: i32, reason: i32) {
-        self.probe_ensure_parents();
+        self.ensure_parents();
         let idx = self.vidx(lit) as usize;
         let mut reason = reason;
         if lit < 0 {
@@ -865,7 +822,7 @@ impl Internal {
 
             let probe = if have_neg_bin_occs { idx } else { -idx };
 
-            if self.propfixed_of(probe) as i64 >= self.stats.vars_all_fixed {
+            if self.propfixed(probe) as i64 >= self.stats.vars_all_fixed {
                 continue;
             }
 
@@ -930,7 +887,7 @@ impl Internal {
             }
             debug_assert!(self.noccs_of(lit) == 0);
             debug_assert!(self.noccs_of(-lit) > 0);
-            if self.propfixed_of(lit) as i64 >= self.stats.vars_all_fixed {
+            if self.propfixed(lit) as i64 >= self.stats.vars_all_fixed {
                 continue;
             }
             crate::LOG!(
@@ -982,7 +939,7 @@ impl Internal {
                 // There is no new unit since the last time we propagated
                 // this probe, thus we propagated it before without
                 // obtaining a conflict and nothing changed since then.
-                if self.propfixed_of(probe) as i64 >= self.stats.vars_all_fixed {
+                if self.propfixed(probe) as i64 >= self.stats.vars_all_fixed {
                     continue;
                 }
 
@@ -1040,7 +997,7 @@ impl Internal {
         // thus a new learned clause, which might produce new propagations
         // (and hyper binary resolvents).  During 'generate_probes' we keep
         // the old value.
-        self.probe_ensure_ptab();
+        self.ensure_ptab();
         for idx in 1..=self.max_var {
             let pos = self.vlit(idx);
             let neg = self.vlit(-idx);

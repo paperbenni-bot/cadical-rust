@@ -1,12 +1,11 @@
 // Ported from legacy/src/vivify.cpp and legacy/src/vivify.hpp
 //
 // Deviations / private copies (helpers not yet in other modules):
-//  * `vivify_make_irredundant` is a private copy of
-//    `make_irredundant` (legacy/src/clause.cpp); `clause.rs` has no
-//    such helper yet (see the TODO in `analyze.rs`).
-//  * `vivify_strengthen_clause_and_remove_units` is a private copy of
-//    `strengthen_clause_and_remove_units` (legacy/src/subsume.cpp);
-//    `subsume.rs` only has `strengthen_clause`.
+//  * `make_irredundant` (canonical in `clause.rs`) and
+//    `strengthen_clause_and_remove_units` (canonical in `subsume.rs`)
+//    were formerly private `vivify_` copies here; they were identical
+//    in body to the canonical versions and the callers below now use
+//    the canonical 'Internal' methods directly.
 //  * `vivify_unwatch_clause` copies `unwatch_clause`
 //    (legacy/src/internal.hpp); the copy in `instantiate.rs` is private
 //    to that module.
@@ -453,76 +452,6 @@ impl Internal {
         crate::watch::remove_watch(self.watches(l1), c);
     }
 
-    /// ('make_irredundant' in legacy/src/clause.cpp)
-    fn vivify_make_irredundant(&mut self, subsuming: *mut Clause) {
-        assert!(unsafe { (*subsuming).redundant() });
-        assert!(!unsafe { (*subsuming).garbage() });
-        crate::LOG!("turning redundant subsuming clause into irredundant clause");
-        unsafe { (*subsuming).set_redundant(false) };
-        if self.proof != 0 {
-            let id = unsafe { (*subsuming).id };
-            let proof = self.proof as *mut crate::proof::Proof;
-            unsafe { (*proof).strengthen(id) };
-        }
-        self.stats.clauses_now_irr += 1;
-        self.stats.clauses_irredundant += 1;
-        self.stats.irredundant_literals += unsafe { (*subsuming).size } as i64;
-        assert!(self.stats.clauses_now_red > 0);
-        self.stats.clauses_now_red -= 1;
-        assert!(self.stats.clauses_redundant > 0);
-        self.stats.clauses_redundant -= 1;
-        // ... and keep 'stats.clauses'.
-    }
-
-    /// ('strengthen_clause_and_remove_units' in legacy/src/subsume.cpp)
-    fn vivify_strengthen_clause_and_remove_units(&mut self, c: *mut Clause, lit: i32) {
-        let id = unsafe { (*c).id };
-        if self.opts.check != 0 && self.is_external_forgettable(id) {
-            self.mark_garbage_external_forgettable(id);
-        }
-        self.stats.strengthened += 1;
-        assert!(unsafe { (*c).size } > 2);
-        crate::LOG!(c, "removing {} and units in", lit);
-        // `old_lits` is a borrowed slice: the scan only reads it and
-        // `fixed()` does not mutate this clause; `kept` (assigned into
-        // the clause below) and the proof `clause` copy are separate
-        // Vecs built during the scan, so no owned snapshot is needed.
-        let old_lits = unsafe { (*c).lits() };
-        let mut clause: Vec<i32> = Vec::with_capacity(old_lits.len());
-        let mut kept: Vec<i32> = Vec::with_capacity(old_lits.len());
-        for &other in old_lits {
-            clause.push(other);
-            if other == lit {
-                continue;
-            }
-            if self.fixed(other) != 0 {
-                continue;
-            }
-            kept.push(other);
-        }
-        let new_size = kept.len() as i32;
-        unsafe {
-            // Copy the kept literals inline (the old 'Vec'
-            // assignment left 'size' untouched; the
-            // 'shrink_clause' below sets it to 'new_size').
-            (*c).replace_lits(&kept);
-        }
-        self.shrink_clause(c, new_size);
-        if self.proof != 0 {
-            crate::LOG!("strengthening clause with chain");
-            let proof = self.proof as *mut crate::proof::Proof;
-            unsafe { (*proof).otfs_strengthen_clause(c, &clause, &self.lrat_chain) };
-        }
-        if !unsafe { (*c).redundant() } {
-            self.mark_removed(lit);
-        }
-        crate::LOG!(c, "strengthened");
-        if unsafe { (*c).size } == 2 {
-            self.new_binary_since_dedup = true;
-        }
-        // TODO: external->check_shrunken_clause (c);
-    }
-
     /// Glue recomputation for the demote branch (see header comment):
     /// like 'recompute_glue' in analyze.rs, but without requiring all
     /// literals to be assigned.
@@ -573,7 +502,7 @@ impl Internal {
             self.mark_garbage(subsumed);
             return;
         }
-        self.vivify_make_irredundant(subsuming);
+        self.make_irredundant(subsuming);
     }
 
     // demoting a clause (opposite is promote from subsume.cpp)
@@ -1409,7 +1338,7 @@ impl Internal {
             self.vivify_unwatch_clause(c);
             self.backtrack_without_updating_phases(self.level - 2);
             if removed_units {
-                self.vivify_strengthen_clause_and_remove_units(c, remove);
+                self.strengthen_clause_and_remove_units(c, remove);
             } else {
                 self.strengthen_clause(c, remove);
             }

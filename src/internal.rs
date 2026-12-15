@@ -607,6 +607,48 @@ impl Internal {
         self.stab[idx] = s;
     }
 
+    /// Grow 'ptab' on demand so that all literals up to 'max_var' are
+    /// valid.  Upstream relies on 'enlarge' for this allocation (see
+    /// 'resize_var_tables' above); probing/lookahead grow it here, as
+    /// the former private 'probe_ensure_ptab'/'lookahead_ensure_ptab'
+    /// copies in 'probe.rs'/'lookahead.rs' did.
+    pub fn ensure_ptab(&mut self) {
+        let need = 2 * (std::cmp::max(self.max_var, 0) as usize + 1);
+        if self.ptab.len() < need {
+            self.ptab.resize(need, -1);
+        }
+    }
+
+    /// Cached probing value of a literal ('propfixed' in
+    /// 'legacy/src/internal.hpp': `ptab[vlit (lit)]`; the Rust port
+    /// splits the upstream mutable-reference accessor into this
+    /// getter and 'set_propfixed' below).
+    #[inline(always)]
+    pub fn propfixed(&mut self, lit: i32) -> i32 {
+        self.ensure_ptab();
+        let idx = self.vlit(lit);
+        self.ptab[idx]
+    }
+
+    /// Set the cached probing value of a literal (the
+    /// 'propfixed (lit) = value' lvalue use in C++).
+    #[inline(always)]
+    pub fn set_propfixed(&mut self, lit: i32, value: i32) {
+        self.ensure_ptab();
+        let idx = self.vlit(lit);
+        self.ptab[idx] = value;
+    }
+
+    /// Grow 'parents' on demand so that all variables up to 'max_var'
+    /// are valid (see 'ensure_ptab' above; formerly the private
+    /// 'probe_ensure_parents' copy in 'probe.rs').
+    pub fn ensure_parents(&mut self) {
+        let need = std::cmp::max(self.max_var, 0) as usize + 1;
+        if self.parents.len() < need {
+            self.parents.resize(need, 0);
+        }
+    }
+
     /// Variable is active, i.e., not fixed, eliminated or substituted
     /// ('active' in C++).
     pub fn active(&self, lit: i32) -> bool {

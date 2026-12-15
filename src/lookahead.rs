@@ -21,9 +21,9 @@
 //  * 'active()' (no argument) is 'stats.vars_active'; 'stats.vars_all_fixed'
 //    is 'stats.vars_all_fixed' and 'stats.failed_literals' is 'stats.failed_literals',
 //    as in 'probe.rs'.
-//  * 'propfixed' accessors over 'ptab' are private copies in this file
-//    ('lookahead_propfixed_of' / 'lookahead_set_propfixed'), named to
-//    avoid colliding with the private copies in 'probe.rs'.
+//  * 'propfixed' accessors over 'ptab' are the canonical 'Internal'
+//    methods in 'internal.rs' ('propfixed'/'set_propfixed'); they were
+//    formerly private copies here and in 'probe.rs'.
 //  * Upstream bugs fixed (noted at the relevant places):
 //    - 'most_occurring_literal' returns 'INT_MIN' on 'unsat' without
 //      'reset_noccs()', leaking the 'noccs' table (the Rust
@@ -122,32 +122,6 @@ impl CubesWithStatus {
 
 impl Internal {
     /*--------------------------------------------------------------------*/
-
-    // Private copies of the 'propfixed' accessor over 'ptab' (inlined in
-    // 'internal.hpp' in C++).  'probe.rs' provides its own private copies
-    // ('propfixed_of' / 'set_propfixed'); these are named differently to
-    // avoid colliding with them, but operate on the same 'ptab' table.
-    // 'ptab' is grown on demand (as in 'probe.rs'), since it is otherwise
-    // allocated by 'enlarge'.
-
-    fn lookahead_ensure_ptab(&mut self) {
-        let need = 2 * (std::cmp::max(self.max_var, 0) as usize + 1);
-        if self.ptab.len() < need {
-            self.ptab.resize(need, -1);
-        }
-    }
-
-    fn lookahead_propfixed_of(&mut self, lit: i32) -> i32 {
-        self.lookahead_ensure_ptab();
-        let idx = self.vlit(lit);
-        self.ptab[idx]
-    }
-
-    fn lookahead_set_propfixed(&mut self, lit: i32, value: i32) {
-        self.lookahead_ensure_ptab();
-        let idx = self.vlit(lit);
-        self.ptab[idx] = value;
-    }
 
     /*--------------------------------------------------------------------*/
 
@@ -286,7 +260,7 @@ impl Internal {
             }
             debug_assert!(self.noccs_of(lit) == 0);
             debug_assert!(self.noccs_of(-lit) > 0);
-            if self.lookahead_propfixed_of(lit) as i64 >= self.stats.vars_all_fixed {
+            if self.propfixed(lit) as i64 >= self.stats.vars_all_fixed {
                 continue;
             }
             crate::MSG!("keeping probe {} negated occs {}", lit, self.noccs_of(-lit));
@@ -356,7 +330,7 @@ impl Internal {
 
                 // See the discussion where 'propfixed' is used in
                 // 'lookahead_next_probe'.
-                if self.lookahead_propfixed_of(probe) as i64 >= self.stats.vars_all_fixed {
+                if self.propfixed(probe) as i64 >= self.stats.vars_all_fixed {
                     continue;
                 }
 
@@ -373,7 +347,7 @@ impl Internal {
 
                 // See the discussion where 'propfixed' is used in
                 // 'lookahead_next_probe'.
-                if self.lookahead_propfixed_of(probe) as i64 >= self.stats.vars_all_fixed {
+                if self.propfixed(probe) as i64 >= self.stats.vars_all_fixed {
                     continue;
                 }
 
@@ -428,7 +402,7 @@ impl Internal {
                 // for instance Alg. 4 in his JAIR article from 2002) and
                 // it has also been contributed to the thesis work of
                 // Yacine Boufkhad.
-                if self.lookahead_propfixed_of(probe) as i64 >= self.stats.vars_all_fixed {
+                if self.propfixed(probe) as i64 >= self.stats.vars_all_fixed {
                     continue;
                 }
 
@@ -516,8 +490,8 @@ impl Internal {
         // propagations (and hyper binary resolvents).  During
         // 'lookahead_generate_probes' we keep the old value.
         for idx in 1..=self.max_var {
-            self.lookahead_set_propfixed(idx, -1);
-            self.lookahead_set_propfixed(-idx, -1);
+            self.set_propfixed(idx, -1);
+            self.set_propfixed(-idx, -1);
         }
 
         assert!(self.unsat || self.propagated == self.trail.len());

@@ -63,8 +63,10 @@
 //    proof-tracing section).  The streamed 'Proof' calls have been
 //    completed at the call sites in the other modules
 //    (conflict-analysis learned clauses/units/empty clauses in
-//    'analyze.rs'/'clause.rs', elimination resolvents in
-//    'elim.rs'), so streamed LRAT/FRAT/LIDRUP/IDRUP/VeriPB proofs
+//    'analyze.rs'/'clause.rs', elimination resolvents via the
+//    canonical 'new_resolved_irredundant_clause' in 'clause.rs',
+//    called from 'elim.rs'/'elimfast.rs'), so streamed
+//    LRAT/FRAT/LIDRUP/IDRUP/VeriPB proofs
 //    cover those derivations; as a safety net the DRAT tracer
 //    additionally replays clauses present in the internal
 //    database at 'report_status' time that were not already
@@ -464,8 +466,8 @@ fn solver_reserve_external(
 fn solver_declare_var(internal: &mut Internal, new_var: i32, extension: bool) -> i32 {
     let mut ilit = solver_internal_lit_unsigned(internal, new_var);
     if ilit == 0 {
-        // 'varkeepname' does not exist in 'options.rs'; the legacy
-        // default is sequential numbering.
+        // 'varkeepname' exists in 'options.rs' but is not acted on
+        // here (see the header comment); sequential numbering is used.
         ilit = internal.max_var + 1;
         if (ilit as usize) >= internal.i2e.len() {
             internal.i2e.resize(ilit as usize + 1, 0);

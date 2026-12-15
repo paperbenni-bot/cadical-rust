@@ -578,6 +578,35 @@ impl Internal {
         res
     }
 
+    /// Add hyper binary resolved clause during probing ('new_hyper_binary_resolved_clause' in
+    /// legacy/src/clause.cpp; formerly a private copy in 'probe.rs').
+    pub fn new_hyper_binary_resolved_clause(&mut self, red: bool, glue: i32) -> *mut Clause {
+        // external->check_learned_clause (); not ported yet.
+        let res = self.new_clause(red, glue);
+        if self.proof != 0 {
+            let proof = self.proof as *mut crate::proof::Proof;
+            let chain = self.lrat_chain.clone();
+            unsafe { (*proof).add_derived_clause_clause(res, &chain) };
+        }
+        assert!(self.watching());
+        self.watch_clause(res);
+        res
+    }
+
+    /// Add a resolved clause during resolution, e.g., bounded variable
+    /// elimination, but do not connect its occurrences here
+    /// ('new_resolved_irredundant_clause' in legacy/src/clause.cpp;
+    /// formerly private copies in 'elim.rs'/'elimfast.rs').
+    pub fn new_resolved_irredundant_clause(&mut self) -> *mut Clause {
+        let res = self.new_clause(false, 0);
+        if self.proof != 0 {
+            let proof = self.proof as *mut crate::proof::Proof;
+            unsafe { (*proof).add_derived_clause_clause(res, &self.lrat_chain) };
+        }
+        assert!(!self.watching());
+        res
+    }
+
     /// Promote the glue of a clause, possibly moving it to another tier
     /// ('promote_clause' in C++).
     pub fn promote_clause(&mut self, c: *mut Clause, new_glue: i32) {

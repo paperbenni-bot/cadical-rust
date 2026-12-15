@@ -242,6 +242,62 @@ impl Internal {
 
     /*------------------------------------------------------------------------*/
 
+    // Candidate clause 'c' is strengthened by removing 'lit' and all
+    // fixed literals ('strengthen_clause_and_remove_units' in
+    // legacy/src/subsume.cpp; formerly a private copy in 'vivify.rs',
+    // which was identical in body, including the
+    // 'new_binary_since_dedup' setting below).
+
+    pub fn strengthen_clause_and_remove_units(&mut self, c: *mut Clause, lit: i32) {
+        let id = unsafe { (*c).id };
+        if self.opts.check != 0 && self.is_external_forgettable(id) {
+            self.mark_garbage_external_forgettable(id);
+        }
+        self.stats.strengthened += 1;
+        assert!(unsafe { (*c).size } > 2);
+        crate::LOG!(c, "removing {} and units in", lit);
+        // `old_lits` is a borrowed slice: the scan only reads it and
+        // `fixed()` does not mutate this clause; `kept` (assigned into
+        // the clause below) and the proof `clause` copy are separate
+        // Vecs built during the scan, so no owned snapshot is needed.
+        let old_lits = unsafe { (*c).lits() };
+        let mut clause: Vec<i32> = Vec::with_capacity(old_lits.len());
+        let mut kept: Vec<i32> = Vec::with_capacity(old_lits.len());
+        for &other in old_lits {
+            clause.push(other);
+            if other == lit {
+                continue;
+            }
+            if self.fixed(other) != 0 {
+                continue;
+            }
+            kept.push(other);
+        }
+        let new_size = kept.len() as i32;
+        unsafe {
+            // Copy the kept literals inline (the old 'Vec'
+            // assignment left 'size' untouched; the
+            // 'shrink_clause' below sets it to 'new_size').
+            (*c).replace_lits(&kept);
+        }
+        self.shrink_clause(c, new_size);
+        if self.proof != 0 {
+            crate::LOG!("strengthening clause with chain");
+            let proof = self.proof as *mut crate::proof::Proof;
+            unsafe { (*proof).otfs_strengthen_clause(c, &clause, &self.lrat_chain) };
+        }
+        if !unsafe { (*c).redundant() } {
+            self.mark_removed(lit);
+        }
+        crate::LOG!(c, "strengthened");
+        if unsafe { (*c).size } == 2 {
+            self.new_binary_since_dedup = true;
+        }
+        // TODO: external->check_shrunken_clause (c);
+    }
+
+    /*------------------------------------------------------------------------*/
+
     // Find clauses connected in the occurrence lists 'occs' which subsume the
     // candidate clause 'c' given as first argument.  If this is the case the
     // clause is subsumed and the result is positive.   If the clause was
