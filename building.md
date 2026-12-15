@@ -1,5 +1,17 @@
 # Building & usage
 
+## Get the source
+
+```sh
+git clone https://github.com/paperbenni-bot/cadical-rust.git
+cd cadical-rust
+```
+
+> The clone includes the upstream C++ sources under `legacy/src`
+> (reference only — they are not compiled) and the full port
+> history. The upstream project itself lives at
+> [github.com/arminbiere/cadical](https://github.com/arminbiere/cadical).
+
 ## Build
 
 ```sh
