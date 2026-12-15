@@ -1,4 +1,3 @@
-#![no_main]
 mod util;
 mod options;
 mod flags;
@@ -101,3 +100,22 @@ mod ccadical;
 mod ipasir;
 mod exttoint;
 mod ipasir2;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let prog = args
+        .first()
+        .map(|a| {
+            std::path::Path::new(a)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let code = if prog == "mobical" {
+        mobical::mobical_main(args)
+    } else {
+        cadical::App::new().main(args)
+    };
+    std::process::exit(code);
+}

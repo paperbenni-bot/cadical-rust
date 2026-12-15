@@ -14,7 +14,10 @@ fn main() {
         if let Some(ext) = p.extension() {
             if ext == "cpp" {
                 let name = p.file_name().unwrap().to_str().unwrap();
-                if name == "mobical.cpp" { continue; }
+                // The Rust binary provides its own 'main' (see src/main.rs,
+                // dispatching to the cadical/mobical apps by program name),
+                // so the C++ application entry points are not compiled.
+                if name == "mobical.cpp" || name == "cadical.cpp" { continue; }
                 build.file(&p);
             }
         }
