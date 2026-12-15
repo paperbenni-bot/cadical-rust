@@ -83,6 +83,9 @@ impl Internal {
             j -= 1;
         }
         self.stats.collected += self.shrink_clause(c, j as i32) as i64;
+        if unsafe { (*c).size } == 2 {
+            self.new_binary_since_dedup = true;
+        }
     }
 
     /// If there are new units (fixed variables) since the last garbage

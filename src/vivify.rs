@@ -271,8 +271,10 @@ impl Internal {
             self.mark_removed(lit);
         }
         crate::LOG!(c, "strengthened");
+        if unsafe { (*c).size } == 2 {
+            self.new_binary_since_dedup = true;
+        }
         // TODO: external->check_shrunken_clause (c);
-        // if (c->size == 2) new_binary_since_dedup = true; (no field yet)
     }
 
     /// Glue recomputation for the demote branch (see header comment):

@@ -234,6 +234,9 @@ impl Internal {
         let _ = self.shrink_clause(c, new_size);
         // bump_clause2 (c);
         crate::LOG!(c, "strengthened");
+        if unsafe { (*c).size } == 2 {
+            self.new_binary_since_dedup = true;
+        }
         // TODO: external->check_shrunken_clause (c);
     }
 
