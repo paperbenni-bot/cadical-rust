@@ -38,10 +38,50 @@
 //    instead of the `dummy_binary` placeholder used in non-LOGGING C++
 //    builds; the resulting watch has the same literal, blocking literal
 //    and binary size.
+//  * Opt-in parallel DDFW portfolio (`CADICAL_WALK_THREADS=N`, N>1):
+//    `walk_ddfw_round` is a thin wrapper over the former body (now
+//    `walk_ddfw_round_serial`).  With the environment variable unset,
+//    `1`, or unparsable -- the default -- the wrapper calls the serial
+//    body directly and behavior is byte-identical to upstream.  This
+//    is deliberately an environment variable rather than a named
+//    option, so the 287-option table keeps upstream parity.  With
+//    N>1 (capped by `available_parallelism` and by 64) and no guard
+//    tripped (see `walk_ddfw_round_parallel`), the wrapper snapshots
+//    the round-relevant `Internal` state once into owned plain data
+//    (`WalkSnapshot`), then runs one in-flight DDFW round per scoped
+//    thread on a private `Internal` clone built from that snapshot,
+//    with distinct seeds (`opts.seed + thread_id`; thread 0 therefore
+//    replays the serial trajectory).  The best worker (SAT first,
+//    then lowest reported walk minimum / unsatisfied count) has its
+//    saved phases installed into the main solver exactly as
+//    `WalkerDDFW::save_final_minimum` would for that worker, and its
+//    return value (10/0/20) is propagated.  Deviation from the
+//    sketched `Solver::copy` mechanism: `Solver::copy` is unusable
+//    here -- it requires the source solver to be in a READY state
+//    (mid-solve the state is Solving), `Internal` has no back-pointer
+//    to its owning `Solver`, and it copies only external irredundant
+//    clauses (losing redundant clauses, internal numbering, trail
+//    state and phases).  The snapshot/clone route preserves internal
+//    numbering and the exact round inputs instead.  No new
+//    dependencies: a fixed-size fan-out needs no work-stealing, so
+//    `std::thread::scope` suffices and rayon would only add a dep.
+//    Workers never share an `Internal` (not `Send`): each builds its
+//    own exclusively-owned clone inside its thread from the shared
+//    read-only snapshot, and only owned result data crosses back.
+//    With N>1 results may vary run to run (which worker wins, and
+//    hence the installed phases); with N unset/1 nothing changes.
 
+use crate::averages::Averages;
 use crate::clause::Clause;
+use crate::flags::Flags;
 use crate::internal::{Internal, Mode};
+use crate::level::Level;
+use crate::limit::{Delay, Inc, Last, Limit};
+use crate::options::Options;
+use crate::phases::Phases;
 use crate::random::Random;
+use crate::stats::Stats;
+use crate::var::Var;
 use crate::watch::Watch;
 
 /*------------------------------------------------------------------------*/
@@ -2265,6 +2305,558 @@ impl WalkerDDFW {
 // Legacy name of the full-occurrence walker (see file header).
 pub type WalkerFO = WalkerDDFW;
 
+/*------------------------------------------------------------------------*/
+// Opt-in parallel DDFW portfolio (env var `CADICAL_WALK_THREADS`, see
+// the file header).  A `WalkSnapshot` is owned plain data (no clause
+// pointers, no trait objects, no `Internal` references), so it can be
+// shared read-only across scoped threads; each worker builds its own
+// exclusive `Internal` clone from it inside its thread.
+
+struct WalkClauseSnapshot {
+    old_ptr: usize,
+    id: i64,
+    used: u32,
+    flags: u32,
+    glue: i32,
+    pos: i32,
+    lits: Vec<i32>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct WalkStatsSnapshot {
+    walk: i64,
+    walk_minimum: i64,
+    clauses_now_irr: i64,
+    vars_all_fixed: i64,
+    vars_active: i64,
+    rephased: i64,
+    ticks: i64,
+    ticks_walk: i64,
+    ticks_walk_break: i64,
+    ticks_walk_flip: i64,
+    ticks_walk_flip_broke: i64,
+    ticks_walk_flip_wl: i64,
+    ticks_walk_pick: i64,
+    walk_broken: i64,
+    walk_flips: i64,
+    walk_flips_reducing: i64,
+    walk_flips_sideways: i64,
+    walk_flips_transfer: i64,
+    walk_improved: i64,
+}
+
+struct WalkSnapshot {
+    max_var: i32,
+    vsize: usize,
+    mode: i32,
+    tier1: [i32; 2],
+    tier2: [i32; 2],
+    stable: bool,
+    score_inc: f64,
+    propagated: usize,
+    propagated2: usize,
+    propergated: usize,
+    num_assigned: usize,
+    clause_id: i64,
+    original_id: i64,
+    reserved_ids: i64,
+    conflict_id: i64,
+    saved_decisions: i64,
+    base_seed: i32,
+    decision_reason_ptr: usize,
+    external_reason_ptr: usize,
+    conflict_ptr: usize,
+    newest_clause_ptr: usize,
+    probe_reason_ptr: usize,
+    ignore_ptr: usize,
+    // `vals` indexed by `lit + max_var`; the remaining per-variable
+    // tables are verbatim copies (internal numbering is preserved).
+    vals: Vec<i8>,
+    marks: Vec<i8>,
+    frozentab: Vec<u32>,
+    i2e: Vec<i32>,
+    relevanttab: Vec<u32>,
+    e2i: Vec<i32>,
+    ervars: Vec<bool>,
+    is_observed: Vec<bool>,
+    phases: Phases,
+    vtab: Vec<Var>,
+    ftab: Vec<Flags>,
+    parents: Vec<i32>,
+    ptab: Vec<i32>,
+    ntab: Vec<i64>,
+    btab: Vec<i64>,
+    gtab: Vec<i64>,
+    stab: Vec<f64>,
+    trail: Vec<i32>,
+    control: Vec<Level>,
+    clauses: Vec<WalkClauseSnapshot>,
+    wtab_len: usize,
+    otab_len: usize,
+    tainted: Vec<bool>,
+    witness: Vec<bool>,
+    ext_units: Vec<i64>,
+    ext_flags: Vec<bool>,
+    // Option values indexed by option-table index (see `Options::val`).
+    opt_vals: Vec<i32>,
+    stats: WalkStatsSnapshot,
+    lim: Limit,
+    last: Last,
+    inc: Inc,
+    averages: Averages,
+    delay: [Delay; 2],
+    congruence_delay: Delay,
+    delaying_vivify_irredundant: Delay,
+    delaying_sweep: Delay,
+    prefix: String,
+}
+
+struct WalkWorkerResult {
+    thread_id: usize,
+    res: i32,
+    improved: bool,
+    saved: Vec<i8>,
+    walk_minimum_after: i64,
+    metric_saved: usize,
+    ticks_delta: i64,
+    ticks_walk_delta: i64,
+    ticks_walk_break_delta: i64,
+    ticks_walk_flip_delta: i64,
+    ticks_walk_flip_broke_delta: i64,
+    ticks_walk_flip_wl_delta: i64,
+    ticks_walk_pick_delta: i64,
+    walk_broken_delta: i64,
+    walk_flips_delta: i64,
+    walk_flips_reducing_delta: i64,
+    walk_flips_sideways_delta: i64,
+    walk_flips_transfer_delta: i64,
+    walk_improved_delta: i64,
+}
+
+/// Parse a `CADICAL_WALK_THREADS` value: anything but an integer > 1
+/// selects the serial path (1); the result is capped by the hardware
+/// concurrency and by a sanity bound of 64.
+fn walk_parse_threads_env(value: Option<&str>, hardware: usize) -> usize {
+    let Some(value) = value else { return 1 };
+    let Ok(n) = value.trim().parse::<i64>() else {
+        return 1;
+    };
+    if n <= 1 {
+        return 1;
+    }
+    let cap = hardware.max(1).min(64);
+    (n as usize).min(cap).max(1)
+}
+
+/// Thread count requested through `CADICAL_WALK_THREADS` (1 = serial).
+fn walk_env_threads() -> usize {
+    let hardware = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    walk_parse_threads_env(
+        std::env::var("CADICAL_WALK_THREADS").ok().as_deref(),
+        hardware,
+    )
+}
+
+fn walk_snapshot_build(src: &Internal) -> Option<WalkSnapshot> {
+    let max_var = src.max_var;
+    if max_var <= 0 {
+        return None;
+    }
+    let mut vals = vec![0i8; (2 * max_var + 1) as usize];
+    for lit in -max_var..=max_var {
+        if lit != 0 {
+            vals[(lit + max_var) as usize] = src.val(lit);
+        }
+    }
+    let mut clauses = Vec::with_capacity(src.clauses.len());
+    let mut known_ptrs = std::collections::HashSet::with_capacity(src.clauses.len());
+    for &c in &src.clauses {
+        if c.is_null() {
+            return None;
+        }
+        known_ptrs.insert(c as usize);
+        clauses.push(WalkClauseSnapshot {
+            old_ptr: c as usize,
+            id: unsafe { (*c).id },
+            used: unsafe { (*c).used },
+            flags: unsafe { (*c).flags },
+            glue: unsafe { (*c).glue },
+            pos: unsafe { (*c).pos },
+            lits: unsafe { (*c).lits().to_vec() },
+        });
+    }
+    let decision_reason_ptr = src.decision_reason as usize;
+    let external_reason_ptr = src.external_reason as usize;
+    let reason_ok = |p: usize| {
+        p == 0 || p == decision_reason_ptr || p == external_reason_ptr || known_ptrs.contains(&p)
+    };
+    for v in &src.vtab {
+        if !reason_ok(v.reason) {
+            return None;
+        }
+    }
+    if !reason_ok(src.conflict as usize)
+        || !reason_ok(src.newest_clause as usize)
+        || !reason_ok(src.probe_reason as usize)
+        || !reason_ok(src.ignore as usize)
+    {
+        return None;
+    }
+    // Option values are read through a raw pointer: `Options::val`
+    // takes `&mut self`, but this snapshot phase is single-threaded
+    // and only reads the values.
+    let mut opt_vals = vec![0i32; crate::options::TABLE.len()];
+    {
+        let src_mut = src as *const Internal as *mut Internal;
+        for opt in crate::options::TABLE {
+            let idx = opt.index as usize;
+            if idx >= opt_vals.len() {
+                opt_vals.resize(idx + 1, 0);
+            }
+            opt_vals[idx] = unsafe { *(*src_mut).opts.val(opt.index) };
+        }
+    }
+    let vsize = if src.vsize > 0 {
+        src.vsize
+    } else {
+        (max_var + 1) as usize
+    };
+    Some(WalkSnapshot {
+        max_var,
+        vsize,
+        mode: src.mode,
+        tier1: src.tier1,
+        tier2: src.tier2,
+        stable: src.stable,
+        score_inc: src.score_inc,
+        propagated: src.propagated,
+        propagated2: src.propagated2,
+        propergated: src.propergated,
+        num_assigned: src.num_assigned,
+        clause_id: src.clause_id,
+        original_id: src.original_id,
+        reserved_ids: src.reserved_ids,
+        conflict_id: src.conflict_id,
+        saved_decisions: src.saved_decisions,
+        base_seed: src.opts.seed,
+        decision_reason_ptr,
+        external_reason_ptr,
+        conflict_ptr: src.conflict as usize,
+        newest_clause_ptr: src.newest_clause as usize,
+        probe_reason_ptr: src.probe_reason as usize,
+        ignore_ptr: src.ignore as usize,
+        vals,
+        marks: src.marks.clone(),
+        frozentab: src.frozentab.clone(),
+        i2e: src.i2e.clone(),
+        relevanttab: src.relevanttab.clone(),
+        e2i: src.e2i.clone(),
+        ervars: src.ervars.clone(),
+        is_observed: src.is_observed.clone(),
+        phases: src.phases.clone(),
+        vtab: src.vtab.clone(),
+        ftab: src.ftab.clone(),
+        parents: src.parents.clone(),
+        ptab: src.ptab.clone(),
+        ntab: src.ntab.clone(),
+        btab: src.btab.clone(),
+        gtab: src.gtab.clone(),
+        stab: src.stab.clone(),
+        trail: src.trail.clone(),
+        control: src.control.clone(),
+        clauses,
+        wtab_len: src.wtab.len(),
+        otab_len: src.otab.len(),
+        tainted: src.tainted.clone(),
+        witness: src.witness.clone(),
+        ext_units: src.ext_units.clone(),
+        ext_flags: src.ext_flags.clone(),
+        opt_vals,
+        stats: WalkStatsSnapshot {
+            walk: src.stats.walk,
+            walk_minimum: src.stats.walk_minimum,
+            clauses_now_irr: src.stats.clauses_now_irr,
+            vars_all_fixed: src.stats.vars_all_fixed,
+            vars_active: src.stats.vars_active,
+            rephased: src.stats.rephased,
+            ticks: src.stats.ticks,
+            ticks_walk: src.stats.ticks_walk,
+            ticks_walk_break: src.stats.ticks_walk_break,
+            ticks_walk_flip: src.stats.ticks_walk_flip,
+            ticks_walk_flip_broke: src.stats.ticks_walk_flip_broke,
+            ticks_walk_flip_wl: src.stats.ticks_walk_flip_wl,
+            ticks_walk_pick: src.stats.ticks_walk_pick,
+            walk_broken: src.stats.walk_broken,
+            walk_flips: src.stats.walk_flips,
+            walk_flips_reducing: src.stats.walk_flips_reducing,
+            walk_flips_sideways: src.stats.walk_flips_sideways,
+            walk_flips_transfer: src.stats.walk_flips_transfer,
+            walk_improved: src.stats.walk_improved,
+        },
+        lim: src.lim,
+        last: src.last,
+        inc: src.inc,
+        averages: src.averages,
+        delay: src.delay,
+        congruence_delay: src.congruence_delay,
+        delaying_vivify_irredundant: src.delaying_vivify_irredundant,
+        delaying_sweep: src.delaying_sweep,
+        prefix: src.prefix.clone(),
+    })
+}
+
+/// Build one worker's exclusive `Internal` clone from the snapshot.
+/// Runs inside the worker thread; the resulting clone is never
+/// shared with any other thread.
+fn walk_build_worker(snap: &WalkSnapshot, thread_id: usize) -> Box<Internal> {
+    let mut boxed = Box::new(Internal::default());
+    let ptr = &mut *boxed as *mut Internal;
+    boxed.mode = snap.mode;
+    boxed.tier1 = snap.tier1;
+    boxed.tier2 = snap.tier2;
+    boxed.stable = snap.stable;
+    boxed.score_inc = snap.score_inc;
+    boxed.max_var = snap.max_var;
+    boxed.vsize = snap.vsize;
+    boxed.clause_id = snap.clause_id;
+    boxed.original_id = snap.original_id;
+    boxed.reserved_ids = snap.reserved_ids;
+    boxed.conflict_id = snap.conflict_id;
+    boxed.saved_decisions = snap.saved_decisions;
+    boxed.level = 0;
+    boxed.propagated = snap.propagated;
+    boxed.propagated2 = snap.propagated2;
+    boxed.propergated = snap.propergated;
+    boxed.num_assigned = snap.num_assigned;
+    boxed.marks = snap.marks.clone();
+    boxed.frozentab = snap.frozentab.clone();
+    boxed.i2e = snap.i2e.clone();
+    boxed.relevanttab = snap.relevanttab.clone();
+    boxed.e2i = snap.e2i.clone();
+    boxed.ervars = snap.ervars.clone();
+    boxed.is_observed = snap.is_observed.clone();
+    boxed.phases = snap.phases.clone();
+    boxed.vtab = snap.vtab.clone();
+    boxed.ftab = snap.ftab.clone();
+    boxed.parents = snap.parents.clone();
+    boxed.ptab = snap.ptab.clone();
+    boxed.ntab = snap.ntab.clone();
+    boxed.btab = snap.btab.clone();
+    boxed.gtab = snap.gtab.clone();
+    boxed.stab = snap.stab.clone();
+    boxed.trail = snap.trail.clone();
+    boxed.control = snap.control.clone();
+    boxed.tainted = snap.tainted.clone();
+    boxed.witness = snap.witness.clone();
+    boxed.ext_units = snap.ext_units.clone();
+    boxed.ext_flags = snap.ext_flags.clone();
+    boxed.lim = snap.lim;
+    boxed.last = snap.last;
+    boxed.inc = snap.inc;
+    boxed.averages = snap.averages;
+    boxed.delay = snap.delay;
+    boxed.congruence_delay = snap.congruence_delay;
+    boxed.delaying_vivify_irredundant = snap.delaying_vivify_irredundant;
+    boxed.delaying_sweep = snap.delaying_sweep;
+    boxed.prefix = snap.prefix.clone();
+    {
+        let mut opts = Options::new(ptr);
+        for opt in crate::options::TABLE {
+            let idx = opt.index as usize;
+            if idx < snap.opt_vals.len() {
+                *opts.val(opt.index) = snap.opt_vals[idx];
+            }
+        }
+        // Distinct seed per worker (thread 0 replays the serial
+        // trajectory: `WalkerDDFW::new` mixes `opts.seed` with the
+        // cloned `stats.walk` counter, exactly as serially).
+        opts.seed = snap.base_seed.wrapping_add(thread_id as i32);
+        boxed.opts = opts;
+    }
+    {
+        let mut stats = Stats::new();
+        stats.internal = ptr;
+        stats.walk = snap.stats.walk;
+        stats.walk_minimum = snap.stats.walk_minimum;
+        stats.clauses_now_irr = snap.stats.clauses_now_irr;
+        stats.vars_all_fixed = snap.stats.vars_all_fixed;
+        stats.vars_active = snap.stats.vars_active;
+        stats.rephased = snap.stats.rephased;
+        stats.ticks = snap.stats.ticks;
+        stats.ticks_walk = snap.stats.ticks_walk;
+        stats.ticks_walk_break = snap.stats.ticks_walk_break;
+        stats.ticks_walk_flip = snap.stats.ticks_walk_flip;
+        stats.ticks_walk_flip_broke = snap.stats.ticks_walk_flip_broke;
+        stats.ticks_walk_flip_wl = snap.stats.ticks_walk_flip_wl;
+        stats.ticks_walk_pick = snap.stats.ticks_walk_pick;
+        stats.walk_broken = snap.stats.walk_broken;
+        stats.walk_flips = snap.stats.walk_flips;
+        stats.walk_flips_reducing = snap.stats.walk_flips_reducing;
+        stats.walk_flips_sideways = snap.stats.walk_flips_sideways;
+        stats.walk_flips_transfer = snap.stats.walk_flips_transfer;
+        stats.walk_improved = snap.stats.walk_improved;
+        boxed.stats = stats;
+    }
+    boxed.arena.internal = ptr as usize;
+    boxed.profiles.internal = ptr as usize;
+    boxed.internal = ptr as usize;
+    boxed.external = 0; // no extension stacks in the throwaway clone
+    {
+        let vsize = snap.vsize;
+        let mut buf = vec![0i8; 2 * vsize].into_boxed_slice();
+        let base = buf.as_mut_ptr();
+        let vals_ptr = unsafe { base.add(vsize) };
+        std::mem::forget(buf);
+        boxed.vals = vals_ptr;
+        boxed.vsize = vsize;
+        for idx in 1..=snap.max_var {
+            let v = snap.vals[(idx + snap.max_var) as usize];
+            if v != 0 {
+                boxed.set_val(idx, v);
+            }
+        }
+    }
+    let mut remap: std::collections::HashMap<usize, *mut Clause> =
+        std::collections::HashMap::with_capacity(snap.clauses.len());
+    let mut new_clauses = Vec::with_capacity(snap.clauses.len());
+    for sc in &snap.clauses {
+        let c = Clause::new_alloc(sc.id, false, sc.glue, &sc.lits);
+        unsafe {
+            (*c).used = sc.used;
+            (*c).flags = sc.flags;
+            (*c).pos = sc.pos;
+        }
+        remap.insert(sc.old_ptr, c);
+        new_clauses.push(c);
+    }
+    boxed.clauses = new_clauses;
+    let resolve = |old: usize| -> *mut Clause {
+        if old == 0 {
+            std::ptr::null_mut()
+        } else if old == snap.decision_reason_ptr {
+            crate::internal::decision_reason_clause()
+        } else if old == snap.external_reason_ptr {
+            crate::internal::external_reason_clause()
+        } else {
+            remap.get(&old).copied().unwrap_or(std::ptr::null_mut())
+        }
+    };
+    for v in boxed.vtab.iter_mut() {
+        v.reason = resolve(v.reason) as usize;
+    }
+    boxed.conflict = resolve(snap.conflict_ptr);
+    boxed.newest_clause = resolve(snap.newest_clause_ptr);
+    boxed.probe_reason = resolve(snap.probe_reason_ptr);
+    boxed.ignore = resolve(snap.ignore_ptr);
+    boxed.decision_reason = crate::internal::decision_reason_clause();
+    boxed.external_reason = crate::internal::external_reason_clause();
+    boxed.dummy_binary = std::ptr::null_mut();
+    boxed.wtab = vec![Vec::new(); snap.wtab_len];
+    boxed.otab = vec![Vec::new(); snap.otab_len];
+    // The main thread already ran any pending garbage collection
+    // before snapshotting (exactly as the serial round would), so
+    // the worker must not collect again.
+    boxed.last.collect.fixed = boxed.stats.vars_all_fixed;
+    boxed
+}
+
+/// Free a worker clone's heap clauses and value array (mirroring the
+/// clause/`vals` part of `Solver::drop`; worker clones have
+/// `proof == 0`, no callbacks and an empty arena, and their
+/// `dummy_binary` stays null, so nothing else needs freeing).  On a
+/// worker panic this cleanup is skipped and the clone leaks.
+fn walk_free_worker(mut boxed: Box<Internal>) {
+    let clauses = std::mem::take(&mut boxed.clauses);
+    for c in clauses {
+        if !c.is_null() && !boxed.arena.contains(c as *const std::ffi::c_void) {
+            unsafe { Clause::free_alloc(c) };
+        }
+    }
+    if !boxed.vals.is_null() && boxed.vsize > 0 {
+        let base = unsafe { boxed.vals.sub(boxed.vsize) };
+        let _ = unsafe {
+            Box::from_raw(std::slice::from_raw_parts_mut(base, 2 * boxed.vsize))
+        };
+        boxed.vals = std::ptr::null_mut();
+    }
+}
+
+/// Number of imported clauses (same filter as
+/// `WalkerDDFW::import_clauses`) falsified by `saved`.
+fn walk_count_unsatisfied_saved(internal: &Internal, saved: &[i8]) -> usize {
+    let mut count = 0usize;
+    for &c in &internal.clauses {
+        if unsafe { (*c).garbage() } {
+            continue;
+        }
+        if unsafe { (*c).redundant() } {
+            if internal.opts.walkredundant == 0 {
+                continue;
+            }
+            if !internal.likely_to_be_kept_clause(c) {
+                continue;
+            }
+        }
+        let mut satisfied = false;
+        for &lit in unsafe { (*c).lits() } {
+            let idx = lit.unsigned_abs() as usize;
+            if idx < saved.len() {
+                let v = saved[idx];
+                if (lit > 0 && v > 0) || (lit < 0 && v < 0) {
+                    satisfied = true;
+                    break;
+                }
+            }
+        }
+        if !satisfied {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn walk_worker_run(
+    snap: &WalkSnapshot,
+    thread_id: usize,
+    limit: i64,
+    prev: bool,
+) -> WalkWorkerResult {
+    let mut boxed = walk_build_worker(snap, thread_id);
+    let res = boxed.walk_ddfw_round_serial(limit, prev);
+    let metric_saved = walk_count_unsatisfied_saved(&boxed, &boxed.phases.saved);
+    let improved = boxed.phases.saved != snap.phases.saved;
+    let result = WalkWorkerResult {
+        thread_id,
+        res,
+        improved,
+        saved: boxed.phases.saved.clone(),
+        walk_minimum_after: boxed.stats.walk_minimum,
+        metric_saved,
+        ticks_delta: boxed.stats.ticks - snap.stats.ticks,
+        ticks_walk_delta: boxed.stats.ticks_walk - snap.stats.ticks_walk,
+        ticks_walk_break_delta: boxed.stats.ticks_walk_break - snap.stats.ticks_walk_break,
+        ticks_walk_flip_delta: boxed.stats.ticks_walk_flip - snap.stats.ticks_walk_flip,
+        ticks_walk_flip_broke_delta: boxed.stats.ticks_walk_flip_broke
+            - snap.stats.ticks_walk_flip_broke,
+        ticks_walk_flip_wl_delta: boxed.stats.ticks_walk_flip_wl
+            - snap.stats.ticks_walk_flip_wl,
+        ticks_walk_pick_delta: boxed.stats.ticks_walk_pick - snap.stats.ticks_walk_pick,
+        walk_broken_delta: boxed.stats.walk_broken - snap.stats.walk_broken,
+        walk_flips_delta: boxed.stats.walk_flips - snap.stats.walk_flips,
+        walk_flips_reducing_delta: boxed.stats.walk_flips_reducing
+            - snap.stats.walk_flips_reducing,
+        walk_flips_sideways_delta: boxed.stats.walk_flips_sideways
+            - snap.stats.walk_flips_sideways,
+        walk_flips_transfer_delta: boxed.stats.walk_flips_transfer
+            - snap.stats.walk_flips_transfer,
+        walk_improved_delta: boxed.stats.walk_improved - snap.stats.walk_improved,
+    };
+    walk_free_worker(boxed);
+    result
+}
+
 impl Internal {
     /*------------------------------------------------------------------------*/
 
@@ -2301,7 +2893,150 @@ impl Internal {
 
     /*------------------------------------------------------------------------*/
 
+    /// DDFW round entry point.  With `CADICAL_WALK_THREADS` unset/1
+    /// (the default) this is exactly the serial round below; with
+    /// N>1 it tries the parallel portfolio first and falls back to
+    /// the serial round whenever a guard trips.  Hooking here (rather
+    /// than in `walk_ddfw`) covers both callers: `rephase_walk`
+    /// (via `walk_ddfw_inner`, `prev=false`) and `local_search_round`
+    /// (`prev=true`).
     pub fn walk_ddfw_round(&mut self, limit: i64, prev: bool) -> i32 {
+        let threads = walk_env_threads();
+        if threads > 1 {
+            if let Some(res) = self.walk_ddfw_round_parallel(limit, prev, threads) {
+                return res;
+            }
+        }
+        self.walk_ddfw_round_serial(limit, prev)
+    }
+
+    /// Parallel portfolio round: one serial round per thread on a
+    /// private clone (distinct seed each), best result installed.
+    /// Returns `None` to request the serial fallback (guards tripped
+    /// or every worker failed).
+    fn walk_ddfw_round_parallel(
+        &mut self,
+        limit: i64,
+        prev: bool,
+        threads: usize,
+    ) -> Option<i32> {
+        // Guards: anything that would make a throwaway clone diverge
+        // from the serial round, or that connects outside state the
+        // clone cannot (and must not) share, falls back to serial.
+        if self.unsat || self.max_var <= 0 || self.level != 0 {
+            return None;
+        }
+        if !self.assumptions.is_empty() || !self.constraint.is_empty() {
+            return None; // assumption propagation is not cloned
+        }
+        if !self.imports.is_empty() {
+            return None;
+        }
+        if self.terminator.is_some()
+            || self.learner.is_some()
+            || self.fixed_listener.is_some()
+            || self.external_propagator.is_some()
+            || self.propagator != 0
+            || self.external_prop
+        {
+            return None; // connected callbacks: serial only
+        }
+        if self.proof != 0
+            || !self.tracers.is_empty()
+            || !self.file_tracers.is_empty()
+            || !self.stat_tracers.is_empty()
+        {
+            return None; // proof tracing/checking: serial only
+        }
+        if self.termination_forced || self.lim.terminate.forced > 0 {
+            return None;
+        }
+        if self.wtab.is_empty() || self.clauses.is_empty() {
+            return None;
+        }
+        // Run any pending garbage collection on the main solver
+        // first, exactly where the serial round would run it (entry
+        // level is 0 and, with no assumptions, the serial round's
+        // pre-collection propagation is a no-op, so `vars_all_fixed`
+        // is unchanged).  Workers then snapshot the post-collection
+        // clause set and skip collection entirely.  If collection
+        // (or a later snapshot failure) makes us fall back, the
+        // serial round simply finds collection already done.
+        if self.last.collect.fixed < self.stats.vars_all_fixed {
+            self.garbage_collection();
+        }
+        if self.unsat {
+            return None;
+        }
+        let snapshot = walk_snapshot_build(self)?;
+        let results: Vec<Option<WalkWorkerResult>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for thread_id in 0..threads {
+                let snap = &snapshot;
+                handles.push(scope.spawn(move || {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        walk_worker_run(snap, thread_id, limit, prev)
+                    }))
+                    .ok()
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().ok().flatten())
+                .collect()
+        });
+        let mut successes: Vec<WalkWorkerResult> = results.into_iter().flatten().collect();
+        if successes.is_empty() {
+            return None; // every worker failed: serial fallback
+        }
+        // Result 20 (inconsistent assumptions / unsatisfiable imported
+        // clause) cannot occur on the guarded no-assumption path
+        // except for an empty imported clause, which every worker
+        // would report identically; propagate it only if unanimous.
+        successes.retain(|r| r.res != 20);
+        if successes.is_empty() {
+            self.stats.walk += 1;
+            return Some(20);
+        }
+        // Best worker: SAT (10) first, then lowest walk minimum,
+        // then fewest unsatisfied clauses under its saved phases,
+        // then lowest thread id (thread 0 = serial trajectory).
+        let winner = successes
+            .into_iter()
+            .min_by_key(|r| (r.res != 10, r.walk_minimum_after, r.metric_saved, r.thread_id))?;
+        self.stats.walk += 1;
+        if winner.improved {
+            // Install exactly as `WalkerDDFW::save_final_minimum`
+            // would for this worker: non-zero saved phases, then
+            // `prev` refreshed from `saved`.
+            for idx in 1..=self.max_var {
+                let v = winner.saved.get(idx as usize).copied().unwrap_or(0);
+                if v != 0 && (idx as usize) < self.phases.saved.len() {
+                    self.phases.saved[idx as usize] = v;
+                }
+            }
+            let mut prev_phases = std::mem::take(&mut self.phases.prev);
+            self.copy_phases(&mut prev_phases);
+            self.phases.prev = prev_phases;
+        }
+        self.stats.walk_minimum = self.stats.walk_minimum.min(winner.walk_minimum_after);
+        self.stats.ticks += winner.ticks_delta;
+        self.stats.ticks_walk += winner.ticks_walk_delta;
+        self.stats.ticks_walk_break += winner.ticks_walk_break_delta;
+        self.stats.ticks_walk_flip += winner.ticks_walk_flip_delta;
+        self.stats.ticks_walk_flip_broke += winner.ticks_walk_flip_broke_delta;
+        self.stats.ticks_walk_flip_wl += winner.ticks_walk_flip_wl_delta;
+        self.stats.ticks_walk_pick += winner.ticks_walk_pick_delta;
+        self.stats.walk_broken += winner.walk_broken_delta;
+        self.stats.walk_flips += winner.walk_flips_delta;
+        self.stats.walk_flips_reducing += winner.walk_flips_reducing_delta;
+        self.stats.walk_flips_sideways += winner.walk_flips_sideways_delta;
+        self.stats.walk_flips_transfer += winner.walk_flips_transfer_delta;
+        self.stats.walk_improved += winner.walk_improved_delta;
+        Some(winner.res)
+    }
+
+    fn walk_ddfw_round_serial(&mut self, limit: i64, prev: bool) -> i32 {
         self.stats.walk += 1;
 
         let mut propagated: Vec<i32> = Vec::new();
@@ -2826,6 +3561,100 @@ mod tests {
             assert_eq!(internal.val(idx), 0);
         }
         assert!(saved_assignment_satisfies_all(&internal));
+        walk_drop_clauses(&mut internal);
+    }
+
+    #[test]
+    fn walk_parallel_env_parse_values() {
+        assert_eq!(walk_parse_threads_env(None, 8), 1);
+        assert_eq!(walk_parse_threads_env(Some(""), 8), 1);
+        assert_eq!(walk_parse_threads_env(Some("0"), 8), 1);
+        assert_eq!(walk_parse_threads_env(Some("1"), 8), 1);
+        assert_eq!(walk_parse_threads_env(Some("-3"), 8), 1);
+        assert_eq!(walk_parse_threads_env(Some("junk"), 8), 1);
+        assert_eq!(walk_parse_threads_env(Some("4"), 8), 4);
+        assert_eq!(walk_parse_threads_env(Some(" 4 "), 8), 4);
+        // capped by hardware concurrency and by the sanity bound
+        assert_eq!(walk_parse_threads_env(Some("8"), 2), 2);
+        assert_eq!(walk_parse_threads_env(Some("1000"), 128), 64);
+        assert_eq!(walk_parse_threads_env(Some("4"), 0), 1);
+    }
+
+    #[test]
+    fn walk_parallel_portfolio_finds_satisfying_assignment() {
+        let mut internal = walk_test_internal(3);
+        walk_add_clause(&mut internal, vec![1, 2]);
+        walk_add_clause(&mut internal, vec![2, 3]);
+        walk_add_clause(&mut internal, vec![1, 3]);
+        let res = internal.walk_ddfw_round_parallel(1_000_000, false, 4);
+        assert_eq!(res, Some(10));
+        assert_eq!(internal.stats.walk, 1);
+        assert_eq!(internal.stats.walk_minimum, 0);
+        assert_eq!(internal.level, 0);
+        for idx in 1..=3 {
+            assert_eq!(internal.val(idx), 0);
+        }
+        assert!(saved_assignment_satisfies_all(&internal));
+        walk_drop_clauses(&mut internal);
+    }
+
+    #[test]
+    fn walk_parallel_portfolio_via_env_finds_satisfying_assignment() {
+        // End-to-end through the `CADICAL_WALK_THREADS` wrapper
+        // (the test harness runs single-threaded, see
+        // `scripts/test-rust.sh`, so temporarily setting the
+        // variable cannot race other tests; restore it before
+        // asserting).
+        let saved_env = std::env::var("CADICAL_WALK_THREADS").ok();
+        std::env::set_var("CADICAL_WALK_THREADS", "4");
+        let threads = walk_env_threads();
+        let mut internal = walk_test_internal(3);
+        walk_add_clause(&mut internal, vec![1, 2]);
+        walk_add_clause(&mut internal, vec![2, 3]);
+        walk_add_clause(&mut internal, vec![1, 3]);
+        let res = internal.walk_ddfw_round(1_000_000, false);
+        match &saved_env {
+            Some(v) => std::env::set_var("CADICAL_WALK_THREADS", v),
+            None => std::env::remove_var("CADICAL_WALK_THREADS"),
+        }
+        assert!(threads >= 2);
+        assert_eq!(res, 10);
+        assert_eq!(internal.stats.walk, 1);
+        assert_eq!(internal.stats.walk_minimum, 0);
+        assert!(saved_assignment_satisfies_all(&internal));
+        walk_drop_clauses(&mut internal);
+    }
+
+    #[test]
+    fn walk_parallel_portfolio_on_unsatisfiable_core_keeps_minimum_one() {
+        // All eight sign combinations: minimum broken count is 1,
+        // so the portfolio must report "not SAT" (0), exactly like
+        // the serial round (walk never proves UNSAT).
+        let mut internal = walk_test_internal(3);
+        for mask in 0..8 {
+            let lits = vec![
+                if mask & 1 != 0 { 1 } else { -1 },
+                if mask & 2 != 0 { 2 } else { -2 },
+                if mask & 4 != 0 { 3 } else { -3 },
+            ];
+            walk_add_clause(&mut internal, lits);
+        }
+        let res = internal.walk_ddfw_round_parallel(200_000, false, 4);
+        assert_eq!(res, Some(0));
+        assert_eq!(internal.stats.walk, 1);
+        assert_eq!(internal.stats.walk_minimum, 1);
+        assert_eq!(internal.level, 0);
+        walk_drop_clauses(&mut internal);
+    }
+
+    #[test]
+    fn walk_parallel_portfolio_falls_back_with_assumptions() {
+        let mut internal = walk_test_internal(3);
+        walk_add_clause(&mut internal, vec![1, 2]);
+        internal.assumptions = vec![1];
+        let res = internal.walk_ddfw_round_parallel(1_000_000, false, 4);
+        assert_eq!(res, None);
+        assert_eq!(internal.stats.walk, 0); // untouched: serial path
         walk_drop_clauses(&mut internal);
     }
 
