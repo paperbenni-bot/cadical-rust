@@ -32,6 +32,7 @@ impl Internal {
             let mut substituted = 0i64;
             let mut pure = 0i64;
             let mut unused = 0i64;
+            let mut declared = 0i64;
             for idx in 1..=self.max_var {
                 let f = self.flags(idx);
                 if f.active() {
@@ -49,17 +50,21 @@ impl Internal {
                 if f.unused() {
                     unused += 1;
                 }
+                if f.declared() {
+                    declared += 1;
+                }
                 if f.pure() {
                     pure += 1;
                 }
             }
-            assert!(self.stats.now.fixed == fixed);
-            assert!(self.stats.now.eliminated == eliminated);
-            assert!(self.stats.now.substituted == substituted);
-            assert!(self.stats.now.pure == pure);
-            let inactive = unused + fixed + eliminated + substituted + pure;
-            assert!(self.stats.inactive == inactive);
-            assert!(self.max_var as i64 == self.stats.active + self.stats.inactive);
+            assert!(self.stats.vars_now_fixed == fixed);
+            assert!(self.stats.vars_now_eliminated == eliminated);
+            assert!(self.stats.vars_now_substituted == substituted);
+            assert!(self.stats.vars_now_pure == pure);
+            assert!(self.stats.vars_declared == declared);
+            let inactive = unused + declared + fixed + eliminated + substituted + pure;
+            assert!(self.stats.vars_inactive == inactive);
+            assert!(self.max_var as i64 == self.stats.vars_active + self.stats.vars_inactive);
         }
     }
 }

@@ -27,14 +27,14 @@ impl Internal {
             return;
         }
 
-        self.stats.tierecomputed += 1;
+        self.stats.recomputed_tiers += 1;
         // The '1u << 16' in C++ is an 'unsigned' shift, but as the shift
         // count is at most 15 for the other branch the result is the same
         // for a 64-bit shift.
-        let delta: i64 = if self.stats.tierecomputed >= 16 {
+        let delta: i64 = if self.stats.recomputed_tiers >= 16 {
             1i64 << 16
         } else {
-            1i64 << self.stats.tierecomputed
+            1i64 << self.stats.recomputed_tiers
         };
         self.lim.recompute_tier = self.stats.conflicts + delta;
         crate::LOG!(
@@ -116,7 +116,7 @@ impl Internal {
 
         crate::PHASE!(
             "retiered",
-            self.stats.tierecomputed,
+            self.stats.recomputed_tiers,
             "tier1 limit = {} in {} mode, tier2 limit = {} in {} mode",
             self.tier1[stable],
             if stable != 0 { "stable" } else { "focused" },

@@ -15,11 +15,10 @@
 //    extension stack is not ported yet ('external' is an opaque
 //    'usize', 0 = none); guarded by 'external != 0' TODOs, exactly as
 //    in 'elim.rs'.  Proof weakening uses 'weaken_minus_clause'.
-//  * Stats fields are the Rust port's names: 'blocked_resolutions' ->
-//    'blockres', 'blocked_candidates' -> 'blockcands',
-//    'blocked_pure_clauses' -> 'blockpured' and
-//    'blocked_pure_literals' -> 'blockpurelits';
-//    'stats.clauses_now_irr' -> 'stats.current.irredundant'.
+//  * Stats fields use the post-3.1.0 flattened names
+//    ('blocked_resolutions', 'blocked_candidates',
+//    'blocked_pure_clauses', 'blocked_pure_literals',
+//    'stats.clauses_now_irr').
 //  * Private copies of helpers that are not (yet) provided canonically
 //    elsewhere are given a 'block_' prefix (like 'elim_' in 'elim.rs')
 //    to avoid colliding with a canonical version added later:
@@ -230,11 +229,11 @@ impl Internal {
             f.status = Flags::PURE;
         }
         crate::LOG!("pure {}", lit.abs());
-        self.stats.all.pure += 1;
-        self.stats.now.pure += 1;
-        self.stats.inactive += 1;
-        assert!(self.stats.active > 0);
-        self.stats.active -= 1;
+        self.stats.vars_all_pure += 1;
+        self.stats.vars_now_pure += 1;
+        self.stats.vars_inactive += 1;
+        assert!(self.stats.vars_active > 0);
+        self.stats.vars_active -= 1;
         assert!(!self.active(lit));
         assert!(self.flags(lit).pure());
     }
@@ -341,7 +340,7 @@ impl Internal {
             prev_d = d; // backwards but remember clause at this position.
 
             crate::LOG!(d, "resolving on {} against", lit);
-            self.stats.blockres += 1;
+            self.stats.blocked_resolutions += 1;
 
             let mut prev_other: i32 = 0; // Previous non-tautological literal.
             let end_of_d = unsafe { (*d).size } as usize;
@@ -493,9 +492,9 @@ impl Internal {
             self.stats.blockings,
             "scheduled {} candidate literals {:.2}% ({} skipped {:.2}%)",
             blocker.size(),
-            crate::util::percent(blocker.size() as f64, 2.0 * self.stats.active as f64),
+            crate::util::percent(blocker.size() as f64, 2.0 * self.stats.vars_active as f64),
             skipped,
-            crate::util::percent(skipped as f64, 2.0 * self.stats.active as f64)
+            crate::util::percent(skipped as f64, 2.0 * self.stats.vars_active as f64)
         );
         let _ = skipped;
     }
@@ -517,7 +516,7 @@ impl Internal {
         let pos = self.occs(lit).clone();
 
         assert!(self.noccs_of(-lit) == 0);
-        self.stats.blockpurelits += 1;
+        self.stats.blocked_pure_literals += 1;
         crate::LOG!("found pure literal {}", lit);
         let mut pured: i64 = 0;
         for &c in pos.iter() {
@@ -536,7 +535,7 @@ impl Internal {
                 // (the 'External' extension stack is not ported yet;
                 // see the same TODO in 'elim.rs').
             }
-            self.stats.blockpured += 1;
+            self.stats.blocked_pure_clauses += 1;
             self.mark_garbage(c);
             pured += 1;
         }
@@ -545,7 +544,7 @@ impl Internal {
         crate::occs::erase_occs(self.occs(-lit));
 
         self.block_mark_pure(lit);
-        self.stats.blockpured += 1;
+        self.stats.blocked_pure_clauses += 1;
         let _ = pured; // only used by the (no-op) LOG below, as in C++
         crate::LOG!("blocking {} clauses on pure literal {}", pured, lit);
     }
@@ -1011,7 +1010,7 @@ impl Internal {
             self.noccs_of(-lit)
         );
 
-        self.stats.blockcands += 1;
+        self.stats.blocked_candidates += 1;
 
         assert!(blocker.reschedule.is_empty());
         assert!(blocker.candidates.is_empty());
@@ -1044,7 +1043,7 @@ impl Internal {
         if self.unsat {
             return false;
         }
-        if self.stats.current.irredundant == 0 {
+        if self.stats.clauses_now_irr == 0 {
             return false;
         }
         if self.terminated_asynchronously() {
@@ -1096,9 +1095,9 @@ impl Internal {
         self.block_schedule(&mut blocker);
 
         let blocked_before = self.stats.blocked;
-        let resolutions_before = self.stats.blockres;
-        let purelits_before = self.stats.blockpurelits;
-        let pured_before = self.stats.blockpured;
+        let resolutions_before = self.stats.blocked_resolutions;
+        let purelits_before = self.stats.blocked_pure_literals;
+        let pured_before = self.stats.blocked_pure_clauses;
 
         while !self.terminated_asynchronously() && !blocker.is_empty() {
             let lit = blocker.front();
@@ -1111,7 +1110,7 @@ impl Internal {
         self.reset_noccs();
         self.reset_occs();
 
-        let _resolutions = self.stats.blockres - resolutions_before;
+        let _resolutions = self.stats.blocked_resolutions - resolutions_before;
         let blocked = self.stats.blocked - blocked_before;
 
         crate::PHASE!(
@@ -1122,8 +1121,8 @@ impl Internal {
             _resolutions
         );
 
-        let pured = self.stats.blockpured - pured_before;
-        let purelits = self.stats.blockpurelits - purelits_before;
+        let pured = self.stats.blocked_pure_clauses - pured_before;
+        let purelits = self.stats.blocked_pure_literals - purelits_before;
         let mut ticks: i64 = 0; // currently not counted here
 
         if pured != 0 {
@@ -1185,7 +1184,7 @@ mod tests {
         internal.phases.forced = vec![0i8; nvars];
         internal.phases.prev = vec![0i8; nvars];
         internal.phases.target = vec![0i8; nvars];
-        internal.stats.active = max_var as i64;
+        internal.stats.vars_active = max_var as i64;
         internal.opts.quiet = 1;
         internal.opts.block = 1;
         internal
@@ -1197,11 +1196,11 @@ mod tests {
         let c = Box::into_raw(Box::new(Clause::new(id, false, 0, literals)));
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
-        internal.stats.current.total += 1;
-        internal.stats.added.total += 1;
-        internal.stats.irrlits += size as i64;
-        internal.stats.current.irredundant += 1;
-        internal.stats.added.irredundant += 1;
+        internal.stats.clauses_now_total += 1;
+        internal.stats.clauses += 1;
+        internal.stats.irredundant_literals += size as i64;
+        internal.stats.clauses_now_irr += 1;
+        internal.stats.clauses_irredundant += 1;
         c
     }
 
@@ -1257,7 +1256,7 @@ mod tests {
         assert_eq!(internal.occs(-1).as_slice(), &[d1]);
         assert_eq!(internal.marked_lit(1), 0);
         assert_eq!(internal.marked_lit(2), 0);
-        assert_eq!(internal.stats.blockres, 1);
+        assert_eq!(internal.stats.blocked_resolutions, 1);
         drop_clauses(&mut internal);
     }
 
@@ -1278,7 +1277,7 @@ mod tests {
         assert_eq!(lits_of(d_taut), vec![-2, -1]);
         assert_eq!(internal.marked_lit(1), 0);
         assert_eq!(internal.marked_lit(2), 0);
-        assert_eq!(internal.stats.blockres, 2);
+        assert_eq!(internal.stats.blocked_resolutions, 2);
         drop_clauses(&mut internal);
     }
 
@@ -1302,9 +1301,9 @@ mod tests {
         assert!(!internal.active(1));
         assert!(internal.occs(1).is_empty());
         assert!(internal.occs(-1).is_empty());
-        assert_eq!(internal.stats.blockpurelits, 1);
+        assert_eq!(internal.stats.blocked_pure_literals, 1);
         // Faithful C++ quirk: one increment per blocked clause plus one more.
-        assert_eq!(internal.stats.blockpured, 3);
+        assert_eq!(internal.stats.blocked_pure_clauses, 3);
         drop_clauses(&mut internal);
     }
 
@@ -1440,7 +1439,7 @@ mod tests {
         assert!(unsafe { (*c2).garbage });
         assert!(internal.flags(1).pure());
         assert_eq!(internal.stats.blockings, 1);
-        assert!(internal.stats.blockpurelits >= 1);
+        assert!(internal.stats.blocked_pure_literals >= 1);
         // Occurrence tables reset at the end of a round.
         assert!(!internal.occurring());
         assert!(internal.ntab.is_empty());

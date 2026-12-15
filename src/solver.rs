@@ -20,29 +20,28 @@
 //    of the stubbed Rust API of this file and are not ported here.
 //    The internal proof object ('Internal::proof') is only used when
 //    already present; nothing in this file creates one.
-//  * Variable activation is eager: 'Internal::declare_variable' in
-//    'internal.rs' is not ported and there is no 'imports' list or
-//    'DECLARED' flag status in this port, so a newly internalized
-//    variable is marked active, enqueued and pushed to the score heap
-//    immediately (at 'internalize' time, as in 'factor.rs'
+//  * Variable activation is eager: there is no 'imports' list in this
+//    port, so a newly internalized variable is marked active (the
+//    C++ 'mark_declared' + 'mark_active' pair folded into one step;
+//    both helpers exist on 'Internal'), enqueued and pushed to the
+//    score heap immediately (at 'internalize' time, as in 'factor.rs'
 //    'init_new_var') instead of at the next 'solve'/'decide' call via
 //    'activating_all_new_imported_literals'.  The externally visible
 //    effect at 'solve' time is the same.
 //  * The 'varinitswitch'/'varswitchscale' options (the 'ExtToInt'
-//    hash-table switch thresholds) do not exist in 'options.rs' (the
-//    mapping is a plain 'Vec' here), so the special-case update in
+//    hash-table switch thresholds) exist in 'options.rs', but the
+//    mapping here is a plain 'Vec', so the special-case update in
 //    'Solver::set' for "varinitswitch" is a no-op.  Likewise the
 //    'varindexorder'/'varprioritizefirst'/'varprioritizeswap' and
-//    'varkeepname' options are missing in 'options.rs'; internal
-//    variables are numbered sequentially in order of first use and
-//    enqueued at the end, which are the legacy defaults.
+//    'varkeepname' options are not acted on here; internal variables
+//    are numbered sequentially in order of first use and enqueued at
+//    the end, which are the legacy defaults.
 //  * 'checkfrozen'/'moltentab' (the 'External' molten-literal table)
 //    is kept on 'Solver' itself instead of on 'Internal'.
 //  * 'External::original' (the saved external clauses used only for
 //    'opts.check' witness checking) is not kept; checking is skipped
 //    in 'call_external_solve_and_check_results', as in the other
-//    ported modules.  'stats.up_learn_*' counters do not exist in
-//    'stats.rs' and are skipped in the clause-addition copy below.
+//    ported modules.
 //  * Clause ids: 'Internal::new_clause' in 'clause.rs' always
 //    increments 'clause_id', so ids of added original clauses may
 //    skip a number compared to C++ (only observable in proofs, which
@@ -170,8 +169,8 @@ fn solver_reset_extended(internal: &mut Internal) {
 /// legacy/src/queue.cpp, default branch; the 'varprioritizeswap'
 /// branch needs an option that 'options.rs' does not have).
 fn solver_enqueue_new_var(internal: &mut Internal, idx: i32) {
-    internal.stats.bumped += 1;
-    internal.btab[idx as usize] = internal.stats.bumped;
+    internal.stats.vars_bumped += 1;
+    internal.btab[idx as usize] = internal.stats.vars_bumped;
     internal.queue.enqueue(&mut internal.links, idx);
     internal.update_queue_unassigned(internal.queue.last);
     if !internal.scores.contains(idx as u32) {
@@ -299,8 +298,8 @@ fn solver_declare_variable(internal: &mut Internal, ilit: i32) {
     solver_enlarge_tables(internal, idx);
     if idx >= internal.max_var {
         let gap = (idx - internal.max_var) as i64;
-        internal.stats.unused += gap;
-        internal.stats.inactive += gap;
+        internal.stats.vars_unused += gap;
+        internal.stats.vars_inactive += gap;
         internal.max_var = idx;
     }
     if internal.flags(ilit).status != Flags::UNUSED {
@@ -309,9 +308,9 @@ fn solver_declare_variable(internal: &mut Internal, ilit: i32) {
     // Mark active (the C++ 'mark_declared' + 'mark_active' pair, folded
     // into one eager step here), enqueue and push to the score heap.
     internal.flags_mut(idx).status = Flags::ACTIVE;
-    internal.stats.unused -= 1;
-    internal.stats.inactive -= 1;
-    internal.stats.active += 1;
+    internal.stats.vars_unused -= 1;
+    internal.stats.vars_inactive -= 1;
+    internal.stats.vars_active += 1;
     solver_enqueue_new_var(internal, idx);
     internal.stats.vars += 1;
 }
@@ -324,9 +323,9 @@ fn solver_reactivate(internal: &mut Internal, ilit: i32) {
     assert!(status != Flags::FIXED);
     assert!(status != Flags::UNUSED);
     match status {
-        Flags::ELIMINATED => internal.stats.now.eliminated -= 1,
-        Flags::SUBSTITUTED => internal.stats.now.substituted -= 1,
-        Flags::PURE => internal.stats.now.pure -= 1,
+        Flags::ELIMINATED => internal.stats.vars_now_eliminated -= 1,
+        Flags::SUBSTITUTED => internal.stats.vars_now_substituted -= 1,
+        Flags::PURE => internal.stats.vars_now_pure -= 1,
         _ => {}
     }
     {
@@ -334,9 +333,9 @@ fn solver_reactivate(internal: &mut Internal, ilit: i32) {
         f.status = Flags::ACTIVE;
         f.sweep = false;
     }
-    internal.stats.reactivated += 1;
-    internal.stats.inactive -= 1;
-    internal.stats.active += 1;
+    internal.stats.vars_reactivated += 1;
+    internal.stats.vars_inactive -= 1;
+    internal.stats.vars_active += 1;
     // Re-enqueue only if the variable left the heap (it normally stays
     // in the decision queue while inactive, as in the other modules).
     if !internal.scores.contains(idx as u32) {
@@ -461,10 +460,12 @@ fn solver_internalize(
     let status = internal.flags(ilit).status;
     if status == Flags::UNUSED {
         solver_declare_variable(internal, ilit_unsigned);
-    } else if status != Flags::ACTIVE && status != Flags::FIXED {
-        // The C++ 'DECLARED' status has no counterpart here (variables
-        // are activated eagerly), so only eliminated/substituted/pure
-        // variables reach this branch.
+    } else if status != Flags::DECLARED
+        && status != Flags::ACTIVE
+        && status != Flags::FIXED
+    {
+        // Variables are activated eagerly in this port, so only
+        // eliminated/substituted/pure variables reach this branch.
         solver_reactivate(internal, ilit_unsigned);
     }
     // 'flags.factored = extension' in C++: the Rust 'Flags' has no
@@ -1731,17 +1732,17 @@ impl Solver {
 
     pub fn active(&self) -> i32 {
         self.require_valid();
-        self.internal_ref().stats.active as i32
+        self.internal_ref().stats.vars_active as i32
     }
 
     pub fn redundant(&self) -> i64 {
         self.require_valid();
-        self.internal_ref().stats.current.redundant
+        self.internal_ref().stats.clauses_now_red
     }
 
     pub fn irredundant(&self) -> i64 {
         self.require_valid();
-        self.internal_ref().stats.current.irredundant
+        self.internal_ref().stats.clauses_now_irr
     }
 
     /*------------------------------------------------------------------*/
@@ -1929,14 +1930,14 @@ impl Solver {
         match name {
             "conflicts" => internal.stats.conflicts,
             "decisions" => internal.stats.decisions,
-            "ticks" => internal.stats.ticks.search[0] + internal.stats.ticks.search[1],
-            "propagations" => internal.stats.propagations.search,
-            "clauses" => internal.stats.current.total,
-            "redundant" => internal.stats.current.redundant,
-            "irredundant" => internal.stats.current.irredundant,
-            "fixed" => internal.stats.all.fixed,
-            "eliminated" => internal.stats.all.eliminated + internal.stats.all.fasteliminated,
-            "substituted" => internal.stats.all.substituted,
+            "ticks" => internal.stats.ticks_search_unstable + internal.stats.ticks_search_stable,
+            "propagations" => internal.stats.propagations_search,
+            "clauses" => internal.stats.clauses_now_total,
+            "redundant" => internal.stats.clauses_now_red,
+            "irredundant" => internal.stats.clauses_now_irr,
+            "fixed" => internal.stats.vars_all_fixed,
+            "eliminated" => internal.stats.vars_all_elim + internal.stats.vars_all_elim_fast,
+            "substituted" => internal.stats.vars_all_substituted,
             _ => -1,
         }
     }
@@ -1992,30 +1993,30 @@ impl Solver {
         let prefix = internal.prefix.clone();
         let stats = &internal.stats;
         println!("{}statistics", prefix);
-        let ticks = stats.ticks.search[0] + stats.ticks.search[1];
-        let propagations = stats.propagations.search;
+        let ticks = stats.ticks_search_unstable + stats.ticks_search_stable;
+        let propagations = stats.propagations_search;
         println!("{}searches:               {:15}", prefix, stats.searches);
         println!("{}conflicts:              {:15}", prefix, stats.conflicts);
         println!("{}decisions:              {:15}", prefix, stats.decisions);
         println!("{}propagations:           {:15}", prefix, propagations);
         println!("{}ticks:                  {:15}", prefix, ticks);
-        println!("{}restarts:               {:15}", prefix, stats.restarts);
+        println!("{}restarts:               {:15}", prefix, stats.restart);
         println!("{}variables:              {:15}", prefix, stats.vars);
-        println!("{}active variables:       {:15}", prefix, stats.active);
-        println!("{}fixed variables:        {:15}", prefix, stats.all.fixed);
-        println!("{}eliminated variables:   {:15}", prefix, stats.all.eliminated + stats.all.fasteliminated);
-        println!("{}substituted variables:  {:15}", prefix, stats.all.substituted);
-        println!("{}clauses:                {:15}", prefix, stats.current.total);
-        println!("{}redundant clauses:      {:15}", prefix, stats.current.redundant);
-        println!("{}irredundant clauses:    {:15}", prefix, stats.current.irredundant);
-        println!("{}learned clauses:        {:15}", prefix, stats.learned.clauses);
-        println!("{}units:                  {:15}", prefix, stats.units);
-        println!("{}garbage clauses:        {:15}", prefix, stats.garbage.clauses);
+        println!("{}active variables:       {:15}", prefix, stats.vars_active);
+        println!("{}fixed variables:        {:15}", prefix, stats.vars_all_fixed);
+        println!("{}eliminated variables:   {:15}", prefix, stats.vars_all_elim + stats.vars_all_elim_fast);
+        println!("{}substituted variables:  {:15}", prefix, stats.vars_all_substituted);
+        println!("{}clauses:                {:15}", prefix, stats.clauses_now_total);
+        println!("{}redundant clauses:      {:15}", prefix, stats.clauses_now_red);
+        println!("{}irredundant clauses:    {:15}", prefix, stats.clauses_now_irr);
+        println!("{}learned clauses:        {:15}", prefix, stats.learned_clauses);
+        println!("{}units:                  {:15}", prefix, stats.learned_units);
+        println!("{}garbage clauses:        {:15}", prefix, stats.garbage_clauses);
         println!("{}preprocessings:         {:15}", prefix, stats.preprocessings);
-        println!("{}elimination rounds:     {:15}", prefix, stats.elimrounds);
+        println!("{}elimination rounds:     {:15}", prefix, stats.eliminations);
         println!("{}probing rounds:         {:15}", prefix, stats.probingrounds);
         println!("{}restorations:           {:15}", prefix, stats.restorations);
-        println!("{}restored clauses:       {:15}", prefix, stats.restored);
+        println!("{}restored clauses:       {:15}", prefix, stats.restored_clauses);
         println!(
             "{}seconds are measured in {} time for solving",
             prefix,

@@ -256,9 +256,9 @@ impl Internal {
         self.stats.sweep_solved += 1;
         let res = unsafe { kit::kitten_solve(self.citten()) };
         if res == 10 {
-            self.stats.sweep_sat += 1;
+            self.stats.sweep_solved_sat += 1;
         } else if res == 20 {
-            self.stats.sweep_unsat += 1;
+            self.stats.sweep_solved_unsat += 1;
         }
         res
     }
@@ -618,15 +618,14 @@ impl Internal {
         // Upstream post-3.1.0 guards both the 'reprs' array and the
         // sub-solver pointer here (the 'Sweeper' destructor now calls
         // 'release_sweeper'); in Rust 'reprs' is a 'Vec', so only the
-        // sub-solver guard is needed.  (Upstream also adds the ticks to
-        // the new total 'stats.ticks' counter, which the Rust 'Stats'
-        // struct does not have yet.)
+        // sub-solver guard is needed.
         if self.cittent != 0 {
             unsafe { kit::kitten_release(self.citten()) };
             self.cittent = 0;
         }
 
-        self.stats.ticks.sweep += sweeper.current_ticks as i64;
+        self.stats.ticks_sweep += sweeper.current_ticks as i64;
+        self.stats.ticks += sweeper.current_ticks as i64;
 
         self.sweep_sparse_mode();
     }
@@ -1073,12 +1072,12 @@ impl Internal {
             while p < backbone.len() {
                 let lit = backbone[p];
                 p += 1;
-                self.stats.sweep_flip_backbone += 1;
+                self.stats.sweep_bb_flip += 1;
                 if limit_hit || self.terminated_asynchronously() {
                     break;
                 } else if self.sweep_flip(lit) {
                     flipped += 1;
-                    self.stats.sweep_flipped_backbone += 1;
+                    self.stats.sweep_bb_flipped += 1;
                 } else {
                     sweeper.backbone[q] = lit;
                     q += 1;
@@ -1115,16 +1114,16 @@ impl Internal {
     /// ('sweep_extract_fixed' in 'legacy/src/sweep.cpp').
     pub fn sweep_extract_fixed(&mut self, sweeper: &mut Sweeper, lit: i32) -> bool {
         let not_lit = -lit;
-        self.stats.sweep_solved_backbone += 1;
+        self.stats.sweep_bb_solved += 1;
         unsafe { kit::kitten_assume_signed(self.citten(), not_lit) };
         let res = self.sweep_solve();
         if res == 0 {
-            self.stats.sweep_unknown_backbone += 1;
+            self.stats.sweep_bb_solved_to += 1;
             return false;
         }
         debug_assert_eq!(res, 20);
         self.save_add_clear_core(sweeper);
-        self.stats.sweep_unsat_backbone += 1;
+        self.stats.sweep_bb_solved_unsat += 1;
         true
     }
 
@@ -1133,7 +1132,7 @@ impl Internal {
     pub fn sweep_bb_candidate(&mut self, sweeper: &mut Sweeper, lit: i32) -> bool {
         let value = unsafe { kit::kitten_fixed_signed(self.citten(), lit) };
         if value != 0 {
-            self.stats.sweep_fixed_backbone += 1;
+            self.stats.sweep_bb_fixed += 1;
             debug_assert!(value > 0);
             if self.val(lit) <= 0 {
                 return self.sweep_extract_fixed(sweeper, lit);
@@ -1142,28 +1141,28 @@ impl Internal {
         }
 
         let mut res = unsafe { kit::kitten_status(self.citten()) };
-        self.stats.sweep_flip_backbone += 1;
+        self.stats.sweep_bb_flip += 1;
         if res == 10 && self.sweep_flip(lit) {
-            self.stats.sweep_flipped_backbone += 1;
+            self.stats.sweep_bb_flipped += 1;
             return false;
         }
 
         let not_lit = -lit;
-        self.stats.sweep_solved_backbone += 1;
+        self.stats.sweep_bb_solved += 1;
         unsafe { kit::kitten_assume_signed(self.citten(), not_lit) };
         res = self.sweep_solve();
         if res == 10 {
             self.sweep_refine(sweeper);
-            self.stats.sweep_sat_backbone += 1;
+            self.stats.sweep_bb_solved_sat += 1;
             return false;
         }
         if res == 20 {
             self.save_add_clear_core(sweeper);
             debug_assert!(self.val(lit) != 0 || self.terminated_asynchronously());
-            self.stats.sweep_unsat_backbone += 1;
+            self.stats.sweep_bb_solved_unsat += 1;
             return true;
         }
-        self.stats.sweep_unknown_backbone += 1;
+        self.stats.sweep_bb_solved_to += 1;
         false
     }
 
@@ -1724,7 +1723,7 @@ impl Internal {
                         sweeper.partition[q] = lit;
                         q += 1;
                     }
-                    self.stats.sweep_flip_equivalences += 1;
+                    self.stats.sweep_eq_flip += 1;
                 }
 
                 if size > 1 {
@@ -1736,7 +1735,7 @@ impl Internal {
                 src = end_src + 1;
             }
 
-            self.stats.sweep_flipped_equivalences += flipped as i64;
+            self.stats.sweep_eq_flipped += flipped as i64;
             sweeper.partition.truncate(dst);
 
             if self.terminated_asynchronously() {
@@ -1776,9 +1775,9 @@ impl Internal {
         let mut res = unsafe { kit::kitten_status(self.citten()) };
 
         if res == 10 {
-            self.stats.sweep_flip_equivalences += 1;
+            self.stats.sweep_eq_flip += 1;
             if self.sweep_flip(lit) {
-                self.stats.sweep_flipped_equivalences += 1;
+                self.stats.sweep_eq_flipped += 1;
                 if third == 0 {
                     sweeper.partition.truncate(partition_len - 3);
                 } else {
@@ -1788,9 +1787,9 @@ impl Internal {
                 }
                 return false;
             }
-            self.stats.sweep_flip_equivalences += 1;
+            self.stats.sweep_eq_flip += 1;
             if self.sweep_flip(other) {
-                self.stats.sweep_flipped_equivalences += 1;
+                self.stats.sweep_eq_flipped += 1;
                 if third == 0 {
                     sweeper.partition.truncate(partition_len - 3);
                 } else {
@@ -1826,36 +1825,36 @@ impl Internal {
 
         unsafe { kit::kitten_assume_signed(self.citten(), not_lit) };
         unsafe { kit::kitten_assume_signed(self.citten(), other) };
-        self.stats.sweep_solved_equivalences += 1;
+        self.stats.sweep_eq_solved += 1;
         res = self.sweep_solve();
         if res == 10 {
-            self.stats.sweep_sat_equivalences += 1;
+            self.stats.sweep_eq_solved_sat += 1;
             self.sweep_refine(sweeper);
         } else if res == 0 {
-            self.stats.sweep_unknown_equivalences += 1;
+            self.stats.sweep_eq_solved_to += 1;
         }
         if res != 20 {
             return false;
         }
-        self.stats.sweep_unsat_equivalences += 1;
+        self.stats.sweep_eq_solved_unsat += 1;
 
         self.save_core(sweeper, 0);
 
         unsafe { kit::kitten_assume_signed(self.citten(), lit) };
         unsafe { kit::kitten_assume_signed(self.citten(), not_other) };
         res = self.sweep_solve();
-        self.stats.sweep_solved_equivalences += 1;
+        self.stats.sweep_eq_solved += 1;
         if res == 10 {
-            self.stats.sweep_sat_equivalences += 1;
+            self.stats.sweep_eq_solved_sat += 1;
             self.sweep_refine(sweeper);
         } else if res == 0 {
-            self.stats.sweep_unknown_equivalences += 1;
+            self.stats.sweep_eq_solved_to += 1;
         }
         if res != 20 {
             sweeper.core[0].clear();
             return false;
         }
-        self.stats.sweep_unsat_equivalences += 1;
+        self.stats.sweep_eq_solved_unsat += 1;
 
         self.save_core(sweeper, 1);
 
@@ -1872,7 +1871,7 @@ impl Internal {
             debug_assert!(!sweeper.core[0].is_empty());
             debug_assert!(!sweeper.core[1].is_empty());
 
-            self.stats.sweep_equivalences += 1;
+            self.stats.sweep_eq += 1;
 
             let pc0 = sweeper.core[0].last().cloned().unwrap_or_default();
             let pc1 = sweeper.core[1].last().cloned().unwrap_or_default();
@@ -2327,8 +2326,8 @@ impl Internal {
     /// The effort limit for the next sweep round (the 'SET_EFFORT_LIMIT'
     /// macro in 'legacy/src/limit.hpp').
     fn sweep_effort_limit(&mut self) -> Option<i64> {
-        let old_limit = self.stats.ticks.sweep;
-        let ticks = self.stats.ticks.search[0] + self.stats.ticks.search[1];
+        let old_limit = self.stats.ticks_sweep;
+        let ticks = self.stats.ticks_search_unstable + self.stats.ticks_search_stable;
         let last = self.last.sweep.ticks;
         let mut reference = ticks - last;
         if reference == 0 || self.stats.conflicts == 0 {
@@ -2362,7 +2361,7 @@ impl Internal {
             return false;
         }
         if self.delaying_sweep.bumpreasons.delay() {
-            self.last.sweep.ticks = self.stats.ticks.search[0] + self.stats.ticks.search[1];
+            self.last.sweep.ticks = self.stats.ticks_search_unstable + self.stats.ticks_search_stable;
             return false;
         }
         self.delaying_sweep.bumpreasons.bypass_delay();
@@ -2374,18 +2373,18 @@ impl Internal {
 
         assert_eq!(self.level, 0);
 
-        self.stats.sweep += 1;
+        self.stats.sweepings += 1;
 
-        let mut equivalences = self.stats.sweep_equivalences;
+        let mut equivalences = self.stats.sweep_eq;
         let mut units = self.stats.sweep_units;
 
-        let mut sweeper = Sweeper::new(self.opts.seed as u64, self.stats.sweep as u64);
+        let mut sweeper = Sweeper::new(self.opts.seed as u64, self.stats.sweepings as u64);
         self.init_sweeper(&mut sweeper);
 
         if self.opts.sweepcomplete != 0 {
             sweeper.limit_ticks = i64::MAX as u64;
         } else {
-            sweeper.limit_ticks = (tickslimit - self.stats.ticks.sweep) as u64;
+            sweeper.limit_ticks = (tickslimit - self.stats.ticks_sweep) as u64;
         }
         self.sweep_set_citten_ticks_limit(&mut sweeper);
 
@@ -2427,12 +2426,12 @@ impl Internal {
 
         crate::VERBOSE!(2, "swept {} variables", swept);
 
-        equivalences = self.stats.sweep_equivalences - equivalences;
+        equivalences = self.stats.sweep_eq - equivalences;
         units = self.stats.sweep_units - units;
 
         crate::PHASE!(
             "sweep",
-            self.stats.sweep,
+            self.stats.sweepings,
             "found {} equivalences and {} units",
             equivalences,
             units
@@ -2489,7 +2488,7 @@ mod tests {
         for f in internal.ftab.iter_mut() {
             f.status = Flags::ACTIVE;
         }
-        internal.stats.active = max_var as i64;
+        internal.stats.vars_active = max_var as i64;
         internal.init_watches();
         internal.opts.quiet = 1;
         internal
@@ -2501,15 +2500,15 @@ mod tests {
         let c = Box::into_raw(Box::new(Clause::new(id, redundant, 0, literals)));
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
-        internal.stats.current.total += 1;
-        internal.stats.added.total += 1;
+        internal.stats.clauses_now_total += 1;
+        internal.stats.clauses += 1;
         if redundant {
-            internal.stats.current.redundant += 1;
-            internal.stats.added.redundant += 1;
+            internal.stats.clauses_now_red += 1;
+            internal.stats.clauses_redundant += 1;
         } else {
-            internal.stats.irrlits += size as i64;
-            internal.stats.current.irredundant += 1;
-            internal.stats.added.irredundant += 1;
+            internal.stats.irredundant_literals += size as i64;
+            internal.stats.clauses_now_irr += 1;
+            internal.stats.clauses_irredundant += 1;
         }
         internal.watch_clause(c);
         c
@@ -2858,7 +2857,7 @@ mod tests {
         // substituted the non-representative variables.
         assert!(!internal.unsat);
         assert!(result);
-        assert_eq!(internal.stats.sweep_equivalences, 2);
+        assert_eq!(internal.stats.sweep_eq, 2);
         assert_eq!(internal.stats.sweep_units, 0);
         assert_eq!(internal.stats.sweep_variables, 2);
 

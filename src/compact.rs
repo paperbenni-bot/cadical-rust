@@ -155,7 +155,7 @@ impl Internal {
         if self.stats.conflicts < self.lim.compact {
             return false;
         }
-        let inactive = self.max_var as i64 - self.stats.active;
+        let inactive = self.max_var as i64 - self.stats.vars_active;
         assert!(inactive >= 0);
         if inactive == 0 {
             return false;
@@ -169,7 +169,7 @@ impl Internal {
     pub fn compact(&mut self) {
         // START (compact): time profiling is not ported yet.
 
-        assert!(self.stats.active < self.max_var as i64);
+        assert!(self.stats.vars_active < self.max_var as i64);
 
         self.stats.compacts += 1;
 
@@ -597,16 +597,16 @@ impl Internal {
 
         self.max_var = mapper.new_max_var;
 
-        self.stats.unused = 0;
+        self.stats.vars_unused = 0;
         if mapper.first_fixed != 0 {
-            self.stats.now.fixed = 1;
+            self.stats.vars_now_fixed = 1;
         } else {
-            self.stats.now.fixed = 0;
+            self.stats.vars_now_fixed = 0;
         }
-        self.stats.inactive = self.stats.now.fixed;
-        self.stats.now.substituted = 0;
-        self.stats.now.eliminated = 0;
-        self.stats.now.pure = 0;
+        self.stats.vars_inactive = self.stats.vars_now_fixed;
+        self.stats.vars_now_substituted = 0;
+        self.stats.vars_now_eliminated = 0;
+        self.stats.vars_now_pure = 0;
 
         self.check_var_stats();
 

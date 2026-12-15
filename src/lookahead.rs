@@ -18,8 +18,8 @@
 //    'usize'), and the delegated check additionally decrements / caches
 //    the internal forced-termination counter 'lim.terminate.forced',
 //    which the C++ 'terminating_asked' does not touch.
-//  * 'active()' (no argument) is 'stats.active'; 'stats.vars_all_fixed'
-//    is 'stats.all.fixed' and 'stats.failed_literals' is 'stats.failed',
+//  * 'active()' (no argument) is 'stats.vars_active'; 'stats.vars_all_fixed'
+//    is 'stats.vars_all_fixed' and 'stats.failed_literals' is 'stats.failed_literals',
 //    as in 'probe.rs'.
 //  * 'propfixed' accessors over 'ptab' are private copies in this file
 //    ('lookahead_propfixed_of' / 'lookahead_set_propfixed'), named to
@@ -38,8 +38,8 @@
 //    '0' variable produced by 'lookahead_populate_locc'), since the
 //    Rust 'active(0)' accessor asserts on a zero literal.
 //  * In 'generate_cubes', 'restore_clauses' is only called when its
-//    Rust precondition ('restoreall == 2' or a non-empty 'tainted'
-//    table) holds, and a derived 'unsat' breaks out of the depth loop
+//    precondition ('restoreall' or a non-empty 'tainted' table)
+//    holds, and a derived 'unsat' breaks out of the depth loop
 //    so that the final 'status == 20' return is reachable (the C++
 //    code only breaks the inner loop and then asserts '!unsat' on the
 //    next depth iteration).
@@ -286,7 +286,7 @@ impl Internal {
             }
             debug_assert!(self.noccs_of(lit) == 0);
             debug_assert!(self.noccs_of(-lit) > 0);
-            if self.lookahead_propfixed_of(lit) as i64 >= self.stats.all.fixed {
+            if self.lookahead_propfixed_of(lit) as i64 >= self.stats.vars_all_fixed {
                 continue;
             }
             crate::MSG!("keeping probe {} negated occs {}", lit, self.noccs_of(-lit));
@@ -356,7 +356,7 @@ impl Internal {
 
                 // See the discussion where 'propfixed' is used in
                 // 'lookahead_next_probe'.
-                if self.lookahead_propfixed_of(probe) as i64 >= self.stats.all.fixed {
+                if self.lookahead_propfixed_of(probe) as i64 >= self.stats.vars_all_fixed {
                     continue;
                 }
 
@@ -373,7 +373,7 @@ impl Internal {
 
                 // See the discussion where 'propfixed' is used in
                 // 'lookahead_next_probe'.
-                if self.lookahead_propfixed_of(probe) as i64 >= self.stats.all.fixed {
+                if self.lookahead_propfixed_of(probe) as i64 >= self.stats.vars_all_fixed {
                     continue;
                 }
 
@@ -428,7 +428,7 @@ impl Internal {
                 // for instance Alg. 4 in his JAIR article from 2002) and
                 // it has also been contributed to the thesis work of
                 // Yacine Boufkhad.
-                if self.lookahead_propfixed_of(probe) as i64 >= self.stats.all.fixed {
+                if self.lookahead_propfixed_of(probe) as i64 >= self.stats.vars_all_fixed {
                     continue;
                 }
 
@@ -461,7 +461,7 @@ impl Internal {
     // The run can be expensive, so we actually first run the cheaper
     // occurrence version and only then run lookahead.
     pub fn lookahead_probing(&mut self) -> i32 {
-        if self.stats.active == 0 {
+        if self.stats.vars_active == 0 {
             return 0;
         }
 
@@ -473,7 +473,7 @@ impl Internal {
 
         self.termination_forced = false;
 
-        let old_failed = self.stats.failed;
+        let old_failed = self.stats.failed_literals;
         let old_probed = self.stats.probed;
         let old_hbrs = self.stats.hbrs;
 
@@ -586,7 +586,7 @@ impl Internal {
             }
         }
 
-        let failed = self.stats.failed - old_failed;
+        let failed = self.stats.failed_literals - old_failed;
         let probed = self.stats.probed - old_probed;
         let hbrs = self.stats.hbrs - old_hbrs;
 
@@ -618,7 +618,7 @@ impl Internal {
         crate::MSG!("Generating cubes of depth {}", depth);
 
         // presimplify required due to assumptions
-        if self.stats.active == 0 || depth == 0 {
+        if self.stats.vars_active == 0 || depth == 0 {
             let mut cubes = CubesWithStatus::new();
             cubes.status = 0;
             cubes.cubes.push(Vec::new());
@@ -650,9 +650,7 @@ impl Internal {
                 for &lit in cube.iter() {
                     self.assume(lit);
                 }
-                // Deviation (see header): only call 'restore_clauses'
-                // when its Rust precondition holds.
-                if self.opts.restoreall == 2 || !self.tainted.is_empty() {
+                if self.opts.restoreall != 0 || !self.tainted.is_empty() {
                     self.restore_clauses();
                 }
                 if self.unsat {
@@ -802,7 +800,7 @@ mod tests {
         internal.phases.target = vec![0i8; nvars];
         internal.phases.best = vec![0i8; nvars];
         internal.phases.prev = vec![0i8; nvars];
-        internal.stats.active = max_var as i64;
+        internal.stats.vars_active = max_var as i64;
         internal.init_watches();
         internal.opts.quiet = 1;
         internal
@@ -814,15 +812,15 @@ mod tests {
         let c = Box::into_raw(Box::new(Clause::new(id, redundant, 0, literals)));
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
-        internal.stats.current.total += 1;
-        internal.stats.added.total += 1;
+        internal.stats.clauses_now_total += 1;
+        internal.stats.clauses += 1;
         if redundant {
-            internal.stats.current.redundant += 1;
-            internal.stats.added.redundant += 1;
+            internal.stats.clauses_now_red += 1;
+            internal.stats.clauses_redundant += 1;
         } else {
-            internal.stats.irrlits += size as i64;
-            internal.stats.current.irredundant += 1;
-            internal.stats.added.irredundant += 1;
+            internal.stats.irredundant_literals += size as i64;
+            internal.stats.clauses_now_irr += 1;
+            internal.stats.clauses_irredundant += 1;
         }
         internal.watch_clause(c);
         c
@@ -1036,7 +1034,7 @@ mod tests {
     fn test_lookahead_probing_early_returns() {
         // No active variables.
         let mut internal = new_internal(2);
-        internal.stats.active = 0;
+        internal.stats.vars_active = 0;
         assert_eq!(internal.lookahead_probing(), 0);
 
         // Already 'unsat' (also clears a previously forced termination).
@@ -1061,7 +1059,7 @@ mod tests {
         assert_ne!(res, 0);
         assert!(!internal.unsat);
         assert!(internal.stats.probed >= 1);
-        assert_eq!(internal.stats.failed, 1);
+        assert_eq!(internal.stats.failed_literals, 1);
         // The failed literal was learned as a root-level unit.
         assert!(internal.val(1) < 0);
         assert!(internal.val(-1) > 0);
@@ -1080,7 +1078,7 @@ mod tests {
         assert_eq!(cubes.cubes, vec![Vec::<i32>::new()]);
 
         let mut internal = new_internal(2);
-        internal.stats.active = 0;
+        internal.stats.vars_active = 0;
         let cubes = internal.generate_cubes(3, 0);
         assert_eq!(cubes.status, 0);
         assert_eq!(cubes.cubes, vec![Vec::<i32>::new()]);

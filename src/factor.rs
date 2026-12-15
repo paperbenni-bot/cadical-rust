@@ -239,8 +239,8 @@ impl Internal {
 
     fn new_factor_clause(&mut self, witness: i32) -> *mut Clause {
         // TODO: 'external->check_learned_clause ()' is not ported yet.
-        self.stats.factor_added += 1;
-        self.stats.literals_factored += self.clause.len () as i64;
+        self.stats.factor_added_clauses += 1;
+        self.stats.factor_added_literals += self.clause.len () as i64;
         let res = self.new_clause (false, 0);
         if self.proof != 0 {
             let proof = self.proof as *mut crate::proof::Proof;
@@ -283,13 +283,13 @@ impl Internal {
         }
 
         let mut candidates: Vec<*mut Clause> = Vec::new ();
-        self.stats.ticks.factor +=
+        self.stats.ticks_factor +=
             1 + self.cache_lines_of (self.clauses.len (), std::mem::size_of::<*mut Clause> ());
 
         // push binary clauses on the occurrence stack.
         let clauses = self.clauses.clone ();
         for &c in clauses.iter () {
-            self.stats.ticks.factor += 1;
+            self.stats.ticks_factor += 1;
             if self.terminated_asynchronously () {
                 return;
             }
@@ -333,14 +333,14 @@ impl Internal {
             if candidates.len () == candidates_before {
                 break;
             }
-            self.stats.ticks.factor += 1
+            self.stats.ticks_factor += 1
                 + self.cache_lines_of (candidates.len (), std::mem::size_of::<*mut Clause> ());
             candidates_before = candidates.len ();
             let mut newlargecount: Vec<u32> = Vec::new ();
             crate::util::enlarge_zero (&mut newlargecount, max_lit);
             let mut kept: Vec<*mut Clause> = Vec::with_capacity (candidates.len ());
             for &c in candidates.iter () {
-                self.stats.ticks.factor += 1;
+                self.stats.ticks_factor += 1;
                 let literals = unsafe { (*c).literals.clone () };
                 let mut useless = false;
                 for &lit in literals.iter () {
@@ -456,7 +456,7 @@ impl Internal {
         }
         let res = unsafe { (*quotient).qlauses.len () };
         crate::LOG!("quotient[0] factor {} size {}", factor, res);
-        self.stats.ticks.factor += ticks;
+        self.stats.ticks_factor += ticks;
         res
     }
 
@@ -651,9 +651,9 @@ impl Internal {
                     self.unmarkfact (other, QUOTIENT);
                 }
             }
-            self.stats.ticks.factor += ticks;
+            self.stats.ticks_factor += ticks;
             ticks = 0;
-            if self.stats.ticks.factor > factoring.limit {
+            if self.stats.ticks_factor > factoring.limit {
                 break;
             }
         }
@@ -662,7 +662,7 @@ impl Internal {
         factoring.flauses = flauses;
         let mut next_count = 0;
         let mut next = 0;
-        if self.stats.ticks.factor <= factoring.limit {
+        if self.stats.ticks_factor <= factoring.limit {
             let mut ties = 0;
             for &lit in factoring.counted.iter () {
                 let lit_count = factoring.count[self.vlit (lit)];
@@ -807,7 +807,7 @@ impl Internal {
         let mut flauses = std::mem::take (&mut factoring.flauses);
         self.clear_flauses (&mut flauses);
         factoring.flauses = flauses;
-        self.stats.ticks.factor += ticks;
+        self.stats.ticks_factor += ticks;
         assert! ((expected_next_count as usize)
             <= unsafe { (*next_quotient).qlauses.len () });
     }
@@ -1105,8 +1105,12 @@ impl Internal {
         for &c in qclauses.iter () {
             self.eagerly_remove_from_occurences (c);
             self.mark_garbage (c);
-            self.stats.literals_unfactored += unsafe { (*c).size } as i64;
-            self.stats.clauses_unfactored += 1;
+            self.stats.factor_removed_lits += unsafe { (*c).size } as i64;
+            if unsafe { (*c).redundant } {
+                self.stats.factor_removed_red += 1;
+            } else {
+                self.stats.factor_removed_irr += 1;
+            }
         }
     }
 
@@ -1232,7 +1236,11 @@ impl Internal {
     // legacy/src/factor.cpp).
 
     pub fn adjust_scores_and_phases_of_fresh_variables(&mut self, factoring: &mut Factoring) {
-        if self.opts.factorunbump == 0 {
+        // Upstream replaced 'factorunbump' by the 'factorbumpqueue'
+        // option (2 = do nothing, 0 = bury at the bottom as below,
+        // 1 = bury by definition score, not ported here since the
+        // fresh definitions are not kept as clusters).
+        if self.opts.factorbumpqueue == 2 {
             factoring.fresh.clear ();
             return;
         }
@@ -1255,7 +1263,7 @@ impl Internal {
             self.btab[lit as usize] = self.queue.bumped;
             lit = self.links[lit as usize].next;
         }
-        self.stats.bumped = self.queue.bumped;
+        self.stats.vars_bumped = self.queue.bumped;
         self.update_queue_unassigned (self.queue.last);
         factoring.fresh.clear ();
     }
@@ -1273,7 +1281,7 @@ impl Internal {
         crate::VERBOSE!(
             3,
             "factorization limit of {} ticks",
-            limit - self.stats.ticks.factor
+            limit - self.stats.ticks_factor
         );
         while !self.unsat && !done && !factoring.schedule.empty () {
             let ufirst = factoring.schedule.pop_front ();
@@ -1287,7 +1295,7 @@ impl Internal {
                 factoring.schedule.clear ();
                 break;
             }
-            if self.stats.ticks.factor > limit {
+            if self.stats.ticks_factor > limit {
                 crate::VERBOSE!(2, "factorization ticks limit hit");
                 break;
             }
@@ -1433,15 +1441,15 @@ impl Internal {
         }
 
         // initialize the queue and the scores for the new variable
-        self.stats.bumped += 1;
-        self.btab[idx as usize] = self.stats.bumped;
+        self.stats.vars_bumped += 1;
+        self.btab[idx as usize] = self.stats.vars_bumped;
         self.queue.enqueue (&mut self.links, idx);
         self.update_queue_unassigned (self.queue.last);
         self.scores.push_back (idx as u32);
 
         self.stats.vars += 1;
-        self.stats.unused += 1;
-        self.stats.inactive += 1;
+        self.stats.vars_unused += 1;
+        self.stats.vars_inactive += 1;
 
         // and mark it as active (as 'External::internalize' does)
         {
@@ -1450,9 +1458,9 @@ impl Internal {
                 f.status = Flags::ACTIVE;
             }
         }
-        self.stats.inactive -= 1;
-        self.stats.unused -= 1;
-        self.stats.active += 1;
+        self.stats.vars_inactive -= 1;
+        self.stats.vars_unused -= 1;
+        self.stats.vars_active += 1;
     }
 
     /*------------------------------------------------------------------------*/
@@ -1480,13 +1488,13 @@ impl Internal {
     /*------------------------------------------------------------------------*/
 
     // The effort limit of the factorization phase.  This is the Rust
-    // counterpart of the 'SET_EFFORT_LIMIT (limit, factor, stats.factor)'
+    // counterpart of the 'SET_EFFORT_LIMIT (limit, factor, stats.factorings)'
     // macro in legacy/src/limit.hpp.  It returns 'None' if the phase has
     // to be delayed.
 
     fn factor_effort_limit(&mut self) -> Option<i64> {
-        let old_limit = self.stats.ticks.factor;
-        let ticks = self.stats.ticks.search[0] + self.stats.ticks.search[1];
+        let old_limit = self.stats.ticks_factor;
+        let ticks = self.stats.ticks_search_unstable + self.stats.ticks_search_stable;
         let last = self.last.factor.ticks;
         let mut reference = ticks - last;
         if reference == 0 || self.stats.conflicts == 0 {
@@ -1496,7 +1504,7 @@ impl Internal {
         let delta = (effort * reference as f64) as i64;
         let thresh = (self.opts.factorthresh as i64) * (self.clauses.len () as i64);
         // the threshold is only checked once the phase has been run before
-        if self.stats.factor != 0 && delta < thresh {
+        if self.stats.factorings != 0 && delta < thresh {
             crate::VERBOSE!(
                 2,
                 "delaying factor with ticklimit {} and threshold {}",
@@ -1524,12 +1532,12 @@ impl Internal {
         if self.opts.factor == 0 {
             return false;
         }
-        let v_active = self.stats.active as i32;
+        let v_active = self.stats.vars_active as i32;
         if v_active == 0 {
             return false;
         }
         let log_active = (v_active as f64).log10 () as usize;
-        let eliminations = self.stats.elimrounds as usize;
+        let eliminations = self.stats.eliminations as usize;
         let delay = self.opts.factordelay as usize;
         let delay_limit = eliminations + delay;
         if log_active > delay_limit {
@@ -1546,12 +1554,12 @@ impl Internal {
         }
         // The following assertion fails if there are *only* user propagator
         // clauses (which are redundant).
-        if self.last.factor.marked >= self.stats.mark.factor {
+        if self.last.factor.marked >= self.stats.mark_factor {
             crate::VERBOSE!(
                 3,
                 "factorization skipped as no literals have been marked to be added ({} < {})",
                 self.last.factor.marked,
-                self.stats.mark.factor
+                self.stats.mark_factor
             );
             return false;
         }
@@ -1560,16 +1568,16 @@ impl Internal {
             Some (limit) => limit,
             None => return false,
         };
-        if self.stats.factor == 0 {
+        if self.stats.factorings == 0 {
             limit += (self.opts.factoriniticks as f64 * 1e6) as i64;
         }
         self.mark_duplicated_binary_clauses_as_garbage ();
         // START_SIMPLIFIER (factor, FACTOR): profiling is not ported yet.
-        self.stats.factor += 1;
+        self.stats.factorings += 1;
 
         let before_variables = self.stats.variables_extension + self.stats.variables_original;
-        let before_ticks = self.stats.ticks.factor;
-        let before_clauses = self.stats.current.irredundant;
+        let before_ticks = self.stats.ticks_factor;
+        let before_clauses = self.stats.clauses_now_irr;
 
         self.factor_mode ();
         let completed = self.run_factorization (limit);
@@ -1581,29 +1589,30 @@ impl Internal {
         }
 
         let after_variables = self.stats.variables_extension + self.stats.variables_original;
-        let after_clauses = self.stats.current.irredundant;
-        let after_ticks = self.stats.ticks.factor;
+        let after_clauses = self.stats.clauses_now_irr;
+        let after_ticks = self.stats.ticks_factor;
         let delta_variables = after_variables - before_variables;
         let delta_clauses = before_clauses - after_clauses;
         let delta_ticks = after_ticks - before_ticks;
+        self.stats.ticks += delta_ticks;
         crate::VERBOSE!(2, "used {} million factorization ticks", delta_ticks as f64 * 1e-6);
         crate::PHASE!(
             "factorization",
-            self.stats.factor,
+            self.stats.factorings,
             "introduced {} extension variables {:.0}%",
             delta_variables,
             crate::util::percent (delta_variables as f64, before_variables as f64)
         );
         crate::PHASE!(
             "factorization",
-            self.stats.factor,
+            self.stats.factorings,
             "removed {} irredundant clauses {:.0}%",
             delta_clauses,
             crate::util::percent (delta_clauses as f64, before_clauses as f64)
         );
 
         if completed {
-            self.last.factor.marked = self.stats.mark.factor;
+            self.last.factor.marked = self.stats.mark_factor;
         }
         // STOP_SIMPLIFIER (factor, FACTOR): profiling is not ported yet.
         true

@@ -206,16 +206,16 @@ impl Internal {
         let c = Box::new(Clause::new(id, red, glue, self.clause.clone()));
         let ptr = Box::into_raw(c);
 
-        self.stats.current.total += 1;
-        self.stats.added.total += 1;
+        self.stats.clauses_now_total += 1;
+        self.stats.clauses += 1;
 
         if red {
-            self.stats.current.redundant += 1;
-            self.stats.added.redundant += 1;
+            self.stats.clauses_now_red += 1;
+            self.stats.clauses_redundant += 1;
         } else {
-            self.stats.irrlits += size as i64;
-            self.stats.current.irredundant += 1;
-            self.stats.added.irredundant += 1;
+            self.stats.irredundant_literals += size as i64;
+            self.stats.clauses_now_irr += 1;
+            self.stats.clauses_irredundant += 1;
         }
 
         self.clauses.push(ptr);
@@ -295,16 +295,16 @@ impl Internal {
         unsafe { (*c).used = MAX_USED };
         if old_glue > tier1limit && new_glue <= tier1limit {
             crate::LOG!(c, "promoting with new glue {} to tier1", new_glue);
-            self.stats.promoted1 += 1;
+            self.stats.clause_promoted_tier1 += 1;
         } else if old_glue > tier2limit && new_glue <= tier2limit {
             crate::LOG!(c, "promoting with new glue {} to tier2", new_glue);
-            self.stats.promoted2 += 1;
+            self.stats.clause_promoted_tier2 += 1;
         } else if old_glue <= tier2limit {
             crate::LOG!(c, "keeping with new glue {} in tier2", new_glue);
         } else {
             crate::LOG!(c, "keeping with new glue {} in tier3", new_glue);
         }
-        self.stats.improvedglue += 1;
+        self.stats.clause_improved_glue += 1;
         unsafe { (*c).glue = new_glue };
     }
 
@@ -323,16 +323,16 @@ impl Internal {
         }
         if new_glue <= tier1limit {
             crate::LOG!(c, "promoting with new glue {} to tier1", new_glue);
-            self.stats.promoted1 += 1;
+            self.stats.clause_promoted_tier1 += 1;
         } else if old_glue > tier2limit && new_glue <= tier2limit {
             crate::LOG!(c, "promoting with new glue {} to tier2", new_glue);
-            self.stats.promoted2 += 1;
+            self.stats.clause_promoted_tier2 += 1;
         } else if old_glue <= tier2limit {
             crate::LOG!(c, "keeping with new glue {} in tier2", new_glue);
         } else {
             crate::LOG!(c, "keeping with new glue {} in tier3", new_glue);
         }
-        self.stats.improvedglue += 1;
+        self.stats.clause_improved_glue += 1;
         unsafe { (*c).glue = new_glue };
     }
 
@@ -370,8 +370,8 @@ impl Internal {
             self.promote_clause_glue_only(c, std::cmp::min(size - 1, glue));
         } else {
             let delta_size = (old_size - new_size) as i64;
-            assert!(self.stats.irrlits >= delta_size);
-            self.stats.irrlits -= delta_size;
+            assert!(self.stats.irredundant_literals >= delta_size);
+            self.stats.irredundant_literals -= delta_size;
         }
 
         if self.likely_to_be_kept_clause(c) {
@@ -419,23 +419,23 @@ impl Internal {
             self.mark_garbage_external_forgettable(id);
         }
 
-        assert!(self.stats.current.total > 0);
-        self.stats.current.total -= 1;
+        assert!(self.stats.clauses_now_total > 0);
+        self.stats.clauses_now_total -= 1;
 
         let bytes = Clause::bytes(size as usize) as i64;
         if redundant {
-            assert!(self.stats.current.redundant > 0);
-            self.stats.current.redundant -= 1;
+            assert!(self.stats.clauses_now_red > 0);
+            self.stats.clauses_now_red -= 1;
         } else {
-            assert!(self.stats.current.irredundant > 0);
-            self.stats.current.irredundant -= 1;
-            assert!(self.stats.irrlits >= size as i64);
-            self.stats.irrlits -= size as i64;
+            assert!(self.stats.clauses_now_irr > 0);
+            self.stats.clauses_now_irr -= 1;
+            assert!(self.stats.irredundant_literals >= size as i64);
+            self.stats.irredundant_literals -= size as i64;
             self.mark_removed_clause(c, 0);
         }
-        self.stats.garbage.bytes += bytes;
-        self.stats.garbage.clauses += 1;
-        self.stats.garbage.literals += size as i64;
+        self.stats.garbage_bytes += bytes;
+        self.stats.garbage_clauses += 1;
+        self.stats.garbage_literals += size as i64;
         unsafe {
             (*c).garbage = true;
             (*c).used = 0;
@@ -466,13 +466,13 @@ impl Internal {
         let bytes = unsafe { (*c).bytes_instance() } as i64;
         self.stats.collected += bytes;
         if unsafe { (*c).garbage } {
-            assert!(self.stats.garbage.bytes >= bytes);
-            self.stats.garbage.bytes -= bytes;
-            assert!(self.stats.garbage.clauses > 0);
-            self.stats.garbage.clauses -= 1;
+            assert!(self.stats.garbage_bytes >= bytes);
+            self.stats.garbage_bytes -= bytes;
+            assert!(self.stats.garbage_clauses > 0);
+            self.stats.garbage_clauses -= 1;
             let size = unsafe { (*c).size } as i64;
-            assert!(self.stats.garbage.literals >= size);
-            self.stats.garbage.literals -= size;
+            assert!(self.stats.garbage_literals >= size);
+            self.stats.garbage_literals -= size;
 
             // See the discussion in 'propagate' on avoiding to eagerly trace
             // binary clauses as deleted (produce 'd ...' lines) as soon they

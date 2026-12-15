@@ -486,6 +486,7 @@ impl Internal {
         }
 
         if self.searching_lucky_phases {
+            self.stats.ticks += ticks;
             if !self.conflict.is_null() {
                 let _conflict = self.conflict;
                 crate::LOG!(_conflict, "ignoring lucky conflict");
@@ -493,14 +494,20 @@ impl Internal {
         } else {
             // Avoid updating stats eagerly in the hot-spot of the solver.
             //
-            self.stats.propagations.search += (self.propagated - before) as i64;
-            self.stats.ticks.search[self.stable as usize] += ticks;
+            self.stats.propagations_search += (self.propagated - before) as i64;
+            self.stats.propagations += (self.propagated - before) as i64;
+            if self.stable {
+                self.stats.ticks_search_stable += ticks;
+            } else {
+                self.stats.ticks_search_unstable += ticks;
+            }
+            self.stats.ticks += ticks;
 
             if self.conflict.is_null() {
                 self.no_conflict_until = self.propagated;
             } else {
                 if self.stable {
-                    self.stats.stabconflicts += 1;
+                    self.stats.stable_conflicts += 1;
                 }
                 self.stats.conflicts += 1;
 

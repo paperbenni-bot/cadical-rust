@@ -19,11 +19,8 @@
 //    `val(lit) != 0` assertion (a vivify candidate may still contain
 //    an unassigned literal there, whose stale level C++ uses in
 //    release builds).  Other call sites use `recompute_glue`.
-//  * Rust `Stats` has no total `vivified` / total `ticks` field, so
-//    only the per-tier counters and `stats.ticks.vivify` are updated
-//    (as in `propagate.rs`/`backbone.rs`).
-//  * The `vivifyirredbumpdel` option is not ported in
-//    `options.rs`; its upstream default (1) is used in `vivify()`.
+//  * The total `vivified`/`ticks`/`propagations` counters are
+//    updated alongside the per-tier counters.
 //  * `MODE_SCOPE_SIMPLIFY (VIVIFY)`/profiling are not macros here:
 //    `vivify()` saves the mode bits it replaces and restores them
 //    afterwards, like the C++ RAII mode contexts (see `backbone.rs`).
@@ -227,14 +224,14 @@ impl Internal {
             let proof = self.proof as *mut crate::proof::Proof;
             unsafe { (*proof).strengthen(id) };
         }
-        self.stats.current.irredundant += 1;
-        self.stats.added.irredundant += 1;
-        self.stats.irrlits += unsafe { (*subsuming).size } as i64;
-        assert!(self.stats.current.redundant > 0);
-        self.stats.current.redundant -= 1;
-        assert!(self.stats.added.redundant > 0);
-        self.stats.added.redundant -= 1;
-        // ... and keep 'stats.added.total'.
+        self.stats.clauses_now_irr += 1;
+        self.stats.clauses_irredundant += 1;
+        self.stats.irredundant_literals += unsafe { (*subsuming).size } as i64;
+        assert!(self.stats.clauses_now_red > 0);
+        self.stats.clauses_now_red -= 1;
+        assert!(self.stats.clauses_redundant > 0);
+        self.stats.clauses_redundant -= 1;
+        // ... and keep 'stats.clauses'.
     }
 
     /// ('strengthen_clause_and_remove_units' in legacy/src/subsume.cpp)
@@ -283,8 +280,8 @@ impl Internal {
     /// literals to be assigned.
     fn vivify_recompute_glue(&mut self, c: *mut Clause) -> i32 {
         let mut res = 0;
-        self.stats.recomputed += 1;
-        let stamp = self.stats.recomputed;
+        self.stats.clause_recompute_glue += 1;
+        let stamp = self.stats.clause_recompute_glue;
         for lit in clause_lits(c) {
             let level = self.var(lit).level;
             if self.gtab[level as usize] == stamp {
@@ -302,7 +299,7 @@ impl Internal {
 
     pub fn vivify_subsume_clause(&mut self, subsuming: *mut Clause, subsumed: *mut Clause) {
         assert!(subsumed != subsuming);
-        self.stats.vivifysubs += 1;
+        self.stats.vivify_subsumed += 1;
         crate::LOG!(subsumed, "subsumed to be deleted");
         crate::LOG!(subsuming, "subsuming to be (un)deleted");
         if unsafe { (*subsumed).redundant }
@@ -313,11 +310,11 @@ impl Internal {
             self.promote_clause(subsuming, glue);
         }
         if unsafe { (*subsumed).redundant } {
-            self.stats.subred += 1;
-            self.stats.vivifysubred += 1;
+            self.stats.subsumed_redundant += 1;
+            self.stats.vivify_subsumed_red += 1;
         } else {
-            self.stats.subirr += 1;
-            self.stats.vivifysubirr += 1;
+            self.stats.subsumed_irredundant += 1;
+            self.stats.vivify_subsumed_irr += 1;
         }
         if unsafe { (*subsuming).garbage } {
             assert!(unsafe { (*subsuming).size } == 2);
@@ -335,21 +332,21 @@ impl Internal {
 
     pub fn demote_clause(&mut self, c: *mut Clause) {
         self.stats.subsumed += 1;
-        self.stats.vivifydemote += 1;
+        self.stats.vivify_demote += 1;
         crate::LOG!(c, "demoting");
         assert!(!unsafe { (*c).redundant });
         self.mark_removed_clause(c, 0);
         unsafe { (*c).redundant = true };
-        assert!(self.stats.current.irredundant > 0);
-        self.stats.current.irredundant -= 1;
-        assert!(self.stats.added.irredundant > 0);
-        self.stats.added.irredundant -= 1;
-        self.stats.irrlits -= unsafe { (*c).size } as i64;
-        self.stats.current.redundant += 1;
-        self.stats.added.redundant += 1;
+        assert!(self.stats.clauses_now_irr > 0);
+        self.stats.clauses_now_irr -= 1;
+        assert!(self.stats.clauses_irredundant > 0);
+        self.stats.clauses_irredundant -= 1;
+        self.stats.irredundant_literals -= unsafe { (*c).size } as i64;
+        self.stats.clauses_now_red += 1;
+        self.stats.clauses_redundant += 1;
         let size = unsafe { (*c).size };
         unsafe { (*c).glue = size - 1 };
-        // ... and keep 'stats.added.total'.
+        // ... and keep 'stats.clauses'.
     }
 
     pub fn undelete_clause(&mut self, c: *mut Clause) {
@@ -357,16 +354,16 @@ impl Internal {
             (*c).garbage = false;
             (*c).glue = 1;
         }
-        self.stats.current.total += 1;
+        self.stats.clauses_now_total += 1;
         let (redundant, size) = unsafe { ((*c).redundant, (*c).size) };
         if redundant {
-            self.stats.current.redundant += 1;
+            self.stats.clauses_now_red += 1;
         } else {
-            self.stats.current.irredundant += 1;
-            self.stats.irrlits += size as i64;
+            self.stats.clauses_now_irr += 1;
+            self.stats.irredundant_literals += size as i64;
         }
-        self.stats.garbage.literals -= size as i64;
-        self.stats.garbage.clauses -= 1;
+        self.stats.garbage_literals -= size as i64;
+        self.stats.garbage_clauses -= 1;
     }
 
     /*--------------------------------------------------------------------*/
@@ -588,8 +585,8 @@ impl Internal {
             }
         }
         let delta = (self.propagated2 - before) as i64;
-        self.stats.propagations.vivify += delta;
-        // 'stats.propagations +=' of the total has no field in Rust Stats.
+        self.stats.propagations_vivify += delta;
+        self.stats.propagations += delta;
         if !self.conflict.is_null() {
             let _conflict = self.conflict;
             crate::LOG!(_conflict, "conflict");
@@ -698,8 +695,8 @@ impl Internal {
                 subsumed
             );
         }
-        self.stats.vivifysubs += subsumed;
-        self.stats.vivifyflushed += subsumed;
+        self.stats.vivify_subsumed += subsumed;
+        self.stats.vivify_flushed += subsumed;
         if subsumed != 0 {
             schedule.truncate(j);
             crate::util::shrink_vector(schedule);
@@ -772,7 +769,7 @@ impl Internal {
             assert!(self.val(unit) == 0);
             self.assign_unit(unit);
             // lrat_chain.clear ();   done in search_assign
-            self.stats.vivifyunits += 1;
+            self.stats.vivify_units += 1;
             let ok = self.vivify_propagate(ticks);
             if !ok {
                 self.learn_empty_clause();
@@ -819,7 +816,7 @@ impl Internal {
         self.clause.clear();
         self.mark_garbage(c);
         self.lrat_chain.clear();
-        self.stats.vivifystrs += 1;
+        self.stats.vivify_strength += 1;
     }
 
     // When shortening clauses, we have to update the watched literals.
@@ -1110,10 +1107,10 @@ impl Internal {
 
     pub fn vivify_increment_stats(&mut self, vivifier: &Vivifier) {
         match vivifier.tier {
-            VivifyMode::Tier1 => self.stats.vivifystred1 += 1,
-            VivifyMode::Tier2 => self.stats.vivifystred2 += 1,
-            VivifyMode::Tier3 => self.stats.vivifystred3 += 1,
-            VivifyMode::Irredundant => self.stats.vivifystrirr += 1,
+            VivifyMode::Tier1 => self.stats.vivify_strength_tier1 += 1,
+            VivifyMode::Tier2 => self.stats.vivify_strength_tier2 += 1,
+            VivifyMode::Tier3 => self.stats.vivify_strength_tier3 += 1,
+            VivifyMode::Irredundant => self.stats.vivify_strength_irr += 1,
         }
     }
 
@@ -1140,12 +1137,12 @@ impl Internal {
         assert!(self.val(lit) != 0);
         self.backtrack_without_updating_phases(self.level - 1);
         assert!(self.val(lit) == 0);
-        self.stats.vivifydecs += 1;
+        self.stats.vivify_decisions += 1;
         self.vivify_assume(lit);
         let ok = self.vivify_propagate(ticks);
         if !ok {
             crate::LOG!(c, "instantiate success with literal {} in", lit);
-            self.stats.vivifyinst += 1;
+            self.stats.vivify_instantiated += 1;
             // strengthen clause
             if self.lrat {
                 self.clear_analyzed_literals();
@@ -1276,7 +1273,7 @@ impl Internal {
         debug_assert!(sorted.windows(2).all(|w| self.vivify_more_noccs(w[0], w[1]) || !self.vivify_more_noccs(w[1], w[0])));
 
         crate::LOG!(c, "vivification checking");
-        self.stats.vivifychecks += 1;
+        self.stats.vivify_checks += 1;
 
         if self.level != 0 {
             let mut forced: i32 = 0;
@@ -1305,7 +1302,7 @@ impl Internal {
                     let decision = self.control[l as usize].decision;
                     if -lit == decision {
                         crate::LOG!("reusing decision {} at decision level {}", decision, l);
-                        self.stats.vivifyreused += 1;
+                        self.stats.vivify_reused += 1;
                         l += 1;
                         if l > self.level {
                             break;
@@ -1353,7 +1350,7 @@ impl Internal {
                 break;
             }
             assert!(tmp == 0);
-            self.stats.vivifydecs += 1;
+            self.stats.vivify_decisions += 1;
             self.vivify_assume(-lit);
             crate::LOG!("negated decision {} score {}", lit, self.noccs_of(lit));
             if !self.vivify_propagate(&mut vivifier.ticks) {
@@ -1415,7 +1412,7 @@ impl Internal {
         } else if subsume != 0 && unsafe { (*c).redundant } {
             crate::LOG!(c, "vivification implied");
             self.mark_garbage(c);
-            self.stats.vivifyimplied += 1;
+            self.stats.vivify_implied += 1;
             res = true;
         } else if (!self.conflict.is_null() || subsume != 0)
             && !unsafe { (*c).redundant }
@@ -1430,7 +1427,7 @@ impl Internal {
             } else {
                 crate::LOG!(c, "vivify implied by irredundant clauses");
                 self.mark_garbage(c);
-                self.stats.vivifyimplied += 1;
+                self.stats.vivify_implied += 1;
                 res = true;
             }
         } else if subsume != 0 {
@@ -1438,7 +1435,7 @@ impl Internal {
             assert!(!unsafe { (*c).redundant });
             assert!(redundant);
             res = false;
-            self.stats.vivifyimplied += 1;
+            self.stats.vivify_implied += 1;
         } else {
             assert!(self.level > 2);
             assert!(self.level as usize == sorted.len());
@@ -1472,12 +1469,12 @@ impl Internal {
         self.ignore = std::ptr::null_mut();
 
         if res {
-            // 'stats.vivified++' (total) has no field in Rust Stats.
+            self.stats.vivified += 1;
             match vivifier.tier {
-                VivifyMode::Irredundant => self.stats.vivifiedirred += 1,
-                VivifyMode::Tier1 => self.stats.vivifiedtier1 += 1,
-                VivifyMode::Tier2 => self.stats.vivifiedtier2 += 1,
-                VivifyMode::Tier3 => self.stats.vivifiedtier3 += 1,
+                VivifyMode::Irredundant => self.stats.vivified_irr += 1,
+                VivifyMode::Tier1 => self.stats.vivified_tier1 += 1,
+                VivifyMode::Tier2 => self.stats.vivified_tier2 += 1,
+                VivifyMode::Tier3 => self.stats.vivified_tier3 += 1,
             }
         }
 
@@ -1659,7 +1656,7 @@ impl Internal {
         let ticks = 1 + vivifier.schedules[sched_idx].len() as i64;
 
         if vivifier.tier != VivifyMode::Irredundant
-            || self.stats.current.irredundant / 10 < self.stats.current.redundant
+            || self.stats.clauses_now_irr / 10 < self.stats.clauses_now_red
         {
             let schedule_snapshot = vivifier.schedules[sched_idx].clone();
             let mut refs: Vec<VivifyRef> = Vec::with_capacity(schedule_snapshot.len());
@@ -1712,23 +1709,23 @@ impl Internal {
             vivifier.schedules[sched_idx] = partitioned;
         }
 
-        let mut checked = self.stats.vivifychecks;
-        let mut subsumed = self.stats.vivifysubs;
-        let mut strengthened = self.stats.vivifystrs;
-        let mut units = self.stats.vivifyunits;
+        let mut checked = self.stats.vivify_checks;
+        let mut subsumed = self.stats.vivify_subsumed;
+        let mut strengthened = self.stats.vivify_strength;
+        let mut units = self.stats.vivify_units;
 
         let scheduled = vivifier.schedules[sched_idx].len() as i64;
-        self.stats.vivifysched += scheduled;
+        self.stats.vivify_scheduled += scheduled;
 
         crate::PHASE!(
             "vivify",
             self.stats.vivifications,
             "scheduled {} clauses to be vivified {:.0}%",
             scheduled,
-            crate::util::percent(scheduled as f64, self.stats.current.irredundant as f64)
+            crate::util::percent(scheduled as f64, self.stats.clauses_now_irr as f64)
         );
 
-        let limit = ticks_limit - self.stats.ticks.vivify;
+        let limit = ticks_limit - self.stats.ticks_vivify;
         assert!(limit >= 0);
 
         self.propagated2 = 0;
@@ -1803,7 +1800,7 @@ impl Internal {
             }
         }
 
-        checked = self.stats.vivifychecks - checked;
+        checked = self.stats.vivify_checks - checked;
         crate::PHASE!(
             "vivify",
             self.stats.vivifications,
@@ -1814,9 +1811,9 @@ impl Internal {
             vivifier.ticks
         );
 
-        subsumed = self.stats.vivifysubs - subsumed;
-        strengthened = self.stats.vivifystrs - strengthened;
-        units = self.stats.vivifyunits - units;
+        subsumed = self.stats.vivify_subsumed - subsumed;
+        strengthened = self.stats.vivify_strength - strengthened;
+        units = self.stats.vivify_units - units;
 
         if units != 0 {
             crate::PHASE!(
@@ -1851,8 +1848,8 @@ impl Internal {
 
         self.stats.subsumed += subsumed;
         self.stats.strengthened += strengthened;
-        self.stats.ticks.vivify += vivifier.ticks;
-        // 'stats.ticks +=' of the total has no field in Rust Stats.
+        self.stats.ticks_vivify += vivifier.ticks;
+        self.stats.ticks += vivifier.ticks;
 
         let unsuccessful = (subsumed + strengthened + units) == 0;
         self.report(tag, if unsuccessful { 1 } else { 0 });
@@ -1878,8 +1875,8 @@ impl Internal {
     // to be delayed, which corresponds to the 'return false' inside the
     // macro.
     fn vivify_effort_limit(&mut self) -> Option<i64> {
-        let old_limit = self.stats.ticks.vivify;
-        let ticks = self.stats.ticks.search[0] + self.stats.ticks.search[1];
+        let old_limit = self.stats.ticks_vivify;
+        let ticks = self.stats.ticks_search_unstable + self.stats.ticks_search_stable;
         let last = self.last.vivify.ticks;
         let mut reference = ticks - last;
         if reference == 0 || self.stats.conflicts == 0 {
@@ -1914,7 +1911,7 @@ impl Internal {
         if self.opts.vivify == 0 {
             return false;
         }
-        if self.stats.current.irredundant == 0 {
+        if self.stats.clauses_now_irr == 0 {
             return false;
         }
         if self.level != 0 {
@@ -1963,7 +1960,7 @@ impl Internal {
             self.opts.vivifyirredeff as f64
         };
         let mut sumeffort = tier1effort + tier2effort + tier3effort + irreffort;
-        if self.stats.current.redundant == 0 {
+        if self.stats.clauses_now_red == 0 {
             tier1effort = 0.0;
             tier2effort = 0.0;
             tier3effort = 0.0;
@@ -1972,7 +1969,7 @@ impl Internal {
             sumeffort = 1.0;
             irreffort = 1.0;
         }
-        let total = totallimit - self.stats.ticks.vivify;
+        let total = totallimit - self.stats.ticks_vivify;
 
         crate::PHASE!(
             "vivify",
@@ -1991,17 +1988,18 @@ impl Internal {
         let mut init_ticks: i64 = 0;
 
         self.vivify_initialize(&mut vivifier, &mut init_ticks);
-        self.stats.ticks.vivify += init_ticks;
-        let mut limit = self.stats.ticks.vivify;
+        self.stats.ticks_vivify += init_ticks;
+        self.stats.ticks += init_ticks;
+        let mut limit = self.stats.ticks_vivify;
         let shared_effort = (init_ticks as f64 / 4.0) as i64;
         if self.opts.vivifytier1 != 0 {
             set_vivifier_mode(&mut vivifier, VivifyMode::Tier1);
-            if limit < self.stats.ticks.vivify {
-                limit = self.stats.ticks.vivify;
+            if limit < self.stats.ticks_vivify {
+                limit = self.stats.ticks_vivify;
             }
             let effort = ((total as f64 * tier1effort) / sumeffort) as i64;
             limit += effort;
-            if limit - shared_effort > self.stats.ticks.vivify {
+            if limit - shared_effort > self.stats.ticks_vivify {
                 limit -= shared_effort;
                 assert!(limit >= 0);
                 self.vivify_round(&mut vivifier, limit);
@@ -2012,12 +2010,12 @@ impl Internal {
 
         if !self.unsat && tier2effort != 0.0 {
             crate::util::erase_vector(&mut vivifier.schedules[0]);
-            if limit < self.stats.ticks.vivify {
-                limit = self.stats.ticks.vivify;
+            if limit < self.stats.ticks_vivify {
+                limit = self.stats.ticks_vivify;
             }
             let effort = ((total as f64 * tier2effort) / sumeffort) as i64;
             limit += effort;
-            if limit - shared_effort > self.stats.ticks.vivify {
+            if limit - shared_effort > self.stats.ticks_vivify {
                 limit -= shared_effort;
                 assert!(limit >= 0);
                 set_vivifier_mode(&mut vivifier, VivifyMode::Tier2);
@@ -2029,12 +2027,12 @@ impl Internal {
 
         if !self.unsat && tier3effort != 0.0 {
             crate::util::erase_vector(&mut vivifier.schedules[1]);
-            if limit < self.stats.ticks.vivify {
-                limit = self.stats.ticks.vivify;
+            if limit < self.stats.ticks_vivify {
+                limit = self.stats.ticks_vivify;
             }
             let effort = ((total as f64 * tier3effort) / sumeffort) as i64;
             limit += effort;
-            if limit - shared_effort > self.stats.ticks.vivify {
+            if limit - shared_effort > self.stats.ticks_vivify {
                 limit -= shared_effort;
                 assert!(limit >= 0);
                 set_vivifier_mode(&mut vivifier, VivifyMode::Tier3);
@@ -2046,23 +2044,21 @@ impl Internal {
 
         if !self.unsat && irreffort != 0.0 {
             crate::util::erase_vector(&mut vivifier.schedules[2]);
-            if limit < self.stats.ticks.vivify {
-                limit = self.stats.ticks.vivify;
+            if limit < self.stats.ticks_vivify {
+                limit = self.stats.ticks_vivify;
             }
             let effort = ((total as f64 * irreffort) / sumeffort) as i64;
             limit += effort;
-            if limit - shared_effort > self.stats.ticks.vivify {
+            if limit - shared_effort > self.stats.ticks_vivify {
                 limit -= shared_effort;
                 assert!(limit >= 0);
                 set_vivifier_mode(&mut vivifier, VivifyMode::Irredundant);
-                let old = self.stats.vivifystrirr;
-                let old_tried = self.stats.vivifychecks;
+                let old = self.stats.vivify_strength_irr;
+                let old_tried = self.stats.vivify_checks;
                 self.vivify_round(&mut vivifier, limit);
-                let vivify_tried = self.stats.vivifychecks - old_tried;
-                let vivified = self.stats.vivifystrirr - old;
-                // 'opts.vivifyirredbumpdel' is not ported in Rust
-                // Options; upstream default is 1.
-                let mut vivifyirredbumpdel: u32 = 1;
+                let vivify_tried = self.stats.vivify_checks - old_tried;
+                let vivified = self.stats.vivify_strength_irr - old;
+                let mut vivifyirredbumpdel: u32 = self.opts.vivifyirredbumpdel as u32;
                 if vivifyirredbumpdel == 1
                     && crate::util::relative(vivified as f64, vivify_tried as f64) < 0.01
                 {
@@ -2116,7 +2112,7 @@ mod tests {
         for f in internal.ftab.iter_mut() {
             f.status = Flags::ACTIVE;
         }
-        internal.stats.active = max_var as i64;
+        internal.stats.vars_active = max_var as i64;
         internal.init_watches();
         internal.opts.quiet = 1;
         internal.set_mode(Mode::Vivify);
@@ -2134,15 +2130,15 @@ mod tests {
         let c = Box::into_raw(Box::new(Clause::new(id, redundant, glue, literals)));
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
-        internal.stats.current.total += 1;
-        internal.stats.added.total += 1;
+        internal.stats.clauses_now_total += 1;
+        internal.stats.clauses += 1;
         if redundant {
-            internal.stats.current.redundant += 1;
-            internal.stats.added.redundant += 1;
+            internal.stats.clauses_now_red += 1;
+            internal.stats.clauses_redundant += 1;
         } else {
-            internal.stats.irrlits += size as i64;
-            internal.stats.current.irredundant += 1;
-            internal.stats.added.irredundant += 1;
+            internal.stats.irredundant_literals += size as i64;
+            internal.stats.clauses_now_irr += 1;
+            internal.stats.clauses_irredundant += 1;
         }
         internal.watch_clause(c);
         c
@@ -2172,8 +2168,8 @@ mod tests {
         assert_eq!(schedule[0], a);
         assert!(!unsafe { (*a).garbage });
         assert!(unsafe { (*b).garbage });
-        assert_eq!(internal.stats.vivifysubs, 1);
-        assert_eq!(internal.stats.vivifyflushed, 1);
+        assert_eq!(internal.stats.vivify_subsumed, 1);
+        assert_eq!(internal.stats.vivify_flushed, 1);
         assert!(ticks > 0);
         drop_clauses(&mut internal);
     }
@@ -2193,10 +2189,10 @@ mod tests {
         assert!(unsafe { (*c).garbage });
         assert!(unsafe { (*c).vivified });
         assert!(!unsafe { (*c).vivify });
-        assert_eq!(internal.stats.vivifychecks, 1);
-        assert_eq!(internal.stats.vivifystrs, 1);
-        assert_eq!(internal.stats.vivifystred1, 1);
-        assert_eq!(internal.stats.vivifiedtier1, 1);
+        assert_eq!(internal.stats.vivify_checks, 1);
+        assert_eq!(internal.stats.vivify_strength, 1);
+        assert_eq!(internal.stats.vivify_strength_tier1, 1);
+        assert_eq!(internal.stats.vivified_tier1, 1);
         // The strengthened clause (2 1) has its first watch (2)
         // satisfied, so vivify_strengthen does not backtrack at all.
         assert_eq!(internal.level, 1);
@@ -2223,10 +2219,10 @@ mod tests {
         assert!(!internal.vivify_clause(&mut vivifier, c));
         assert!(unsafe { (*c).garbage });
         assert!(!unsafe { (*bin).garbage });
-        assert_eq!(internal.stats.vivifysubs, 1);
-        assert_eq!(internal.stats.vivifysubirr, 1);
-        assert_eq!(internal.stats.subirr, 1);
-        assert_eq!(internal.stats.vivifystrs, 0);
+        assert_eq!(internal.stats.vivify_subsumed, 1);
+        assert_eq!(internal.stats.vivify_subsumed_irr, 1);
+        assert_eq!(internal.stats.subsumed_irredundant, 1);
+        assert_eq!(internal.stats.vivify_strength, 0);
         // vivify_clause leaves the assumption levels in place for
         // reuse by the next candidate (vivify_round backtracks).
         assert_eq!(internal.level, 1);
@@ -2248,7 +2244,7 @@ mod tests {
         let mut vivifier = Vivifier::new(VivifyMode::Tier1);
         assert!(!internal.vivify_clause(&mut vivifier, c));
         assert!(!unsafe { (*c).garbage });
-        assert_eq!(internal.stats.vivifychecks, 0);
+        assert_eq!(internal.stats.vivify_checks, 0);
         drop_clauses(&mut internal);
     }
 
@@ -2261,9 +2257,9 @@ mod tests {
         assert!(internal.vivify());
         assert!(unsafe { (*c).garbage });
         assert_eq!(internal.stats.vivifications, 1);
-        assert_eq!(internal.stats.vivifychecks, 1);
-        assert_eq!(internal.stats.vivifystrirr, 1);
-        assert_eq!(internal.stats.vivifiedirred, 1);
+        assert_eq!(internal.stats.vivify_checks, 1);
+        assert_eq!(internal.stats.vivify_strength_irr, 1);
+        assert_eq!(internal.stats.vivified_irr, 1);
         assert_eq!(internal.level, 0);
         assert!(!internal.unsat);
         assert!(internal.ignore.is_null());

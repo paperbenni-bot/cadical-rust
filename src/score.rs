@@ -25,7 +25,7 @@ impl Internal {
             return;
         }
         assert_eq!(self.level, 0);
-        self.stats.shuffled += 1;
+        self.stats.scores_shuffled += 1;
         crate::LOG!("shuffling scores");
         let mut shuffle: Vec<i32> = Vec::new();
         if self.opts.shufflerandom != 0 {
@@ -34,7 +34,7 @@ impl Internal {
                 shuffle.push(idx);
             }
             let mut random = Random::from_seed(self.opts.seed as u64); // global seed
-            random.add(self.stats.shuffled as u64); // different every time
+            random.add(self.stats.scores_shuffled as u64); // different every time
             for i in 0..=(self.max_var - 2) {
                 let j = random.pick_int(i, self.max_var - 1);
                 shuffle.swap(i as usize, j as usize);

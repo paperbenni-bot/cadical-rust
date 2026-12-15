@@ -16,9 +16,9 @@
 //    'condassrem' = conditioned_assign, 'condcondrem' = conditioned_cond,
 //    'condautrem' = conditioned_autarky and 'condassirem' =
 //    conditioned_initial.  'clauses_now_irr' is
-//    'stats.current.irredundant', 'propagations_search' is
-//    'stats.propagations.search' and the no-argument C++ 'active ()'
-//    count is 'stats.active'.
+//    'stats.clauses_now_irr', 'propagations_search' is
+//    'stats.propagations_search' and the no-argument C++ 'active ()'
+//    count is 'stats.vars_active'.
 //  * 'MODE_SCOPE_SIMPLIFY (CONDITION)' and the profiling scope are not
 //    macros here: 'condition' saves the mode bits, pauses 'Search',
 //    enters 'Condition' and 'Simplify' and restores the saved bits
@@ -184,7 +184,7 @@ impl Internal {
         }
         self.stats.weakened += 1;
         let (id, size) = unsafe { ((*c).id, (*c).size) };
-        self.stats.weakenedlen += size as i64;
+        self.stats.weakened_lengths += size as i64;
         self.extension.push(0);
         let higher_bits = (id << 32) as u32 as i32;
         let lower_bits = (id & ((1i64 << 32) - 1)) as u32 as i32;
@@ -231,14 +231,14 @@ impl Internal {
             return false; // Main heuristic.
         }
 
-        if self.stats.current.irredundant == 0 {
+        if self.stats.clauses_now_irr == 0 {
             return false;
         }
-        let remain = self.stats.active as f64; // 'active ()' in C++.
+        let remain = self.stats.vars_active as f64; // 'active ()' in C++.
         if remain == 0.0 {
             return false;
         }
-        let ratio = self.stats.current.irredundant as f64 / remain;
+        let ratio = self.stats.clauses_now_irr as f64 / remain;
         ratio <= self.opts.conditionmaxrat as f64
     }
 
@@ -314,10 +314,10 @@ impl Internal {
     /*------------------------------------------------------------------------*/
 
     pub fn condition_round(&mut self, delta: i64) -> i64 {
-        let limit: i64 = if delta >= 0 && i64::MAX - delta < self.stats.condprops {
+        let limit: i64 = if delta >= 0 && i64::MAX - delta < self.stats.condition_propagated {
             i64::MAX
         } else {
-            self.stats.condprops.saturating_add(delta)
+            self.stats.condition_propagated.saturating_add(delta)
         };
 
         let initial_trail_level = self.trail.len();
@@ -536,10 +536,10 @@ impl Internal {
         assert!(initial.conditional == conditional.len());
         assert!(initial.assigned == initial.conditional + initial.autarky);
 
-        self.stats.condassinit += initial.assigned as i64;
-        self.stats.condcondinit += initial.conditional as i64;
-        self.stats.condautinit += initial.autarky as i64;
-        self.stats.condassvars += self.stats.active;
+        self.stats.condition_pre_assign += initial.assigned as i64;
+        self.stats.condition_pre_cond += initial.conditional as i64;
+        self.stats.condition_pre_autarky += initial.autarky as i64;
+        self.stats.condition_active += self.stats.vars_active;
 
         // Temporarily unassign all root-level assigned literals, to
         // avoid checking the decision level of literals during the
@@ -606,7 +606,7 @@ impl Internal {
             let mut terminated_or_limit_hit = true;
             if self.terminated_asynchronously() {
                 crate::LOG!("asynchronous termination detected");
-            } else if self.stats.condprops >= limit {
+            } else if self.stats.condition_propagated >= limit {
                 crate::LOG!("condition propagation limit {} hit", limit);
             } else {
                 terminated_or_limit_hit = false;
@@ -659,7 +659,7 @@ impl Internal {
                 continue;
             }
 
-            self.stats.condcands += 1;
+            self.stats.condition_candidates += 1;
 
             crate::LOG!("watching first autarky literal {}", watched_autarky_literal);
 
@@ -674,7 +674,7 @@ impl Internal {
             assert!(conditional.len() == initial.conditional);
 
             while watched_autarky_literal != 0
-                && self.stats.condprops < limit
+                && self.stats.condition_propagated < limit
                 && next.conditional < conditional.len()
             {
                 assert!(next.unassigned == unassigned.len());
@@ -704,7 +704,7 @@ impl Internal {
                 remain.assigned -= 1;
 
                 while watched_autarky_literal != 0
-                    && self.stats.condprops < limit
+                    && self.stats.condition_propagated < limit
                     && next.unassigned < unassigned.len()
                 {
                     let unassigned_lit = unassigned[next.unassigned];
@@ -712,7 +712,7 @@ impl Internal {
                     crate::LOG!("processing next unassigned {}", unassigned_lit);
                     assert!(self.val(unassigned_lit) == 0);
                     props += 1;
-                    self.stats.condprops += 1;
+                    self.stats.condition_propagated += 1;
 
                     let widx = self.vlit(unassigned_lit);
                     if self.otab[widx].is_empty() {
@@ -864,7 +864,7 @@ impl Internal {
             // Success if an autarky literal is left in the clause and
             // we did not abort the loop too early because the
             // propagation limit was hit.
-            if watched_autarky_literal != 0 && self.stats.condprops < limit {
+            if watched_autarky_literal != 0 && self.stats.condition_propagated < limit {
                 assert!(self.is_autarky_literal(watched_autarky_literal));
                 assert!(self.is_in_candidate_clause(watched_autarky_literal));
 
@@ -913,10 +913,10 @@ impl Internal {
 
                 self.mark_garbage(c);
 
-                self.stats.condassrem += remain.assigned as i64;
-                self.stats.condcondrem += remain.conditional as i64;
-                self.stats.condautrem += remain.autarky as i64;
-                self.stats.condassirem += initial.assigned as i64;
+                self.stats.conditioned_assign += remain.assigned as i64;
+                self.stats.conditioned_cond += remain.conditional as i64;
+                self.stats.conditioned_autarky += remain.autarky as i64;
+                self.stats.conditioned_initial += initial.assigned as i64;
             }
 
             // Get back to the initial assignment and reset
@@ -1019,7 +1019,7 @@ impl Internal {
         if self.terminated_asynchronously() {
             return;
         }
-        if self.stats.current.irredundant == 0 {
+        if self.stats.clauses_now_irr == 0 {
             return;
         }
 
@@ -1034,7 +1034,7 @@ impl Internal {
         self.stats.conditionings += 1;
 
         // Propagation limit to avoid too much work in 'condition'.
-        let mut limit = self.stats.propagations.search;
+        let mut limit = self.stats.propagations_search;
         limit *= self.opts.conditioneffort as i64;
         limit /= 1000;
         if limit < self.opts.conditionmineff as i64 {
@@ -1043,10 +1043,10 @@ impl Internal {
         if limit > self.opts.conditionmaxeff as i64 {
             limit = self.opts.conditionmaxeff as i64;
         }
-        assert!(self.stats.current.irredundant != 0);
-        limit = (limit as f64 * 2.0 * self.stats.active as f64
-            / self.stats.current.irredundant as f64) as i64;
-        limit = std::cmp::max(limit, 2 * self.stats.active);
+        assert!(self.stats.clauses_now_irr != 0);
+        limit = (limit as f64 * 2.0 * self.stats.vars_active as f64
+            / self.stats.clauses_now_irr as f64) as i64;
+        limit = std::cmp::max(limit, 2 * self.stats.vars_active);
 
         crate::PHASE!(
             "condition",
@@ -1104,7 +1104,7 @@ mod tests {
         internal.phases.forced = vec![0i8; nvars];
         internal.phases.prev = vec![0i8; nvars];
         internal.phases.target = vec![0i8; nvars];
-        internal.stats.active = max_var as i64;
+        internal.stats.vars_active = max_var as i64;
         internal.opts.quiet = 1;
         internal
     }
@@ -1115,11 +1115,11 @@ mod tests {
         let c = Box::into_raw(Box::new(Clause::new(id, false, 0, literals)));
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
-        internal.stats.current.total += 1;
-        internal.stats.added.total += 1;
-        internal.stats.irrlits += size as i64;
-        internal.stats.current.irredundant += 1;
-        internal.stats.added.irredundant += 1;
+        internal.stats.clauses_now_total += 1;
+        internal.stats.clauses += 1;
+        internal.stats.irredundant_literals += size as i64;
+        internal.stats.clauses_now_irr += 1;
+        internal.stats.clauses_irredundant += 1;
         c
     }
 
@@ -1162,7 +1162,7 @@ mod tests {
         internal.level = 1;
         assert!(!internal.conditioning()); // No irredundant clauses yet.
 
-        internal.stats.current.irredundant = 2;
+        internal.stats.clauses_now_irr = 2;
         assert!(internal.conditioning());
 
         // Main heuristic: level not above the moving average jump level.
@@ -1226,19 +1226,19 @@ mod tests {
         let blocked = internal.condition_round(1000);
         assert_eq!(blocked, 1);
         assert_eq!(internal.stats.conditioned, 1);
-        assert_eq!(internal.stats.condcands, 1);
+        assert_eq!(internal.stats.condition_candidates, 1);
         // Both initial conditionals (1 and -2) were unassigned and
         // processed against (empty) occurrence lists.
-        assert_eq!(internal.stats.condprops, 2);
-        assert_eq!(internal.stats.condassinit, 3);
-        assert_eq!(internal.stats.condcondinit, 2);
-        assert_eq!(internal.stats.condautinit, 1);
-        assert_eq!(internal.stats.condassvars, 3);
+        assert_eq!(internal.stats.condition_propagated, 2);
+        assert_eq!(internal.stats.condition_pre_assign, 3);
+        assert_eq!(internal.stats.condition_pre_cond, 2);
+        assert_eq!(internal.stats.condition_pre_autarky, 1);
+        assert_eq!(internal.stats.condition_active, 3);
         // Fix-point sizes: only the autarky literal 3 remains.
-        assert_eq!(internal.stats.condassrem, 1);
-        assert_eq!(internal.stats.condcondrem, 0);
-        assert_eq!(internal.stats.condautrem, 1);
-        assert_eq!(internal.stats.condassirem, 3);
+        assert_eq!(internal.stats.conditioned_assign, 1);
+        assert_eq!(internal.stats.conditioned_cond, 0);
+        assert_eq!(internal.stats.conditioned_autarky, 1);
+        assert_eq!(internal.stats.conditioned_initial, 3);
 
         // The candidate clause was marked garbage and collected; the
         // seeding clause remains.
@@ -1282,7 +1282,7 @@ mod tests {
         let blocked = internal.condition_round(1000);
         assert_eq!(blocked, 0);
         assert_eq!(internal.stats.conditioned, 0);
-        assert_eq!(internal.stats.condcands, 0);
+        assert_eq!(internal.stats.condition_candidates, 0);
         assert_eq!(internal.clauses.len(), 2);
         assert!(internal.clauses
             .iter()
@@ -1305,7 +1305,7 @@ mod tests {
     fn test_condition_wrapper_updates_limit_and_restores_mode() {
         let mut internal = new_internal(3);
         setup_blocking_example(&mut internal);
-        internal.stats.propagations.search = 10000;
+        internal.stats.propagations_search = 10000;
         internal.opts.conditioneffort = 100;
         internal.opts.conditionmineff = 0;
         internal.opts.conditionmaxeff = 10000000;

@@ -22,17 +22,15 @@
 //    switch is not applied to 'Internal::e2i', which is always a
 //    'Vec<i32>').  Once 'Internal' gains an 'ExtToInt' field the
 //    standalone struct can be stored there unchanged.
-//  * 'Internal::opts' in the Rust port has no 'varinitswitch' /
-//    'varswitchscale' fields yet (the C++ 'External' constructor
-//    copies them into 'e2i.limit_to_check' /
-//    'e2i.incremental_scaling'), so the constructor uses the C++
-//    option defaults (1000000 and 20, see 'options.hpp') unless they
-//    are given explicitly to 'new_with_limits'.
-//  * The Rust 'Stats' struct has no 'exttointchecked' /
-//    'exttointswitched' fields yet, so 'compress'/'maybe_compress'
-//    maintain the two counters on the struct itself instead of
-//    incrementing 'internal->stats' (the 'internal' back-pointer is
-//    kept for API compatibility with the C++ constructor).
+//  * 'ExtToInt::new' copies 'varinitswitch'/'varswitchscale' from
+//    'internal->opts' into 'limit_to_check'/'incremental_scaling'
+//    (as the C++ 'External' constructor does), falling back to the
+//    option defaults (1000000 and 20) for a null 'internal' or when
+//    explicit limits are given to 'new_with_limits'.
+//  * 'compress'/'maybe_compress' maintain the two counters on the
+//    struct itself (for standalone use/testing) and also increment
+//    'internal->stats.exttointswitched'/'exttointchecked' when the
+//    back-pointer is non-null, as upstream does.
 //  * The C++ 'hashmap<int, int, ...>' ('hashmap.hpp', open addressing
 //    with the 'IntFirstHash'/'IntSecondHash' hash functions and
 //    '(0, 0)' tombstones) is represented by a 'std::collections::
@@ -141,14 +139,24 @@ impl Default for ExtToInt {
 }
 
 impl ExtToInt {
-    /// Create a mapping for 'internal' with the C++ option defaults
-    /// for 'varinitswitch'/'varswitchscale' (see the header comment).
+    /// Create a mapping for 'internal', copying 'varinitswitch' /
+    /// 'varswitchscale' from its options (the option defaults when
+    /// 'internal' is null).
     pub fn new(internal: *mut Internal) -> Self {
-        Self::new_with_limits(
-            internal,
-            DEFAULT_LIMIT_TO_CHECK,
-            DEFAULT_INCREMENTAL_SCALING,
-        )
+        if internal.is_null() {
+            return Self::new_with_limits(
+                internal,
+                DEFAULT_LIMIT_TO_CHECK,
+                DEFAULT_INCREMENTAL_SCALING,
+            );
+        }
+        let (limit, scaling) = unsafe {
+            (
+                (*internal).opts.varinitswitch,
+                (*internal).opts.varswitchscale,
+            )
+        };
+        Self::new_with_limits(internal, limit, scaling)
     }
 
     /// Create a mapping with explicit 'limit_to_check' and
@@ -215,9 +223,10 @@ impl ExtToInt {
                 self.h_e2i.insert(evar as i32, ilit);
             }
         }
-        // 'internal->stats.exttointswitched++' in C++; the Rust
-        // 'Stats' has no such field yet (see the header comment).
         self.exttointswitched += 1;
+        if !self.internal.is_null() {
+            unsafe { (*self.internal).stats.exttointswitched += 1 };
+        }
         self.use_hash_map = true;
     }
 
@@ -228,8 +237,10 @@ impl ExtToInt {
         if self.use_hash_map {
             return;
         }
-        // 'internal->stats.exttointchecked++' in C++.
         self.exttointchecked += 1;
+        if !self.internal.is_null() {
+            unsafe { (*self.internal).stats.exttointchecked += 1 };
+        }
         if max_var < 0 {
             return;
         }

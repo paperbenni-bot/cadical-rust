@@ -45,13 +45,17 @@ impl Internal {
         if self.stable && self.opts.stabilizeonly != 0 {
             return true;
         }
-        let stable = self.stable as usize;
+        let cur_ticks = if self.stable {
+            self.stats.ticks_search_stable
+        } else {
+            self.stats.ticks_search_unstable
+        };
         if self.inc.stabilize == 0 {
             assert!(!self.stable);
             if self.stats.conflicts <= self.lim.stabilize {
                 return false;
             }
-        } else if self.stats.ticks.search[stable] <= self.lim.stabilize {
+        } else if cur_ticks <= self.lim.stabilize {
             return self.stable;
         }
         self.report(if self.stable { ']' } else { '}' }, 0);
@@ -63,21 +67,19 @@ impl Internal {
                 && self.last.stabilize.conflicts <= self.stats.conflicts
         );
 
-        // Upstream post-3.1.0: 'stats.ticks_search_stable/unstable' (here the
-        // pre-rename 'stats.ticks.search[stable]').
-        let delta_ticks = self.stats.ticks.search[stable] - self.last.stabilize.ticks;
+        let delta_ticks = cur_ticks - self.last.stabilize.ticks;
         assert!(delta_ticks >= 0);
 
         crate::PHASE!(
             "stabilizing",
-            self.stats.stabphases,
+            self.stats.stable_phases_total,
             "reached {} stabilization limit {} after {} conflicts and {} ticks at {} conflicts and {} ticks",
             if self.stable { "stable" } else { "unstable" },
             self.lim.stabilize,
             self.stats.conflicts - self.last.stabilize.conflicts,
             delta_ticks,
             self.stats.conflicts,
-            self.stats.ticks.search[stable]
+            cur_ticks
         );
 
         if self.inc.stabilize == 0 {
@@ -88,14 +90,17 @@ impl Internal {
             self.inc.stabilize = 1;
         }
 
-        let stabphases = self.stats.stabphases + 1;
+        let stabphases = self.stats.stable_phases_current + 1;
         let next_delta_ticks = self
             .inc
             .stabilize
             .saturating_mul(stabphases.saturating_mul(stabphases));
 
-        let next_stable = (!self.stable) as usize;
-        let next_ticks = self.stats.ticks.search[next_stable];
+        let next_ticks = if self.stable {
+            self.stats.ticks_search_unstable
+        } else {
+            self.stats.ticks_search_stable
+        };
         let mut next_delta_ticks = next_delta_ticks;
         if next_delta_ticks < 1 {
             next_delta_ticks = 1;
@@ -104,7 +109,7 @@ impl Internal {
         self.last.stabilize.ticks = next_ticks;
         crate::PHASE!(
             "stabilizing",
-            self.stats.stabphases,
+            self.stats.stable_phases_total,
             "next {} stabilization limit {} at ticks interval {}",
             if self.stable { "unstable" } else { "stable" },
             self.lim.stabilize,
@@ -114,13 +119,8 @@ impl Internal {
         self.stable = !self.stable; // Switch!!!!!
 
         if self.stable {
-            // TODO(post-3.1.0): upstream splits this into
-            // 'stable_phases_current' (reset per solve, used for the
-            // quadratic growth above) and 'stable_phases_total' (used for
-            // the PHASE numbering).  Blocked on the split fields in
-            // 'stats.rs'/'internal.rs'; the single pre-rename field conflates
-            // the two here.
-            self.stats.stabphases += 1;
+            self.stats.stable_phases_total += 1;
+            self.stats.stable_phases_current += 1;
         }
 
         self.swap_averages();
@@ -216,9 +216,9 @@ impl Internal {
         let reused = (res - trivial_decisions) as i64;
         if reused > 0 {
             self.stats.reused += 1;
-            self.stats.reusedlevels += reused;
+            self.stats.reused_levels += reused;
             if self.stable {
-                self.stats.reusedstable += 1;
+                self.stats.reused_stable += 1;
             }
         }
         res
@@ -226,12 +226,12 @@ impl Internal {
 
     pub fn restart(&mut self) {
         // START (restart): time profiling is not ported yet.
-        self.stats.restarts += 1;
-        self.stats.restartlevels += self.level as i64;
+        self.stats.restart += 1;
+        self.stats.restart_levels += self.level as i64;
         if self.stable {
-            self.stats.restartstable += 1;
+            self.stats.restart_stable += 1;
         }
-        crate::LOG!("restart {}", self.stats.restarts);
+        crate::LOG!("restart {}", self.stats.restart);
         let target = self.reuse_trail();
         self.backtrack(target);
 

@@ -151,7 +151,7 @@ impl Internal {
         crate::LOG!("hyper binary resolving on pivot {}", pivot);
         crate::LOG!(c, "1st antecedent");
         crate::LOG!(d, "2nd antecedent");
-        self.stats.ternres += 1;
+        self.stats.ternary_resolutions += 1;
         assert!(unsafe { (*c).size } == 3);
         assert!(unsafe { (*d).size } == 3);
         assert!(self.clause.is_empty());
@@ -309,7 +309,7 @@ impl Internal {
                     self.lrat_chain.clear();
                     self.clause.clear();
                     crate::LOG!(r, "hyper ternary resolved");
-                    self.stats.htrs += 1;
+                    self.stats.ternary_htrs += 1;
                     for lit in unsafe { (*r).literals.clone() } {
                         self.occs(lit).push(r);
                     }
@@ -317,11 +317,11 @@ impl Internal {
                         crate::LOG!("hyper ternary resolvent subsumes both antecedents");
                         self.mark_garbage(c);
                         self.mark_garbage(d);
-                        self.stats.htrs2 += 1;
+                        self.stats.ternary_htrs_binary += 1;
                         break;
                     } else {
                         assert!(unsafe { (*r).size } == 3);
-                        self.stats.htrs3 += 1;
+                        self.stats.ternary_htrs_ternary += 1;
                     }
                 } else {
                     crate::LOG!(
@@ -513,8 +513,8 @@ impl Internal {
     // delayed, which corresponds to the 'return false' inside the macro.
 
     fn ternary_effort_limit(&mut self) -> Option<i64> {
-        let old_limit = self.stats.ticks.ternary;
-        let ticks = self.stats.ticks.search[0] + self.stats.ticks.search[1];
+        let old_limit = self.stats.ticks_ternary;
+        let ticks = self.stats.ticks_search_unstable + self.stats.ticks_search_stable;
         let last = self.last.ternary.ticks;
         let mut reference = ticks - last;
         if reference == 0 || self.stats.conflicts == 0 {
@@ -551,7 +551,7 @@ impl Internal {
 
         // No new ternary clauses added since last time?
         //
-        if self.last.ternary.marked == self.stats.mark.ternary {
+        if self.last.ternary.marked == self.stats.mark_ternary {
             return false;
         }
 
@@ -577,14 +577,15 @@ impl Internal {
         // substantially, particularly for random formulas.  Thus we limit the
         // number of added clauses too (actually the number of 'htrs').
         //
-        let mut htrs_limit = self.stats.current.redundant + self.stats.current.irredundant;
+        let mut htrs_limit = self.stats.clauses_now_red + self.stats.clauses_now_irr;
         htrs_limit *= self.opts.ternarymaxadd as i64;
         htrs_limit /= 100;
 
         // approximation of ternary ticks.
         // TODO: count with ternary.ticks directly.
-        let mut steps_limit = self.stats.ticks.ternary - limit;
-        self.stats.ticks.ternary = limit;
+        let mut steps_limit = self.stats.ticks_ternary - limit;
+        self.stats.ticks_ternary = limit;
+        self.stats.ticks += -steps_limit;
 
         // With 'stats.ternary' we actually count the number of calls to
         // 'ternary_round' and not the number of calls to 'ternary'. But before
@@ -615,11 +616,11 @@ impl Internal {
             if round != 0 {
                 self.stats.ternary += 1;
             }
-            let old_htrs2 = self.stats.htrs2;
-            let old_htrs3 = self.stats.htrs3;
+            let old_htrs2 = self.stats.ternary_htrs_binary;
+            let old_htrs3 = self.stats.ternary_htrs_ternary;
             completed = self.ternary_round(&mut steps_limit, &mut htrs_limit);
-            let delta_htrs2 = self.stats.htrs2 - old_htrs2;
-            let delta_htrs3 = self.stats.htrs3 - old_htrs3;
+            let delta_htrs2 = self.stats.ternary_htrs_binary - old_htrs2;
+            let delta_htrs3 = self.stats.ternary_htrs_ternary - old_htrs3;
             crate::PHASE!(
                 "ternary",
                 self.stats.ternary,
@@ -652,7 +653,7 @@ impl Internal {
         }
 
         if completed {
-            self.last.ternary.marked = self.stats.mark.ternary;
+            self.last.ternary.marked = self.stats.mark_ternary;
         }
 
         // STOP_SIMPLIFIER (ternary, TERNARY): time profiling is not ported

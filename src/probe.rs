@@ -42,7 +42,7 @@ impl Internal {
 
     // Private helpers which are inlined in 'internal.hpp' in C++ (the
     // 'propfixed' accessor over 'ptab' and the 'active ()' counter over
-    // 'stats.active').  The Rust port does not (yet) centralize those
+    // 'stats.vars_active').  The Rust port does not (yet) centralize those
     // accessors in 'internal.rs', so they are provided here.  Probing also
     // grows 'ptab'/'parents' on demand (as 'factor' does for new
     // variables), since the tables are otherwise allocated by 'enlarge'.
@@ -75,7 +75,7 @@ impl Internal {
 
     /// Number of currently active variables ('active ()' in C++).
     fn probe_active_count(&self) -> i32 {
-        self.stats.active as i32
+        self.stats.vars_active as i32
     }
 
     // Rust counterpart of 'Internal::new_hyper_binary_resolved_clause' in
@@ -101,8 +101,8 @@ impl Internal {
     // delayed, which corresponds to the 'return false' inside the macro.
 
     fn probe_effort_limit(&mut self) -> Option<i64> {
-        let old_limit = self.stats.ticks.probe;
-        let ticks = self.stats.ticks.search[0] + self.stats.ticks.search[1];
+        let old_limit = self.stats.ticks_probe;
+        let ticks = self.stats.ticks_search_unstable + self.stats.ticks_search_stable;
         let last = self.last.probe.ticks;
         let mut reference = ticks - last;
         if reference == 0 || self.stats.conflicts == 0 {
@@ -335,7 +335,7 @@ impl Internal {
 
         crate::LOG!(reason, "hyper binary resolving");
         self.stats.hbrs += 1;
-        self.stats.hbrsizes += size as i64;
+        self.stats.hbr_sizes += size as i64;
 
         let first = lits[0];
         let lit = lits[1];
@@ -364,7 +364,7 @@ impl Internal {
             let redundant = unsafe { (*reason).redundant };
             let red = !contained || redundant;
             if red {
-                self.stats.hbreds += 1;
+                self.stats.hbr_redundant += 1;
             }
             crate::LOG!(
                 "new {} hyper binary resolvent {} {}",
@@ -387,7 +387,7 @@ impl Internal {
             self.clause.clear();
             self.lrat_chain.clear();
             if contained {
-                self.stats.hbrsubs += 1;
+                self.stats.hbr_subsuming += 1;
                 crate::LOG!(reason, "subsumed original");
                 self.mark_garbage(reason);
             }
@@ -447,7 +447,7 @@ impl Internal {
         // was assigned.  This allows us to avoid some redundant failed
         // literal probing attempts (see 'propfixed' in 'generate_probes').
         if self.level != 0 {
-            let fixed = self.stats.all.fixed as i32;
+            let fixed = self.stats.vars_all_fixed as i32;
             self.set_propfixed(lit, fixed);
         }
 
@@ -522,7 +522,7 @@ impl Internal {
             self.propagated2 += 1;
             crate::LOG!("probe propagating {} over binary clauses", -lit);
             let widx = self.vlit(lit);
-            self.stats.ticks.probe += 1
+            self.stats.ticks_probe += 1
                 + self.cache_lines_of(
                     self.wtab[widx].len(),
                     std::mem::size_of::<crate::watch::Watch>(),
@@ -540,7 +540,7 @@ impl Internal {
                 if b > 0 {
                     continue;
                 }
-                self.stats.ticks.probe += 1;
+                self.stats.ticks_probe += 1;
                 if b < 0 {
                     self.conflict = w.clause; // but continue
                 } else {
@@ -570,7 +570,7 @@ impl Internal {
                 self.propagated += 1;
                 crate::LOG!("probe propagating {} over large clauses", -lit);
                 let widx = self.vlit(lit);
-                self.stats.ticks.probe += 1
+                self.stats.ticks_probe += 1
                     + self.cache_lines_of(
                         self.wtab[widx].len(),
                         std::mem::size_of::<crate::watch::Watch>(),
@@ -595,7 +595,7 @@ impl Internal {
                     if b > 0 {
                         continue;
                     }
-                    self.stats.ticks.probe += 1;
+                    self.stats.ticks_probe += 1;
 
                     let clause = w.clause;
                     if unsafe { (*clause).garbage } {
@@ -642,7 +642,7 @@ impl Internal {
                         if v > 0 {
                             self.wtab[widx][j - 1].blit = r;
                         } else if v == 0 {
-                            self.stats.ticks.probe += 1;
+                            self.stats.ticks_probe += 1;
                             crate::LOG!(clause, "unwatch {} in", r);
                             unsafe {
                                 *lits.add(k) = lit;
@@ -652,7 +652,7 @@ impl Internal {
                             self.watch_literal(r, lit, clause);
                             j -= 1;
                         } else if u == 0 {
-                            self.stats.ticks.probe += 1;
+                            self.stats.ticks_probe += 1;
                             if self.level == 1 {
                                 unsafe {
                                     *lits.add(0) = other;
@@ -663,7 +663,7 @@ impl Internal {
                                 let dom = self.hyper_binary_resolve(clause);
                                 self.probe_assign(other, dom);
                             } else {
-                                self.stats.ticks.probe += 1;
+                                self.stats.ticks_probe += 1;
                                 debug_assert!(self.lrat_chain.is_empty());
                                 debug_assert!(self.probe_reason.is_null());
                                 self.probe_reason = clause;
@@ -692,7 +692,8 @@ impl Internal {
         }
 
         let delta = self.propagated2 as i64 - before;
-        self.stats.propagations.probe += delta;
+        self.stats.propagations_probe += delta;
+        self.stats.propagations += delta;
         if !self.conflict.is_null() {
             crate::LOG!(self.conflict, "conflict");
         }
@@ -705,8 +706,8 @@ impl Internal {
     // This is a specialized instance of 'analyze'.
     pub fn failed_literal(&mut self, failed: i32) {
         crate::LOG!("analyzing failed literal probe {}", failed);
-        self.stats.failed += 1;
-        self.stats.probefailed += 1;
+        self.stats.failed_literals += 1;
+        self.stats.probe_failed_literals += 1;
 
         debug_assert!(!self.unsat);
         assert!(!self.conflict.is_null());
@@ -834,13 +835,13 @@ impl Internal {
         // It is way faster to go over the clauses once, instead of walking
         // the watch lists for each literal.
         self.init_noccs();
-        self.stats.ticks.probe += 1
+        self.stats.ticks_probe += 1
             + self.cache_lines_of(self.clauses.len(), std::mem::size_of::<*mut Clause>());
         let clauses = self.clauses.clone();
         for &c in clauses.iter() {
             let mut a = 0;
             let mut b = 0;
-            self.stats.ticks.probe += 1;
+            self.stats.ticks_probe += 1;
             if !self.is_binary_clause(c, &mut a, &mut b) {
                 continue;
             }
@@ -853,7 +854,7 @@ impl Internal {
             // Then focus on roots of the binary implication graph, which
             // are literals occurring negatively in a binary clause, but
             // not positively.
-            self.stats.ticks.probe += 2;
+            self.stats.ticks_probe += 2;
 
             let have_pos_bin_occs = self.noccs_of(idx) > 0;
             let have_neg_bin_occs = self.noccs_of(-idx) > 0;
@@ -864,7 +865,7 @@ impl Internal {
 
             let probe = if have_neg_bin_occs { idx } else { -idx };
 
-            if self.propfixed_of(probe) as i64 >= self.stats.all.fixed {
+            if self.propfixed_of(probe) as i64 >= self.stats.vars_all_fixed {
                 continue;
             }
 
@@ -897,13 +898,13 @@ impl Internal {
         assert!(!self.probes.is_empty());
 
         self.init_noccs();
-        self.stats.ticks.probe += 1
+        self.stats.ticks_probe += 1
             + self.cache_lines_of(self.clauses.len(), std::mem::size_of::<*mut Clause>());
         let clauses = self.clauses.clone();
         for &c in clauses.iter() {
             let mut a = 0;
             let mut b = 0;
-            self.stats.ticks.probe += 1;
+            self.stats.ticks_probe += 1;
             if !self.is_binary_clause(c, &mut a, &mut b) {
                 continue;
             }
@@ -918,7 +919,7 @@ impl Internal {
             if !self.active(lit) {
                 continue;
             }
-            self.stats.ticks.probe += 2;
+            self.stats.ticks_probe += 2;
             let have_pos_bin_occs = self.noccs_of(lit) > 0;
             let have_neg_bin_occs = self.noccs_of(-lit) > 0;
             if have_pos_bin_occs == have_neg_bin_occs {
@@ -929,7 +930,7 @@ impl Internal {
             }
             debug_assert!(self.noccs_of(lit) == 0);
             debug_assert!(self.noccs_of(-lit) > 0);
-            if self.propfixed_of(lit) as i64 >= self.stats.all.fixed {
+            if self.propfixed_of(lit) as i64 >= self.stats.vars_all_fixed {
                 continue;
             }
             crate::LOG!(
@@ -981,7 +982,7 @@ impl Internal {
                 // There is no new unit since the last time we propagated
                 // this probe, thus we propagated it before without
                 // obtaining a conflict and nothing changed since then.
-                if self.propfixed_of(probe) as i64 >= self.stats.all.fixed {
+                if self.propfixed_of(probe) as i64 >= self.stats.vars_all_fixed {
                     continue;
                 }
 
@@ -1026,9 +1027,10 @@ impl Internal {
             limit
         );
 
-        let old_failed = self.stats.failed;
+        let old_failed = self.stats.failed_literals;
         let old_probed = self.stats.probed;
         let old_hbrs = self.stats.hbrs;
+        let before_ticks = self.stats.ticks_probe;
 
         if !self.probes.is_empty() {
             self.flush_probes();
@@ -1055,7 +1057,7 @@ impl Internal {
             if self.unsat || self.terminated_asynchronously() {
                 break;
             }
-            if self.stats.ticks.probe >= limit {
+            if self.stats.ticks_probe >= limit {
                 break;
             }
             let probe = self.next_probe();
@@ -1088,9 +1090,10 @@ impl Internal {
             }
         }
 
-        let failed = self.stats.failed - old_failed;
+        let failed = self.stats.failed_literals - old_failed;
         let probed = self.stats.probed - old_probed;
         let hbrs = self.stats.hbrs - old_hbrs;
+        self.stats.ticks += self.stats.ticks_probe - before_ticks;
 
         crate::PHASE!(
             "probe-round",
@@ -1198,7 +1201,7 @@ impl Internal {
         assert!(removed >= 0);
 
         if removed != 0 {
-            self.stats.inprobesuccess += 1;
+            self.stats.inprobingsuccess += 1;
             crate::PHASE!(
                 "probe-phase",
                 self.stats.inprobingphases,
@@ -1262,7 +1265,7 @@ mod tests {
         internal.phases.target = vec![0i8; nvars];
         internal.phases.best = vec![0i8; nvars];
         internal.phases.prev = vec![0i8; nvars];
-        internal.stats.active = max_var as i64;
+        internal.stats.vars_active = max_var as i64;
         internal.init_watches();
         internal.opts.quiet = 1;
         internal
@@ -1274,15 +1277,15 @@ mod tests {
         let c = Box::into_raw(Box::new(Clause::new(id, redundant, 0, literals)));
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
-        internal.stats.current.total += 1;
-        internal.stats.added.total += 1;
+        internal.stats.clauses_now_total += 1;
+        internal.stats.clauses += 1;
         if redundant {
-            internal.stats.current.redundant += 1;
-            internal.stats.added.redundant += 1;
+            internal.stats.clauses_now_red += 1;
+            internal.stats.clauses_redundant += 1;
         } else {
-            internal.stats.irrlits += size as i64;
-            internal.stats.current.irredundant += 1;
-            internal.stats.added.irredundant += 1;
+            internal.stats.irredundant_literals += size as i64;
+            internal.stats.clauses_now_irr += 1;
+            internal.stats.clauses_irredundant += 1;
         }
         internal.watch_clause(c);
         c
@@ -1437,8 +1440,8 @@ mod tests {
         let dom = internal.hyper_binary_resolve(reason);
         assert_eq!(dom, 1);
         assert_eq!(internal.stats.hbrs, 1);
-        assert_eq!(internal.stats.hbrsubs, 1);
-        assert_eq!(internal.stats.hbreds, 0);
+        assert_eq!(internal.stats.hbr_subsuming, 1);
+        assert_eq!(internal.stats.hbr_redundant, 0);
         assert!(unsafe { (*reason).garbage });
 
         let resolvent = internal.probe_reason;
@@ -1471,8 +1474,8 @@ mod tests {
         assert!(internal.probe());
         assert!(!internal.unsat);
         assert_eq!(internal.stats.probed, 3);
-        assert_eq!(internal.stats.failed, 1);
-        assert_eq!(internal.stats.probefailed, 1);
+        assert_eq!(internal.stats.failed_literals, 1);
+        assert_eq!(internal.stats.probe_failed_literals, 1);
         assert_eq!(internal.stats.probingrounds, 1);
         // The failed literal was learned as a unit at the root.
         assert!(internal.val(1) < 0);

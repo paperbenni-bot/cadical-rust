@@ -17,10 +17,9 @@ impl Internal {
         crate::LOG!("unassign {} @ {}", lit, self.var(lit).level);
         self.num_assigned -= 1;
 
-        // TODO(post-3.1.0): upstream returns here for declared-but-not-yet
-        // activated variables ('if (flags (idx).declared ()) return;'), so
-        // they are not pushed back into the score heap / decision queue.
-        // Blocked on the new 'DECLARED' flag status in 'flags.rs'.
+        if self.flags(idx).declared() {
+            return;
+        }
 
         // In the standard EVSIDS variable decision heuristic of MiniSAT, we need
         // to push variables which become unassigned back to the heap.
@@ -116,7 +115,7 @@ impl Internal {
             return;
         }
 
-        self.stats.backtracks += 1;
+        self.stats.backtracked += 1;
 
         assert_eq!(self.num_assigned, self.trail.len());
 

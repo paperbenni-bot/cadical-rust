@@ -63,9 +63,9 @@ impl Internal {
         self.queue.dequeue(&mut links, idx);
         self.queue.enqueue(&mut links, idx);
         self.links = links;
-        assert!(self.stats.bumped != i64::MAX);
-        self.stats.bumped += 1;
-        self.btab[idx as usize] = self.stats.bumped;
+        assert!(self.stats.vars_bumped != i64::MAX);
+        self.stats.vars_bumped += 1;
+        self.btab[idx as usize] = self.stats.vars_bumped;
         crate::LOG!(
             "moved to front variable {} and bumped to {}",
             idx,
@@ -91,7 +91,7 @@ impl Internal {
 
     // Classical exponential VSIDS as pioneered by MiniSAT.
     pub fn rescale_variable_scores(&mut self) {
-        self.stats.rescored += 1;
+        self.stats.scores_rescored += 1;
         let mut divider = self.score_inc;
         for idx in 1..=self.max_var {
             let tmp = self.stab[idx as usize];
@@ -218,8 +218,8 @@ impl Internal {
     // We use the glue time stamp table 'gtab' for fast glue computation.
     pub fn recompute_glue(&mut self, c: *mut Clause) -> i32 {
         let mut res = 0;
-        self.stats.recomputed += 1;
-        let stamp = self.stats.recomputed;
+        self.stats.clause_recompute_glue += 1;
+        let stamp = self.stats.clause_recompute_glue;
         let lits = unsafe { (*c).literals.clone() };
         for &lit in &lits {
             assert!(self.val(lit) != 0);
@@ -424,7 +424,12 @@ impl Internal {
         if reason.is_null() || reason == self.external_reason {
             return;
         }
-        self.stats.ticks.search[self.stable as usize] += 1;
+        if self.stable {
+            self.stats.ticks_search_stable += 1;
+        } else {
+            self.stats.ticks_search_unstable += 1;
+        }
+        self.stats.ticks += 1;
         let r_lits = unsafe { (*reason).literals.clone() };
         for &other in &r_lits {
             if other == lit {
@@ -733,7 +738,7 @@ impl Internal {
             res = jump;
             crate::LOG!("chronological backtracking disabled using jump level {}", res);
         } else if self.opts.chronoalways != 0 {
-            self.stats.chrono += 1;
+            self.stats.conflicts_chrono += 1;
             res = self.level - 1;
             crate::LOG!("forced chronological backtracking to level {}", res);
         } else if jump >= self.level - 1 {
@@ -747,7 +752,7 @@ impl Internal {
                 self.assumptions.len()
             );
         } else if self.level - jump > self.opts.chronolevelim {
-            self.stats.chrono += 1;
+            self.stats.conflicts_chrono += 1;
             res = self.level - 1;
             crate::LOG!(
                 "back-jumping over {} > {} levels prohibited thus backtracking chronologically to level {}",
@@ -807,7 +812,7 @@ impl Internal {
             if res == jump {
                 crate::LOG!("default non-chronological back-jumping to level {}", res);
             } else {
-                self.stats.chrono += 1;
+                self.stats.conflicts_chrono += 1;
                 crate::LOG!("chronological backtracking to level {} to reuse trail", res);
             }
         } else {
@@ -824,14 +829,14 @@ impl Internal {
         assert!(self.opts.eagersubsume != 0);
         crate::LOG!(c, "trying eager subsumption with");
         self.mark_clause_literals(c);
-        let lim = self.stats.eagertried + self.opts.eagersubsumelim as i64;
+        let lim = self.stats.eager_subsumptions + self.opts.eagersubsumelim as i64;
         let mut i = self.clauses.len();
         loop {
             if i == 0 {
                 break;
             }
-            let tried = self.stats.eagertried;
-            self.stats.eagertried += 1;
+            let tried = self.stats.eager_subsumptions;
+            self.stats.eager_subsumptions += 1;
             if tried > lim {
                 break;
             }
@@ -863,7 +868,7 @@ impl Internal {
                 continue;
             }
             crate::LOG!(d, "eager subsumed");
-            self.stats.eagersub += 1;
+            self.stats.eager_subsumed += 1;
             self.stats.subsumed += 1;
             self.mark_garbage(d);
         }
@@ -877,7 +882,7 @@ impl Internal {
         assert!(unsafe { (*new_conflict).size } > 2);
         crate::LOG!(new_conflict, "applying OTFS on lit {}", uip);
         let mut sorted: Vec<i32> = Vec::with_capacity(unsafe { (*new_conflict).size } as usize);
-        self.stats.otfs.strengthened += 1;
+        self.stats.otfs_strengthened += 1;
 
         let lits: *mut i32 = unsafe { (*new_conflict).literals.as_mut_ptr() };
 
@@ -1033,9 +1038,9 @@ impl Internal {
         let (subsumed_redundant, subsuming_redundant) =
             unsafe { ((*subsumed).redundant, (*subsuming).redundant) };
         if subsumed_redundant {
-            self.stats.subred += 1;
+            self.stats.subsumed_redundant += 1;
         } else {
-            self.stats.subirr += 1;
+            self.stats.subsumed_irredundant += 1;
         }
         if subsumed_redundant || !subsuming_redundant {
             self.mark_garbage(subsumed);
@@ -1052,14 +1057,14 @@ impl Internal {
             // TODO: proof->strengthen (subsuming->id);
         }
         self.mark_garbage(subsumed);
-        self.stats.current.irredundant += 1;
-        self.stats.added.irredundant += 1;
-        self.stats.irrlits += unsafe { (*subsuming).size } as i64;
-        assert!(self.stats.current.redundant > 0);
-        self.stats.current.redundant -= 1;
-        assert!(self.stats.added.redundant > 0);
-        self.stats.added.redundant -= 1;
-        // ... and keep 'stats.added.total'.
+        self.stats.clauses_now_irr += 1;
+        self.stats.clauses_irredundant += 1;
+        self.stats.irredundant_literals += unsafe { (*subsuming).size } as i64;
+        assert!(self.stats.clauses_now_red > 0);
+        self.stats.clauses_now_red -= 1;
+        assert!(self.stats.clauses_redundant > 0);
+        self.stats.clauses_redundant -= 1;
+        // ... and keep 'stats.clauses'.
     }
 
     /*------------------------------------------------------------------*/
@@ -1341,7 +1346,7 @@ impl Internal {
                     crate::LOG!(reason, "changing conflict to");
                     conflict_size -= 1;
                     assert!(conflict_size == unsafe { (*reason).size });
-                    self.stats.otfs.subsumed += 1;
+                    self.stats.otfs_subsumed += 1;
                     self.stats.subsumed += 1;
                 }
 
@@ -1445,17 +1450,35 @@ impl Internal {
         // Update glue and learned (1st UIP literals) statistics.
         //
         let mut size = self.clause.len() as i32;
-        let glue = self.levels.len() as i32 - 1;
-        // TODO(post-3.1.0): upstream optionally discounts assumption levels
-        // from the glue ('opts.glueassumptions': 0=none, 1=one for all
-        // assumptions, 2=all; default 2, i.e. the adjustment below is
-        // inactive by default).  Blocked on adding the 'glueassumptions'
-        // option to 'options.rs'.
+        let mut glue = self.levels.len() as i32 - 1;
+        // Optionally discount assumption levels from the glue
+        // ('opts.glueassumptions': 0=none, 1=one for all assumptions,
+        // 2=all; default 2, i.e. this adjustment is inactive by
+        // default).
+        let last_assumption_level =
+            self.assumptions.len() + (!self.constraint.is_empty()) as usize;
+        if last_assumption_level > 0 && self.opts.glueassumptions < 2 && size > 1 {
+            assert!(glue > 0);
+            let old_glue = glue;
+            for &l in &self.levels {
+                if l > 0 && (l as usize) <= last_assumption_level {
+                    glue -= 1;
+                }
+            }
+            if old_glue > glue {
+                if self.opts.glueassumptions != 0 {
+                    glue += 1;
+                }
+                if glue < 1 {
+                    glue = 1;
+                }
+            }
+        }
         crate::LOG!(self.clause, "1st UIP size {} and glue {} clause", size, glue);
         self.averages.current.glue.fast.update(glue as f64);
         self.averages.current.glue.slow.update(glue as f64);
-        self.stats.learned.literals += size as i64;
-        self.stats.learned.clauses += 1;
+        self.stats.learned_literals += size as i64;
+        self.stats.learned_clauses += 1;
         assert!(glue < size);
 
         // up to this point lrat_chain contains the proof for current clause
@@ -1495,10 +1518,10 @@ impl Internal {
         // Update actual size statistics.
         //
         if size == 1 {
-            self.stats.units += 1;
+            self.stats.learned_units += 1;
         }
         if size == 2 {
-            self.stats.binaries += 1;
+            self.stats.learned_binaries += 1;
         }
         self.averages.current.size.update(size as f64);
 

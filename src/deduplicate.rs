@@ -249,8 +249,8 @@ impl Internal {
             // break out of both loops and assign and propagate the unit here.
 
             if unit != 0 {
-                self.stats.failed += 1;
-                self.stats.hyperunary += 1;
+                self.stats.failed_literals += 1;
+                self.stats.deduplicate_unary += 1;
                 self.assign_unit(unit);
                 // lrat_chain.clear ();   done in search_assign
 
@@ -375,16 +375,16 @@ impl Internal {
 
         self.clauses.truncate(j);
 
-        self.stats.deduplicatedinitrounds += 1;
+        self.stats.deduplicate_rounds += 1;
         crate::PHASE!(
             "deduplicate-all",
-            self.stats.deduplicatedinitrounds,
+            self.stats.deduplicate_rounds,
             "flushed {} subsumed clauses out of {}",
             subsumed,
             self.clauses.len()
         );
         self.stats.subsumed += subsumed;
-        self.stats.deduplicatedinit += subsumed;
+        self.stats.deduplicate_init += subsumed;
         self.check_clause_stats();
         self.connect_watches(false);
         let verbose = (self.opts.reportall == 0 && subsumed == 0) as i32;

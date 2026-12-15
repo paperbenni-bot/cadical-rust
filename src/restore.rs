@@ -157,7 +157,7 @@ impl Internal {
             }
             let ilit = self.internalize(elit);
             self.add_original_lit(ilit);
-            self.stats.restoredlits += 1;
+            self.stats.restored_literals += 1;
         }
         if self.proof != 0 && self.lrat {
             for elit in self.eclause.clone() {
@@ -169,11 +169,11 @@ impl Internal {
         }
         self.finish_added_clause_with_id(id, true);
         self.eclause.clear();
-        self.stats.restored += 1;
+        self.stats.restored_clauses += 1;
     }
 
     pub fn restore_clauses(&mut self) -> i32 {
-        assert!(self.opts.restoreall == 2 || !self.tainted.is_empty());
+        assert!(self.opts.restoreall != 0 || !self.tainted.is_empty());
 
         // START (restore) omitted (profiling not ported).
         self.stats.restorations += 1;
@@ -246,7 +246,9 @@ impl Internal {
             }
             assert!(id != 0);
 
-            if satisfied != 0 && self.opts.restoreflush == 0 {
+            // Upstream removed the 'restoreflush' option (default 0):
+            // satisfied clauses are not flushed here.
+            if satisfied != 0 {
                 satisfied = 0;
             }
 

@@ -19,7 +19,7 @@ impl Internal {
             searched += 1;
         }
         if searched != 0 {
-            self.stats.searched += searched;
+            self.stats.decision_searched += searched;
             self.update_queue_unassigned(res);
         }
         crate::LOG!(
@@ -54,8 +54,8 @@ impl Internal {
         assert!(self.stable || self.opts.randecfocused != 0);
         assert!(self.randomized_deciding == 0);
 
-        self.stats.randec.random_decision_phases += 1;
-        let count = self.stats.randec.random_decision_phases as u64;
+        self.stats.decision_random_phase += 1;
+        let count = self.stats.decision_random_phase as u64;
         let length = (self.opts.randeclength as f64 * ((count + 10) as f64).ln()) as u32;
         crate::VERBOSE!(
             3,
@@ -65,8 +65,8 @@ impl Internal {
         );
         self.randomized_deciding = length as u64;
 
-        let delta = self.stats.randec.random_decision_phases as f64
-            * (self.stats.randec.random_decision_phases as f64).ln();
+        let delta = self.stats.decision_random_phase as f64
+            * (self.stats.decision_random_phase as f64).ln();
         self.lim.random_decision =
             (self.stats.conflicts as f64 + delta * self.opts.randecint as f64) as i64;
         crate::VERBOSE!(
@@ -105,7 +105,7 @@ impl Internal {
         crate::LOG!("searching for random decision");
         let mut random = Random::from_seed(self.opts.seed as u64);
         random.add(self.stats.decisions as u64);
-        self.stats.randec.random_decisions += 1;
+        self.stats.decision_random += 1;
         loop {
             let idx = 1 + (random.next() % self.max_var as u64) as i32;
             crate::LOG!("trying lit {}", crate::LOGLIT!(idx));
@@ -161,7 +161,7 @@ impl Internal {
         if phase == 0 {
             // ported from kissat where it does not seem very useful
             if self.opts.stubbornIOfocused != 0 && self.opts.rephase == 2 {
-                match (self.stats.rephased.total >> 1) & 7 {
+                match (self.stats.rephased >> 1) & 7 {
                     1 => phase = initial_phase,
                     5 => phase = -initial_phase, // kissat has 3 but 5 looks better
                     _ => phase = self.phases.saved[idx as usize] as i32,
@@ -211,10 +211,10 @@ impl Internal {
             return false;
         }
         // Upstream post-3.1.0: 'stats.vars_unused' (here the pre-rename
-        // 'stats.unused') counts declared-but-not-yet-activated variables,
+        // 'stats.vars_unused') counts declared-but-not-yet-activated variables,
         // which do not block satisfiability.  The reserve/declare split in
         // 'internal.rs' is not ported yet, so this is currently ~0.
-        let unused = self.stats.unused as usize;
+        let unused = self.stats.vars_unused as usize;
         if self.num_assigned + unused < self.max_var as usize {
             return false;
         }

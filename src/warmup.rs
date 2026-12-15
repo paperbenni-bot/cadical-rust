@@ -56,7 +56,7 @@ impl Internal {
                 }
                 if w.binary() {
                     if b < 0 {
-                        self.stats.warmup.conflicts += 1;
+                        self.stats.walk_warmup_conflicts += 1;
                     } else {
                         self.warmup_assign(w.blit, w.clause);
                     }
@@ -114,7 +114,7 @@ impl Internal {
                         self.build_chain_for_units(other, clause, false);
                         self.warmup_assign(other, clause);
                     } else {
-                        self.stats.warmup.conflicts += 1;
+                        self.stats.walk_warmup_conflicts += 1;
                     }
                 }
             }
@@ -124,7 +124,7 @@ impl Internal {
             self.wtab[widx] = ws;
         }
         assert!(self.propagated == self.trail.len());
-        self.stats.warmup.propagated += (self.trail.len() - before) as i64;
+        self.stats.walk_warmup_propagate += (self.trail.len() - before) as i64;
     }
 
     pub fn warmup_decide(&mut self) -> i32 {
@@ -184,10 +184,10 @@ impl Internal {
             }
         } else {
             let target = self.stable || self.opts.target == 2;
-            self.stats.warmup.decision += 1;
+            self.stats.walk_warmup_decision += 1;
             let idx = self.next_decision_variable();
             if self.flags(idx).eliminated() {
-                self.stats.warmup.dummydecision += 1;
+                self.stats.walk_warmup_dummy += 1;
             }
             let decision = self.decide_phase(idx, target);
             self.new_trail_level(decision);
@@ -207,7 +207,7 @@ impl Internal {
             return 0;
         }
         self.require_mode(Mode::Walk);
-        self.stats.warmup.count += 1;
+        self.stats.walk_warmup += 1;
         let mut res = 0i32;
         let assms_constraint_level =
             self.assumptions.len() + if self.constraint.is_empty() { 0 } else { 1 };

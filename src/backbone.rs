@@ -12,9 +12,8 @@
 //    'binary_clauses_backbone' saves the mode bits it replaces
 //    (pause 'Search', enter 'Backbone' and 'Simplify') and restores
 //    them afterwards, like the C++ RAII mode contexts.
-//  * 'stats.propagations += delta' / 'stats.ticks += ticks' update
-//    totals with no field in Rust 'Stats'; only per-phase fields are
-//    updated (as in 'propagate.rs').
+//  * The total 'stats.propagations'/'stats.ticks' counters are
+//    updated alongside the per-phase fields.
 //  * 'external->learner/export_learned_unit_clause' is not ported
 //    ('external' is an opaque 'usize', 0 = none); see TODO below.
 //  * Watch lists under processing are taken out of 'wtab' with
@@ -194,7 +193,8 @@ impl Internal {
             }
         }
         let delta = self.propagated2 as i64 - before;
-        self.stats.propagations.backbone += delta;
+        self.stats.propagations_backbone += delta;
+        self.stats.propagations += delta;
         if !self.conflict.is_null() {
             let _conflict = self.conflict;
             crate::LOG!(_conflict, "conflict");
@@ -236,7 +236,8 @@ impl Internal {
             self.wtab[widx] = ws;
         }
         let delta = self.propagated2 as i64 - before;
-        self.stats.propagations.backbone += delta;
+        self.stats.propagations_backbone += delta;
+        self.stats.propagations += delta;
     }
 
     pub fn schedule_backbone_cands(&mut self, candidates: &mut Vec<i32>) {
@@ -422,7 +423,7 @@ impl Internal {
         let mut p: usize = 0;
         let mut q: usize = 0;
         let mut failed: usize = 0;
-        self.stats.backbone.rounds += 1;
+        self.stats.backbone_rounds += 1;
         *ticks += 1 + self.cache_lines_of(candidates.len(), std::mem::size_of::<*mut i32>());
         while p != end {
             assert!(p < end);
@@ -430,7 +431,7 @@ impl Internal {
             assert!(self.conflict.is_null());
             let probe = candidates[p];
             candidates[q] = probe;
-            self.stats.backbone.probes += 1;
+            self.stats.backbone_probes += 1;
             p += 1;
             q += 1;
             let v = self.val(probe);
@@ -458,12 +459,12 @@ impl Internal {
                 continue;
             }
             failed += 1;
-            self.stats.backbone.units += 1;
+            self.stats.backbone_units += 1;
             let conflict = self.conflict;
             let uip = self.backbone_analyze(conflict, ticks);
             self.backtrack_without_updating_phases(self.level - 1);
             self.backbone_unit_assign(uip);
-            self.stats.units += 1;
+            self.stats.learned_units += 1;
             assert!(self.conflict.is_null());
             if self.external != 0 {
                 // TODO: external->export_learned_unit_clause(uip) if
@@ -583,8 +584,8 @@ impl Internal {
     // 'SET_EFFORT_LIMIT (totalticks, backbone, false)' from limit.hpp,
     // inlined.  Threshold 'false' means it never delays/returns.
     fn backbone_effort_limit(&mut self) -> i64 {
-        let old_limit = self.stats.ticks.backbone;
-        let ticks = self.stats.ticks.search[0] + self.stats.ticks.search[1];
+        let old_limit = self.stats.ticks_backbone;
+        let ticks = self.stats.ticks_search_unstable + self.stats.ticks_search_stable;
         let last = self.last.backbone.ticks;
         let mut reference = ticks - last;
         if reference == 0 || self.stats.conflicts == 0 {
@@ -614,16 +615,16 @@ impl Internal {
         let mut units: Vec<i32> = Vec::new();
         let inconsistent: u32 = 0;
         assert!(self.conflict.is_null());
-        self.stats.backbone.phases += 1;
+        self.stats.backbone_phases += 1;
         self.schedule_backbone_cands(&mut candidates);
         let max_rounds = self.opts.backbonemaxrounds.max(0) as usize;
-        let mut round_limit = (self.opts.backbonerounds.max(0) as usize).saturating_mul(self.stats.backbone.phases.max(0) as usize);
+        let mut round_limit = (self.opts.backbonerounds.max(0) as usize).saturating_mul(self.stats.backbone_phases.max(0) as usize);
         if round_limit > max_rounds {
             round_limit = max_rounds;
         }
         let totalticks = self.backbone_effort_limit();
-        let ticks_limit = totalticks - self.stats.ticks.backbone;
-        crate::PHASE!("backbone", self.stats.backbone.phases, "backbone limit of {} ticks", ticks_limit);
+        let ticks_limit = totalticks - self.stats.ticks_backbone;
+        crate::PHASE!("backbone", self.stats.backbone_phases, "backbone limit of {} ticks", ticks_limit);
         let mut rounds: usize = 0;
         loop {
             rounds += 1;
@@ -647,9 +648,9 @@ impl Internal {
             self.learn_empty_clause();
         }
         if self.unsat {
-            crate::PHASE!("backbone", self.stats.backbone.phases, "inconsistent binary clauses");
+            crate::PHASE!("backbone", self.stats.backbone_phases, "inconsistent binary clauses");
         } else {
-            crate::PHASE!("backbone", self.stats.backbone.phases, "found {} backbone literals {} round in {} ticks", failed, rounds, ticks);
+            crate::PHASE!("backbone", self.stats.backbone_phases, "found {} backbone literals {} round in {} ticks", failed, rounds, ticks);
         }
         self.keep_backbone_candidates(&candidates);
         if self.level != 0 {
@@ -658,7 +659,8 @@ impl Internal {
                 self.learn_empty_clause();
             }
         }
-        self.stats.ticks.backbone += ticks;
+        self.stats.ticks_backbone += ticks;
+        self.stats.ticks += ticks;
         failed
     }
 
@@ -742,7 +744,7 @@ mod tests {
         for f in internal.ftab.iter_mut() {
             f.status = Flags::ACTIVE;
         }
-        internal.stats.active = max_var as i64;
+        internal.stats.vars_active = max_var as i64;
         internal.init_watches();
         internal.opts.quiet = 1;
         internal.set_mode(Mode::Backbone);
@@ -755,11 +757,11 @@ mod tests {
         let c = Box::into_raw(Box::new(Clause::new(id, false, 0, literals)));
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
-        internal.stats.current.total += 1;
-        internal.stats.added.total += 1;
-        internal.stats.irrlits += size as i64;
-        internal.stats.current.irredundant += 1;
-        internal.stats.added.irredundant += 1;
+        internal.stats.clauses_now_total += 1;
+        internal.stats.clauses += 1;
+        internal.stats.irredundant_literals += size as i64;
+        internal.stats.clauses_now_irr += 1;
+        internal.stats.clauses_irredundant += 1;
         internal.watch_clause(c);
         c
     }
@@ -832,7 +834,7 @@ mod tests {
         assert!(internal.flags(3).fixed());
         assert_eq!(internal.trail, vec![-1, -2, 3]);
         assert!(internal.conflict.is_null());
-        assert!(internal.stats.propagations.backbone > 0);
+        assert!(internal.stats.propagations_backbone > 0);
         drop_clauses(&mut internal);
     }
 
@@ -851,15 +853,15 @@ mod tests {
         assert_eq!(internal.trail, vec![-1]);
         assert!(internal.val(-1) > 0);
         assert!(internal.flags(1).fixed());
-        assert_eq!(internal.stats.backbone.phases, 1);
-        assert_eq!(internal.stats.backbone.units, 1);
-        assert_eq!(internal.stats.units, 1);
-        assert_eq!(internal.stats.backbone.rounds, 2);
+        assert_eq!(internal.stats.backbone_phases, 1);
+        assert_eq!(internal.stats.backbone_units, 1);
+        assert_eq!(internal.stats.learned_units, 1);
+        assert_eq!(internal.stats.backbone_rounds, 2);
         // Round 1 probes 1, -1, 2, -2 (retaining 1, 2, -2, then
         // flushing the satisfied 2); round 2 probes 1 (root-level
         // falsified, removed) and -2 (satisfied by its decision and
         // flushed), leaving no candidates.
-        assert_eq!(internal.stats.backbone.probes, 6);
+        assert_eq!(internal.stats.backbone_probes, 6);
         assert_eq!(internal.val(2), 0);
         assert!(internal.flags(2).active());
         drop_clauses(&mut internal);

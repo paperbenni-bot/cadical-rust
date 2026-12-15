@@ -114,9 +114,9 @@ impl Internal {
         assert!(subsuming != subsumed);
         assert!(unsafe { (*subsuming).size } <= unsafe { (*subsumed).size });
 
-        self.stats.subchecks += 1;
+        self.stats.subsume_checks += 1;
         if unsafe { (*subsuming).size } == 2 {
-            self.stats.subchecks2 += 1;
+            self.stats.subsume_checks_binary += 1;
         }
 
         let mut flipped: i32 = 0;
@@ -175,9 +175,9 @@ impl Internal {
         assert!(unsafe { (*subsuming).size } <= unsafe { (*subsumed).size });
         crate::LOG!(subsumed, "subsumed");
         if unsafe { (*subsumed).redundant } {
-            self.stats.subred += 1;
+            self.stats.subsumed_redundant += 1;
         } else {
-            self.stats.subirr += 1;
+            self.stats.subsumed_irredundant += 1;
         }
         if unsafe { (*subsumed).redundant } || !unsafe { (*subsuming).redundant } {
             self.mark_garbage(subsumed);
@@ -191,14 +191,14 @@ impl Internal {
             unsafe { (*proof).strengthen(id) };
         }
         self.mark_garbage(subsumed);
-        self.stats.current.irredundant += 1;
-        self.stats.added.irredundant += 1;
-        self.stats.irrlits += unsafe { (*subsuming).size } as i64;
-        assert!(self.stats.current.redundant > 0);
-        self.stats.current.redundant -= 1;
-        assert!(self.stats.added.redundant > 0);
-        self.stats.added.redundant -= 1;
-        // ... and keep 'stats.added.total'.
+        self.stats.clauses_now_irr += 1;
+        self.stats.clauses_irredundant += 1;
+        self.stats.irredundant_literals += unsafe { (*subsuming).size } as i64;
+        assert!(self.stats.clauses_now_red > 0);
+        self.stats.clauses_now_red -= 1;
+        assert!(self.stats.clauses_redundant > 0);
+        self.stats.clauses_redundant -= 1;
+        // ... and keep 'stats.clauses'.
     }
 
     /*------------------------------------------------------------------------*/
@@ -246,7 +246,7 @@ impl Internal {
     // can not be subsumed nor strengthened and zero is returned.
 
     pub fn try_to_subsume_clause(&mut self, c: *mut Clause, shrunken: &mut Vec<*mut Clause>) -> i32 {
-        self.stats.subtried += 1;
+        self.stats.subsume_tried += 1;
         assert!(self.level == 0);
         crate::LOG!(c, "trying to subsume");
 
@@ -435,16 +435,16 @@ impl Internal {
         if self.terminated_asynchronously() {
             return false;
         }
-        if self.stats.current.redundant == 0 && self.stats.current.irredundant == 0 {
+        if self.stats.clauses_now_red == 0 && self.stats.clauses_now_irr == 0 {
             return false;
         }
 
         // START_SIMPLIFIER (subsume, SUBSUME);
-        self.stats.subsumerounds += 1;
+        self.stats.subsume_rounds += 1;
 
         let check_limit: i64;
         if self.opts.subsumelimited != 0 {
-            let mut delta = self.stats.propagations.search;
+            let mut delta = self.stats.propagations_search;
             delta = (delta as f64 * (1e-3 * self.opts.subsumeeffort as f64)) as i64;
             if delta < self.opts.subsumemineff as i64 {
                 delta = self.opts.subsumemineff as i64;
@@ -452,26 +452,26 @@ impl Internal {
             if delta > self.opts.subsumemaxeff as i64 {
                 delta = self.opts.subsumemaxeff as i64;
             }
-            delta = std::cmp::max(delta, 2 * self.stats.active);
+            delta = std::cmp::max(delta, 2 * self.stats.vars_active);
 
             crate::PHASE!(
                 "subsume-round",
-                self.stats.subsumerounds,
+                self.stats.subsume_rounds,
                 "limit of {} subsumption checks",
                 delta
             );
 
-            check_limit = self.stats.subchecks + delta;
+            check_limit = self.stats.subsume_checks + delta;
         } else {
             crate::PHASE!(
                 "subsume-round",
-                self.stats.subsumerounds,
+                self.stats.subsume_rounds,
                 "unlimited subsumption checks"
             );
             check_limit = i64::MAX;
         }
 
-        let old_marked_candidate_variables_for_elimination = self.stats.mark.elim;
+        let old_marked_candidate_variables_for_elimination = self.stats.mark_elim;
 
         assert!(self.level == 0);
 
@@ -556,14 +556,14 @@ impl Internal {
         let scheduled = schedule.len() as i64;
         crate::PHASE!(
             "subsume-round",
-            self.stats.subsumerounds,
+            self.stats.subsume_rounds,
             "scheduled {} clauses {:.0}% out of {} clauses",
             scheduled,
             crate::util::percent(
                 scheduled as f64,
-                (self.stats.current.irredundant + self.stats.current.redundant) as f64
+                (self.stats.clauses_now_irr + self.stats.clauses_now_red) as f64
             ),
-            self.stats.current.irredundant + self.stats.current.redundant
+            self.stats.clauses_now_irr + self.stats.clauses_now_red
         );
 
         // Now go over the scheduled clauses in the order of increasing size and
@@ -585,7 +585,7 @@ impl Internal {
             if self.terminated_asynchronously() {
                 break;
             }
-            if self.stats.subchecks >= check_limit {
+            if self.stats.subsume_checks >= check_limit {
                 break;
             }
 
@@ -719,7 +719,7 @@ impl Internal {
 
         crate::PHASE!(
             "subsume-round",
-            self.stats.subsumerounds,
+            self.stats.subsume_rounds,
             "subsumed {} and strengthened {} out of {} clauses {:.0}%",
             subsumed,
             strengthened,
@@ -733,14 +733,14 @@ impl Internal {
         if completed {
             crate::PHASE!(
                 "subsume-round",
-                self.stats.subsumerounds,
+                self.stats.subsume_rounds,
                 "checked all {} scheduled clauses",
                 checked
             );
         } else {
             crate::PHASE!(
                 "subsume-round",
-                self.stats.subsumerounds,
+                self.stats.subsume_rounds,
                 "checked {} clauses {:.0}% of scheduled ({} remain)",
                 checked,
                 crate::util::percent(checked as f64, scheduled as f64),
@@ -778,13 +778,13 @@ impl Internal {
 
         // STOP_SIMPLIFIER (subsume, SUBSUME);
 
-        old_marked_candidate_variables_for_elimination < self.stats.mark.elim
+        old_marked_candidate_variables_for_elimination < self.stats.mark_elim
     }
 
     /*------------------------------------------------------------------------*/
 
     pub fn subsume(&mut self) {
-        if self.stats.current.redundant == 0 && self.stats.current.irredundant == 0 {
+        if self.stats.clauses_now_red == 0 && self.stats.clauses_now_irr == 0 {
             return;
         }
 
@@ -798,7 +798,7 @@ impl Internal {
             return;
         }
 
-        self.stats.subsumephases += 1;
+        self.stats.subsume_phases += 1;
 
         if self.external_prop {
             assert!(self.level == 0);
@@ -841,7 +841,7 @@ mod tests {
         internal.marks = vec![0i8; nvars];
         internal.ftab = vec![Flags::default(); nvars];
         internal.vtab = vec![Var::default(); nvars];
-        internal.stats.active = max_var as i64;
+        internal.stats.vars_active = max_var as i64;
         internal
     }
 
@@ -851,15 +851,15 @@ mod tests {
         let c = Box::into_raw(Box::new(Clause::new(id, redundant, 0, literals)));
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
-        internal.stats.current.total += 1;
-        internal.stats.added.total += 1;
+        internal.stats.clauses_now_total += 1;
+        internal.stats.clauses += 1;
         if redundant {
-            internal.stats.current.redundant += 1;
-            internal.stats.added.redundant += 1;
+            internal.stats.clauses_now_red += 1;
+            internal.stats.clauses_redundant += 1;
         } else {
-            internal.stats.irrlits += size as i64;
-            internal.stats.current.irredundant += 1;
-            internal.stats.added.irredundant += 1;
+            internal.stats.irredundant_literals += size as i64;
+            internal.stats.clauses_now_irr += 1;
+            internal.stats.clauses_irredundant += 1;
         }
         c
     }
@@ -876,8 +876,8 @@ mod tests {
         internal.mark_clause_literals(subsumed);
         // All literals of the subsuming clause are marked in the same phase.
         assert_eq!(internal.subsume_check(subsuming, subsumed), i32::MIN);
-        assert_eq!(internal.stats.subchecks, 1);
-        assert_eq!(internal.stats.subchecks2, 1);
+        assert_eq!(internal.stats.subsume_checks, 1);
+        assert_eq!(internal.stats.subsume_checks_binary, 1);
         internal.unmark_clause_literals(subsumed);
         unsafe {
             drop(Box::from_raw(subsumed));
@@ -926,9 +926,9 @@ mod tests {
         assert!(!unsafe { (*a).garbage });
         assert!(unsafe { (*b).garbage });
         assert_eq!(internal.stats.subsumed, 1);
-        assert_eq!(internal.stats.subirr, 1);
-        assert_eq!(internal.stats.subsumerounds, 1);
-        assert_eq!(internal.stats.current.irredundant, 1);
+        assert_eq!(internal.stats.subsumed_irredundant, 1);
+        assert_eq!(internal.stats.subsume_rounds, 1);
+        assert_eq!(internal.stats.clauses_now_irr, 1);
         unsafe {
             drop(Box::from_raw(a));
             drop(Box::from_raw(b));
@@ -979,16 +979,16 @@ mod tests {
         internal.subsume_round();
 
         assert_eq!(internal.stats.subsumed, 5);
-        assert_eq!(internal.stats.subirr, 5);
-        assert_eq!(internal.stats.subred, 0);
+        assert_eq!(internal.stats.subsumed_irredundant, 5);
+        assert_eq!(internal.stats.subsumed_redundant, 0);
         assert_eq!(internal.stats.strengthened, 0);
-        assert_eq!(internal.stats.subtried, 5);
-        assert_eq!(internal.stats.subchecks, 0);
-        assert_eq!(internal.stats.subchecks2, 0);
-        assert_eq!(internal.stats.subsumerounds, 1);
-        assert_eq!(internal.stats.current.irredundant, 2);
-        assert_eq!(internal.stats.current.redundant, 0);
-        assert_eq!(internal.stats.irrlits, 4);
+        assert_eq!(internal.stats.subsume_tried, 5);
+        assert_eq!(internal.stats.subsume_checks, 0);
+        assert_eq!(internal.stats.subsume_checks_binary, 0);
+        assert_eq!(internal.stats.subsume_rounds, 1);
+        assert_eq!(internal.stats.clauses_now_irr, 2);
+        assert_eq!(internal.stats.clauses_now_red, 0);
+        assert_eq!(internal.stats.irredundant_literals, 4);
 
         // Only the two binary clauses survive the subsumption round.
         let garbage = [true, true, true, false, true, false, true];

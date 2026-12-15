@@ -335,8 +335,8 @@ impl Internal {
                 }
 
                 crate::LOG!("found equivalence {} = {}", pivot, -second);
-                self.stats.elimequivs += 1;
-                self.stats.elimgates += 1;
+                self.stats.eliminate_equivalence += 1;
+                self.stats.eliminate_gates += 1;
 
                 crate::LOG!(c, "first gate clause");
                 assert!(!unsafe { (*c).gate });
@@ -445,8 +445,8 @@ impl Internal {
                 // when logging is enabled and thus is a no-op here.
                 crate::LOG!("found arity {} AND gate {} =", arity, -pivot);
 
-                self.stats.elimands += 1;
-                self.stats.elimgates += 1;
+                self.stats.eliminate_and += 1;
+                self.stats.eliminate_gates += 1;
                 eliminator.gatetype = GateType::And as i32;
 
                 assert!(!unsafe { (*c).gate });
@@ -659,8 +659,8 @@ impl Internal {
                 eliminator.gates.push(dj);
                 eliminator.gates.push(d1);
                 eliminator.gates.push(d2);
-                self.stats.elimgates += 1;
-                self.stats.elimites += 1;
+                self.stats.eliminate_gates += 1;
+                self.stats.eliminate_ite += 1;
                 eliminator.gatetype = GateType::Ite as i32;
                 return;
             }
@@ -825,8 +825,8 @@ impl Internal {
             // when logging is enabled and thus is a no-op here.
             crate::LOG!("found arity {} XOR gate {} =", arity, -pivot);
 
-            self.stats.elimgates += 1;
-            self.stats.elimxors += 1;
+            self.stats.eliminate_gates += 1;
+            self.stats.eliminate_xor += 1;
 
             // Remove those clauses from the list of gate clauses which have
             // already been marked as gates before (and thus do not
@@ -912,7 +912,7 @@ mod tests {
         for f in internal.ftab.iter_mut() {
             f.status = Flags::ACTIVE;
         }
-        internal.stats.active = max_var as i64;
+        internal.stats.vars_active = max_var as i64;
         internal.init_occs();
         internal
     }
@@ -1043,8 +1043,8 @@ mod tests {
         assert_eq!(eliminator.gates.len(), 2);
         assert!(unsafe { (*c1).gate });
         assert!(unsafe { (*c2).gate });
-        assert_eq!(internal.stats.elimequivs, 1);
-        assert_eq!(internal.stats.elimgates, 1);
+        assert_eq!(internal.stats.eliminate_equivalence, 1);
+        assert_eq!(internal.stats.eliminate_gates, 1);
         assert_eq!(eliminator.gatetype, GateType::Equi as i32);
 
         internal.unmark_gate_clauses(&mut eliminator);
@@ -1077,8 +1077,8 @@ mod tests {
         assert!(unsafe { (*c1).gate });
         assert!(unsafe { (*c2).gate });
         assert!(unsafe { (*c3).gate });
-        assert_eq!(internal.stats.elimands, 1);
-        assert_eq!(internal.stats.elimgates, 1);
+        assert_eq!(internal.stats.eliminate_and, 1);
+        assert_eq!(internal.stats.eliminate_gates, 1);
         assert_eq!(eliminator.gatetype, GateType::And as i32);
 
         unsafe {
@@ -1198,8 +1198,8 @@ mod tests {
 
         internal.find_xor_gate(&mut eliminator, 1);
         assert_eq!(eliminator.gates.len(), 4);
-        assert_eq!(internal.stats.elimxors, 1);
-        assert_eq!(internal.stats.elimgates, 1);
+        assert_eq!(internal.stats.eliminate_xor, 1);
+        assert_eq!(internal.stats.eliminate_gates, 1);
         assert_eq!(eliminator.gatetype, GateType::Xor as i32);
         for &c in [c1, c2, c3, c4].iter() {
             assert!(unsafe { (*c).gate });
@@ -1230,8 +1230,8 @@ mod tests {
 
         internal.find_if_then_else(&mut eliminator, 1);
         assert_eq!(eliminator.gates.len(), 4);
-        assert_eq!(internal.stats.elimites, 1);
-        assert_eq!(internal.stats.elimgates, 1);
+        assert_eq!(internal.stats.eliminate_ite, 1);
+        assert_eq!(internal.stats.eliminate_gates, 1);
         assert_eq!(eliminator.gatetype, GateType::Ite as i32);
         for &c in [di, dj, d1, d2].iter() {
             assert!(unsafe { (*c).gate });

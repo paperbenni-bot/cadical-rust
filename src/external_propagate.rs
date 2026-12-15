@@ -611,7 +611,7 @@ impl Internal {
         let clause_tmp = std::mem::take(&mut self.clause);
         assert!(self.clause.is_empty());
         assert!(self.original.is_empty());
-        self.stats.ext_prop.eprop_expl += 1;
+        self.stats.up_cb_prop_explain += 1;
         let elit = if falsified_elit == 0 {
             assert!(self.fixed(lit) == 0);
             self.externalize(lit)

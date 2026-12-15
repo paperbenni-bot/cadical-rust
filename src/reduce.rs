@@ -17,7 +17,7 @@ impl Internal {
         if self.opts.reduce == 0 {
             return false;
         }
-        if self.stats.current.redundant == 0 {
+        if self.stats.clauses_now_red == 0 {
             return false;
         }
         self.stats.conflicts >= self.lim.reduce
@@ -73,9 +73,9 @@ impl Internal {
             }
             self.mark_garbage(c); // flush unused clauses
             if hyper {
-                self.stats.flush.hyper += 1;
+                self.stats.flush_hyper += 1;
             } else {
-                self.stats.flush.learned += 1;
+                self.stats.flush_learned += 1;
             }
         }
         // No change to 'lim.kept{size,glue}'.
@@ -123,7 +123,7 @@ impl Internal {
         // into the candidate selection (more recently learned clauses are kept if
         // they otherwise have the same glue and size).
 
-        let mut stack: Vec<*mut Clause> = Vec::with_capacity(self.stats.current.redundant as usize);
+        let mut stack: Vec<*mut Clause> = Vec::with_capacity(self.stats.clauses_now_red as usize);
         let tier1limit = self.tier1[0];
         let tier2limit = std::cmp::max(tier1limit, self.tier2[0]);
 
@@ -188,7 +188,7 @@ impl Internal {
             self.stats.reductions,
             "reducing {} clauses {:.0}%",
             target,
-            crate::util::percent(target as f64, self.stats.current.redundant as f64)
+            crate::util::percent(target as f64, self.stats.clauses_now_red as f64)
         );
 
         for i in 0..target {
@@ -286,7 +286,7 @@ impl Internal {
 
         let flush = self.flushing();
         if flush {
-            self.stats.flush.count += 1;
+            self.stats.flushings += 1;
         }
 
         // The C++ version uses 'goto DONE' to skip to the final report.
@@ -322,9 +322,9 @@ impl Internal {
                     factor = 1.0;
                 }
                 delta = (delta as f64 * factor) as i64;
-                if self.stats.current.irredundant as f64 > 1e5 {
+                if self.stats.clauses_now_irr as f64 > 1e5 {
                     delta = (delta as f64
-                        * ((self.stats.current.irredundant as f64 / 1e4).ln() / 10f64.ln()))
+                        * ((self.stats.clauses_now_irr as f64 / 1e4).ln() / 10f64.ln()))
                         as i64;
                 }
                 if delta < 1 {
@@ -343,7 +343,7 @@ impl Internal {
             if flush {
                 crate::PHASE!(
                     "flush",
-                    self.stats.flush.count,
+                    self.stats.flushings,
                     "new flush increment {}",
                     self.inc.flush
                 );
@@ -351,7 +351,7 @@ impl Internal {
                 self.lim.flush = self.stats.conflicts + self.inc.flush;
                 crate::PHASE!(
                     "flush",
-                    self.stats.flush.count,
+                    self.stats.flushings,
                     "new flush limit {}",
                     self.lim.flush
                 );

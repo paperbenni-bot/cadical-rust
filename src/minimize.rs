@@ -42,7 +42,12 @@ impl Internal {
         let mut res = true;
         assert!(self.var(lit).reason != 0);
         if self.opts.minimizeticks != 0 {
-            self.stats.ticks.search[self.stable as usize] += 1;
+            if self.stable {
+                self.stats.ticks_search_stable += 1;
+            } else {
+                self.stats.ticks_search_unstable += 1;
+            }
+            self.stats.ticks += 1;
         }
         let mut reason = self.var(lit).reason as *mut Clause;
         if reason == self.external_reason {

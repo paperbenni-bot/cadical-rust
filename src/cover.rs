@@ -237,7 +237,8 @@ impl Internal {
         coveror: &mut Coveror,
     ) -> bool {
         self.require_mode(Mode::Cover);
-        self.stats.propagations.cover += 1;
+        self.stats.propagations_cover += 1;
+        self.stats.propagations += 1;
         assert!(self.val(lit) < 0);
         let mut subsumed = false;
         crate::LOG!("asymmetric literal propagation of {}", lit);
@@ -412,7 +413,8 @@ impl Internal {
             return false;
         }
 
-        self.stats.propagations.cover += 1;
+        self.stats.propagations_cover += 1;
+        self.stats.propagations += 1;
 
         crate::LOG!("covered propagation of {}", lit);
         assert!(coveror.intersection.is_empty());
@@ -641,12 +643,12 @@ impl Internal {
 
         if tautological {
             if coveror.extend.is_empty() {
-                self.stats.cover.asymmetric += 1;
-                self.stats.cover.total += 1;
+                self.stats.cover_asymmetric += 1;
+                self.stats.cover_total += 1;
                 crate::LOG!(c, "asymmetric tautological");
             } else {
-                self.stats.cover.blocked += 1;
-                self.stats.cover.total += 1;
+                self.stats.cover_blocked += 1;
+                self.stats.cover_total += 1;
                 // Only copy extension stack if successful.
                 let mut prev: i32 = i32::MIN;
                 let mut already_pushed = false;
@@ -748,7 +750,7 @@ impl Internal {
         self.init_watches();
         self.connect_watches(true); // irredundant watches only is enough
 
-        let mut delta = self.stats.propagations.search;
+        let mut delta = self.stats.propagations_search;
         delta = (delta as f64 * (1e-3 * self.opts.covereffort as f64)) as i64;
         if delta < self.opts.covermineff as i64 {
             delta = self.opts.covermineff as i64;
@@ -756,16 +758,16 @@ impl Internal {
         if delta > self.opts.covermaxeff as i64 {
             delta = self.opts.covermaxeff as i64;
         }
-        delta = std::cmp::max(delta, 2 * self.stats.active);
+        delta = std::cmp::max(delta, 2 * self.stats.vars_active);
 
         crate::PHASE!(
             "cover",
-            self.stats.cover.count,
+            self.stats.coverings,
             "covered clause elimination limit of {} propagations",
             delta
         );
 
-        let limit = self.stats.propagations.cover + delta;
+        let limit = self.stats.propagations_cover + delta;
 
         self.init_occs();
 
@@ -821,7 +823,7 @@ impl Internal {
         if schedule.is_empty() {
             crate::PHASE!(
                 "cover",
-                self.stats.cover.count,
+                self.stats.coverings,
                 "no previously untried clause left"
             );
 
@@ -887,10 +889,10 @@ impl Internal {
 
         crate::PHASE!(
             "cover",
-            self.stats.cover.count,
+            self.stats.coverings,
             "scheduled {} clauses {:.0}% with {} untried {:.0}%",
             scheduled,
-            crate::util::percent(scheduled as f64, self.stats.current.irredundant as f64),
+            crate::util::percent(scheduled as f64, self.stats.clauses_now_irr as f64),
             untried,
             crate::util::percent(untried as f64, scheduled as f64)
         );
@@ -915,7 +917,7 @@ impl Internal {
 
         while !self.terminated_asynchronously()
             && !schedule.is_empty()
-            && self.stats.propagations.cover < limit
+            && self.stats.propagations_cover < limit
         {
             let c = schedule.pop().unwrap();
             unsafe { (*c).covered = true };
@@ -928,7 +930,7 @@ impl Internal {
         let tried = scheduled - remain;
         crate::PHASE!(
             "cover",
-            self.stats.cover.count,
+            self.stats.coverings,
             "eliminated {} covered clauses out of {} tried {:.0}%",
             covered,
             tried,
@@ -937,13 +939,13 @@ impl Internal {
         if remain != 0 {
             crate::PHASE!(
                 "cover",
-                self.stats.cover.count,
+                self.stats.coverings,
                 "remaining {} clauses {:.0}% untried",
                 remain,
                 crate::util::percent(remain as f64, scheduled as f64)
             );
         } else {
-            crate::PHASE!("cover", self.stats.cover.count, "all scheduled clauses tried");
+            crate::PHASE!("cover", self.stats.coverings, "all scheduled clauses tried");
         }
 
         self.reset_occs();
@@ -968,30 +970,20 @@ impl Internal {
         if self.terminated_asynchronously() {
             return false;
         }
-        if self.stats.current.irredundant == 0 {
+        if self.stats.clauses_now_irr == 0 {
             return false;
         }
 
-        // TODO: Our current algorithm for producing the necessary clauses on the
-        // reconstruction stack for extending the witness requires a covered
-        // literal addition step which (empirically) conflicts with flushing
-        // during restoring clauses (see 'regr00{48,51}.trace') even though
-        // flushing during restore is disabled by default (as is covered clause
-        // elimination).  The consequence of combining these two options
-        // ('opts.cover' and 'opts.restoreflush') can thus produce incorrect
-        // witness reconstruction and thus invalid witnesses.  This is quite
-        // infrequent (one out of half billion mobical test cases) but as the two
-        // regression traces show, does happen. Thus we disable the combination.
-        //
-        if self.opts.restoreflush != 0 {
-            return false;
-        }
+        // NOTE: upstream removed the 'restoreflush' option, so the old
+        // combination guard against flushing during restore (which
+        // could produce incorrect witness reconstruction) is gone;
+        // restoring satisfied clauses is no longer optional.
 
         // START_SIMPLIFIER (cover, COVER);
         //
         self.set_mode(Mode::Cover);
 
-        self.stats.cover.count += 1;
+        self.stats.coverings += 1;
 
         // During variable elimination unit clauses can be generated which need to
         // be propagated properly over redundant clauses too.  Since variable
@@ -1055,7 +1047,7 @@ mod tests {
         for f in internal.ftab.iter_mut() {
             f.status = Flags::ACTIVE;
         }
-        internal.stats.active = max_var as i64;
+        internal.stats.vars_active = max_var as i64;
         internal
     }
 
@@ -1065,11 +1057,11 @@ mod tests {
         let c = Box::into_raw(Box::new(Clause::new(id, false, 0, literals)));
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
-        internal.stats.current.total += 1;
-        internal.stats.added.total += 1;
-        internal.stats.irrlits += size as i64;
-        internal.stats.current.irredundant += 1;
-        internal.stats.added.irredundant += 1;
+        internal.stats.clauses_now_total += 1;
+        internal.stats.clauses += 1;
+        internal.stats.irredundant_literals += size as i64;
+        internal.stats.clauses_now_irr += 1;
+        internal.stats.clauses_irredundant += 1;
         c
     }
 
@@ -1115,15 +1107,15 @@ mod tests {
         println!("result={}", i32::from(res));
         println!(
             "total={} asymmetric={} blocked={} count={} props={}",
-            internal.stats.cover.total,
-            internal.stats.cover.asymmetric,
-            internal.stats.cover.blocked,
-            internal.stats.cover.count,
-            internal.stats.propagations.cover
+            internal.stats.cover_total,
+            internal.stats.cover_asymmetric,
+            internal.stats.cover_blocked,
+            internal.stats.coverings,
+            internal.stats.propagations_cover
         );
         println!(
             "irredundant={} redundant={}",
-            internal.stats.current.irredundant, internal.stats.current.redundant
+            internal.stats.clauses_now_irr, internal.stats.clauses_now_red
         );
         for c in internal.clauses.clone() {
             print!("clause {}:", unsafe { (*c).id });

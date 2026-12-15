@@ -91,7 +91,7 @@ impl Internal {
                         self.elim_update_removed_clause(eliminator, d, 0);
                         self.mark_garbage(d);
                         self.stats.subsumed += 1;
-                        self.stats.elimbwsub += 1;
+                        self.stats.eliminate_subsumed_bw += 1;
                     } else {
                         let mut unit: i32 = 0;
                         assert!(self.minimize_chain.is_empty());
@@ -178,7 +178,7 @@ impl Internal {
                             self.strengthen_clause(d, negated);
                             occs::remove_occs(self.occs(negated), d);
                             self.elim_update_removed_lit(eliminator, negated);
-                            self.stats.elimbwstr += 1;
+                            self.stats.eliminate_strength_bw += 1;
                             assert!(negated != best);
                             eliminator.enqueue(d);
                         }

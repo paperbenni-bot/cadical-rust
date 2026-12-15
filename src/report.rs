@@ -146,7 +146,7 @@ impl Internal {
         let mb = crate::resources::current_resident_set_size() as f64 / (1u64 << 20) as f64;
         // ('REMAINING' in C++)
         let remaining =
-            crate::util::percent(self.stats.active as f64, self.stats.variables_original as f64);
+            crate::util::percent(self.stats.vars_active as f64, self.stats.variables_original as f64);
         // ('TRAIL' in C++)
         let trail = crate::util::percent(*self.averages.current.trail.slow, self.max_var as f64);
 
@@ -154,10 +154,10 @@ impl Internal {
         reports.push(Report::new("MB", 0, 2, mb));
         reports.push(Report::new("level", 0, 2, *self.averages.current.level));
         reports.push(Report::new("reductions", 0, 1, self.stats.reductions as f64));
-        reports.push(Report::new("restarts", 0, 3, self.stats.restarts as f64));
+        reports.push(Report::new("restarts", 0, 3, self.stats.restart as f64));
         reports.push(Report::new("rate", 0, 2, *self.averages.current.decisions));
         reports.push(Report::new("conflicts", 0, 4, self.stats.conflicts as f64));
-        reports.push(Report::new("redundant", 0, 4, self.stats.current.redundant as f64));
+        reports.push(Report::new("redundant", 0, 4, self.stats.clauses_now_red as f64));
         reports.push(Report::new(
             "size/glue",
             1,
@@ -170,8 +170,8 @@ impl Internal {
         reports.push(Report::new("tier1", 0, 1, self.tier1[stable] as f64));
         reports.push(Report::new("tier2", 0, 1, self.tier2[stable] as f64));
         reports.push(Report::new("trail", -1, 2, trail));
-        reports.push(Report::new("irredundant", 0, 4, self.stats.current.irredundant as f64));
-        reports.push(Report::new("variables", 0, 3, self.stats.active as f64));
+        reports.push(Report::new("irredundant", 0, 4, self.stats.clauses_now_irr as f64));
+        reports.push(Report::new("variables", 0, 3, self.stats.vars_active as f64));
         reports.push(Report::new("remaining", -1, 2, remaining));
 
         assert!(reports.len() == NUM_REPORTS);

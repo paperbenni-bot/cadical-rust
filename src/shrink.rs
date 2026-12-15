@@ -232,7 +232,12 @@ impl Internal {
         assert!(self.var(uip).reason != 0);
 
         if self.opts.minimizeticks != 0 {
-            self.stats.ticks.search[self.stable as usize] += 1;
+            if self.stable {
+                self.stats.ticks_search_stable += 1;
+            } else {
+                self.stats.ticks_search_unstable += 1;
+            }
+            self.stats.ticks += 1;
         }
 
         let reason = self.var(uip).reason as *mut Clause;
@@ -541,7 +546,7 @@ impl Internal {
         );
 
         self.stats.shrunken += total_shrunken as i64;
-        self.stats.minishrunken += total_minimized as i64;
+        self.stats.shrunken_minimize += total_minimized as i64;
         // STOP (shrink): time profiling is not ported yet.
 
         // START (minimize): time profiling is not ported yet.

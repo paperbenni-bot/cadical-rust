@@ -311,7 +311,7 @@ impl Internal {
         let mut decomp = Decomposer::new(self.max_var);
         let dfs = decomp.dfs_ptr();
 
-        let before = self.stats.active;
+        let before = self.stats.vars_active;
 
         // The binary implication graph might have disconnected components and
         // thus we have in general to start several depth first searches.
@@ -994,7 +994,7 @@ mod tests {
         for f in internal.ftab.iter_mut() {
             f.status = Flags::ACTIVE;
         }
-        internal.stats.active = max_var as i64;
+        internal.stats.vars_active = max_var as i64;
         internal.init_watches();
         internal.opts.quiet = 1;
         internal
@@ -1006,11 +1006,11 @@ mod tests {
         let c = Box::into_raw(Box::new(Clause::new(id, false, 0, literals)));
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
-        internal.stats.current.total += 1;
-        internal.stats.added.total += 1;
-        internal.stats.irrlits += size as i64;
-        internal.stats.current.irredundant += 1;
-        internal.stats.added.irredundant += 1;
+        internal.stats.clauses_now_total += 1;
+        internal.stats.clauses += 1;
+        internal.stats.irredundant_literals += size as i64;
+        internal.stats.clauses_now_irr += 1;
+        internal.stats.clauses_irredundant += 1;
         internal.watch_clause(c);
         c
     }

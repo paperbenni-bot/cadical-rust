@@ -683,9 +683,9 @@ impl Internal {
         }
         crate::LOG!("assumptions allow for reuse of trail up to level {}", self.level);
         if self.level as usize > self.assumptions.len() {
-            self.stats.assumptionsreused += self.assumptions.len() as i64;
+            self.stats.ilb_reuse_assumptions += self.assumptions.len() as i64;
         } else {
-            self.stats.assumptionsreused += self.level as i64;
+            self.stats.ilb_reuse_assumptions += self.level as i64;
         }
     }
 }

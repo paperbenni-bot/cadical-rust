@@ -149,11 +149,11 @@ impl Internal {
             f.status = crate::flags::Flags::ELIMINATED;
         }
         crate::LOG!("eliminated {}", lit.abs());
-        self.stats.all.eliminated += 1;
-        self.stats.now.eliminated += 1;
-        self.stats.inactive += 1;
-        assert!(self.stats.active > 0);
-        self.stats.active -= 1;
+        self.stats.vars_all_elim += 1;
+        self.stats.vars_now_eliminated += 1;
+        self.stats.vars_inactive += 1;
+        assert!(self.stats.vars_active > 0);
+        self.stats.vars_active -= 1;
         assert!(!self.active(lit));
         assert!(self.flags(lit).eliminated());
     }
@@ -201,8 +201,8 @@ impl Internal {
     /// in the port yet: scale 'v' relative to the clause/variable ratio.
     fn elim_scale(&self, v: f64) -> f64 {
         let ratio = crate::util::relative(
-            self.stats.current.irredundant as f64,
-            self.stats.active as f64,
+            self.stats.clauses_now_irr as f64,
+            self.stats.vars_active as f64,
         );
         crate::limit::scale(v, ratio)
     }
@@ -258,10 +258,10 @@ impl Internal {
         }
 
         // Wait until there are new units or new removed variables.
-        if self.last.elim.fixed < self.stats.all.fixed {
+        if self.last.elim.fixed < self.stats.vars_all_fixed {
             return true;
         }
-        if self.last.elim.marked < self.stats.mark.elim {
+        if self.last.elim.marked < self.stats.mark_elim {
             return true;
         }
 
@@ -420,7 +420,7 @@ impl Internal {
         pivot: i32,
     ) {
         crate::LOG!(c, "pivot {} on-the-fly self-subsuming resolution", pivot);
-        self.stats.elimotfstr += 1;
+        self.stats.eliminate_otf_str += 1;
         self.stats.strengthened += 1;
         assert!(self.clause.is_empty());
         for &lit in unsafe { (*c).literals.clone() }.iter() {
@@ -462,7 +462,7 @@ impl Internal {
         assert!(!unsafe { (*c_in).redundant });
         assert!(!unsafe { (*d_in).redundant });
 
-        self.stats.elimres += 1;
+        self.stats.eliminate_resolved += 1;
 
         if unsafe { (*c_in).garbage } || unsafe { (*d_in).garbage } {
             return false;
@@ -624,7 +624,7 @@ impl Internal {
                 "double pivot {} on-the-fly self-subsuming resolution",
                 -pivot
             );
-            self.stats.elimotfsub += 1;
+            self.stats.eliminate_otf_sub += 1;
             self.stats.subsumed += 1;
             self.elim_update_removed_clause(eliminator, d, -pivot);
             self.mark_garbage(d);
@@ -670,7 +670,7 @@ impl Internal {
             crate::LOG!("trying to substitute {}", pivot);
         }
 
-        self.stats.elimtried += 1;
+        self.stats.eliminate_tried += 1;
 
         assert!(!self.unsat);
         assert!(self.active(pivot));
@@ -712,7 +712,7 @@ impl Internal {
                 if !resolve_gates && substitute && unsafe { (*c).gate } == unsafe { (*d).gate } {
                     continue;
                 }
-                self.stats.elimrestried += 1;
+                self.stats.eliminate_tried_res += 1;
                 if self.resolve_clauses(eliminator, c, pivot, d, true) {
                     resolvents += 1;
                     let size = self.clause.len() as i64;
@@ -766,14 +766,14 @@ impl Internal {
                 pivot,
                 eliminator.gates.len()
             );
-            self.stats.elimsubst += 1;
+            self.stats.eliminate_substituted += 1;
         }
         match eliminator.gatetype {
-            g if g == GateType::Equi as i32 => self.stats.eliminated_equi += 1,
+            g if g == GateType::Equi as i32 => self.stats.eliminated_equivalent += 1,
             g if g == GateType::And as i32 => self.stats.eliminated_and += 1,
             g if g == GateType::Ite as i32 => self.stats.eliminated_ite += 1,
             g if g == GateType::Xor as i32 => self.stats.eliminated_xor += 1,
-            g if g == GateType::Def as i32 => self.stats.eliminated_def += 1,
+            g if g == GateType::Def as i32 => self.stats.eliminated_defs += 1,
             _ => {}
         }
 
@@ -1010,15 +1010,15 @@ impl Internal {
         assert!(!self.unsat);
 
         // START_SIMPLIFIER (elim, ELIM);
-        self.stats.elimrounds += 1;
+        self.stats.eliminations += 1;
 
         let marked_before = self.last.elim.marked;
-        self.last.elim.marked = self.stats.mark.elim;
+        self.last.elim.marked = self.stats.mark_elim;
         assert!(self.level == 0);
 
         let resolution_limit: i64;
         if self.opts.elimlimited != 0 {
-            let mut delta = self.stats.propagations.search;
+            let mut delta = self.stats.propagations_search;
             delta = (delta as f64 * (1e-3 * self.opts.elimeffort as f64)) as i64;
             if delta < self.opts.elimmineff as i64 {
                 delta = self.opts.elimmineff as i64;
@@ -1026,20 +1026,20 @@ impl Internal {
             if delta > self.opts.elimmaxeff as i64 {
                 delta = self.opts.elimmaxeff as i64;
             }
-            delta = std::cmp::max(delta, 2 * self.stats.active);
+            delta = std::cmp::max(delta, 2 * self.stats.vars_active);
 
             crate::PHASE!(
                 "elim-round",
-                self.stats.elimrounds,
+                self.stats.eliminations,
                 "limit of {} resolutions",
                 delta
             );
 
-            resolution_limit = self.stats.elimres + delta;
+            resolution_limit = self.stats.eliminate_resolved + delta;
         } else {
             crate::PHASE!(
                 "elim-round",
-                self.stats.elimrounds,
+                self.stats.eliminations,
                 "resolutions unlimited"
             );
             resolution_limit = i64::MAX;
@@ -1109,10 +1109,10 @@ impl Internal {
 
         crate::PHASE!(
             "elim-round",
-            self.stats.elimrounds,
+            self.stats.eliminations,
             "scheduled {} variables {:.0}% for elimination",
             scheduled,
-            crate::util::percent(scheduled as f64, self.stats.active as f64)
+            crate::util::percent(scheduled as f64, self.stats.vars_active as f64)
         );
 
         // Connect irredundant clauses.
@@ -1130,20 +1130,20 @@ impl Internal {
             }
         }
 
-        let old_resolutions = self.stats.elimres;
-        let old_eliminated = self.stats.all.eliminated;
-        let old_fixed = self.stats.all.fixed;
+        let old_resolutions = self.stats.eliminate_resolved;
+        let old_eliminated = self.stats.vars_all_elim;
+        let old_fixed = self.stats.vars_all_fixed;
 
         // Limit on garbage literals during variable elimination.  If the
         // limit is hit a garbage collection is performed.
-        let garbage_limit = (2 * self.stats.irrlits / 3) + (1 << 20);
+        let garbage_limit = (2 * self.stats.irredundant_literals / 3) + (1 << 20);
 
         // Main loop tries to eliminate variables according to the
         // schedule, which is updated dynamically.
         let mut tried: i64 = 0;
         while !self.unsat
             && !self.terminated_asynchronously()
-            && self.stats.elimres <= resolution_limit
+            && self.stats.eliminate_resolved <= resolution_limit
             && !eliminator.schedule.empty()
         {
             let idx = eliminator.schedule.front() as i32;
@@ -1151,7 +1151,7 @@ impl Internal {
             self.flags_mut(idx).elim = false;
             self.try_to_eliminate_variable(&mut eliminator, idx, deleted_binary_clause);
             tried += 1;
-            if self.stats.garbage.literals <= garbage_limit {
+            if self.stats.garbage_literals <= garbage_limit {
                 continue;
             }
             self.elim_mark_redundant_clauses_with_eliminated_variables_as_garbage();
@@ -1166,7 +1166,7 @@ impl Internal {
 
         crate::PHASE!(
             "elim-round",
-            self.stats.elimrounds,
+            self.stats.eliminations,
             "tried to eliminate {} variables {:.0}% ({} remain)",
             tried,
             crate::util::percent(tried as f64, scheduled as f64),
@@ -1191,20 +1191,20 @@ impl Internal {
             self.elim_mark_redundant_clauses_with_eliminated_variables_as_garbage();
         }
 
-        let eliminated = self.stats.all.eliminated - old_eliminated;
+        let eliminated = self.stats.vars_all_elim - old_eliminated;
 
-        let resolutions = self.stats.elimres - old_resolutions;
+        let resolutions = self.stats.eliminate_resolved - old_resolutions;
         crate::PHASE!(
             "elim-round",
-            self.stats.elimrounds,
+            self.stats.eliminations,
             "eliminated {} variables {:.0}% in {} resolutions",
             eliminated,
             crate::util::percent(eliminated as f64, scheduled as f64),
             resolutions
         );
 
-        self.last.elim.subsumephases = self.stats.subsumephases;
-        let units = self.stats.all.fixed - old_fixed;
+        self.last.elim.subsumephases = self.stats.subsume_phases;
+        let units = self.stats.vars_all_fixed - old_fixed;
         self.report(
             'e',
             if self.opts.reportall == 0 && (eliminated + units) == 0 {
@@ -1251,7 +1251,7 @@ impl Internal {
 
         crate::PHASE!(
             "elim-phase",
-            self.stats.elimphases,
+            self.stats.eliminate_phases,
             "new elimination bound {}",
             self.lim.elimbound
         );
@@ -1302,10 +1302,10 @@ impl Internal {
             return;
         }
 
-        self.stats.elimphases += 1;
+        self.stats.eliminate_phases += 1;
         crate::PHASE!(
             "elim-phase",
-            self.stats.elimphases,
+            self.stats.eliminate_phases,
             "starting at most {} elimination rounds",
             self.opts.elimrounds
         );
@@ -1315,12 +1315,12 @@ impl Internal {
             self.private_steps = true;
         }
 
-        let old_active_variables = self.stats.active;
-        let old_eliminated = self.stats.all.eliminated;
+        let old_active_variables = self.stats.vars_active;
+        let old_eliminated = self.stats.vars_all_elim;
 
         // Make sure there was a complete subsumption phase since last
         // elimination.
-        if self.last.elim.subsumephases == self.stats.subsumephases {
+        if self.last.elim.subsumephases == self.stats.subsume_phases {
             self.subsume();
         }
 
@@ -1344,7 +1344,7 @@ impl Internal {
             if !round_complete {
                 crate::PHASE!(
                     "elim-phase",
-                    self.stats.elimphases,
+                    self.stats.eliminate_phases,
                     "last round {} incomplete {}",
                     round,
                     if eliminated != 0 {
@@ -1363,7 +1363,7 @@ impl Internal {
             if hit_round_limit {
                 crate::PHASE!(
                     "elim-phase",
-                    self.stats.elimphases,
+                    self.stats.eliminate_phases,
                     "round limit {} hit ({})",
                     round - 1,
                     if eliminated != 0 {
@@ -1390,7 +1390,7 @@ impl Internal {
 
             crate::PHASE!(
                 "elim-phase",
-                self.stats.elimphases,
+                self.stats.eliminate_phases,
                 "no new variable elimination candidates"
             );
 
@@ -1399,20 +1399,20 @@ impl Internal {
         }
 
         if phase_complete {
-            self.stats.elimcompleted += 1;
+            self.stats.eliminate_complete += 1;
             crate::PHASE!(
                 "elim-phase",
-                self.stats.elimphases,
+                self.stats.eliminate_phases,
                 "fully completed elimination {} at elimination bound {}",
-                self.stats.elimcompleted,
+                self.stats.eliminate_complete,
                 self.lim.elimbound
             );
         } else {
             crate::PHASE!(
                 "elim-phase",
-                self.stats.elimphases,
+                self.stats.eliminate_phases,
                 "incomplete elimination {} at elimination bound {}",
-                self.stats.elimcompleted + 1,
+                self.stats.eliminate_complete + 1,
                 self.lim.elimbound
             );
         }
@@ -1444,10 +1444,10 @@ impl Internal {
             self.increase_elimination_bound();
         }
 
-        let eliminated = self.stats.all.eliminated - old_eliminated;
+        let eliminated = self.stats.vars_all_elim - old_eliminated;
         crate::PHASE!(
             "elim-phase",
-            self.stats.elimphases,
+            self.stats.eliminate_phases,
             "eliminated {} variables {:.2}%",
             eliminated,
             crate::util::percent(eliminated as f64, old_active_variables as f64)
@@ -1464,19 +1464,19 @@ impl Internal {
         }
 
         let delta = self.elim_scale(
-            self.opts.elimint as f64 * (self.stats.elimphases + 1) as f64,
+            self.opts.elimint as f64 * (self.stats.eliminate_phases + 1) as f64,
         ) as i64;
         self.lim.elim = self.stats.conflicts + delta;
 
         crate::PHASE!(
             "elim-phase",
-            self.stats.elimphases,
+            self.stats.eliminate_phases,
             "new limit at {} conflicts after {} conflicts",
             self.lim.elim,
             delta
         );
 
-        self.last.elim.fixed = self.stats.all.fixed;
+        self.last.elim.fixed = self.stats.vars_all_fixed;
     }
 }
 
@@ -1508,7 +1508,7 @@ mod tests {
         internal.phases.forced = vec![0i8; nvars];
         internal.phases.prev = vec![0i8; nvars];
         internal.phases.target = vec![0i8; nvars];
-        internal.stats.active = max_var as i64;
+        internal.stats.vars_active = max_var as i64;
         internal.opts.quiet = 1;
         internal
     }
@@ -1519,11 +1519,11 @@ mod tests {
         let c = Box::into_raw(Box::new(Clause::new(id, false, 0, literals)));
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
-        internal.stats.current.total += 1;
-        internal.stats.added.total += 1;
-        internal.stats.irrlits += size as i64;
-        internal.stats.current.irredundant += 1;
-        internal.stats.added.irredundant += 1;
+        internal.stats.clauses_now_total += 1;
+        internal.stats.clauses += 1;
+        internal.stats.irredundant_literals += size as i64;
+        internal.stats.clauses_now_irr += 1;
+        internal.stats.clauses_irredundant += 1;
         c
     }
 
@@ -1558,7 +1558,7 @@ mod tests {
         internal.stats.conflicts = 20;
         // Neither new fixed variables nor new elim marks yet.
         assert!(!internal.ineliminating());
-        internal.stats.mark.elim = 1;
+        internal.stats.mark_elim = 1;
         assert!(internal.ineliminating());
         internal.opts.elim = 0;
         assert!(!internal.ineliminating());
@@ -1596,7 +1596,7 @@ mod tests {
         // The resolvent [2, -2] is tautological and thus rejected.
         assert!(!internal.resolve_clauses(&mut eliminator, c, 1, d, true));
         assert!(internal.clause.is_empty());
-        assert_eq!(internal.stats.elimres, 1);
+        assert_eq!(internal.stats.eliminate_resolved, 1);
         // All marks on the first antecedent have been cleaned up.
         assert_eq!(internal.marked_lit(2), 0);
         unsafe {
@@ -1622,8 +1622,8 @@ mod tests {
         assert!(!internal.resolve_clauses(&mut eliminator, c, 1, d, true));
         assert!(unsafe { (*c).garbage });
         assert!(unsafe { (*d).garbage });
-        assert_eq!(internal.stats.elimotfstr, 1);
-        assert_eq!(internal.stats.elimotfsub, 1);
+        assert_eq!(internal.stats.eliminate_otf_str, 1);
+        assert_eq!(internal.stats.eliminate_otf_sub, 1);
         assert_eq!(internal.stats.subsumed, 1);
         assert_eq!(internal.stats.strengthened, 1);
 
@@ -1656,7 +1656,7 @@ mod tests {
 
         assert!(internal.flags(1).eliminated());
         assert!(!internal.active(1));
-        assert_eq!(internal.stats.all.eliminated, 1);
+        assert_eq!(internal.stats.vars_all_elim, 1);
         // Wait: resolving [1,2,3] and [-1,2,3] on '1' is a double
         // self-subsuming resolution, so both antecedents are garbage and
         // the strengthened clause [2,3] is the only resolvent added.
@@ -1714,7 +1714,7 @@ mod tests {
         assert!(internal.flags(1).eliminated());
         assert!(unsafe { (*c).garbage });
         assert!(unsafe { (*d).garbage });
-        assert_eq!(internal.stats.elimrounds, 1);
+        assert_eq!(internal.stats.eliminations, 1);
         // Occurrence lists and counters are reset at the end of the round.
         assert!(!internal.occurring());
         assert!(internal.ntab.is_empty());

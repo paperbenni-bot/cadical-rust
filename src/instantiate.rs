@@ -328,7 +328,8 @@ impl Internal {
             self.wtab[widx] = ws;
         }
         let delta = self.propagated as i64 - before;
-        self.stats.propagations.instantiate += delta;
+        self.stats.propagations_inst += delta;
+        self.stats.propagations += delta;
         // STOP (propagate): time profiling is not ported yet.
         ok
     }
@@ -349,7 +350,7 @@ impl Internal {
     // This is the instantiation attempt ('instantiate_candidate' in C++).
 
     pub fn instantiate_candidate(&mut self, lit: i32, c: *mut Clause) -> bool {
-        self.stats.instried += 1;
+        self.stats.instantiate_tried += 1;
         if unsafe { (*c).garbage } {
             return false;
         }
@@ -499,7 +500,7 @@ impl Internal {
     pub fn instantiate(&mut self, instantiator: &mut Instantiator) {
         assert!(self.opts.instantiate != 0);
         // START (instantiate): time profiling is not ported yet.
-        self.stats.instrounds += 1;
+        self.stats.instantiations += 1;
         let candidates = instantiator.candidates.len() as i64;
         let mut tried = 0i64;
         let mut instantiated = 0i64;
@@ -514,7 +515,7 @@ impl Internal {
         }
         crate::PHASE!(
             "instantiate",
-            self.stats.instrounds,
+            self.stats.instantiations,
             "attempting to instantiate {} candidate literal clause pairs",
             candidates
         );
@@ -549,7 +550,7 @@ impl Internal {
         }
         crate::PHASE!(
             "instantiate",
-            self.stats.instrounds,
+            self.stats.instantiations,
             "instantiated {} candidate successfully out of {} tried {:.1}%",
             instantiated,
             tried,
@@ -580,7 +581,7 @@ mod tests {
         internal.vals = unsafe { (Box::into_raw(vals) as *mut i8).offset(nvars as isize) };        internal.marks = vec![0i8; nvars];
         internal.ftab = vec![Flags::default(); nvars];
         internal.vtab = vec![Var::default(); nvars];
-        internal.stats.active = max_var as i64;
+        internal.stats.vars_active = max_var as i64;
         internal
     }
 
@@ -600,15 +601,15 @@ mod tests {
         let c = Box::into_raw(Box::new(Clause::new(id, redundant, 0, literals)));
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
-        internal.stats.current.total += 1;
-        internal.stats.added.total += 1;
+        internal.stats.clauses_now_total += 1;
+        internal.stats.clauses += 1;
         if redundant {
-            internal.stats.current.redundant += 1;
-            internal.stats.added.redundant += 1;
+            internal.stats.clauses_now_red += 1;
+            internal.stats.clauses_redundant += 1;
         } else {
-            internal.stats.irrlits += size as i64;
-            internal.stats.current.irredundant += 1;
-            internal.stats.added.irredundant += 1;
+            internal.stats.irredundant_literals += size as i64;
+            internal.stats.clauses_now_irr += 1;
+            internal.stats.clauses_irredundant += 1;
         }
         c
     }
@@ -719,7 +720,7 @@ mod tests {
         // The literal '1' has been removed from the clause.
         assert_eq!(unsafe { (*c).size }, 3);
         assert_eq!(literals_of(c), vec![2, 3, 4]);
-        assert_eq!(internal.stats.instried, 1);
+        assert_eq!(internal.stats.instantiate_tried, 1);
         assert_eq!(internal.stats.instantiated, 1);
         assert_eq!(internal.stats.strengthened, 1);
         assert!(unsafe { (*c).instantiated });
@@ -745,7 +746,7 @@ mod tests {
         // The clause is unchanged.
         assert_eq!(unsafe { (*c).size }, 3);
         assert_eq!(literals_of(c), vec![1, 2, 3]);
-        assert_eq!(internal.stats.instried, 1);
+        assert_eq!(internal.stats.instantiate_tried, 1);
         assert_eq!(internal.stats.instantiated, 0);
         assert_eq!(internal.stats.strengthened, 0);
         assert!(internal.trail.is_empty());
@@ -767,9 +768,9 @@ mod tests {
 
         assert_eq!(unsafe { (*c).size }, 3);
         assert_eq!(literals_of(c), vec![2, 3, 4]);
-        assert_eq!(internal.stats.instried, 1);
+        assert_eq!(internal.stats.instantiate_tried, 1);
         assert_eq!(internal.stats.instantiated, 1);
-        assert_eq!(internal.stats.instrounds, 1);
+        assert_eq!(internal.stats.instantiations, 1);
         assert!(instantiator.candidates.is_empty());
     }
 }

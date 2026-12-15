@@ -451,7 +451,7 @@ impl Internal {
         let (id, lits) = unsafe { ((*c).id, (*c).literals.clone()) };
         let size = lits.len();
         self.stats.weakened += 1;
-        self.stats.weakenedlen += size as i64;
+        self.stats.weakened_lengths += size as i64;
 
         let ewit = self.externalize(iwit);
         assert!(ewit != 0);
@@ -469,7 +469,7 @@ impl Internal {
         assert!(!c.is_empty());
 
         self.stats.weakened += 1;
-        self.stats.weakenedlen += c.len() as i64;
+        self.stats.weakened_lengths += c.len() as i64;
 
         let ewit = self.externalize(iwit);
         assert!(ewit != 0);
@@ -488,7 +488,7 @@ impl Internal {
         );
 
         self.stats.weakened += 1;
-        self.stats.weakenedlen += 2;
+        self.stats.weakened_lengths += 2;
 
         let ewit = self.externalize(iwit);
         assert!(ewit != 0);
@@ -580,7 +580,7 @@ impl Internal {
         self.stats.weakened += 1;
         // Note: 'stats.weakened_cube_cls' does not exist in the Rust
         // 'Stats' yet, so this counter is skipped.
-        self.stats.weakenedlen += size as i64;
+        self.stats.weakened_lengths += size as i64;
 
         let elits: Vec<i32> = lits.iter().map(|&lit| self.externalize(lit)).collect();
 
@@ -1469,7 +1469,7 @@ mod tests {
         let c = make_clause(10, vec![1, 2, 3]);
         internal.push_clause_on_extension(1, c);
         assert_eq!(internal.stats.weakened, 1);
-        assert_eq!(internal.stats.weakenedlen, 3);
+        assert_eq!(internal.stats.weakened_lengths, 3);
         assert!(extend_marked(&internal.witness, 1));
 
         internal.extend();
@@ -1590,7 +1590,7 @@ mod tests {
         internal.push_cube_clause(make_clause(21, vec![2, 3, 4]));
         internal.terminate_cube_stack();
         assert_eq!(internal.stats.weakened, 2);
-        assert_eq!(internal.stats.weakenedlen, 6);
+        assert_eq!(internal.stats.weakened_lengths, 6);
 
         let mut col = collect();
         assert!(internal.traverse_witnesses_forward(&mut col));

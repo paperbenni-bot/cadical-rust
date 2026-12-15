@@ -15,15 +15,15 @@ impl Internal {
         if self.terminated_asynchronously() {
             return;
         }
-        if self.stats.current.redundant == 0 && self.stats.current.irredundant == 0 {
+        if self.stats.clauses_now_red == 0 && self.stats.clauses_now_irr == 0 {
             return;
         }
 
         // START_SIMPLIFIER (transred, TRANSRED);
-        self.stats.transreds += 1;
+        self.stats.transitive_rounds += 1;
 
         // limit
-        let mut limit = self.stats.propagations.search;
+        let mut limit = self.stats.propagations_search;
         limit -= self.last.transred.propagations;
         limit = (limit as f64 * 1e-3 * self.opts.transredeffort as f64) as i64;
         if limit < self.opts.transredmineff as i64 {
@@ -35,7 +35,7 @@ impl Internal {
 
         crate::PHASE!(
             "transred",
-            self.stats.transreds,
+            self.stats.transitive_rounds,
             "transitive reduction limit of {} propagations",
             limit
         );
@@ -63,7 +63,7 @@ impl Internal {
         if i == n {
             crate::PHASE!(
                 "transred",
-                self.stats.transreds,
+                self.stats.transitive_rounds,
                 "rescheduling all clauses since no clauses to check left"
             );
             for idx in 0..n {
@@ -240,14 +240,14 @@ impl Internal {
 
             if transitive {
                 removed += 1;
-                self.stats.transitive += 1;
+                self.stats.transitive_clauses += 1;
                 crate::LOG!(c, "transitive redundant");
                 self.mark_garbage(c);
             } else if failed {
                 units += 1;
                 crate::LOG!("found failed literal {} during transitive reduction", src);
-                self.stats.failed += 1;
-                self.stats.transredunits += 1;
+                self.stats.failed_literals += 1;
+                self.stats.transitive_units += 1;
                 self.assign_unit(-src);
                 if !self.propagate() {
                     crate::VERBOSE!(1, "propagating new unit results in conflict");
@@ -257,13 +257,14 @@ impl Internal {
             self.lrat_chain.clear();
         }
 
-        self.last.transred.propagations = self.stats.propagations.search;
-        self.stats.propagations.transred += propagations;
+        self.last.transred.propagations = self.stats.propagations_search;
+        self.stats.propagations_transred += propagations;
+        self.stats.propagations += propagations;
         work.clear();
 
         crate::PHASE!(
             "transred",
-            self.stats.transreds,
+            self.stats.transitive_rounds,
             "removed {} transitive clauses, found {} units",
             removed,
             units

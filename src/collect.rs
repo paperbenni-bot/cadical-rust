@@ -90,10 +90,10 @@ impl Internal {
     /// generated since the last garbage collection just skip this step
     /// ('mark_satisfied_clauses_as_garbage' in C++).
     pub fn mark_satisfied_clauses_as_garbage(&mut self) {
-        if self.last.collect.fixed >= self.stats.all.fixed {
+        if self.last.collect.fixed >= self.stats.vars_all_fixed {
             return;
         }
-        self.last.collect.fixed = self.stats.all.fixed;
+        self.last.collect.fixed = self.stats.vars_all_fixed;
 
         crate::LOG!("marking satisfied clauses and removing falsified literals");
 
@@ -541,10 +541,10 @@ impl Internal {
                 }
                 total += 1;
             }
-            assert!(self.stats.current.irredundant == irredundant);
-            assert!(self.stats.current.redundant == redundant);
-            assert!(self.stats.current.total == total);
-            assert!(self.stats.irrlits == irrlits);
+            assert!(self.stats.clauses_now_irr == irredundant);
+            assert!(self.stats.clauses_now_red == redundant);
+            assert!(self.stats.clauses_now_total == total);
+            assert!(self.stats.irredundant_literals == irrlits);
         }
     }
 

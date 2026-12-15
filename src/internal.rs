@@ -564,7 +564,7 @@ impl Internal {
             return;
         }
         crate::LOG!("marking {} as subsuming literal candidate", lit.abs());
-        self.stats.mark.subsume += 1;
+        self.stats.mark_subsume += 1;
         self.flags_mut(lit).subsume = true;
     }
 
@@ -573,7 +573,7 @@ impl Internal {
             return;
         }
         crate::LOG!("marking {} as ternary resolution literal candidate", lit.abs());
-        self.stats.mark.ternary += 1;
+        self.stats.mark_ternary += 1;
         self.flags_mut(lit).ternary = true;
     }
 
@@ -583,7 +583,7 @@ impl Internal {
             return;
         }
         crate::LOG!("marking {} as factor literal candidate", lit);
-        self.stats.mark.factor += 1;
+        self.stats.mark_factor += 1;
         self.flags_mut(lit).factor |= bit as u8;
     }
 
@@ -594,7 +594,7 @@ impl Internal {
             return;
         }
         crate::LOG!("marking {} as elimination literal candidate", lit);
-        self.stats.mark.elim += 1;
+        self.stats.mark_elim += 1;
         self.flags_mut(lit).elim = true;
     }
 
@@ -605,7 +605,7 @@ impl Internal {
             return;
         }
         crate::LOG!("marking {} as blocking literal candidate", lit);
-        self.stats.mark.block += 1;
+        self.stats.mark_block += 1;
         self.flags_mut(lit).block |= bit as u8;
     }
 
@@ -617,11 +617,46 @@ impl Internal {
         self.mark_block(-lit);
     }
 
+    /// Mark a variable as declared ('mark_declared' in
+    /// legacy/src/flags.cpp; post-3.1.0 'DECLARED' status).
+    pub fn mark_declared(&mut self, lit: i32) {
+        let f = self.flags_mut(lit);
+        assert!(f.status == Flags::UNUSED);
+        f.status = Flags::DECLARED;
+        self.stats.vars_declared += 1;
+        self.stats.vars_unused -= 1;
+        crate::LOG!(
+            "declaring new {} (max_var: {}, unused: {}, active: {})",
+            lit,
+            self.max_var,
+            self.stats.vars_unused,
+            self.stats.vars_active
+        );
+    }
+
+    /// Activate a previously declared variable ('mark_active' in
+    /// legacy/src/flags.cpp).
+    pub fn mark_active(&mut self, lit: i32) {
+        let f = self.flags_mut(lit);
+        assert!(f.status == Flags::DECLARED);
+        f.status = Flags::ACTIVE;
+        crate::LOG!("activate {} previously declared", lit.abs());
+        assert!(self.stats.vars_inactive > 0);
+        self.stats.vars_inactive -= 1;
+        assert!(self.stats.vars_declared > 0);
+        self.stats.vars_declared -= 1;
+        self.stats.vars_active += 1;
+        assert!(self.active(lit));
+    }
+
     /// Mark a variable as fixed ('mark_fixed' in legacy/src/flags.cpp).
     pub fn mark_fixed(&mut self, lit: i32) {
         if self.external != 0 {
             // TODO: notify 'external->fixed_listener' through
             // 'externalize'/'ervars' (not ported yet).
+        }
+        if self.flags(lit).declared() {
+            self.mark_active(lit);
         }
         {
             let f = self.flags_mut(lit);
@@ -629,11 +664,11 @@ impl Internal {
             f.status = Flags::FIXED;
         }
         crate::LOG!("fixed {}", lit.abs());
-        self.stats.all.fixed += 1;
-        self.stats.now.fixed += 1;
-        self.stats.inactive += 1;
-        assert!(self.stats.active > 0);
-        self.stats.active -= 1;
+        self.stats.vars_all_fixed += 1;
+        self.stats.vars_now_fixed += 1;
+        self.stats.vars_inactive += 1;
+        assert!(self.stats.vars_active > 0);
+        self.stats.vars_active -= 1;
         assert!(!self.active(lit));
         assert!(self.flags(lit).fixed());
 
@@ -669,11 +704,11 @@ impl Internal {
             f.status = Flags::SUBSTITUTED;
         }
         crate::LOG!("substituted {}", lit.abs());
-        self.stats.all.substituted += 1;
-        self.stats.now.substituted += 1;
-        self.stats.inactive += 1;
-        assert!(self.stats.active > 0);
-        self.stats.active -= 1;
+        self.stats.vars_all_substituted += 1;
+        self.stats.vars_now_substituted += 1;
+        self.stats.vars_inactive += 1;
+        assert!(self.stats.vars_active > 0);
+        self.stats.vars_active -= 1;
         assert!(!self.active(lit));
         assert!(self.flags(lit).substituted());
     }
@@ -873,16 +908,10 @@ impl Internal {
 //    always true (the C++ default 'lim.lucky == 0' also makes the first
 //    call run lucky) and 'lucky_phases' is called without its
 //    'update_limits' argument, as in 'lucky.rs'.
-//  * The 'walkmineffinit'/'walkalgo' options do not exist in 'options.rs'
-//    yet, so 'local_search_round' uses the legacy defaults (1000 and
-//    DDFW), as noted there.
-//  * 'stats.stable_phases_current' has no field in 'stats.rs'; resetting
-//    it in 'init_search_limits' is skipped.
-//  * In 'restore_clauses_before_solve' the actual restore is only called
-//    when the 'restore.rs' precondition ('restoreall == 2' or a non-empty
-//    'tainted' table) holds, as in 'lookahead.rs'; with
-//    'restoreall == 1' and no tainted literals nothing is restored here
-//    even if the extension stack is non-empty.
+//  * 'local_search_round' uses the 'walkmineffinit'/'walkalgo' options
+//    ('options.rs' now carries the post-3.1.0 option set).
+//  * 'stats.stable_phases_current' is reset in 'init_search_limits'
+//    (post-3.1.0 split from 'stable_phases_total').
 //  * 'check_solve_result' style checking is not done here (the external
 //    clause lists needed for it are not kept in this port); see
 //    'solver.rs'.
@@ -910,8 +939,8 @@ impl Internal {
     /// own 'elim_scale'): scale 'v' relative to the clause/variable ratio.
     fn scale_for_limits(&self, v: f64) -> f64 {
         let ratio = crate::util::relative(
-            self.stats.current.irredundant as f64,
-            self.stats.active as f64,
+            self.stats.clauses_now_irr as f64,
+            self.stats.vars_active as f64,
         );
         crate::limit::scale(v, ratio)
     }
@@ -930,7 +959,7 @@ impl Internal {
             return true;
         }
         if self.lim.ticks >= 0
-            && self.stats.ticks.search[0] + self.stats.ticks.search[1] >= self.lim.ticks
+            && self.stats.ticks_search_unstable + self.stats.ticks_search_stable >= self.lim.ticks
         {
             crate::LOG!("ticks limit {} reached", self.lim.ticks);
             return true;
@@ -995,9 +1024,7 @@ impl Internal {
             return 0;
         }
         self.report('+', 0);
-        // Deviation (see the section header): 'restore_clauses' in
-        // 'restore.rs' asserts this precondition.
-        if self.opts.restoreall == 2 || !self.tainted.is_empty() {
+        if self.opts.restoreall != 0 || !self.tainted.is_empty() {
             self.restore_clauses();
         }
         self.report('r', 0);
@@ -1044,8 +1071,8 @@ impl Internal {
         }
 
         if !incremental {
-            let mut delta = if self.stats.current.irredundant != 0 {
-                (self.stats.current.irredundant as f64).log10()
+            let mut delta = if self.stats.clauses_now_irr != 0 {
+                (self.stats.clauses_now_irr as f64).log10()
             } else {
                 100.0
             };
@@ -1149,9 +1176,8 @@ impl Internal {
         self.inc.stabilize = 0;
         self.last.stabilize.conflicts = self.stats.conflicts;
         self.lim.stabilize = self.stats.conflicts + self.opts.stabilizeinit as i64;
-        self.last.stabilize.ticks = self.stats.ticks.search[0];
-        // 'stats.stable_phases_current = 0' has no field in 'stats.rs'
-        // (see the section header).
+        self.last.stabilize.ticks = self.stats.ticks_search_unstable;
+        self.stats.stable_phases_current = 0;
         crate::LOG!(
             "new ticks-based stabilize limit {} after {} conflicts",
             self.lim.stabilize,
@@ -1199,7 +1225,7 @@ impl Internal {
             crate::LOG!("no limit on ticks");
         } else {
             self.lim.ticks =
-                self.stats.ticks.search[0] + self.stats.ticks.search[1] + self.inc.ticks;
+                self.stats.ticks_search_unstable + self.stats.ticks_search_stable + self.inc.ticks;
             crate::LOG!(
                 "ticks limit after {} ticks at {} ticks",
                 self.inc.ticks,
@@ -1243,7 +1269,7 @@ impl Internal {
                     },
                 );
             }
-            self.stats.tierecomputed = 0;
+            self.stats.recomputed_tiers = 0;
         }
 
         if incremental {
@@ -1280,8 +1306,8 @@ impl Internal {
             self.report('(', 0);
             *triggered = true;
         }
-        let before_vars = self.stats.active;
-        let before_clauses = self.stats.current.irredundant;
+        let before_vars = self.stats.vars_active;
+        let before_clauses = self.stats.clauses_now_irr;
         self.stats.preprocessings += 1;
         assert!(!self.preprocessing);
         self.preprocessing = true;
@@ -1294,7 +1320,7 @@ impl Internal {
             before_clauses
         );
         let old_elimbound = self.lim.elimbound;
-        let old_eliminated = self.stats.all.eliminated;
+        let old_eliminated = self.stats.vars_all_elim;
         if self.opts.inprobing != 0 {
             self.inprobe(false);
         }
@@ -1304,8 +1330,8 @@ impl Internal {
         if self.opts.condition != 0 {
             self.condition(false);
         }
-        let after_vars = self.stats.active;
-        let after_clauses = self.stats.current.irredundant;
+        let after_vars = self.stats.vars_active;
+        let after_clauses = self.stats.clauses_now_irr;
         assert!(self.preprocessing);
         self.preprocessing = false;
         crate::PHASE!(
@@ -1326,7 +1352,7 @@ impl Internal {
         if old_elimbound < self.lim.elimbound {
             return true;
         }
-        if old_eliminated < self.stats.all.eliminated {
+        if old_eliminated < self.stats.vars_all_elim {
             return true;
         }
         false
@@ -1349,8 +1375,8 @@ impl Internal {
         if !always && self.stats.searches > 1 {
             return;
         }
-        let before_vars = self.stats.active;
-        let before_clauses = self.stats.current.irredundant;
+        let before_vars = self.stats.vars_active;
+        let before_clauses = self.stats.clauses_now_irr;
         assert!(!self.preprocessing);
         self.preprocessing = true;
         *triggered = true;
@@ -1375,8 +1401,8 @@ impl Internal {
         if self.opts.fastelim != 0 {
             self.elimfast();
         }
-        let after_vars = self.stats.active;
-        let after_clauses = self.stats.current.irredundant;
+        let after_vars = self.stats.vars_active;
+        let after_clauses = self.stats.clauses_now_irr;
         assert!(self.preprocessing);
         self.preprocessing = false;
         crate::PHASE!(
@@ -1393,7 +1419,7 @@ impl Internal {
     pub fn preprocess(&mut self, always: bool) -> i32 {
         let mut triggered = false;
 
-        if self.opts.deduplicateallinit != 0 && self.stats.deduplicatedinitrounds == 0 {
+        if self.opts.deduplicateallinit != 0 && self.stats.deduplicate_rounds == 0 {
             self.deduplicate_all_clauses();
         }
         self.preprocess_quickly(always, &mut triggered);
@@ -1483,8 +1509,7 @@ impl Internal {
         }
     }
 
-    /// ('local_search_round' in legacy/src/internal.cpp; see the section
-    /// header for the 'walkmineffinit'/'walkalgo' defaults used here.)
+    /// ('local_search_round' in legacy/src/internal.cpp.)
     pub fn local_search_round(&mut self, round: i32) -> i32 {
         assert!(round > 0);
         if self.unsat {
@@ -1501,7 +1526,7 @@ impl Internal {
         self.localsearching = true;
 
         // Determine propagation limit quadratically scaled with rounds.
-        let mut limit: i64 = 1000;
+        let mut limit: i64 = self.opts.walkmineffinit as i64;
         limit *= round as i64;
         if i64::MAX / round as i64 > limit {
             limit *= round as i64;
@@ -1509,7 +1534,11 @@ impl Internal {
             limit = i64::MAX;
         }
 
-        let res = self.walk_ddfw_round(limit, true);
+        let res = if self.opts.walkalgo == 1 {
+            self.walk_ddfw_round(limit, true)
+        } else {
+            self.walk_round(limit, true)
+        };
 
         assert!(self.localsearching);
         self.localsearching = false;
@@ -1548,7 +1577,7 @@ impl Internal {
 
         if res == 10 {
             crate::LOG!("local search determined formula to be satisfiable");
-            assert_eq!(self.stats.walk.minimum, 0);
+            assert_eq!(self.stats.walk_minimum, 0);
             res = self.try_to_satisfy_formula_by_saved_phases();
         } else if res == 20 {
             crate::LOG!("local search determined assumptions to be inconsistent");
@@ -1704,12 +1733,12 @@ impl Internal {
         if self.opts.ilb != 0 {
             self.sort_and_reuse_assumptions();
             debug_assert!(self.opts.ilb == 2 || (self.level as usize) <= self.assumptions.len());
-            self.stats.ilbtriggers += 1;
-            self.stats.ilbsuccess += (self.level > 0) as i64;
-            self.stats.levelsreused += self.level as i64;
+            self.stats.ilb_triggers += 1;
+            self.stats.ilb_success += (self.level > 0) as i64;
+            self.stats.ilb_reuse_levels += self.level as i64;
             if self.level != 0 {
                 assert!(self.control.len() > 1);
-                self.stats.literalsreused +=
+                self.stats.ilb_reuse_literals +=
                     self.num_assigned as i64 - self.control[1].trail as i64;
             }
         }
@@ -1847,12 +1876,12 @@ impl Internal {
         if self.opts.ilb != 0 {
             self.sort_and_reuse_assumptions();
             debug_assert!(self.opts.ilb != 0 || (self.level as usize) <= self.assumptions.len());
-            self.stats.ilbtriggers += 1;
-            self.stats.ilbsuccess += (self.level > 0) as i64;
-            self.stats.levelsreused += self.level as i64;
+            self.stats.ilb_triggers += 1;
+            self.stats.ilb_success += (self.level > 0) as i64;
+            self.stats.ilb_reuse_levels += self.level as i64;
             if self.level != 0 {
                 assert!(self.control.len() > 1);
-                self.stats.literalsreused +=
+                self.stats.ilb_reuse_literals +=
                     self.num_assigned as i64 - self.control[1].trail as i64;
             }
             if self.propagator != 0 {

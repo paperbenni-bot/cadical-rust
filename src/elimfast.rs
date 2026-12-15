@@ -72,7 +72,7 @@ impl Internal {
         assert!(eliminator.gates.is_empty());
         assert!(eliminator.definition_unit == 0);
 
-        self.stats.elimtried += 1;
+        self.stats.eliminate_tried += 1;
 
         assert!(!self.unsat);
         assert!(self.active(pivot));
@@ -254,11 +254,11 @@ impl Internal {
             f.status = crate::flags::Flags::ELIMINATED;
         }
         crate::LOG!("eliminated {}", lit.abs());
-        self.stats.all.eliminated += 1;
-        self.stats.now.eliminated += 1;
-        self.stats.inactive += 1;
-        assert!(self.stats.active > 0);
-        self.stats.active -= 1;
+        self.stats.vars_all_elim += 1;
+        self.stats.vars_now_eliminated += 1;
+        self.stats.vars_inactive += 1;
+        assert!(self.stats.vars_active > 0);
+        self.stats.vars_active -= 1;
         assert!(!self.active(lit));
         assert!(self.flags(lit).eliminated());
     }
@@ -421,14 +421,14 @@ impl Internal {
 
         // START_SIMPLIFIER (fastelim, ELIM);
 
-        self.stats.elimfastrounds += 1;
+        self.stats.eliminate_fast_rounds += 1;
 
         assert!(self.level == 0);
 
         let resolution_limit: i64;
 
         if self.opts.elimlimited != 0 {
-            let mut delta = self.stats.propagations.search;
+            let mut delta = self.stats.propagations_search;
             delta = (delta as f64 * (1e-3 * self.opts.elimeffort as f64)) as i64;
             if delta < self.opts.elimmineff as i64 {
                 delta = self.opts.elimmineff as i64;
@@ -439,16 +439,16 @@ impl Internal {
 
             crate::PHASE!(
                 "fastelim-round",
-                self.stats.elimfastrounds,
+                self.stats.eliminate_fast_rounds,
                 "limit of {} resolutions",
                 delta
             );
 
-            resolution_limit = self.stats.elimres + delta;
+            resolution_limit = self.stats.eliminate_resolved + delta;
         } else {
             crate::PHASE!(
                 "fastelim-round",
-                self.stats.elimfastrounds,
+                self.stats.eliminate_fast_rounds,
                 "resolutions unlimited"
             );
             resolution_limit = i64::MAX;
@@ -529,10 +529,10 @@ impl Internal {
 
         crate::PHASE!(
             "fastelim-round",
-            self.stats.elimfastrounds,
+            self.stats.eliminate_fast_rounds,
             "scheduled {} variables {:.0}% for elimination",
             scheduled,
-            crate::util::percent(scheduled as f64, self.stats.active as f64)
+            crate::util::percent(scheduled as f64, self.stats.vars_active as f64)
         );
 
         // Connect irredundant clauses.
@@ -550,14 +550,14 @@ impl Internal {
             }
         }
 
-        let old_resolutions = self.stats.elimres;
-        let old_eliminated = self.stats.all.eliminated;
-        let old_fixed = self.stats.all.fixed;
+        let old_resolutions = self.stats.eliminate_resolved;
+        let old_eliminated = self.stats.vars_all_elim;
+        let old_fixed = self.stats.vars_all_fixed;
 
         // Limit on garbage literals during variable elimination. If the limit is
         // hit a garbage collection is performed.
 
-        let garbage_limit = (2 * self.stats.irrlits / 3) + (1 << 20);
+        let garbage_limit = (2 * self.stats.irredundant_literals / 3) + (1 << 20);
 
         // Main loops tries to eliminate variables according to the schedule. The
         // schedule is updated dynamically and variables are potentially
@@ -567,7 +567,7 @@ impl Internal {
 
         while !self.unsat
             && !self.terminated_asynchronously()
-            && self.stats.elimres <= resolution_limit
+            && self.stats.eliminate_resolved <= resolution_limit
             && !eliminator.schedule.empty()
         {
             let idx = eliminator.schedule.front() as i32;
@@ -575,7 +575,7 @@ impl Internal {
             self.flags_mut(idx).elim = false;
             self.try_to_fasteliminate_variable(&mut eliminator, idx, deleted_binary_clause);
             tried += 1;
-            if self.stats.garbage.literals <= garbage_limit {
+            if self.stats.garbage_literals <= garbage_limit {
                 continue;
             }
             self.elimfast_mark_redundant_clauses_with_eliminated_variables_as_garbage();
@@ -590,7 +590,7 @@ impl Internal {
 
         crate::PHASE!(
             "fastelim-round",
-            self.stats.elimfastrounds,
+            self.stats.eliminate_fast_rounds,
             "tried to eliminate {} variables {:.0}% ({} remain)",
             tried,
             crate::util::percent(tried as f64, scheduled as f64),
@@ -608,21 +608,21 @@ impl Internal {
             self.elimfast_mark_redundant_clauses_with_eliminated_variables_as_garbage();
         }
 
-        let eliminated = self.stats.all.eliminated - old_eliminated;
-        self.stats.all.fasteliminated += eliminated;
+        let eliminated = self.stats.vars_all_elim - old_eliminated;
+        self.stats.vars_all_elim_fast += eliminated;
 
-        let resolutions = self.stats.elimres - old_resolutions;
+        let resolutions = self.stats.eliminate_resolved - old_resolutions;
 
         crate::PHASE!(
             "fastelim-round",
-            self.stats.elimfastrounds,
+            self.stats.eliminate_fast_rounds,
             "eliminated {} variables {:.0}% in {} resolutions",
             eliminated,
             crate::util::percent(eliminated as f64, scheduled as f64),
             resolutions
         );
 
-        let units = self.stats.all.fixed - old_fixed;
+        let units = self.stats.vars_all_fixed - old_fixed;
 
         self.report(
             'e',
@@ -660,11 +660,11 @@ impl Internal {
             return;
         }
 
-        self.stats.elimfastphases += 1;
+        self.stats.eliminate_fast_phases += 1;
 
         crate::PHASE!(
             "fastelim-phase",
-            self.stats.elimfastphases,
+            self.stats.eliminate_fast_phases,
             "starting at most {} elimination rounds",
             self.opts.fastelimrounds
         );
@@ -674,8 +674,8 @@ impl Internal {
             self.private_steps = true;
         }
 
-        let old_active_variables = self.stats.active;
-        let old_eliminated = self.stats.all.eliminated;
+        let old_active_variables = self.stats.vars_active;
+        let old_eliminated = self.stats.vars_all_elim;
 
         self.reset_watches(); // saves lots of memory
 
@@ -708,7 +708,7 @@ impl Internal {
             if !round_complete {
                 crate::PHASE!(
                     "fastelim-phase",
-                    self.stats.elimphases,
+                    self.stats.eliminate_phases,
                     "last round {} incomplete {}",
                     round,
                     if eliminated != 0 {
@@ -724,7 +724,7 @@ impl Internal {
             if round >= self.opts.fastelimrounds {
                 crate::PHASE!(
                     "fastelim-phase",
-                    self.stats.elimphases,
+                    self.stats.eliminate_phases,
                     "round limit {} hit ({})",
                     round,
                     if eliminated != 0 {
@@ -750,7 +750,7 @@ impl Internal {
 
             crate::PHASE!(
                 "fastelim-phase",
-                self.stats.elimphases,
+                self.stats.eliminate_phases,
                 "no new variable elimination candidates"
             );
 
@@ -765,20 +765,20 @@ impl Internal {
         }
 
         if phase_complete {
-            self.stats.elimcompleted += 1;
+            self.stats.eliminate_complete += 1;
             crate::PHASE!(
                 "fastelim-phase",
-                self.stats.elimphases,
+                self.stats.eliminate_phases,
                 "fully completed elimination {} at elimination bound {}",
-                self.stats.elimcompleted,
+                self.stats.eliminate_complete,
                 self.lim.elimbound
             );
         } else {
             crate::PHASE!(
                 "fastelim-phase",
-                self.stats.elimphases,
+                self.stats.eliminate_phases,
                 "incomplete elimination {} at elimination bound {}",
-                self.stats.elimcompleted + 1,
+                self.stats.eliminate_complete + 1,
                 self.lim.elimbound
             );
         }
@@ -802,11 +802,11 @@ impl Internal {
             }
         }
 
-        let eliminated = self.stats.all.eliminated - old_eliminated;
+        let eliminated = self.stats.vars_all_elim - old_eliminated;
 
         crate::PHASE!(
             "fastelim-phase",
-            self.stats.elimphases,
+            self.stats.eliminate_phases,
             "eliminated {} variables {:.2}%",
             eliminated,
             crate::util::percent(eliminated as f64, old_active_variables as f64)
@@ -841,7 +841,7 @@ mod tests {
         internal.marks = vec![0i8; nvars];
         internal.ftab = vec![Flags::default(); nvars];
         internal.vtab = vec![Var::default(); nvars];
-        internal.stats.active = max_var as i64;
+        internal.stats.vars_active = max_var as i64;
         internal
     }
 

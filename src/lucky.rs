@@ -5,40 +5,17 @@
 // conflict at level 1, with discrepancy search (flip the current decision
 // after learning the implied unit, as in probing).
 //
-// Deviations following the other ported modules (the Rust
-// 'Options'/'Stats'/'Limit' structs lag the post-3.1.0 upstream names):
-//  * Flattened upstream statistics are mapped onto the nested Rust
-//    fields where they exist:
-//      stats.lucky_tried           -> stats.lucky.tried
-//      stats.lucky (succeeded)     -> stats.lucky.succeeded
-//      stats.lucky_constant_one    -> stats.lucky.constant.one
-//      stats.lucky_forward_one     -> stats.lucky.forward.one
-//      stats.lucky_backward_one    -> stats.lucky.backward.one
-//      stats.lucky.horn.positive (removed upstream, see below)
-//                                  -> stats.lucky.horn.positive
-//      stats.vars_active           -> stats.active
-//      stats.clauses_now_irr       -> stats.current.irredundant
-//    The Rust 'StatsAnon7'/'StatsAnon9' structs have no '_zero' counters
-//    ('lucky_constant_zero', 'lucky_forward_zero',
-//    'lucky_backward_zero'), no 'lucky_random', no 'lucky_units' and the
-//    old nested 'horn.negative' is missing too; those increments are
-//    dropped here (only the local unit accounting in 'lucky_phases' is
-//    kept).  For the random shuffle the per-call counter needed to seed
-//    'Random' differently every time is kept in a module-local atomic.
-//  * The total 'stats.ticks' accumulator has no Rust field (see
-//    'walk.rs'): the trivially_* tick counts are accumulated locally
-//    exactly as in C++ and then dropped, and the schedule limit in
-//    'lucky_phases' is computed from 'stats.ticks.search[0] +
-//    stats.ticks.search[1]'.  Note 'propagate.rs' does not credit lucky
-//    propagations to any ticks field either (C++ credits the total), so
-//    that limit may not trigger during the schedule; the rounds/units
-//    bound still applies.
-//  * 'opts.luckylimitpercls' (8), 'opts.luckymininterval' (100000),
-//    'opts.luckyrounds' (10), 'opts.luckyrandom' (0) and
-//    'opts.varprioritizefirst' (1) do not exist in the Rust 'Options'
-//    struct yet; the upstream defaults are used via the constants below
-//    (as in 'walk.rs' for its missing options).  In particular
-//    'random_lucky_assignment' therefore returns 0 by default.
+// Deviations following the other ported modules:
+//  * Statistics and options use the post-3.1.0 flattened names
+//    ('stats.lucky_tried', 'stats.lucky', 'stats.lucky_*_one'/'_*_zero',
+//    'stats.lucky_random', 'stats.lucky_units', 'stats.ticks',
+//    'opts.luckylimitpercls'/'luckymininterval'/'luckyrounds'/
+//    'luckyrandom'/'varprioritizefirst').  The pre-3.1.0
+//    'lucky.horn.{positive,negative}' counters were removed upstream
+//    (no flattened replacement field); those increments are dropped.
+//  * The total 'stats.ticks' accumulator is credited by the
+//    trivially_* tests and by 'propagate.rs' during lucky phases, and
+//    the schedule limit in 'lucky_phases' is computed from it.
 //  * 'lim.lucky' has no field in the Rust 'Limit' struct, so updating
 //    it in 'lucky_phases' only computes/logs the would-be value.
 //  * 'terminated_asynchronously(factor)': the Rust version takes no
@@ -58,19 +35,6 @@
 use crate::clause::Clause;
 use crate::internal::{Internal, Mode};
 use crate::random::Random;
-use std::sync::atomic::{AtomicI64, Ordering};
-
-// Upstream defaults of the lucky options missing in 'options.rs' (see
-// the header comment above).
-const LUCKY_LIMIT_PER_CLS_DEFAULT: i64 = 8; // opts.luckylimitpercls
-const LUCKY_MIN_INTERVAL_DEFAULT: i64 = 100_000; // opts.luckymininterval
-const LUCKY_ROUNDS_DEFAULT: i32 = 10; // opts.luckyrounds
-const LUCKY_RANDOM_DEFAULT: bool = false; // opts.luckyrandom (default 0)
-const VARPRIORITIZEFIRST_DEFAULT: bool = true; // opts.varprioritizefirst (default 1)
-
-// Per-instance 'stats.lucky_random' counter (seed variation for the
-// random shuffle), kept module-locally since 'Stats' has no such field.
-static LUCKY_RANDOM_COUNTER: AtomicI64 = AtomicI64::new(0);
 
 /// One entry of the lucky schedule of 'lucky_phases' (the
 /// 'std::function<int ()>' array in C++).
@@ -93,10 +57,9 @@ impl Internal {
         self.terminated_asynchronously()
     }
 
-    /// Approximation of the total 'stats.ticks' counter, which has no
-    /// Rust field (see the header comment).
+    /// The total 'stats.ticks' counter (upstream 'stats.ticks').
     fn lucky_total_ticks(&self) -> i64 {
-        self.stats.ticks.search[0] + self.stats.ticks.search[1]
+        self.stats.ticks
     }
 
     pub fn unlucky(&mut self, res: i32) -> i32 {
@@ -203,7 +166,7 @@ impl Internal {
         }
         crate::LOG!("checking that all clauses contain a negative literal");
         assert_eq!(self.level, 0);
-        // ++stats.lucky_constant_zero: no Rust field (see header).
+        self.stats.lucky_constant_zero += 1;
         let res = self.lucky_decide_assumptions();
         if res != 0 {
             return res;
@@ -271,7 +234,7 @@ impl Internal {
             crate::LOG!("propagation failed including redundant clauses");
             return self.unlucky(0);
         }
-        // stats.lucky_constant_zero++: no Rust field (see header).
+        self.stats.lucky_constant_zero += 1;
         10
     }
 
@@ -286,7 +249,7 @@ impl Internal {
         }
         crate::LOG!("checking that all clauses contain a positive literal");
         assert_eq!(self.level, 0);
-        self.stats.lucky.constant.one += 1; // ++stats.lucky_constant_one
+        self.stats.lucky_constant_one += 1; // ++stats.lucky_constant_one
         let res = self.lucky_decide_assumptions();
         if res != 0 {
             return res;
@@ -396,9 +359,10 @@ impl Internal {
         assert!(!self.unsat);
         assert_eq!(self.level, 0);
         if pol == 1 {
-            self.stats.lucky.forward.one += 1; // stats.lucky_forward_one++
+            self.stats.lucky_forward_one += 1;
+        } else {
+            self.stats.lucky_forward_zero += 1;
         }
-        // stats.lucky_forward_zero++: no Rust field (see header).
         let res = self.lucky_decide_assumptions();
         if res != 0 {
             return res;
@@ -454,7 +418,7 @@ impl Internal {
         crate::LOG!("checking decreasing variable index false assignment");
         assert!(!self.unsat);
         assert_eq!(self.level, 0);
-        // stats.lucky_backward_zero++: no Rust field (see header).
+        self.stats.lucky_backward_zero += 1;
         let res = self.lucky_decide_assumptions();
         if res != 0 {
             return res;
@@ -493,7 +457,7 @@ impl Internal {
         crate::LOG!("checking decreasing variable index true assignment");
         assert!(!self.unsat);
         assert_eq!(self.level, 0);
-        self.stats.lucky.backward.one += 1; // stats.lucky_backward_one++
+        self.stats.lucky_backward_one += 1; // stats.lucky_backward_one++
         let res = self.lucky_decide_assumptions();
         if res != 0 {
             return res;
@@ -611,7 +575,8 @@ impl Internal {
         crate::VERBOSE!(1, "clauses are positive horn satisfied");
         assert!(self.conflict.is_null());
         assert!(self.satisfied());
-        self.stats.lucky.horn.positive += 1;
+        // The pre-3.1.0 'stats.lucky.horn.positive' counter was removed
+        // upstream (no flattened replacement field).
         10
     }
 
@@ -736,27 +701,25 @@ impl Internal {
         crate::VERBOSE!(1, "clauses are negative horn satisfied");
         assert!(self.conflict.is_null());
         assert!(self.satisfied());
-        // stats.lucky.horn.negative++: no Rust field (see header).
+        // The pre-3.1.0 'stats.lucky.horn.negative' counter was
+        // removed upstream (no flattened replacement field).
         10
     }
 
     /*------------------------------------------------------------------------*/
 
     pub fn random_lucky_assignment(&mut self, pol: i8) -> i32 {
-        if !LUCKY_RANDOM_DEFAULT {
+        if self.opts.luckyrandom == 0 {
             return 0;
         }
-        // Dead with the upstream default (opts.luckyrandom == 0 and the
-        // option is missing in the Rust port), kept faithful for when
-        // the option is added.
         crate::LOG!(
             "checking random variable order {} assignment",
             if pol == 1 { "true" } else { "false" }
         );
         assert!(!self.unsat);
         assert_eq!(self.level, 0);
-        // stats.lucky_random++: module-local counter (see header).
-        let lucky_random = LUCKY_RANDOM_COUNTER.fetch_add(1, Ordering::SeqCst) + 1;
+        self.stats.lucky_random += 1;
+        let lucky_random = self.stats.lucky_random;
 
         // Shuffle the variables
         let mut shuffle: Vec<i32> = Vec::new();
@@ -867,11 +830,11 @@ impl Internal {
         crate::LOG!("starting lucky");
         assert!(!self.searching_lucky_phases);
         self.searching_lucky_phases = true;
-        self.stats.lucky.tried += 1;
+        self.stats.lucky_tried += 1;
         let mut units: i64 = 0;
         let mut res: i32 = 0;
         let mut rounds: i32 = 0;
-        let active_initially = self.stats.active;
+        let active_initially = self.stats.vars_active;
 
         // The idea of the code is to:
         //
@@ -886,7 +849,7 @@ impl Internal {
         //        default '1')
         let mut schedule: Vec<LuckyAttempt> = Vec::with_capacity(6);
         if self.opts.phase != 0 {
-            if !VARPRIORITIZEFIRST_DEFAULT {
+            if self.opts.varprioritizefirst == 0 {
                 schedule.push(LuckyAttempt::BackwardTrue);
                 schedule.push(LuckyAttempt::BackwardFalse);
                 schedule.push(LuckyAttempt::ForwardTrue);
@@ -900,7 +863,7 @@ impl Internal {
             schedule.push(LuckyAttempt::RandomTrue);
             schedule.push(LuckyAttempt::RandomFalse);
         } else {
-            if !VARPRIORITIZEFIRST_DEFAULT {
+            if self.opts.varprioritizefirst == 0 {
                 schedule.push(LuckyAttempt::BackwardFalse);
                 schedule.push(LuckyAttempt::BackwardTrue);
                 schedule.push(LuckyAttempt::ForwardFalse);
@@ -922,7 +885,7 @@ impl Internal {
             res = 0;
         }
         if res == 10 {
-            self.stats.lucky.succeeded += 1;
+            self.stats.lucky += 1;
         }
         self.report('l', if res == 0 { 1 } else { 0 });
         assert!(self.searching_lucky_phases);
@@ -940,16 +903,15 @@ impl Internal {
         if res == 0 {
             res = self.trivially_true_satisfiable_ticks(&mut ticks);
         }
-        // stats.ticks += ticks: no total ticks field (see header).
-        let _ = ticks;
+        self.stats.ticks += ticks;
 
-        let old_active = self.stats.active;
+        let old_active = self.stats.vars_active;
         // abort the search if visit each clause too often
         let limit =
-            self.lucky_total_ticks() + self.stats.current.irredundant * LUCKY_LIMIT_PER_CLS_DEFAULT;
+            self.lucky_total_ticks() + self.stats.clauses_now_irr * self.opts.luckylimitpercls as i64;
         if res == 0 {
             loop {
-                let active_before = self.stats.active;
+                let active_before = self.stats.vars_active;
 
                 for &luck in schedule.iter() {
                     res = self.lucky_attempt(luck);
@@ -965,21 +927,21 @@ impl Internal {
                     res = 0;
                 }
                 if res == 10 {
-                    self.stats.lucky.succeeded += 1;
+                    self.stats.lucky += 1;
                 }
                 assert!(self.searching_lucky_phases);
 
                 assert!(res != 0 || self.level == 0);
                 assert!(res != 0 || self.propagated == self.trail.len());
 
-                units = active_before - self.stats.active;
-                // stats.lucky_units += units: no Rust field (see header).
+                units = active_before - self.stats.vars_active;
+                self.stats.lucky_units += units;
 
                 if res == 0 && units != 0 {
                     crate::VERBOSE!(
                         3,
                         "lucky-{} in round {} found {} units",
-                        self.stats.lucky.tried,
+                        self.stats.lucky_tried,
                         rounds,
                         units
                     );
@@ -990,7 +952,7 @@ impl Internal {
                     break;
                 }
                 rounds += 1;
-                if rounds >= LUCKY_ROUNDS_DEFAULT {
+                if rounds >= self.opts.luckyrounds {
                     break;
                 }
             }
@@ -998,17 +960,17 @@ impl Internal {
 
         self.report(
             'l',
-            if res == 0 && old_active == self.stats.active {
+            if res == 0 && old_active == self.stats.vars_active {
                 1
             } else {
                 0
             },
         );
         self.searching_lucky_phases = false;
-        let produced = active_initially - self.stats.active;
+        let produced = active_initially - self.stats.vars_active;
         crate::PHASE!(
             "lucky",
-            self.stats.lucky.tried,
+            self.stats.lucky_tried,
             " produced {} units after {} rounds",
             produced,
             rounds
@@ -1020,14 +982,14 @@ impl Internal {
         // This then may lead to a high latency for external termination.
         self.lim.terminate.check = self.opts.terminateint;
 
-        if update_limit && res == 0 && old_active == self.stats.active {
+        if update_limit && res == 0 && old_active == self.stats.vars_active {
             // lim.lucky = stats.conflicts + opts.luckymininterval has
             // no Rust field (see header); keep the value for the log.
-            let next_lucky = self.stats.conflicts + LUCKY_MIN_INTERVAL_DEFAULT;
+            let next_lucky = self.stats.conflicts + self.opts.luckymininterval as i64;
             crate::VERBOSE!(
                 3,
                 "lucky-{} scheduled to be next after conflict {}",
-                self.stats.lucky.tried,
+                self.stats.lucky_tried,
                 next_lucky
             );
             let _ = next_lucky;
@@ -1067,7 +1029,7 @@ mod tests {
         internal.phases.target = vec![0i8; nvars];
         internal.phases.best = vec![0i8; nvars];
         internal.phases.prev = vec![0i8; nvars];
-        internal.stats.active = max_var as i64;
+        internal.stats.vars_active = max_var as i64;
         internal.init_watches();
         internal.opts.quiet = 1;
         internal
@@ -1079,15 +1041,15 @@ mod tests {
         let c = Box::into_raw(Box::new(Clause::new(id, redundant, 0, literals)));
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
-        internal.stats.current.total += 1;
-        internal.stats.added.total += 1;
+        internal.stats.clauses_now_total += 1;
+        internal.stats.clauses += 1;
         if redundant {
-            internal.stats.current.redundant += 1;
-            internal.stats.added.redundant += 1;
+            internal.stats.clauses_now_red += 1;
+            internal.stats.clauses_redundant += 1;
         } else {
-            internal.stats.irrlits += size as i64;
-            internal.stats.current.irredundant += 1;
-            internal.stats.added.irredundant += 1;
+            internal.stats.irredundant_literals += size as i64;
+            internal.stats.clauses_now_irr += 1;
+            internal.stats.clauses_irredundant += 1;
         }
         internal.watch_clause(c);
         c
@@ -1135,7 +1097,7 @@ mod tests {
         assert_eq!(internal.trivially_true_satisfiable(), 0);
         assert_eq!(internal.level, 0);
         assert!(internal.trail.is_empty());
-        assert_eq!(internal.stats.lucky.constant.one, 1);
+        assert_eq!(internal.stats.lucky_constant_one, 1);
         drop_clauses(&mut internal);
     }
 
@@ -1168,12 +1130,12 @@ mod tests {
         internal.searching_lucky_phases = true;
         assert_eq!(internal.forward_true_satisfiable(), 10);
         assert_eq!(internal.trail, vec![1, 2]);
-        assert_eq!(internal.stats.lucky.forward.one, 1);
+        assert_eq!(internal.stats.lucky_forward_one, 1);
         assert_eq!(internal.unlucky(0), 0);
 
         assert_eq!(internal.backward_true_satisfiable(), 10);
         assert_eq!(internal.trail, vec![2, 1]);
-        assert_eq!(internal.stats.lucky.backward.one, 1);
+        assert_eq!(internal.stats.lucky_backward_one, 1);
         assert_eq!(internal.unlucky(0), 0);
 
         // Assigning '-1' propagates '2' through the binary clause.
@@ -1197,7 +1159,7 @@ mod tests {
         internal.searching_lucky_phases = true;
         assert_eq!(internal.forward_true_satisfiable(), 10);
         assert!(internal.flags(1).fixed());
-        assert_eq!(internal.stats.active, 1);
+        assert_eq!(internal.stats.vars_active, 1);
         assert_eq!(internal.trail, vec![-1, 2]);
         assert_eq!(internal.level, 1);
         drop_clauses(&mut internal);
@@ -1240,7 +1202,6 @@ mod tests {
         add_clause(&mut internal, false, vec![1, 2]);
         add_clause(&mut internal, false, vec![1, -2]);
         assert_eq!(internal.positive_horn_satisfiable(), 10);
-        assert_eq!(internal.stats.lucky.horn.positive, 1);
         assert_eq!(internal.trail, vec![1, -2]);
         drop_clauses(&mut internal);
 
@@ -1268,7 +1229,7 @@ mod tests {
         let mut internal = new_internal(2);
         add_clause(&mut internal, false, vec![1, 2]);
         assert_eq!(internal.lucky_phases(), 10);
-        assert_eq!(internal.stats.lucky.tried, 1);
+        assert_eq!(internal.stats.lucky_tried, 1);
         assert!(!internal.searching_lucky_phases);
         assert_eq!(internal.trail, vec![1, 2]);
         assert_eq!(internal.lim.terminate.check, internal.opts.terminateint);
@@ -1281,7 +1242,7 @@ mod tests {
         add_clause(&mut internal, false, vec![1, 2]);
         internal.opts.lucky = 0;
         assert_eq!(internal.lucky_phases(), 0);
-        assert_eq!(internal.stats.lucky.tried, 0);
+        assert_eq!(internal.stats.lucky_tried, 0);
         drop_clauses(&mut internal);
     }
 

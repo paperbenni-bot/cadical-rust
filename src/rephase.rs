@@ -29,7 +29,7 @@ impl Internal {
         }
         if self.opts.rephase == 2 {
             if self.stable {
-                return self.stats.stabconflicts > self.lim.rephase;
+                return self.stats.stable_conflicts > self.lim.rephase;
             } else {
                 return false;
             }
@@ -42,11 +42,11 @@ impl Internal {
     // Pick the original default phase.
 
     pub fn rephase_original(&mut self) -> char {
-        self.stats.rephased.original += 1;
+        self.stats.rephased_original += 1;
         let val: i8 = if self.opts.phase != 0 { 1 } else { -1 }; // original = initial
         crate::PHASE!(
             "rephase",
-            self.stats.rephased.total,
+            self.stats.rephased,
             "switching to original phase {}",
             val
         );
@@ -59,11 +59,11 @@ impl Internal {
     // Pick the inverted original default phase.
 
     pub fn rephase_inverted(&mut self) -> char {
-        self.stats.rephased.inverted += 1;
+        self.stats.rephased_inverted += 1;
         let val: i8 = if self.opts.phase != 0 { -1 } else { 1 }; // original = -initial
         crate::PHASE!(
             "rephase",
-            self.stats.rephased.total,
+            self.stats.rephased,
             "switching to inverted original phase {}",
             val
         );
@@ -76,10 +76,10 @@ impl Internal {
     // Flip the current phase.
 
     pub fn rephase_flipping(&mut self) -> char {
-        self.stats.rephased.flipped += 1;
+        self.stats.rephased_flipped += 1;
         crate::PHASE!(
             "rephase",
-            self.stats.rephased.total,
+            self.stats.rephased,
             "flipping all phases individually"
         );
         for idx in 1..=self.max_var {
@@ -92,14 +92,14 @@ impl Internal {
     // Complete random picking of phases.
 
     pub fn rephase_random(&mut self) -> char {
-        self.stats.rephased.random += 1;
+        self.stats.rephased_random += 1;
         crate::PHASE!(
             "rephase",
-            self.stats.rephased.total,
+            self.stats.rephased,
             "resetting all phases randomly"
         );
         let mut random = Random::from_seed(self.opts.seed as u64); // global seed
-        random.add(self.stats.rephased.random as u64); // different every time
+        random.add(self.stats.rephased_random as u64); // different every time
         for idx in 1..=self.max_var {
             self.phases.saved[idx as usize] = if random.generate_bool() { -1 } else { 1 };
         }
@@ -110,10 +110,10 @@ impl Internal {
     // See code and comments in 'update_target_and_best' in 'backtrack.cpp'
 
     pub fn rephase_best(&mut self) -> char {
-        self.stats.rephased.best += 1;
+        self.stats.rephased_best += 1;
         crate::PHASE!(
             "rephase",
-            self.stats.rephased.total,
+            self.stats.rephased,
             "overwriting saved phases by best phases"
         );
         for idx in 1..=self.max_var {
@@ -128,14 +128,14 @@ impl Internal {
     // Trigger local search 'walk' in 'walk.cpp'.
 
     pub fn rephase_walk(&mut self) -> char {
-        self.stats.rephased.walk += 1;
+        self.stats.rephased_walk += 1;
         crate::PHASE!(
             "rephase",
-            self.stats.rephased.total,
+            self.stats.rephased,
             "starting local search to improve current phase"
         );
-        if self.opts.walkfullocc != 0 {
-            self.walk_full_occs();
+        if self.opts.walkalgo == 1 {
+            self.walk_ddfw();
         } else {
             self.walk();
         }
@@ -145,16 +145,16 @@ impl Internal {
     /*------------------------------------------------------------------------*/
 
     pub fn rephase(&mut self) {
-        self.stats.rephased.total += 1;
+        self.stats.rephased += 1;
         self.last.stabilize.rephased += 1;
-        assert!(self.last.stabilize.rephased <= self.stats.rephased.total);
+        assert!(self.last.stabilize.rephased <= self.stats.rephased);
         crate::PHASE!(
             "rephase",
-            self.stats.rephased.total,
+            self.stats.rephased,
             "reached rephase limit {} after {} conflicts",
             self.lim.rephase,
             if self.opts.rephase == 2 {
-                self.stats.stabconflicts
+                self.stats.stable_conflicts
             } else {
                 self.stats.conflicts
             }
@@ -304,16 +304,16 @@ impl Internal {
         self.phases.target = target;
         self.target_assigned = 0;
 
-        let delta = self.opts.rephaseint as i64 * (self.stats.rephased.total + 1);
+        let delta = self.opts.rephaseint as i64 * (self.stats.rephased + 1);
         self.lim.rephase = (if self.opts.rephase == 2 {
-            self.stats.stabconflicts
+            self.stats.stable_conflicts
         } else {
             self.stats.conflicts
         }) + delta;
 
         crate::PHASE!(
             "rephase",
-            self.stats.rephased.total,
+            self.stats.rephased,
             "new rephase limit {} after {} conflicts",
             self.lim.rephase,
             delta

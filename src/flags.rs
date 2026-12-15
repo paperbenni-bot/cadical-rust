@@ -61,12 +61,14 @@ impl Default for Flags {
 
 impl Flags {
     pub const UNUSED: u8 = 0;
-    pub const ACTIVE: u8 = 1;
-    pub const FIXED: u8 = 2;
-    pub const ELIMINATED: u8 = 3;
-    pub const SUBSTITUTED: u8 = 4;
-    pub const PURE: u8 = 5;
+    pub const DECLARED: u8 = 1;
+    pub const ACTIVE: u8 = 2;
+    pub const FIXED: u8 = 3;
+    pub const ELIMINATED: u8 = 4;
+    pub const SUBSTITUTED: u8 = 5;
+    pub const PURE: u8 = 6;
 
+    pub fn declared(&self) -> bool { self.status == Self::DECLARED }
     pub fn unused(&self) -> bool { self.status == Self::UNUSED }
     pub fn active(&self) -> bool { self.status == Self::ACTIVE }
     pub fn fixed(&self) -> bool { self.status == Self::FIXED }
