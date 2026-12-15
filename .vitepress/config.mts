@@ -23,10 +23,10 @@ export default defineConfig({
   // bundle it for SSR instead of externalizing (VitePress build requirement).
   vite: {
     ssr: {
-      noExternal: ['echarts', 'zrender', 'vue-echarts'],
+      noExternal: ['echarts', 'zrender'],
     },
     optimizeDeps: {
-      include: ['echarts', 'zrender', 'vue-echarts'],
+      include: ['echarts', 'zrender'],
     },
   },
   themeConfig: {
