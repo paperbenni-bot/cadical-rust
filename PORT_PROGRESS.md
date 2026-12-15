@@ -8,12 +8,12 @@
 ## Modules
 - [x] utils (util, range, radix, random, message, terminal, file, format, logging, resources, profile, limit, signal, options, flags, stats, averages, ema)
 - [x] data structures (clause, watch, bins, var, level, arena, phases, score, heap, queue)
-- [x] core (stubbed) (internal, solver, external, checker, proof*, tracer*)
-- [x] search (partly implemented; propagate, decide, analyze, backtrack, minimize, shrink, restart, reduce, rephase; remaining search modules stubbed)
-- [x] preprocess (stubbed) (elim, subsume, vivify, probe, etc.)
-- [x] apps (stubbed; real CLI still C++ via build.rs) (cadical CLI, mobical, ipasir/ccadical)
-- [ ] tests
-- [ ] implement stubbed methods (big remaining work)
+- [x] core (internal + solver API implemented incl. `Internal::solve`; external layer merged into `Internal`; checker/proof/tracer implemented as APIs but proof tracing from the CLI is not wired yet)
+- [x] search (propagate, decide, analyze, backtrack, minimize, shrink, restart, reduce, rephase updated to post-3.1.0 upstream)
+- [x] preprocess (elim, elimfast, subsume, vivify, probe, decompose, cover, instantiate, ternary, transred, deduplicate, factor, gates, block, condition, lookahead, backbone, lucky, sweep(+citten), walk+ddfw, congruence gate extraction — congruence LRAT/proof production still stubbed)
+- [x] apps (cadical CLI ported in `cadical.rs`; real Rust `main` not yet wired — binary still uses the C++ `main` via build.rs; mobical port in progress; ipasir2 ported)
+- [x] tests (200+ Rust unit tests via `scripts/test-rust.sh`)
+- [ ] remaining: mobical, proof tracing wiring, Rust `main` wiring (drop C++ main from build.rs), stats/options follow-ups (imports/DECLARED eager activation), congruence LRAT
 
 ## Notes
 - Use `unsafe`/raw pointers where needed to mirror C++.
