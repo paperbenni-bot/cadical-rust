@@ -2,6 +2,8 @@ import { defineConfig } from 'vitepress'
 
 // https://vitepress.dev/reference/site-config
 export default defineConfig({
+  // Project site served from https://paperbenni-bot.github.io/cadical-rust/
+  base: '/cadical-rust/',
   title: 'cadical-rust',
   description:
     'A complete Rust port of the CaDiCaL SAT solver — same CLI, same C APIs (plus a C++ ABI shim), zero C/C++ linked.',
