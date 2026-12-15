@@ -101,7 +101,7 @@ impl Internal {
         );
         debug_assert!(
             !self.lrat
-                || self.level == 0
+                || self.level != 0
                 || reason == self.external_reason
                 || reason == self.decision_reason
                 || !self.lrat_chain.is_empty()

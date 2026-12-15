@@ -1,8 +1,24 @@
 // Ported from legacy/src/proof.cpp and legacy/src/proof.hpp
+//
+// The 'notify_*' helpers below dispatch to the connected tracers
+// ('Proof::add_derived_clause()' and friends in C++), which were
+// previously no-ops here: 'self.tracers' holds pointers to boxed
+// 'crate::tracer::AnyTracer' values (see tracer.rs).
+//
+// Known gaps inherited from call sites outside this file (not
+// fixed here, see src/solver.rs): conflict-analysis learned
+// clauses ('clause.rs' 'new_learned_redundant_clause'), learned
+// units/empty clauses ('analyze.rs') and elimination resolvents
+// ('elim.rs') never call into 'Proof' (TODO stubs there), so
+// streamed LRAT/FRAT/LIDRUP/IDRUP/VeriPB proofs are incomplete
+// for UNSAT results that need those derivations.  The DRAT tracer
+// compensates at 'report_status' time by replaying the clauses
+// present in the internal database (see drattracer.rs); the other
+// tracers do not.
 
 use crate::clause::Clause;
 use crate::internal::Internal;
-use crate::tracer::ConclusionType;
+use crate::tracer::{AnyTracer, ConclusionType};
 
 pub struct Proof {
     pub internal: *mut Internal,
@@ -13,6 +29,12 @@ pub struct Proof {
     pub witness: i32,
     pub tracers: Vec<usize>,
     pub file_tracers: Vec<usize>,
+    /// External clauses in the order a DRAT checker would hold
+    /// them after the streamed events so far (originals and
+    /// derived additions inserted, deletions removed, weaken /
+    /// finalize are no-ops for DRAT).  Used only by the DRAT
+    /// replay fallback in 'drattracer.rs'.
+    pub tracked_clauses: Vec<Vec<i32>>,
 }
 
 impl Proof {
@@ -26,6 +48,7 @@ impl Proof {
             witness: 0,
             tracers: Vec::new(),
             file_tracers: Vec::new(),
+            tracked_clauses: Vec::new(),
         }
     }
 
@@ -42,12 +65,68 @@ impl Proof {
         self.clause.push(external_lit);
     }
 
-    fn notify_add_original_clause(&mut self, _restore: bool) {
+    fn for_each_tracer(&mut self, mut f: impl FnMut(&mut AnyTracer)) {
+        let tracers = self.tracers.clone();
+        for t in tracers {
+            if t == 0 {
+                continue;
+            }
+            let tracer = unsafe { &mut *(t as *mut AnyTracer) };
+            f(tracer);
+        }
+    }
+
+    fn has_drat_tracer(&self) -> bool {
+        self.tracers.iter().any(|&t| {
+            t != 0
+                && matches!(
+                    unsafe { &*(t as *mut AnyTracer) },
+                    AnyTracer::Drat(_)
+                )
+        })
+    }
+
+    fn tracked_add(&mut self, clause: &[i32]) {
+        if self.has_drat_tracer() {
+            self.tracked_clauses.push(clause.to_vec());
+        }
+    }
+
+    fn tracked_remove(&mut self, clause: &[i32]) {
+        if !self.has_drat_tracer() {
+            return;
+        }
+        let mut sorted = clause.to_vec();
+        sorted.sort_unstable();
+        if let Some(pos) = self.tracked_clauses.iter().position(|c| {
+            let mut s = c.clone();
+            s.sort_unstable();
+            s == sorted
+        }) {
+            self.tracked_clauses.remove(pos);
+        }
+    }
+
+    fn notify_add_original_clause(&mut self, restore: bool) {
+        let clause = self.clause.clone();
+        let id = self.clause_id;
+        let redundant = self.redundant;
+        self.tracked_add(&clause);
+        self.for_each_tracer(|t| t.add_original_clause(id, redundant, &clause, restore));
         self.clause.clear();
         self.clause_id = 0;
     }
 
     fn notify_add_derived_clause(&mut self) {
+        let clause = self.clause.clone();
+        let chain = self.proof_chain.clone();
+        let id = self.clause_id;
+        let redundant = self.redundant;
+        let witness = self.witness;
+        self.tracked_add(&clause);
+        self.for_each_tracer(|t| {
+            t.add_derived_clause(id, redundant, witness, &clause, &chain)
+        });
         self.proof_chain.clear();
         self.clause.clear();
         self.clause_id = 0;
@@ -55,38 +134,60 @@ impl Proof {
     }
 
     fn notify_delete_clause(&mut self) {
+        let clause = self.clause.clone();
+        let id = self.clause_id;
+        let redundant = self.redundant;
+        self.tracked_remove(&clause);
+        self.for_each_tracer(|t| t.delete_clause(id, redundant, &clause));
         self.clause.clear();
         self.clause_id = 0;
     }
 
     fn notify_demote_clause(&mut self) {
+        // No file tracer in upstream overrides 'demote_clause'.
         self.clause.clear();
         self.clause_id = 0;
     }
 
     fn notify_weaken_minus(&mut self) {
+        let clause = self.clause.clone();
+        let id = self.clause_id;
+        self.for_each_tracer(|t| t.weaken_minus(id, &clause));
         self.clause.clear();
         self.clause_id = 0;
     }
 
     fn notify_strengthen(&mut self) {
+        let id = self.clause_id;
+        self.for_each_tracer(|t| t.strengthen(id));
         self.clause_id = 0;
     }
 
     fn notify_finalize_clause(&mut self) {
+        let clause = self.clause.clone();
+        let id = self.clause_id;
+        self.for_each_tracer(|t| t.finalize_clause(id, &clause));
         self.clause.clear();
         self.clause_id = 0;
     }
 
     fn notify_add_assumption(&mut self) {
+        let lit = self.clause.last().copied().unwrap_or(0);
+        self.for_each_tracer(|t| t.add_assumption(lit));
         self.clause.clear();
     }
 
     fn notify_add_constraint(&mut self) {
+        let clause = self.clause.clone();
+        self.for_each_tracer(|t| t.add_constraint(&clause));
         self.clause.clear();
     }
 
     fn notify_add_assumption_clause(&mut self) {
+        let clause = self.clause.clone();
+        let chain = self.proof_chain.clone();
+        let id = self.clause_id;
+        self.for_each_tracer(|t| t.add_assumption_clause(id, &clause, &chain));
         self.proof_chain.clear();
         self.clause.clear();
         self.clause_id = 0;
@@ -249,7 +350,9 @@ impl Proof {
         self.notify_add_constraint();
     }
 
-    pub fn reset_assumptions(&mut self) {}
+    pub fn reset_assumptions(&mut self) {
+        self.for_each_tracer(|t| t.reset_assumptions());
+    }
 
     pub fn delete_clause(&mut self, id: i64, r: bool, c: &[i32]) {
         assert!(self.clause.is_empty());
@@ -348,17 +451,29 @@ impl Proof {
         self.notify_finalize_clause();
     }
 
-    pub fn report_status(&mut self, _status: i32, _id: i64) {}
+    pub fn report_status(&mut self, status: i32, id: i64) {
+        self.for_each_tracer(|t| t.report_status(status, id));
+    }
 
-    pub fn begin_proof(&mut self, _id: i64) {}
+    pub fn begin_proof(&mut self, id: i64) {
+        self.for_each_tracer(|t| t.begin_proof(id));
+    }
 
-    pub fn conclude_unsat(&mut self, _con: ConclusionType, _conclusion: &[i64]) {}
+    pub fn conclude_unsat(&mut self, con: ConclusionType, conclusion: &[i64]) {
+        self.for_each_tracer(|t| t.conclude_unsat(con, conclusion));
+    }
 
-    pub fn conclude_sat(&mut self, _model: &[i32]) {}
+    pub fn conclude_sat(&mut self, model: &[i32]) {
+        self.for_each_tracer(|t| t.conclude_sat(model));
+    }
 
-    pub fn conclude_unknown(&mut self, _trail: &[i32]) {}
+    pub fn conclude_unknown(&mut self, trail: &[i32]) {
+        self.for_each_tracer(|t| t.conclude_unknown(trail));
+    }
 
-    pub fn solve_query(&mut self) {}
+    pub fn solve_query(&mut self) {
+        self.for_each_tracer(|t| t.solve_query());
+    }
 
     pub fn strengthen(&mut self, id: i64) {
         self.clause_id = id;
@@ -478,5 +593,15 @@ impl Proof {
         }
     }
 
-    pub fn flush(&mut self) {}
+    /// Flush all connected file tracers (upstream 'Internal::
+    /// flush_trace' iterates the file tracers; kept here without
+    /// the 'print' argument for compatibility).
+    pub fn flush(&mut self) {
+        self.for_each_tracer(|t| t.flush(false));
+    }
+
+    /// Close all connected file tracers.
+    pub fn close_tracers(&mut self, print: bool) {
+        self.for_each_tracer(|t| t.close(print));
+    }
 }

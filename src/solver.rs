@@ -12,14 +12,32 @@
 // style of the other ported modules.
 //
 // Deviations from the C++ version:
-//  * Tracing of API calls ('CADICAL_API_TRACE'), proof tracing
-//    ('trace_proof'/'flush_proof_trace'/'close_proof_trace'), the
+//  * Tracing of API calls ('CADICAL_API_TRACE'), the
 //    terminator/learner/fixed-listener/external-propagator connection
 //    API and the DIMACS/extension file IO ('read_dimacs',
 //    'write_dimacs', 'write_extension', 'read_solution') are not part
 //    of the stubbed Rust API of this file and are not ported here.
-//    The internal proof object ('Internal::proof') is only used when
-//    already present; nothing in this file creates one.
+//  * Proof tracing ('trace_proof'/'flush_proof_trace'/
+//    'close_proof_trace'/'reserve_ids') is ported below (see the
+//    proof-tracing section).  Known gaps, inherited from call sites
+//    in modules outside the proof-tracing scope: conflict-analysis
+//    learned clauses ('clause.rs' 'new_learned_redundant_clause'),
+//    learned units/empty clauses ('analyze.rs') and elimination
+//    resolvents ('elim.rs') never call into 'Proof' (TODO stubs
+//    there), so streamed LRAT/FRAT/LIDRUP/IDRUP/VeriPB proofs are
+//    incomplete for results needing those derivations, and the
+//    DRAT tracer replays the clauses present in the internal
+//    database at 'report_status' time (see 'drattracer.rs').
+//    Online proof checking ('Internal::check' with the stubbed
+//    'checker.rs'/'lratchecker.rs') remains not ported.
+//  * Congruence soundness in proof mode: 'extract_gates' in
+//    'congruence.rs' skips the technique in DRAT-only proof mode
+//    ('proof != 0' without LRAT/FRAT) and runs it in LRAT/FRAT
+//    proof mode with proof chains (ported there).  Either way no
+//    congruence-derived unit/clause is learned without a proof
+//    through 'Proof' (which now dispatches to the tracers); in
+//    DRAT-only mode the technique is simply skipped, which is
+//    sound and only loses preprocessing strength.
 //  * Variable activation is eager: there is no 'imports' list in this
 //    port, so a newly internalized variable is marked active (the
 //    C++ 'mark_declared' + 'mark_active' pair folded into one step;
@@ -812,6 +830,149 @@ fn solver_copy_flags(this: &Internal, other: &mut Internal) {
         this_flags.copy(other.flags_mut(other_ilit));
     }
     other.ervars = this.ervars.clone();
+}
+
+/*------------------------------------------------------------------------*/
+// Proof tracing: private copies of 'Internal::new_proof_on_demand',
+// 'Internal::resize_unit_clause_idx', 'Internal::force_lrat',
+// 'Internal::connect_proof_tracer (FileTracer *)' and
+// 'Internal::trace' from legacy/src/proof.cpp, plus
+// 'Internal::reserve_ids' from legacy/src/internal.cpp.  The
+// 'Proof' object and its tracers are boxed allocations owned by
+// the 'Solver' (freed in 'Solver::drop', following the
+// 'ExtendState' precedent in 'Solver::new').
+
+fn solver_new_proof_on_demand(internal: *mut Internal) -> *mut crate::proof::Proof {
+    unsafe {
+        if (*internal).proof == 0 {
+            crate::LOG!("connecting proof to internal solver");
+            let proof = Box::new(crate::proof::Proof::new(internal));
+            (*internal).proof = Box::into_raw(proof) as usize;
+        }
+        (*internal).proof as *mut crate::proof::Proof
+    }
+}
+
+fn solver_resize_unit_clause_idx(internal: &mut Internal) {
+    let new_vsize = if internal.vsize > 0 {
+        2 * internal.vsize
+    } else {
+        1 + internal.max_var.max(0) as usize
+    };
+    if internal.unit_clauses_idx.len() < 2 * new_vsize {
+        internal.unit_clauses_idx.resize(2 * new_vsize, 0);
+    }
+}
+
+fn solver_force_lrat(internal: &mut Internal) {
+    if internal.lrat {
+        return;
+    }
+    assert!(internal.proof != 0);
+    internal.lrat = true;
+}
+
+/// ('Internal::connect_proof_tracer (FileTracer *)' in
+/// legacy/src/proof.cpp.)
+fn solver_connect_file_tracer(
+    internal_ptr: *mut Internal,
+    tracer: crate::tracer::AnyTracer,
+    antecedents: bool,
+    finalize_clauses: bool,
+) -> usize {
+    let proof_ptr = solver_new_proof_on_demand(internal_ptr);
+    let ptr = Box::into_raw(Box::new(tracer)) as usize;
+    unsafe {
+        let internal = &mut *internal_ptr;
+        if antecedents {
+            solver_force_lrat(internal);
+        }
+        if finalize_clauses {
+            internal.frat = true;
+        }
+        solver_resize_unit_clause_idx(internal);
+        // 'tracer->connect_internal (this)' happened at
+        // construction in 'solver_trace_proof_output' below.
+        (*proof_ptr).connect(ptr);
+        (*proof_ptr).file_tracers.push(ptr);
+        internal.file_tracers.push(ptr);
+    }
+    ptr
+}
+
+/// ('Internal::trace' in legacy/src/proof.cpp: connect the file
+/// tracer selected by the proof-format options.)
+fn solver_trace_proof_output(
+    internal_ptr: *mut Internal,
+    file: *mut crate::tracer::ProofOutput,
+) {
+    let (binary, veripb, frat, lrat, idrup, lidrup) = unsafe {
+        let opts = &(*internal_ptr).opts;
+        (
+            opts.binary != 0,
+            opts.veripb,
+            opts.frat,
+            opts.lrat,
+            opts.idrup,
+            opts.lidrup,
+        )
+    };
+    if veripb != 0 {
+        crate::LOG!("PROOF connecting VeriPB tracer");
+        let antecedents = veripb == 1 || veripb == 2;
+        let deletions = veripb == 2 || veripb == 4;
+        let tracer = crate::tracer::AnyTracer::Veripb(Box::new(
+            crate::veripbtracer::VeripbTracer::new(
+                internal_ptr,
+                file,
+                binary,
+                antecedents,
+                deletions,
+            ),
+        ));
+        solver_connect_file_tracer(internal_ptr, tracer, antecedents, false);
+    } else if frat != 0 {
+        crate::LOG!("PROOF connecting FRAT tracer");
+        let antecedents = frat == 1;
+        let tracer = crate::tracer::AnyTracer::Frat(Box::new(
+            crate::frattracer::FratTracer::new(internal_ptr, file, binary, antecedents),
+        ));
+        solver_connect_file_tracer(internal_ptr, tracer, antecedents, true);
+    } else if lrat != 0 {
+        crate::LOG!("PROOF connecting LRAT tracer");
+        let tracer = crate::tracer::AnyTracer::Lrat(Box::new(
+            crate::lrattracer::LratTracer::new(internal_ptr, file, binary),
+        ));
+        solver_connect_file_tracer(internal_ptr, tracer, true, false);
+    } else if idrup != 0 {
+        crate::LOG!("PROOF connecting IDRUP tracer");
+        let tracer = crate::tracer::AnyTracer::Idrup(Box::new(
+            crate::idruptracer::IdrupTracer::new(internal_ptr, file, binary),
+        ));
+        solver_connect_file_tracer(internal_ptr, tracer, true, false);
+    } else if lidrup != 0 {
+        crate::LOG!("PROOF connecting LIDRUP tracer");
+        let tracer = crate::tracer::AnyTracer::Lidrup(Box::new(
+            crate::lidruptracer::LidrupTracer::new(internal_ptr, file, binary),
+        ));
+        solver_connect_file_tracer(internal_ptr, tracer, true, false);
+    } else {
+        crate::LOG!("PROOF connecting DRAT tracer");
+        let tracer = crate::tracer::AnyTracer::Drat(Box::new(
+            crate::drattracer::DratTracer::new(internal_ptr, file, binary),
+        ));
+        solver_connect_file_tracer(internal_ptr, tracer, false, false);
+    }
+}
+
+/// Whether the back file tracer exists and is closed.
+fn solver_proof_trace_closed(internal: &Internal) -> bool {
+    match internal.file_tracers.last() {
+        Some(&t) => {
+            t != 0 && unsafe { (*(t as *mut crate::tracer::AnyTracer)).closed() }
+        }
+        None => false,
+    }
 }
 
 impl Default for Solver {
@@ -2141,6 +2302,144 @@ impl Solver {
                 || self.state == State::Inconclusive
         );
     }
+
+    /*------------------------------------------------------------------*/
+    // Proof tracing ('Solver::trace_proof'/'flush_proof_trace'/
+    // 'close_proof_trace' in legacy/src/solver.cpp, delegating to
+    // 'Internal::trace'/'flush_trace'/'close_trace' in
+    // legacy/src/proof.cpp).  The tracer format is selected by the
+    // 'veripb'/'frat'/'lrat'/'idrup'/'lidrup' options (default
+    // DRAT) and 'binary' selects the binary encoding, exactly as
+    // in 'Internal::trace'.
+    //
+    // Deviations: there is no 'FILE*' variant (the Rust equivalent
+    // of 'trace_proof (stdout, "<stdout>")' is
+    // 'trace_proof_stdout'); a failed file open returns 'false'
+    // without connecting a tracer (upstream connects a null-file
+    // tracer); 'flush_proof_trace'/'close_proof_trace' on an
+    // already closed trace are no-ops instead of the upstream
+    // 'REQUIRE' abort, so the stand-alone application can close
+    // idempotently on all exit paths.
+
+    /// Open 'path' for writing and connect the proof tracer
+    /// selected by the proof-format options.  Returns 'false' if
+    /// the file cannot be opened.
+    pub fn trace_proof(&mut self, path: &str) -> bool {
+        self.require_valid();
+        assert!(
+            self.state == State::Configuring,
+            "can only start proof tracing to '{}' right after initialization",
+            path
+        );
+        assert!(
+            self.internal_ref().file_tracers.is_empty()
+                || !solver_proof_trace_closed(self.internal_ref()),
+            "proof trace already closed"
+        );
+        let output = match crate::tracer::ProofOutput::new_path(path) {
+            Some(o) => o,
+            None => return false,
+        };
+        let file_ptr = Box::into_raw(Box::new(output));
+        solver_trace_proof_output(self.internal, file_ptr);
+        true
+    }
+
+    /// Connect the proof tracer writing to '<stdout>' (the Rust
+    /// equivalent of upstream 'trace_proof (stdout, "<stdout>")').
+    pub fn trace_proof_stdout(&mut self) -> bool {
+        self.require_valid();
+        assert!(
+            self.state == State::Configuring,
+            "can only start proof tracing to '<stdout>' right after initialization"
+        );
+        assert!(
+            self.internal_ref().file_tracers.is_empty()
+                || !solver_proof_trace_closed(self.internal_ref()),
+            "proof trace already closed"
+        );
+        let output = crate::tracer::ProofOutput::new_stdout("<stdout>");
+        let file_ptr = Box::into_raw(Box::new(output));
+        solver_trace_proof_output(self.internal, file_ptr);
+        true
+    }
+
+    /// Flush the proof trace file(s) ('Internal::flush_trace').
+    /// Can be called multiple times; a no-op if already closed.
+    pub fn flush_proof_trace(&mut self, print: bool) {
+        self.require_valid();
+        assert!(
+            !self.internal_ref().file_tracers.is_empty(),
+            "proof is not traced"
+        );
+        if solver_proof_trace_closed(self.internal_ref()) {
+            return;
+        }
+        let tracers = self.internal_ref().file_tracers.clone();
+        for t in tracers {
+            if t != 0 {
+                unsafe {
+                    let tracer = &mut *(t as *mut crate::tracer::AnyTracer);
+                    if !tracer.closed() {
+                        tracer.flush(print);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Close the proof trace file(s) ('Internal::close_trace').
+    /// A second call is a no-op (see the deviation note above).
+    pub fn close_proof_trace(&mut self, print: bool) {
+        self.require_valid();
+        assert!(
+            !self.internal_ref().file_tracers.is_empty(),
+            "proof is not traced"
+        );
+        if solver_proof_trace_closed(self.internal_ref()) {
+            return;
+        }
+        let tracers = self.internal_ref().file_tracers.clone();
+        for t in tracers {
+            if t != 0 {
+                unsafe {
+                    let tracer = &mut *(t as *mut crate::tracer::AnyTracer);
+                    if !tracer.closed() {
+                        tracer.close(print);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether a proof trace is currently connected and not yet
+    /// closed (helper for the stand-alone application).
+    pub fn proof_trace_open(&self) -> bool {
+        !self.internal.is_null()
+            && !self.internal_ref().file_tracers.is_empty()
+            && !solver_proof_trace_closed(self.internal_ref())
+    }
+
+    /// ('Internal::reserve_ids' in legacy/src/internal.cpp: reserve
+    /// clause ids 1..='number' for the original clauses and notify
+    /// the tracers with 'begin_proof'.)  Called by the DIMACS
+    /// parser after reading the 'p cnf' header, as upstream.
+    pub fn reserve_ids(&mut self, number: i64) {
+        self.require_valid();
+        assert!(number >= 0, "reserving {} ids", number);
+        let internal = self.internal_mut();
+        assert_eq!(internal.clause_id, 0);
+        assert_eq!(internal.reserved_ids, 0);
+        assert_eq!(internal.original_id, 0);
+        internal.clause_id = number;
+        internal.reserved_ids = number;
+        if internal.proof != 0 {
+            let proof = internal.proof as *mut crate::proof::Proof;
+            unsafe {
+                (*proof).begin_proof(number);
+            }
+        }
+    }
 }
 
 /// Call 'Internal::print_tier_usage_statistics' through a helper so
@@ -2189,6 +2488,37 @@ impl Drop for Solver {
                     internal.external as *mut crate::extend::ExtendState,
                 ));
                 internal.external = 0;
+            }
+            // Free the proof object and its tracers (owned by this
+            // 'Solver', cf. 'trace_proof'), closing any still-open
+            // proof file first.  This guarantees the proof file is
+            // flushed/closed on every exit path, including early
+            // application errors that never reach
+            // 'close_proof_trace'.  As in 'Internal::~Internal' in
+            // C++ ('delete proof' deletes the tracers and their
+            // files).
+            if internal.proof != 0 {
+                let proof_ptr = internal.proof as *mut crate::proof::Proof;
+                internal.proof = 0;
+                let mut tracer_ptrs = (*proof_ptr).tracers.clone();
+                for t in internal.file_tracers.clone() {
+                    // 'file_tracers' entries are the same allocations
+                    // as those in 'proof.tracers'.
+                    let tracer = &mut *(t as *mut crate::tracer::AnyTracer);
+                    if !tracer.closed() {
+                        tracer.close(false);
+                    }
+                    if !tracer_ptrs.contains(&t) {
+                        tracer_ptrs.push(t);
+                    }
+                }
+                for t in tracer_ptrs {
+                    if t != 0 {
+                        drop(Box::from_raw(t as *mut crate::tracer::AnyTracer));
+                    }
+                }
+                internal.file_tracers.clear();
+                drop(Box::from_raw(proof_ptr));
             }
         }
         unsafe {
@@ -2664,6 +2994,269 @@ mod tests {
         solver.clause(&[1]);
         solver.clause(&[-3]);
         assert_eq!(solver.solve(), 20);
+    }
+
+    /*------------------------------------------------------------------*/
+    // Proof tracing tests.  The DRAT checker below is a small
+    // independent RUP/RAT checker (not part of the solver): it
+    // starts from the CNF clauses, applies proof additions
+    // (a clause must be RUP, or RAT on one of its literals) and
+    // deletions ('d' lines), and requires a derived empty clause.
+
+    fn drat_rup(clauses: &[Vec<i32>], clause: &[i32]) -> bool {
+        // Assume all literals of 'clause' are false, unit-propagate.
+        let mut assign: Vec<i8> = vec![0; 1024];
+        let idx = |lit: i32| lit.unsigned_abs() as usize;
+        for &lit in clause {
+            let i = idx(lit);
+            if i >= assign.len() {
+                assign.resize(i + 1, 0);
+            }
+            assign[i] = if lit > 0 { -1 } else { 1 };
+        }
+        loop {
+            let mut changed = false;
+            for c in clauses {
+                let mut unassigned: Vec<i32> = Vec::new();
+                let mut all_false = true;
+                for &lit in c {
+                    let i = idx(lit);
+                    let v = if i < assign.len() { assign[i] } else { 0 };
+                    let lit_val = if lit > 0 { v } else { -v };
+                    if lit_val > 0 {
+                        all_false = false;
+                        break;
+                    } else if lit_val == 0 {
+                        all_false = false;
+                        unassigned.push(lit);
+                    }
+                }
+                if all_false {
+                    return true; // conflict
+                }
+                if unassigned.len() == 1 {
+                    let lit = unassigned[0];
+                    let i = idx(lit);
+                    if i >= assign.len() {
+                        assign.resize(i + 1, 0);
+                    }
+                    assign[i] = if lit > 0 { 1 } else { -1 };
+                    changed = true;
+                }
+            }
+            if !changed {
+                return false;
+            }
+        }
+    }
+
+    fn drat_rat(clauses: &[Vec<i32>], clause: &[i32]) -> bool {
+        if drat_rup(clauses, clause) {
+            return true;
+        }
+        for &lit in clause {
+            let mut ok = true;
+            for d in clauses {
+                if !d.contains(&-lit) {
+                    continue;
+                }
+                let mut resolvent: Vec<i32> = clause
+                    .iter()
+                    .copied()
+                    .filter(|&l| l != lit)
+                    .collect();
+                for &l in d.iter().filter(|&&l| l != -lit) {
+                    if !resolvent.contains(&l) {
+                        resolvent.push(l);
+                    }
+                }
+                let taut = resolvent.iter().any(|&l| resolvent.contains(&-l));
+                if !taut && !drat_rup(clauses, &resolvent) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn drat_check(cnf: &[Vec<i32>], proof: &str) -> bool {
+        let mut clauses: Vec<Vec<i32>> = cnf.to_vec();
+        let mut derived_empty = false;
+        for line in proof.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (is_delete, rest) = if let Some(r) = line.strip_prefix("d ") {
+                (true, r)
+            } else {
+                (false, line)
+            };
+            let nums: Vec<i32> = rest
+                .split_whitespace()
+                .map(|t| t.parse::<i32>().expect("bad DRAT token"))
+                .collect();
+            assert_eq!(nums.last(), Some(&0), "proof line lacks 0: {}", line);
+            let clause = &nums[..nums.len() - 1];
+            if is_delete {
+                if let Some(pos) = clauses.iter().position(|c| {
+                    c.len() == clause.len()
+                        && clause.iter().all(|l| c.contains(l))
+                }) {
+                    clauses.remove(pos);
+                }
+            } else {
+                if clause.is_empty() {
+                    derived_empty = drat_rat(&clauses, clause);
+                } else if !drat_rat(&clauses, clause) {
+                    return false;
+                }
+                clauses.push(clause.to_vec());
+            }
+        }
+        derived_empty
+    }
+
+    fn proof_tmp_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "cadical_solver_proof_{}_{}.drat",
+            tag,
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn test_trace_proof_drat_units_conflict() {
+        let path = proof_tmp_path("units");
+        let _ = std::fs::remove_file(&path);
+        let mut solver = Solver::new();
+        assert!(solver.set("binary", 0));
+        assert!(solver.trace_proof(path.to_str().unwrap()));
+        assert!(solver.proof_trace_open());
+        solver.clause(&[1]);
+        solver.clause(&[-1]);
+        assert_eq!(solver.solve(), 20);
+        // Flushing multiple times and closing (twice) is allowed
+        // by this port's 'close_proof_trace' (upstream aborts on a
+        // second close; see the deviation note in 'trace_proof').
+        solver.flush_proof_trace(false);
+        solver.flush_proof_trace(false);
+        solver.close_proof_trace(false);
+        solver.close_proof_trace(false);
+        assert!(!solver.proof_trace_open());
+        let text = std::fs::read_to_string(&path).unwrap();
+        let last = text.lines().filter(|l| !l.trim().is_empty()).last().unwrap();
+        assert_eq!(last.trim(), "0", "proof: {:?}", text);
+        assert!(
+            drat_check(&[vec![1], vec![-1]], &text),
+            "DRAT proof does not check: {:?}",
+            text
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_trace_proof_drat_pigeonhole3() {
+        // 3 pigeons, 2 holes: x(p,h) = 2*p + h + 1.
+        let path = proof_tmp_path("php32");
+        let _ = std::fs::remove_file(&path);
+        let npigeons = 3i32;
+        let nholes = 2i32;
+        let var = |p: i32, h: i32| p * nholes + h + 1;
+        let mut cnf: Vec<Vec<i32>> = Vec::new();
+        for p in 0..npigeons {
+            cnf.push((0..nholes).map(|h| var(p, h)).collect());
+        }
+        for h in 0..nholes {
+            for p in 0..npigeons {
+                for q in (p + 1)..npigeons {
+                    cnf.push(vec![-var(p, h), -var(q, h)]);
+                }
+            }
+        }
+        let mut solver = Solver::new();
+        assert!(solver.set("binary", 0));
+        assert!(solver.trace_proof(path.to_str().unwrap()));
+        for clause in &cnf {
+            solver.clause(clause);
+        }
+        assert_eq!(solver.solve(), 20);
+        solver.close_proof_trace(false);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let last = text.lines().filter(|l| !l.trim().is_empty()).last().unwrap();
+        assert_eq!(last.trim(), "0", "proof: {:?}", text);
+        assert!(
+            drat_check(&cnf, &text),
+            "DRAT proof does not check: {:?}",
+            text
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_trace_proof_open_failure() {
+        let mut solver = Solver::new();
+        assert!(!solver.trace_proof("/nonexistent-dir-proof-xyz/x.drat"));
+        assert!(!solver.proof_trace_open());
+        solver.clause(&[1]);
+        solver.clause(&[-1]);
+        assert_eq!(solver.solve(), 20);
+    }
+
+    #[test]
+    fn test_trace_proof_lrat_structure_units_conflict() {
+        // Structural check only (see the LRAT gap notes in
+        // 'lrattracer.rs'): every line is '<id> <lits> 0 <chain> 0',
+        // ids are positive, and the last line derives the empty
+        // clause.  Original clauses are implicit in LRAT.
+        let path = proof_tmp_path("lrat_units");
+        let _ = std::fs::remove_file(&path);
+        let path_str = {
+            let p = path.to_str().unwrap().to_string();
+            p
+        };
+        let mut solver = Solver::new();
+        assert!(solver.set("binary", 0));
+        assert!(solver.set("lrat", 1));
+        assert!(solver.trace_proof(&path_str));
+        solver.clause(&[1]);
+        solver.clause(&[-1]);
+        assert_eq!(solver.solve(), 20);
+        solver.close_proof_trace(false);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.trim().is_empty(), "empty LRAT proof");
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let nums: Vec<i64> = line
+                .split_whitespace()
+                .map(|t| t.parse::<i64>().expect("bad LRAT token"))
+                .collect();
+            assert!(nums.len() >= 4, "LRAT line too short: {}", line);
+            assert!(nums[0] > 0, "LRAT id not positive: {}", line);
+            // Find the clause-terminating 0 after the id.
+            let zpos = nums[1..]
+                .iter()
+                .position(|&v| v == 0)
+                .expect("LRAT line lacks clause 0")
+                + 1;
+            assert_eq!(nums.last(), Some(&0), "LRAT line lacks final 0");
+            let _ = zpos;
+        }
+        let last = text.lines().filter(|l| !l.trim().is_empty()).last().unwrap();
+        let nums: Vec<i64> = last
+            .split_whitespace()
+            .map(|t| t.parse::<i64>().unwrap())
+            .collect();
+        // Empty clause: '<id> 0 ... 0'.
+        assert_eq!(nums[1], 0, "last LRAT line not empty clause: {}", last);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

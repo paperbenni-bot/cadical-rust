@@ -137,3 +137,340 @@ impl TracerTrait for IdrupTracer {}
 impl TracerTrait for LidrupTracer {}
 impl TracerTrait for LratTracer {}
 impl TracerTrait for VeripbTracer {}
+
+/*------------------------------------------------------------------------*/
+// Proof output sink ('File' in legacy/src/file.hpp, write side only).
+//
+// The Rust 'crate::file::File' wraps a plain 'std::fs::File' and has
+// no buffered writer and no stdout representation, so the proof
+// tracers use this small buffered sink instead (path or stdout).
+// Deviation from upstream: bytes are written through a 'BufWriter'
+// (upstream 'File' writes through buffered 'FILE*'), which matches
+// the observable content; 'close' flushes and drops the writer and
+// marks the sink closed, like 'File::close'.
+
+pub struct ProofOutput {
+    writer: Option<std::io::BufWriter<Box<dyn std::io::Write>>>,
+    name: String,
+    bytes_count: u64,
+    stdout: bool,
+}
+
+impl ProofOutput {
+    pub fn new_path(path: &str) -> Option<Self> {
+        let f = std::fs::File::create(path).ok()?;
+        Some(ProofOutput {
+            writer: Some(std::io::BufWriter::new(Box::new(f))),
+            name: path.to_string(),
+            bytes_count: 0,
+            stdout: false,
+        })
+    }
+
+    pub fn new_stdout(name: &str) -> Self {
+        ProofOutput {
+            writer: Some(std::io::BufWriter::new(Box::new(
+                std::io::stdout(),
+            ))),
+            name: name.to_string(),
+            bytes_count: 0,
+            stdout: true,
+        }
+    }
+
+    pub fn closed(&self) -> bool {
+        self.writer.is_none()
+    }
+
+    pub fn is_stdout(&self) -> bool {
+        self.stdout
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes_count
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn put_byte(&mut self, b: u8) {
+        use std::io::Write;
+        if let Some(w) = self.writer.as_mut() {
+            if w.write_all(&[b]).is_ok() {
+                self.bytes_count += 1;
+            }
+        }
+    }
+
+    pub fn put_str(&mut self, s: &str) {
+        use std::io::Write;
+        if let Some(w) = self.writer.as_mut() {
+            if w.write_all(s.as_bytes()).is_ok() {
+                self.bytes_count += s.len() as u64;
+            }
+        }
+    }
+
+    pub fn put_int(&mut self, v: i32) {
+        let s = v.to_string();
+        self.put_str(&s);
+    }
+
+    pub fn put_i64(&mut self, v: i64) {
+        let s = v.to_string();
+        self.put_str(&s);
+    }
+
+    pub fn flush(&mut self) {
+        use std::io::Write;
+        if let Some(w) = self.writer.as_mut() {
+            let _ = w.flush();
+        }
+    }
+
+    pub fn close(&mut self) {
+        use std::io::Write;
+        if let Some(mut w) = self.writer.take() {
+            let _ = w.flush();
+        }
+    }
+}
+
+/// Whether proof statistics should be printed for 'close'/'flush'
+/// ('File::close' in legacy/src/file.cpp): quiet suppresses, verbose
+/// forces, otherwise the caller's 'print' argument decides.
+pub fn proof_print_enabled(internal: *mut Internal, print: bool) -> bool {
+    if internal.is_null() {
+        return print;
+    }
+    unsafe {
+        if (*internal).opts.quiet != 0 {
+            false
+        } else if (*internal).opts.verbose > 0 {
+            true
+        } else {
+            print
+        }
+    }
+}
+
+/// Print a proof-tracer message ('MSG' in C++): internal prefix,
+/// suppressed when quiet.
+pub fn proof_message(internal: *mut Internal, text: &str) {
+    if internal.is_null() {
+        println!("c {}", text);
+        return;
+    }
+    unsafe {
+        if (*internal).opts.quiet != 0 {
+            return;
+        }
+        let prefix = (*internal).prefix.clone();
+        println!("{}{}", prefix, text);
+    }
+}
+
+/*------------------------------------------------------------------------*/
+// Type-erased proof tracer dispatch.
+//
+// Upstream 'Proof' holds 'Tracer*' pointers and virtual dispatch
+// picks the concrete file tracer ('Internal::trace' in
+// legacy/src/proof.cpp).  In this port 'Proof::tracers' holds
+// 'usize' pointers to boxed 'AnyTracer' values (allocated by
+// 'Solver::trace_proof' in solver.rs and freed in 'Solver::drop');
+// this enum performs the dispatch.  Each concrete tracer implements
+// the methods below as inherent methods ported from its C++ class.
+
+pub enum AnyTracer {
+    Drat(Box<DratTracer>),
+    Lrat(Box<LratTracer>),
+    Frat(Box<FratTracer>),
+    Lidrup(Box<LidrupTracer>),
+    Idrup(Box<IdrupTracer>),
+    Veripb(Box<VeripbTracer>),
+}
+
+impl AnyTracer {
+    pub fn closed(&self) -> bool {
+        match self {
+            AnyTracer::Drat(t) => t.closed(),
+            AnyTracer::Lrat(t) => t.closed(),
+            AnyTracer::Frat(t) => t.closed(),
+            AnyTracer::Lidrup(t) => t.closed(),
+            AnyTracer::Idrup(t) => t.closed(),
+            AnyTracer::Veripb(t) => t.closed(),
+        }
+    }
+
+    pub fn close(&mut self, print: bool) {
+        match self {
+            AnyTracer::Drat(t) => t.close(print),
+            AnyTracer::Lrat(t) => t.close(print),
+            AnyTracer::Frat(t) => t.close(print),
+            AnyTracer::Lidrup(t) => t.close(print),
+            AnyTracer::Idrup(t) => t.close(print),
+            AnyTracer::Veripb(t) => t.close(print),
+        }
+    }
+
+    pub fn flush(&mut self, print: bool) {
+        match self {
+            AnyTracer::Drat(t) => t.flush(print),
+            AnyTracer::Lrat(t) => t.flush(print),
+            AnyTracer::Frat(t) => t.flush(print),
+            AnyTracer::Lidrup(t) => t.flush(print),
+            AnyTracer::Idrup(t) => t.flush(print),
+            AnyTracer::Veripb(t) => t.flush(print),
+        }
+    }
+
+    pub fn add_original_clause(
+        &mut self,
+        id: i64,
+        _redundant: bool,
+        clause: &[i32],
+        restored: bool,
+    ) {
+        match self {
+            AnyTracer::Drat(t) => t.add_original_clause(id, clause, restored),
+            AnyTracer::Lrat(t) => t.add_original_clause(id, clause, restored),
+            AnyTracer::Frat(t) => t.add_original_clause(id, clause, restored),
+            AnyTracer::Lidrup(t) => t.add_original_clause(id, clause, restored),
+            AnyTracer::Idrup(t) => t.add_original_clause(id, clause, restored),
+            AnyTracer::Veripb(t) => t.add_original_clause(id, clause, restored),
+        }
+    }
+
+    pub fn add_derived_clause(
+        &mut self,
+        id: i64,
+        redundant: bool,
+        witness: i32,
+        clause: &[i32],
+        chain: &[i64],
+    ) {
+        match self {
+            AnyTracer::Drat(t) => t.add_derived_clause(id, clause),
+            AnyTracer::Lrat(t) => t.add_derived_clause(id, clause, chain),
+            AnyTracer::Frat(t) => t.add_derived_clause(id, clause, chain),
+            AnyTracer::Lidrup(t) => t.add_derived_clause(id, clause, chain),
+            AnyTracer::Idrup(t) => t.add_derived_clause(id, clause, chain),
+            AnyTracer::Veripb(t) => t.add_derived_clause(id, redundant, witness, clause, chain),
+        }
+    }
+
+    pub fn delete_clause(&mut self, id: i64, redundant: bool, clause: &[i32]) {
+        match self {
+            AnyTracer::Drat(t) => t.delete_clause(id, clause),
+            AnyTracer::Lrat(t) => t.delete_clause(id, clause),
+            AnyTracer::Frat(t) => t.delete_clause(id, clause),
+            AnyTracer::Lidrup(t) => t.delete_clause(id, clause),
+            AnyTracer::Idrup(t) => t.delete_clause(id, redundant, clause),
+            AnyTracer::Veripb(t) => t.delete_clause(id, redundant, clause),
+        }
+    }
+
+    pub fn weaken_minus(&mut self, id: i64, clause: &[i32]) {
+        match self {
+            AnyTracer::Drat(_) => {}
+            AnyTracer::Lrat(_) => {}
+            AnyTracer::Frat(_) => {}
+            AnyTracer::Lidrup(t) => t.weaken_minus(id, clause),
+            AnyTracer::Idrup(t) => t.weaken_minus(id, clause),
+            AnyTracer::Veripb(t) => t.weaken_minus(id, clause),
+        }
+    }
+
+    pub fn strengthen(&mut self, id: i64) {
+        match self {
+            AnyTracer::Veripb(t) => t.strengthen(id),
+            _ => {}
+        }
+    }
+
+    pub fn finalize_clause(&mut self, id: i64, clause: &[i32]) {
+        if let AnyTracer::Frat(t) = self {
+            t.finalize_clause(id, clause);
+        }
+    }
+
+    pub fn begin_proof(&mut self, id: i64) {
+        match self {
+            AnyTracer::Lrat(t) => t.begin_proof(id),
+            AnyTracer::Veripb(t) => t.begin_proof(id),
+            _ => {}
+        }
+    }
+
+    pub fn report_status(&mut self, status: i32, id: i64) {
+        match self {
+            AnyTracer::Drat(t) => t.report_status(status, id),
+            AnyTracer::Lrat(t) => t.report_status(status, id),
+            AnyTracer::Frat(_) => {}
+            AnyTracer::Lidrup(t) => t.report_status(status, id),
+            AnyTracer::Idrup(t) => t.report_status(status, id),
+            AnyTracer::Veripb(t) => t.report_status(status, id),
+        }
+    }
+
+    pub fn solve_query(&mut self) {
+        match self {
+            AnyTracer::Lidrup(t) => t.solve_query(),
+            AnyTracer::Idrup(t) => t.solve_query(),
+            _ => {}
+        }
+    }
+
+    pub fn add_assumption(&mut self, lit: i32) {
+        match self {
+            AnyTracer::Lidrup(t) => t.add_assumption(lit),
+            AnyTracer::Idrup(t) => t.add_assumption(lit),
+            _ => {}
+        }
+    }
+
+    pub fn add_constraint(&mut self, _clause: &[i32]) {
+        // No file tracer in upstream overrides 'add_constraint'.
+    }
+
+    pub fn reset_assumptions(&mut self) {
+        match self {
+            AnyTracer::Lidrup(t) => t.reset_assumptions(),
+            AnyTracer::Idrup(t) => t.reset_assumptions(),
+            _ => {}
+        }
+    }
+
+    pub fn add_assumption_clause(&mut self, id: i64, clause: &[i32], chain: &[i64]) {
+        match self {
+            AnyTracer::Lidrup(t) => t.add_assumption_clause(id, clause, chain),
+            AnyTracer::Idrup(t) => t.add_assumption_clause(id, clause, chain),
+            _ => {}
+        }
+    }
+
+    pub fn conclude_unsat(&mut self, _con: ConclusionType, conclusion: &[i64]) {
+        match self {
+            AnyTracer::Lidrup(t) => t.conclude_unsat(conclusion),
+            AnyTracer::Idrup(t) => t.conclude_unsat(conclusion),
+            _ => {}
+        }
+    }
+
+    pub fn conclude_sat(&mut self, model: &[i32]) {
+        match self {
+            AnyTracer::Lidrup(t) => t.conclude_sat(model),
+            AnyTracer::Idrup(t) => t.conclude_sat(model),
+            _ => {}
+        }
+    }
+
+    pub fn conclude_unknown(&mut self, trail: &[i32]) {
+        match self {
+            AnyTracer::Lidrup(t) => t.conclude_unknown(trail),
+            AnyTracer::Idrup(t) => t.conclude_unknown(trail),
+            _ => {}
+        }
+    }
+}

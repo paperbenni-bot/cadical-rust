@@ -20,13 +20,19 @@
 //    legacy/src/parse.cpp.  The whole input (file or stdin) is
 //    slurped into memory first instead of being streamed
 //    character by character, unlike the C++ `File`.
-//  * DRAT/LRAT proof tracing is NOT implemented: the proof
-//    tracers (src/proof.rs, src/drattracer.rs, ...) are stubs in
-//    this port, so there is nothing honest to write.  Specifying
-//    a proof file (or a proof on stdout) is therefore an error
-//    (return code 1 with a clear message) instead of producing
-//    an empty/fake proof.  `Solver::close_proof_trace` and the
-//    "closing proof" section are unreachable for that reason.
+//  * DRAT/LRAT/FRAT/LIDRUP/IDRUP/VeriPB proof tracing is
+//    implemented through `Solver::trace_proof` (see src/solver.rs
+//    and the header of src/proof.rs for the remaining gaps from
+//    missing streamed proof calls in other modules; the DRAT
+//    tracer replays database clauses at the end, see
+//    src/drattracer.rs).  A positional proof argument (or '-'
+//    for stdout) opens the trace before parsing and closes it in
+//    the "closing proof" section after solving (`-` as the proof
+//    on stdout forces non-binary output on a terminal, as
+//    upstream); `app_error` also closes an open trace so early
+//    exits flush/close the proof file.  `mobical` proof calls
+//    remain counted no-ops there (src/mobical.rs is out of scope
+//    for proof tracing).
 //  * `-r <solution>`: the solution file is parsed and checked
 //    against the original clauses here (the clauses are kept in
 //    memory when `-r` is given), and the solution is stored in
@@ -766,13 +772,15 @@ impl<'a> DimacsParser<'a> {
                 ),
             );
 
-            // C++ also calls `internal->reserve_ids (clauses)`;
-            // there is no counterpart in the Rust port.
+            // `internal->reserve_ids (clauses)` in C++.
             self.solver.transition_to_steady_state();
             if vars != 0 {
                 self.solver.resize(vars);
                 declared = vars;
             }
+            self.solver.reserve_ids(
+                clauses_declared.min(i64::MAX as u64) as i64
+            );
         } else if ch == 'i' as i32 {
             found_inccnf_header = true;
             self.input.parse_string("nccnf", 'i')?;
@@ -1630,6 +1638,14 @@ impl App {
     /// `Solver::error`; here we print the same
     /// `cadical: error: ...` line and return 1 (see header).
     fn app_error(&mut self, text: String) -> i32 {
+        // Flush/close an open proof trace on every error path
+        // (upstream exits through 'Solver::error', whose
+        // destructor closes the proof file).
+        if let Some(solver) = &mut self.solver {
+            if solver.proof_trace_open() {
+                solver.close_proof_trace(false);
+            }
+        }
         Signal::reset();
         let _ = std::io::stdout().flush();
         let _ = writeln!(std::io::stderr(), "cadical: error: {}", text);
@@ -2213,19 +2229,49 @@ impl App {
             self.section("proof tracing");
         }
         if proof_specified {
-            // C++ `solver->trace_proof (...)` here.  Proof
-            // tracing is not ported in Rust (see the header
-            // comment), so this is an honest error rather
-            // than an empty proof file.
-            let where_ = match &proof_path {
-                Some(p) => format!("'{}'", p),
-                None => "'<stdout>'".to_string(),
-            };
-            return self.app_error(format!(
-                "writing a DRAT proof to {} is not yet implemented \
-                 in the Rust port (proof tracing is not ported)",
-                where_
-            ));
+            if let Some(p) = &proof_path {
+                if !self.solver_mut().trace_proof(p) {
+                    return self.app_error(format!(
+                        "can not open and write proof trace to '{}'",
+                        p
+                    ));
+                }
+                self.message(&format!(
+                    "writing {} proof trace to {}'{}'{}",
+                    if self.get("binary") != 0 {
+                        "binary"
+                    } else {
+                        "non-binary"
+                    },
+                    code_green(),
+                    p,
+                    code_normal()
+                ));
+            } else {
+                // Proof on '<stdout>' ('-' as proof argument), as
+                // in cadical.cpp: force non-binary on a terminal.
+                let force_binary =
+                    unsafe { isatty(1) } != 0 && self.get("binary") != 0;
+                if force_binary {
+                    self.set("binary", 0);
+                }
+                self.message(&format!(
+                    "writing {} proof trace to {}'<stdout>'{}",
+                    if self.get("binary") != 0 {
+                        "binary"
+                    } else {
+                        "non-binary"
+                    },
+                    code_green(),
+                    code_normal()
+                ));
+                if force_binary {
+                    self.message(
+                        "connected to terminal thus non-binary proof forced",
+                    );
+                }
+                self.solver_mut().trace_proof_stdout();
+            }
         } else {
             self.verbose_message(1, "will not generate nor write DRAT proof");
         }
@@ -2477,8 +2523,11 @@ impl App {
             res = self.solver_mut().solve();
         }
 
-        // "closing proof" is unreachable: proof tracing is
-        // rejected above (see the header comment).
+        if proof_specified {
+            self.section("closing proof");
+            let print = self.get("quiet") == 0;
+            self.solver_mut().close_proof_trace(print);
+        }
 
         if let Some(p) = output_path.clone() {
             self.section("writing output");
@@ -2785,17 +2834,51 @@ mod tests {
     }
 
     #[test]
-    fn proof_file_is_an_honest_error() {
-        // Proof tracing is not ported (see file header), so a
-        // proof argument must fail clearly, not produce a
-        // fake/empty proof.
-        let cnf = write_tmp("proof", SAT_CNF);
+    fn proof_file_unsat_writes_drat_ending_in_empty_clause() {
+        // `--no-binary` for a readable text DRAT proof; the last
+        // proof line must be the empty clause and the solver must
+        // report UNSAT (20), with the proof file closed/flushed
+        // before `main` returns.
+        let cnf = write_tmp("proof", "p cnf 1 2\n1 0\n-1 0\n");
         let proof = tmp_path("proof", "drat");
         assert_eq!(
-            run(&["cadical", "-q", cnf.to_str().unwrap(), proof.to_str().unwrap()]),
-            1
+            run(&[
+                "cadical",
+                "-q",
+                "--no-binary",
+                cnf.to_str().unwrap(),
+                proof.to_str().unwrap()
+            ]),
+            20
         );
+        let text = std::fs::read_to_string(&proof).unwrap();
+        let last = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .last()
+            .expect("empty proof file");
+        assert_eq!(last.trim(), "0", "proof: {:?}", text);
         let _ = std::fs::remove_file(&cnf);
+        let _ = std::fs::remove_file(&proof);
+    }
+
+    #[test]
+    fn proof_file_sat_succeeds() {
+        let cnf = write_tmp("proofsat", SAT_CNF);
+        let proof = tmp_path("proofsat", "drat");
+        assert_eq!(
+            run(&[
+                "cadical",
+                "-q",
+                "--no-binary",
+                cnf.to_str().unwrap(),
+                proof.to_str().unwrap()
+            ]),
+            10
+        );
+        assert!(Path::new(&proof).exists());
+        let _ = std::fs::remove_file(&cnf);
+        let _ = std::fs::remove_file(&proof);
     }
 
     #[test]
