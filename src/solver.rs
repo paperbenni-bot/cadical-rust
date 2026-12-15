@@ -12,10 +12,34 @@
 // style of the other ported modules.
 //
 // Deviations from the C++ version:
-//  * Tracing of API calls ('CADICAL_API_TRACE') and the DIMACS/
-//    extension file IO ('read_dimacs', 'write_dimacs',
-//    'write_extension', 'read_solution') are not part of the stubbed
-//    Rust API of this file and are not ported here.
+//  * API-call tracing ('CADICAL_API_TRACE'/'CADICALAPITRACE' in the
+//    constructor, 'trace_api_calls' below) and the DIMACS/extension
+//    file IO ('read_dimacs', 'write_dimacs', 'write_extension',
+//    'read_solution') are ported below, mirroring the upstream
+//    'TRACE' call sites in 'solver.cpp' (begin-of-call lines only;
+//    upstream writes no result suffixes to the trace file) and the
+//    'Parser' in 'parse.cpp'.  Deviations: the 'api_*' statistics
+//    counters incremented by the upstream 'TRACE' macro are not
+//    kept (the Rust 'Stats' struct has no 'api_*' fields), and
+//    the environment is read once per process (cached) instead
+//    of in every constructor, so forked 'mobical' children
+//    cannot deadlock on the inherited environment lock; the
+//    upstream 'FATAL' aborts for the environment-variable
+//    single-instance guard and for a failed trace-file open are
+//    panics with the upstream messages; the 'FILE*' overload of
+//    'trace_api_calls' ('trace_api_calls_file') takes ownership of
+//    a 'std::fs::File' (which is therefore closed when the solver
+//    is dropped, unlike an upstream user-owned 'FILE*'; every
+//    trace line is flushed immediately, and 'mobical.rs' passes a
+//    cloned descriptor so its own file stays open across
+//    'init'/'reset' cycles); plain (uncompressed) file writing
+//    for 'write_dimacs'/'write_extension' (reading understands
+//    the usual compressed formats through external helpers, as
+//    in 'cadical.rs'); 'read_solution' validates against the
+//    current irredundant clauses (the saved 'External::original'
+//    list is not kept, see below) and returns the upstream error
+//    strings as 'Some(String)' instead of aborting in
+//    'External::check_assignment'.
 //  * The external-interface connection APIs are ported below
 //    ('Terminator'/'Learner'/'FixedAssignmentListener'/
 //    'ExternalPropagator' traits, the 'connect_*'/'disconnect_*'
@@ -36,15 +60,15 @@
 //    this task's editable files); see the note there.
 //  * Proof tracing ('trace_proof'/'flush_proof_trace'/
 //    'close_proof_trace'/'reserve_ids') is ported below (see the
-//    proof-tracing section).  Known gaps, inherited from call sites
-//    in modules outside the proof-tracing scope: conflict-analysis
-//    learned clauses ('clause.rs' 'new_learned_redundant_clause'),
-//    learned units/empty clauses ('analyze.rs') and elimination
-//    resolvents ('elim.rs') never call into 'Proof' (TODO stubs
-//    there), so streamed LRAT/FRAT/LIDRUP/IDRUP/VeriPB proofs are
-//    incomplete for results needing those derivations, and the
-//    DRAT tracer replays the clauses present in the internal
-//    database at 'report_status' time (see 'drattracer.rs').
+//    proof-tracing section).  The streamed 'Proof' calls have been
+//    completed at the call sites in the other modules
+//    (conflict-analysis learned clauses/units/empty clauses in
+//    'analyze.rs'/'clause.rs', elimination resolvents in
+//    'elim.rs'), so streamed LRAT/FRAT/LIDRUP/IDRUP/VeriPB proofs
+//    cover those derivations; as a safety net the DRAT tracer
+//    additionally replays clauses present in the internal
+//    database at 'report_status' time that were not already
+//    streamed (see 'drattracer.rs').
 //    Online proof checking ('Internal::check' in 'internal.rs',
 //    called from 'transition_to_steady_state' below when 'check'
 //    and 'checkproof' are enabled) is ported in
@@ -54,13 +78,12 @@
 //    through 'FratTracer' carriers instead of being connected to
 //    'Proof' directly as upstream).
 //  * Congruence soundness in proof mode: 'extract_gates' in
-//    'congruence.rs' skips the technique in DRAT-only proof mode
-//    ('proof != 0' without LRAT/FRAT) and runs it in LRAT/FRAT
-//    proof mode with proof chains (ported there).  Either way no
-//    congruence-derived unit/clause is learned without a proof
-//    through 'Proof' (which now dispatches to the tracers); in
-//    DRAT-only mode the technique is simply skipped, which is
-//    sound and only loses preprocessing strength.
+//    'congruence.rs' runs in every proof mode, as upstream: in
+//    LRAT/FRAT mode with simulation-verified proof chains, and
+//    in pure DRAT mode with the same verified derivations
+//    streamed to the DRAT tracer as RUP additions (merges/units
+//    that cannot be derived within the simulation bounds are
+//    skipped exactly as in LRAT mode; see 'congruence.rs').
 //  * Variable activation is deferred, as upstream post-3.1.0: a newly
 //    internalized variable is *declared* ('Internal::declare_variable',
 //    status 'DECLARED', queued in 'Internal::imports') and only
@@ -117,6 +140,8 @@ use crate::flags::Flags;
 use crate::internal::Internal;
 use crate::options::Options;
 use crate::queue::Link;
+use std::io::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(i32)]
@@ -246,6 +271,13 @@ pub trait ExternalPropagator {
     fn cb_add_external_clause_lit(&mut self) -> i32;
 }
 
+/// Allows to traverse all remaining irredundant clauses
+/// ('ClauseIterator' in 'cadical.hpp'): if 'clause' returns 'false'
+/// traversal aborts early.
+pub trait ClauseIterator {
+    fn clause(&mut self, clause: &[i32]) -> bool;
+}
+
 pub struct Solver {
     pub internal: *mut Internal,
     pub external: usize,
@@ -257,6 +289,45 @@ pub struct Solver {
     pub moltentab: Vec<bool>,
     /// Mirror of 'External::checkfrozen' in C++.
     pub checkfrozen: bool,
+    /// API-call trace output ('Solver::trace_api_file' in C++):
+    /// 'Some' while API tracing is enabled for this instance.
+    pub trace_api_file: Option<Box<dyn std::io::Write>>,
+    /// Mirror of 'Solver::close_trace_api_file' in C++: close (drop)
+    /// the trace file explicitly in the destructor.
+    pub close_trace_api_file: bool,
+    /// Whether this instance owns the process-wide
+    /// environment-variable API-trace guard (see
+    /// 'TRACING_API_VIA_ENV' below).
+    pub trace_via_env: bool,
+}
+
+/*------------------------------------------------------------------------*/
+// API-call tracing through the environment variable
+// ('tracing_api_calls_through_environment_variable_method' in
+// legacy/src/solver.cpp): a process-wide guard ensuring at most one
+// 'Solver' instance traces API calls through 'CADICAL_API_TRACE'
+// (falling back to 'CADICALAPITRACE') at a time.
+
+static TRACING_API_VIA_ENV: AtomicBool = AtomicBool::new(false);
+
+/// The trace file path named by the environment, if any (upstream
+/// reads 'CADICAL_API_TRACE' first, then 'CADICALAPITRACE'; a
+/// present-but-empty value is kept, as upstream 'getenv' would
+/// return it and the subsequent open would fail).  Deviation:
+/// the environment is read once per process and cached (upstream
+/// re-reads it in every constructor); apart from avoiding a
+/// 'getenv' per construction, this keeps the forked children of
+/// 'mobical.rs' from deadlocking on the inherited libc
+/// environment lock when a fork lands while another thread is
+/// constructing a solver.
+fn solver_api_trace_env_path() -> Option<&'static str> {
+    static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        std::env::var("CADICAL_API_TRACE")
+            .ok()
+            .or_else(|| std::env::var("CADICALAPITRACE").ok())
+    })
+    .as_deref()
 }
 
 /*------------------------------------------------------------------------*/
@@ -813,6 +884,716 @@ fn solver_collect_clauses(internal: &Internal) -> Vec<Vec<i32>> {
     result
 }
 
+/*------------------------------------------------------------------------*/
+// DIMACS / solution input helpers (private copies of the 'File' /
+// 'Parser' helpers in legacy/src/file.cpp and legacy/src/parse.cpp,
+// following 'cadical.rs', which cannot be reused here as they are
+// private to that module).
+
+const SOLVER_FORCED: i32 = 0;
+const SOLVER_STRICT: i32 = 2;
+
+fn solver_ch_as_char(ch: i32) -> char {
+    if ch <= 0 {
+        '\0'
+    } else {
+        (ch as u8) as char
+    }
+}
+
+struct SolverInput {
+    data: Vec<u8>,
+    pos: usize,
+    lineno: u64,
+    name: String,
+}
+
+impl SolverInput {
+    fn new(data: Vec<u8>, name: &str) -> Self {
+        SolverInput {
+            data,
+            pos: 0,
+            lineno: 1,
+            name: name.to_string(),
+        }
+    }
+
+    fn get(&mut self) -> i32 {
+        if self.pos >= self.data.len() {
+            -1
+        } else {
+            let b = self.data[self.pos];
+            self.pos += 1;
+            if b == b'\n' {
+                self.lineno += 1;
+            }
+            b as i32
+        }
+    }
+
+    fn perr(&self, msg: String) -> String {
+        format!("{}:{}: parse error: {}", self.name, self.lineno, msg)
+    }
+
+    fn parse_string(&mut self, s: &str, mut prev: char) -> Result<(), String> {
+        for p in s.chars() {
+            let ch = self.get();
+            if ch == p as i32 {
+                prev = p;
+            } else if p == ' ' {
+                return Err(self.perr(format!("expected space after '{}'", prev)));
+            } else {
+                return Err(self.perr(format!("expected '{}' after '{}'", p, prev)));
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_positive_int(&mut self, ch: &mut i32, name: &str) -> Result<i32, String> {
+        debug_assert!(solver_ch_as_char(*ch).is_ascii_digit());
+        let mut res: i64 = (*ch - '0' as i32) as i64;
+        loop {
+            *ch = self.get();
+            if !solver_ch_as_char(*ch).is_ascii_digit() {
+                break;
+            }
+            let digit = (*ch - '0' as i32) as i64;
+            if (i32::MAX as i64) / 10 < res || (i32::MAX as i64) - digit < 10 * res {
+                return Err(self.perr(format!("too large '{}' in header", name)));
+            }
+            res = 10 * res + digit;
+        }
+        Ok(res as i32)
+    }
+
+    fn parse_positive_u64(&mut self, ch: &mut i32, name: &str) -> Result<u64, String> {
+        debug_assert!(solver_ch_as_char(*ch).is_ascii_digit());
+        let mut res: u64 = (*ch - '0' as i32) as u64;
+        loop {
+            *ch = self.get();
+            if !solver_ch_as_char(*ch).is_ascii_digit() {
+                break;
+            }
+            let digit = (*ch - '0' as i32) as u64;
+            if u64::MAX / 10 < res || u64::MAX - digit < 10 * res {
+                return Err(self.perr(format!("too large '{}' in header", name)));
+            }
+            res = 10 * res + digit;
+        }
+        Ok(res)
+    }
+
+    /// 'Parser::parse_lit'.  The returned error string
+    /// "unexpected 'a' in CNF" (the C++ 'cube_token') is not a
+    /// 'PER' string, exactly as in 'parse.cpp'.
+    fn parse_lit(
+        &mut self,
+        ch: &mut i32,
+        vars: &mut i32,
+        strict: i32,
+    ) -> Result<i32, String> {
+        if *ch == 'a' as i32 {
+            return Err("unexpected 'a' in CNF".to_string());
+        }
+        let sign: i64;
+        if *ch == '-' as i32 {
+            *ch = self.get();
+            if !solver_ch_as_char(*ch).is_ascii_digit() {
+                return Err(self.perr("expected digit after '-'".to_string()));
+            }
+            sign = -1;
+        } else if !solver_ch_as_char(*ch).is_ascii_digit() {
+            return Err(self.perr("expected digit or '-'".to_string()));
+        } else {
+            sign = 1;
+        }
+        let mut lit: i64 = (*ch - '0' as i32) as i64;
+        loop {
+            *ch = self.get();
+            if !solver_ch_as_char(*ch).is_ascii_digit() {
+                break;
+            }
+            let digit = (*ch - '0' as i32) as i64;
+            if (i32::MAX as i64) / 10 < lit || (i32::MAX as i64) - digit < 10 * lit {
+                return Err(self.perr("literal too large".to_string()));
+            }
+            lit = 10 * lit + digit;
+        }
+        if *ch == '\r' as i32 {
+            *ch = self.get();
+        }
+        if *ch != 'c' as i32
+            && *ch != ' ' as i32
+            && *ch != '\t' as i32
+            && *ch != '\n' as i32
+            && *ch != -1
+        {
+            return Err(self.perr(format!(
+                "expected white space after '{}'",
+                sign * lit
+            )));
+        }
+        if lit > *vars as i64 {
+            if strict != SOLVER_FORCED {
+                return Err(self.perr(format!(
+                    "literal {} exceeds maximum variable {}",
+                    sign * lit, vars
+                )));
+            } else {
+                *vars = lit as i32;
+            }
+        }
+        Ok((sign * lit) as i32)
+    }
+}
+
+fn solver_parser_message(solver: &Solver, text: &str) {
+    let internal = solver.internal_ref();
+    if internal.opts.quiet != 0 {
+        return;
+    }
+    let prefix = internal.prefix.clone();
+    print!("{}{}\n", prefix, text);
+    let _ = std::io::stdout().flush();
+}
+
+fn solver_decompressor_for(path: &str) -> Option<(&'static str, Vec<&'static str>, &[u8])> {
+    if path.ends_with(".xz") {
+        Some(("xz", vec!["-c", "-d"], &[0xFD, 0x37, 0x7A, 0x58, 0x00]))
+    } else if path.ends_with(".lzma") {
+        Some(("lzma", vec!["-c", "-d"], &[0x5D]))
+    } else if path.ends_with(".bz2") {
+        Some(("bzip2", vec!["-c", "-d"], &[0x42, 0x5A, 0x68]))
+    } else if path.ends_with(".gz") {
+        Some(("gzip", vec!["-c", "-d"], &[0x1F, 0x8B]))
+    } else if path.ends_with(".7z") {
+        Some((
+            "7z",
+            vec!["x", "-so"],
+            &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C],
+        ))
+    } else {
+        None
+    }
+}
+
+/// Read a whole (possibly compressed) input file; 'error' is the
+/// message returned when the plain file cannot be read (the C++
+/// 'error_message.init' strings in 'solver.cpp').
+fn solver_read_input_bytes(path: &str, error: &str) -> Result<Vec<u8>, String> {
+    let plain = std::fs::read(path).map_err(|_| error.to_string())?;
+    if let Some((prg, args, sig)) = solver_decompressor_for(path) {
+        if plain.len() < sig.len() || &plain[..sig.len()] != sig {
+            eprintln!(
+                "c warning: file type signature check for '{}' failed",
+                path
+            );
+            return Ok(plain);
+        }
+        if let Some(found) = crate::file::File::find_program(prg) {
+            match std::process::Command::new(&found).args(&args).arg(path).output() {
+                Ok(out) if out.status.success() => return Ok(out.stdout),
+                _ => {
+                    eprintln!("c warning: failed to decompress '{}'", path);
+                    return Ok(plain);
+                }
+            }
+        }
+        // Program not found: fall back to reading the file plainly.
+    }
+    Ok(plain)
+}
+
+/// Restore weakened clauses before collecting the current
+/// irredundant clauses (upstream 'Internal::restore_clauses' in
+/// 'Solver::write_dimacs'; the Rust port asserts the preconditions
+/// of the direct call, so guard it as in 'cadical.rs').
+fn solver_restore_clauses_if_needed(solver: &Solver) {
+    let needed = {
+        let internal = solver.internal_ref();
+        internal.opts.restoreall != 0 || !internal.tainted.is_empty()
+    };
+    if needed {
+        let _ = solver.internal_mut_from_ref().restore_clauses();
+    }
+}
+
+/// ('External::traverse_all_non_frozen_units_as_witnesses' in
+/// legacy/src/external.cpp.)
+fn solver_traverse_non_frozen_units(
+    internal: &Internal,
+    it: &mut dyn WitnessIterator,
+) -> bool {
+    if internal.unsat {
+        return true;
+    }
+    for idx in 1..=internal.ext_max_var {
+        if solver_frozen_elit(internal, idx) {
+            continue;
+        }
+        let tmp = solver_fixed_elit(internal, idx);
+        if tmp == 0 {
+            continue;
+        }
+        let unit = if tmp < 0 { -idx } else { idx };
+        let ilit_unsigned = solver_internal_lit_unsigned(internal, idx);
+        let ilit = if tmp < 0 {
+            -ilit_unsigned
+        } else {
+            ilit_unsigned
+        };
+        // Heuristically add the external maximum variable to the
+        // id to avoid reusing ids (as upstream).
+        let id = if internal.lrat {
+            internal.unit_id(ilit)
+        } else {
+            1
+        };
+        if !it.witness(&[unit], &[unit], id + internal.ext_max_var as i64) {
+            return false;
+        }
+    }
+    true
+}
+
+/// DIMACS / INCCNF parsing ('Parser::parse_dimacs_non_profiled' in
+/// legacy/src/parse.cpp), adding clauses to the solver through its
+/// public API (and hence through the API-trace path, as upstream;
+/// 'read_dimacs' itself has no 'TRACE' line upstream).
+struct SolverDimacsParser<'a> {
+    solver: &'a mut Solver,
+    input: SolverInput,
+    want_incremental: bool,
+}
+
+impl<'a> SolverDimacsParser<'a> {
+    /// Returns '(vars, incremental, cubes)'.
+    fn parse(
+        &mut self,
+        strict_in: i32,
+    ) -> Result<(i32, bool, Vec<i32>), String> {
+        let start = crate::resources::absolute_process_time();
+        let mut strict = strict_in;
+        let mut found_inccnf_header = false;
+        let mut vars: i32 = 0;
+        let mut declared: i32 = 0;
+        let mut clauses_declared: u64 = 0;
+        let mut ch: i32;
+
+        // Comments before the header, with embedded options.
+        loop {
+            ch = self.input.get();
+            if strict != SOLVER_STRICT
+                && (ch == ' ' as i32
+                    || ch == '\n' as i32
+                    || ch == '\t' as i32
+                    || ch == '\r' as i32)
+            {
+                continue;
+            }
+            if ch != 'c' as i32 {
+                break;
+            }
+            let mut buf: Vec<u8> = Vec::new();
+            loop {
+                ch = self.input.get();
+                if ch == '\n' as i32 {
+                    break;
+                }
+                if ch == -1 {
+                    return Err(self
+                        .input
+                        .perr("unexpected end-of-file in header comment".to_string()));
+                } else if ch != '\r' as i32 {
+                    buf.push(ch as u8);
+                }
+            }
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            if let Some(pos) = text.find('-') {
+                let _ = self.solver.set_long_option(&text[pos..]);
+            }
+        }
+
+        if ch != 'p' as i32 {
+            return Err(self.input.perr("expected 'c' or 'p'".to_string()));
+        }
+        ch = self.input.get();
+        if strict == SOLVER_STRICT {
+            if ch != ' ' as i32 {
+                return Err(self.input.perr("expected space after 'p'".to_string()));
+            }
+            ch = self.input.get();
+        } else if ch != ' ' as i32 && ch != '\t' as i32 {
+            return Err(self
+                .input
+                .perr("expected white space after 'p'".to_string()));
+        } else {
+            loop {
+                ch = self.input.get();
+                if ch != ' ' as i32 && ch != '\t' as i32 {
+                    break;
+                }
+            }
+        }
+
+        if ch == 'c' as i32 {
+            if strict == SOLVER_STRICT {
+                self.input.parse_string("nf ", 'c')?;
+                ch = self.input.get();
+                if !solver_ch_as_char(ch).is_ascii_digit() {
+                    return Err(self
+                        .input
+                        .perr("expected digit after 'p cnf '".to_string()));
+                }
+                vars = self.input.parse_positive_int(&mut ch, "<max-var>")?;
+                if ch != ' ' as i32 {
+                    return Err(self
+                        .input
+                        .perr(format!("expected ' ' after 'p cnf {}'", vars)));
+                }
+                ch = self.input.get();
+                if !solver_ch_as_char(ch).is_ascii_digit() {
+                    return Err(self
+                        .input
+                        .perr(format!("expected digit after 'p cnf {} '", vars)));
+                }
+                clauses_declared =
+                    self.input.parse_positive_u64(&mut ch, "<num-clauses>")?;
+                if ch != '\n' as i32 {
+                    return Err(self.input.perr(format!(
+                        "expected new-line after 'p cnf {} {}'",
+                        vars, clauses_declared
+                    )));
+                }
+            } else {
+                if self.input.get() != 'n' as i32 {
+                    return Err(self
+                        .input
+                        .perr("expected 'n' after 'p c'".to_string()));
+                }
+                if self.input.get() != 'f' as i32 {
+                    return Err(self
+                        .input
+                        .perr("expected 'f' after 'p cn'".to_string()));
+                }
+                ch = self.input.get();
+                if !solver_ch_as_char(ch).is_whitespace() {
+                    return Err(self
+                        .input
+                        .perr("expected space after 'p cnf'".to_string()));
+                }
+                loop {
+                    ch = self.input.get();
+                    if !solver_ch_as_char(ch).is_whitespace() {
+                        break;
+                    }
+                }
+                if !solver_ch_as_char(ch).is_ascii_digit() {
+                    return Err(self
+                        .input
+                        .perr("expected digit after 'p cnf '".to_string()));
+                }
+                vars = self.input.parse_positive_int(&mut ch, "<max-var>")?;
+                if !solver_ch_as_char(ch).is_whitespace() {
+                    return Err(self
+                        .input
+                        .perr(format!("expected space after 'p cnf {}'", vars)));
+                }
+                loop {
+                    ch = self.input.get();
+                    if !solver_ch_as_char(ch).is_whitespace() {
+                        break;
+                    }
+                }
+                if !solver_ch_as_char(ch).is_ascii_digit() {
+                    return Err(self
+                        .input
+                        .perr(format!("expected digit after 'p cnf {} '", vars)));
+                }
+                clauses_declared =
+                    self.input.parse_positive_u64(&mut ch, "<num-clauses>")?;
+                while ch != '\n' as i32 {
+                    if ch != '\r' as i32 && !solver_ch_as_char(ch).is_whitespace() {
+                        return Err(self.input.perr(format!(
+                            "expected new-line after 'p cnf {} {}'",
+                            vars, clauses_declared
+                        )));
+                    }
+                    ch = self.input.get();
+                }
+            }
+
+            solver_parser_message(
+                self.solver,
+                &format!("found 'p cnf {} {}' header", vars, clauses_declared),
+            );
+
+            self.solver.transition_to_steady_state();
+            if vars != 0 {
+                self.solver.resize(vars);
+                declared = vars;
+            }
+            self.solver
+                .reserve_ids(clauses_declared.min(i64::MAX as u64) as i64);
+        } else if !self.want_incremental {
+            return Err(self
+                .input
+                .perr("expected 'c' or 'i' after 'p '".to_string()));
+        } else if ch == 'i' as i32 {
+            found_inccnf_header = true;
+            self.input.parse_string("nccnf", 'i')?;
+            ch = self.input.get();
+            if strict == SOLVER_STRICT {
+                if ch != '\n' as i32 {
+                    return Err(self
+                        .input
+                        .perr("expected new-line after 'p inccnf'".to_string()));
+                }
+            } else {
+                while ch != '\n' as i32 {
+                    if ch != '\r' as i32 && !solver_ch_as_char(ch).is_whitespace() {
+                        return Err(self
+                            .input
+                            .perr("expected new-line after 'p inccnf'".to_string()));
+                    }
+                    ch = self.input.get();
+                }
+            }
+            solver_parser_message(self.solver, "found 'p inccnf' header");
+            // INCCNF is not compatible with factor (parse.cpp; the
+            // option is cleared directly on 'Internal', as upstream).
+            self.solver.internal_mut().opts.factor = 0;
+            strict = SOLVER_FORCED;
+        } else {
+            return Err(self
+                .input
+                .perr("expected 'c' or 'i' after 'p '".to_string()));
+        }
+
+        // Body of the DIMACS part.
+        let mut lit: i32 = 0;
+        let mut parsed: u64 = 0;
+        loop {
+            ch = self.input.get();
+            if ch == -1 {
+                break;
+            }
+            if ch == ' ' as i32
+                || ch == '\n' as i32
+                || ch == '\t' as i32
+                || ch == '\r' as i32
+            {
+                continue;
+            }
+            if ch == 'c' as i32 {
+                loop {
+                    ch = self.input.get();
+                    if ch == '\n' as i32 || ch == -1 {
+                        break;
+                    }
+                }
+                if ch == -1 {
+                    break;
+                }
+                continue;
+            }
+            if self.solver.internal_mut().terminated_asynchronously() {
+                return Err("parsing interrupted by signal".to_string());
+            }
+            if ch == 'a' as i32 && found_inccnf_header {
+                break;
+            }
+            lit = self.input.parse_lit(&mut ch, &mut vars, strict)?;
+            if ch == 'c' as i32 {
+                loop {
+                    ch = self.input.get();
+                    if ch == '\n' as i32 {
+                        break;
+                    }
+                    if ch == -1 {
+                        return Err(self
+                            .input
+                            .perr("unexpected end-of-file in comment".to_string()));
+                    }
+                }
+            }
+            if vars > declared {
+                debug_assert_eq!(strict, SOLVER_FORCED);
+                let more_vars = vars - declared;
+                let _start = self.solver.declare_more_variables(more_vars);
+                declared = vars;
+            }
+            self.solver.add(lit);
+            if !found_inccnf_header && lit == 0 {
+                let too_many = parsed >= clauses_declared;
+                parsed += 1;
+                if too_many && strict != SOLVER_FORCED {
+                    return Err(self.input.perr("too many clauses".to_string()));
+                }
+            }
+        }
+
+        if lit != 0 {
+            return Err(self
+                .input
+                .perr("last clause without terminating '0'".to_string()));
+        }
+        if !found_inccnf_header && parsed < clauses_declared && strict != SOLVER_FORCED {
+            return Err(self.input.perr("clause missing".to_string()));
+        }
+        {
+            let elapsed = crate::resources::absolute_process_time() - start;
+            let what = if self.solver.internal_ref().opts.realtime != 0 {
+                "real"
+            } else {
+                "process"
+            };
+            solver_parser_message(
+                self.solver,
+                &format!("parsed {} clauses in {:.2} seconds {} time", parsed, elapsed, what),
+            );
+        }
+
+        // Cubes of an INCCNF file.
+        let mut incremental = false;
+        let mut cube_literals: Vec<i32> = Vec::new();
+        if ch == 'a' as i32 {
+            debug_assert!(found_inccnf_header);
+            incremental = true;
+            let cubes_start = crate::resources::absolute_process_time();
+            let mut num_cubes: usize = 0;
+            'cubes: loop {
+                ch = self.input.get();
+                if ch == ' ' as i32
+                    || ch == '\n' as i32
+                    || ch == '\t' as i32
+                    || ch == '\r' as i32
+                {
+                    continue;
+                }
+                if ch == 'c' as i32 {
+                    loop {
+                        ch = self.input.get();
+                        if ch == '\n' as i32 || ch == -1 {
+                            break;
+                        }
+                    }
+                    if ch == -1 {
+                        break 'cubes;
+                    }
+                    continue;
+                }
+                if self.solver.internal_mut().terminated_asynchronously() {
+                    return Err("parsing interrupted by signal".to_string());
+                }
+                match self.input.parse_lit(&mut ch, &mut vars, strict) {
+                    Ok(v) => lit = v,
+                    Err(e) if e == "unexpected 'a' in CNF" => {
+                        return Err(self.input.perr("two 'a' in a row".to_string()));
+                    }
+                    Err(e) => return Err(e),
+                }
+                if ch == 'c' as i32 {
+                    loop {
+                        ch = self.input.get();
+                        if ch == '\n' as i32 {
+                            break;
+                        }
+                        if ch == -1 {
+                            return Err(self
+                                .input
+                                .perr("unexpected end-of-file in comment".to_string()));
+                        }
+                    }
+                }
+                cube_literals.push(lit);
+                if lit == 0 {
+                    num_cubes += 1;
+                    loop {
+                        ch = self.input.get();
+                        if ch == ' ' as i32
+                            || ch == '\n' as i32
+                            || ch == '\t' as i32
+                            || ch == '\r' as i32
+                        {
+                            continue;
+                        }
+                        if ch == 'c' as i32 {
+                            loop {
+                                ch = self.input.get();
+                                if ch == '\n' as i32 || ch == -1 {
+                                    break;
+                                }
+                            }
+                            if ch == -1 {
+                                break;
+                            }
+                            continue;
+                        }
+                        if ch == -1 {
+                            break;
+                        }
+                        if ch != 'a' as i32 {
+                            return Err(self.input.perr(
+                                "expected 'a' or end-of-file after zero".to_string(),
+                            ));
+                        }
+                        lit = i32::MIN;
+                        break;
+                    }
+                    if ch == -1 {
+                        break 'cubes;
+                    }
+                }
+            }
+            if lit != 0 {
+                return Err(self
+                    .input
+                    .perr("last cube without terminating '0'".to_string()));
+            }
+            let elapsed = crate::resources::absolute_process_time() - cubes_start;
+            let what = if self.solver.internal_ref().opts.realtime != 0 {
+                "real"
+            } else {
+                "process"
+            };
+            solver_parser_message(
+                self.solver,
+                &format!("parsed {} cubes in {:.2} seconds {} time", num_cubes, elapsed, what),
+            );
+        }
+
+        Ok((vars, incremental, cube_literals))
+    }
+}
+
+/// ('Solver::write_extension' in legacy/src/solver.cpp.)
+struct SolverExtensionWriter {
+    text: String,
+    witnesses: i64,
+}
+
+impl SolverExtensionWriter {
+    fn write_entry(&mut self, clause: &[i32], witness: &[i32]) -> bool {
+        for &lit in clause {
+            self.text.push_str(&format!("{} ", lit));
+        }
+        self.text.push_str("0 ");
+        for &lit in witness {
+            self.text.push_str(&format!("{} ", lit));
+        }
+        self.text.push_str("0\n");
+        self.witnesses += 1;
+        true
+    }
+}
+
+impl WitnessIterator for SolverExtensionWriter {
+    fn witness(&mut self, clause: &[i32], witness: &[i32], _id: i64) -> bool {
+        self.write_entry(clause, witness)
+    }
+}
+
 /// ('External::copy_flags' in legacy/src/external.cpp; see the header
 /// comment for the reversed 'ervars' assignment in C++.)
 fn solver_copy_flags(this: &Internal, other: &mut Internal) {
@@ -986,10 +1767,42 @@ impl Default for Solver {
 
 impl Solver {
     pub fn new() -> Self {
-        // C++ 'Solver::Solver': the API-trace environment variable
-        // handling ('CADICAL_API_TRACE'/'CADICAL_LIDRUP_TRACE') is not
-        // ported (no trace file fields in this port); see the header
-        // comment.
+        // C++ 'Solver::Solver': open the API-trace file named by
+        // 'CADICAL_API_TRACE'/'CADICALAPITRACE' (single-instance
+        // guard above).  The 'CADICAL_LIDRUP_TRACE' environment
+        // handling further below in C++ is not ported (see the
+        // header comment).
+        let (trace_api_file, close_trace_api_file, trace_via_env) =
+            match solver_api_trace_env_path() {
+                Some(path) => {
+                    if TRACING_API_VIA_ENV
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_err()
+                    {
+                        panic!(
+                            "can not trace API calls of two solver instances \
+                             using environment variable 'CADICAL_API_TRACE'"
+                        );
+                    }
+                    match std::fs::File::create(&path) {
+                        Ok(f) => (Some(Box::new(f) as Box<dyn std::io::Write>), true, true),
+                        Err(_) => {
+                            // Upstream aborts here (FATAL); reset the
+                            // guard so this process can continue.
+                            TRACING_API_VIA_ENV.store(false, Ordering::SeqCst);
+                            panic!(
+                                "failed to open file '{}' to trace API calls \
+                                 using environment variable 'CADICAL_API_TRACE'",
+                                path
+                            );
+                        }
+                    }
+                }
+                None => {
+                    TRACING_API_VIA_ENV.store(false, Ordering::SeqCst);
+                    (None, false, false)
+                }
+            };
         let ptr = Box::into_raw(Box::new(Internal::default()));
         // Back-pointers as in the C++ constructors ('opts (this)',
         // 'stats (this)', 'arena (this)', 'profiles (this)' and
@@ -1011,7 +1824,7 @@ impl Solver {
                 Box::into_raw(Box::new(crate::extend::ExtendState::default())) as usize;
         }
         let checkfrozen = unsafe { (*ptr).opts.checkfrozen != 0 };
-        Solver {
+        let solver = Solver {
             internal: ptr,
             external: 0,
             state: State::Configuring,
@@ -1019,7 +1832,14 @@ impl Solver {
             adding_constraint: false,
             moltentab: Vec::new(),
             checkfrozen,
-        }
+            trace_api_file,
+            close_trace_api_file,
+            trace_via_env,
+        };
+        // 'TRACE (init, "init")' in the C++ constructor (only writes
+        // if the environment enabled tracing for this instance).
+        solver.trace_api_call("init");
+        solver
     }
 
     pub fn signature() -> &'static str {
@@ -1028,6 +1848,83 @@ impl Solver {
 
     pub fn version() -> &'static str {
         "3.1.0"
+    }
+
+    /*------------------------------------------------------------------*/
+    // API-call tracing ('Solver::trace_api_call'/'trace_api_calls'
+    // in legacy/src/solver.cpp).  Every public method that upstream
+    // marks with 'TRACE'/'TRACE_LARGE' writes its begin-of-call
+    // line here first (external literals, exactly as upstream), and
+    // every line is flushed immediately, as upstream.
+
+    /// Write one API-trace line ('Solver::trace_api_call' in C++):
+    /// no-op unless tracing is enabled for this instance.  Takes
+    /// '&self' as in C++ (the file is written through the pointer);
+    /// also used by 'mobical.rs' for the propagator-callback lines
+    /// that upstream's external layer traces to the same file.
+    pub(crate) fn trace_api_call(&self, line: &str) {
+        if self.internal.is_null() {
+            return;
+        }
+        let ptr = self as *const Solver as *mut Solver;
+        unsafe {
+            if let Some(f) = (*ptr).trace_api_file.as_mut() {
+                let _ = writeln!(f, "{}", line);
+                let _ = f.flush();
+            }
+        }
+    }
+
+    /// Whether API-call tracing is enabled for this instance.
+    pub fn is_tracing_api_calls(&self) -> bool {
+        self.trace_api_file.is_some()
+    }
+
+    fn require_trace_api_calls_not_enabled(&self) {
+        assert!(
+            !TRACING_API_VIA_ENV.load(Ordering::SeqCst),
+            "already tracing API calls using environment variable 'CADICAL_API_TRACE'"
+        );
+        assert!(self.trace_api_file.is_none(), "called twice");
+    }
+
+    /// Enable API-call tracing to 'path' ('Solver::trace_api_calls
+    /// (const char *)' in C++): the file is opened for writing,
+    /// owned by the solver (closed on drop), and an 'init' line is
+    /// written.  A failed open only warns and enables nothing, as
+    /// upstream.
+    ///
+    ///   require (VALID)
+    ///   ensure (VALID)
+    pub fn trace_api_calls(&mut self, path: &str) {
+        self.require_valid();
+        self.require_trace_api_calls_not_enabled();
+        match std::fs::File::create(path) {
+            Ok(f) => {
+                self.trace_api_file = Some(Box::new(f));
+                self.close_trace_api_file = true;
+                self.trace_via_env = false;
+                self.trace_api_call("init");
+            }
+            Err(_) => {
+                eprintln!("failed to open '{}' to trace API calls", path);
+            }
+        }
+    }
+
+    /// Enable API-call tracing to an already-open file ('Solver::
+    /// trace_api_calls (FILE *)' in C++).  Deviation (see the header
+    /// comment): the 'File' is owned by the solver.
+    ///
+    ///   require (VALID)
+    ///   ensure (VALID)
+    pub fn trace_api_calls_file(&mut self, file: std::fs::File) {
+        self.require_valid();
+        self.require_trace_api_calls_not_enabled();
+        self.trace_api_file = Some(Box::new(file));
+        self.close_trace_api_file = false;
+        self.trace_via_env = false;
+        self.trace_api_call("init");
     }
 
     /*------------------------------------------------------------------*/
@@ -1289,6 +2186,7 @@ impl Solver {
 
     /// Add valid literal to clause or zero to terminate clause.
     pub fn add(&mut self, lit: i32) {
+        self.trace_api_call(&format!("add {}", lit));
         assert!(
             self.state_in(State::READY | State::Adding.bit()),
             "state not ready or adding"
@@ -1346,6 +2244,7 @@ impl Solver {
     // Assumptions and solving.
 
     pub fn assume(&mut self, lit: i32) {
+        self.trace_api_call(&format!("assume {}", lit));
         self.require_ready();
         self.require_valid_molten_lit(lit);
         self.transition_to_steady_state();
@@ -1404,11 +2303,13 @@ impl Solver {
     }
 
     pub fn solve(&mut self) -> i32 {
+        self.trace_api_call("solve");
         self.require_ready();
         self.call_external_solve_and_check_results(false)
     }
 
     pub fn simplify(&mut self, rounds: i32) -> i32 {
+        self.trace_api_call(&format!("simplify {}", rounds));
         self.require_ready();
         assert!(rounds >= 0, "negative number of simplification rounds '{}'", rounds);
         self.internal_mut().limit("preprocessing", rounds);
@@ -1424,6 +2325,7 @@ impl Solver {
 
     /// ('Solver::propagate' in legacy/src/solver.cpp.)
     pub fn propagate(&mut self) -> i32 {
+        self.trace_api_call("propagate_assumptions");
         self.require_ready();
         self.transition_to_steady_state();
         self.set_state(State::Solving);
@@ -1446,6 +2348,7 @@ impl Solver {
     /// Collect the literals implied by unit propagation under the
     /// current assumptions ('Solver::implied' in legacy/src/solver.cpp).
     pub fn implied(&mut self, entrailed: &mut Vec<i32>) {
+        self.trace_api_call("implied");
         self.require_valid();
         assert!(
             self.state == State::Inconclusive || self.state == State::Satisfied,
@@ -1459,6 +2362,7 @@ impl Solver {
 
     /// ('Solver::lookahead' in legacy/src/solver.cpp.)
     pub fn lookahead(&mut self) -> i32 {
+        self.trace_api_call("lookahead");
         self.require_ready();
         assert!(
             self.state != State::Satisfied && self.state != State::Unsatisfied,
@@ -1492,6 +2396,7 @@ impl Solver {
         depth: i32,
         min_depth: i32,
     ) -> crate::lookahead::CubesWithStatus {
+        self.trace_api_call(&format!("generate_cubes {} {}", depth, min_depth));
         self.require_ready();
         assert!(
             self.state != State::Satisfied && self.state != State::Unsatisfied,
@@ -1523,6 +2428,7 @@ impl Solver {
     }
 
     pub fn reset_assumptions(&mut self) {
+        self.trace_api_call("reset_assumptions");
         self.require_ready();
         self.transition_to_steady_state();
         self.reset_assumptions_external();
@@ -1534,6 +2440,7 @@ impl Solver {
     // Model and core accessors.
 
     pub fn val(&self, lit: i32, use_default: bool) -> i32 {
+        self.trace_api_call(&format!("val {} {}", lit, use_default as i32));
         self.require_valid();
         self.require_valid_lit(lit);
         assert!(
@@ -1557,6 +2464,7 @@ impl Solver {
     }
 
     pub fn flip(&mut self, lit: i32) -> bool {
+        self.trace_api_call(&format!("flip {}", lit));
         self.require_valid();
         self.require_valid_lit(lit);
         assert!(
@@ -1589,6 +2497,7 @@ impl Solver {
     }
 
     pub fn flippable(&self, lit: i32) -> bool {
+        self.trace_api_call(&format!("flippable {}", lit));
         self.require_valid();
         self.require_valid_lit(lit);
         assert!(
@@ -1616,6 +2525,7 @@ impl Solver {
     }
 
     pub fn failed(&self, lit: i32) -> bool {
+        self.trace_api_call(&format!("failed {}", lit));
         self.require_valid();
         self.require_valid_lit(lit);
         assert!(
@@ -1660,11 +2570,13 @@ impl Solver {
     // Variable declaration.
 
     pub fn vars(&mut self) -> i32 {
+        self.trace_api_call("vars");
         self.require_valid_or_solving();
         self.internal_ref().ext_max_var
     }
 
     pub fn resize(&mut self, min_max_var: i32) {
+        self.trace_api_call(&format!("resize {}", min_max_var));
         self.require_valid_or_solving();
         if self.state != State::Solving {
             self.transition_to_steady_state();
@@ -1684,6 +2596,7 @@ impl Solver {
     }
 
     pub fn declare_more_variables(&mut self, number_of_vars: i32) -> i32 {
+        self.trace_api_call(&format!("declare_vars {}", number_of_vars));
         self.require_valid_or_solving();
         assert!(
             number_of_vars <= i32::MAX - self.internal_ref().ext_max_var,
@@ -1707,6 +2620,7 @@ impl Solver {
     }
 
     pub fn declare_one_more_variable(&mut self) -> i32 {
+        self.trace_api_call("declare_var");
         self.require_valid_or_solving();
         if self.state != State::Solving {
             self.transition_to_steady_state();
@@ -1747,6 +2661,7 @@ impl Solver {
     }
 
     pub fn set(&mut self, name: &str, val: i32) -> bool {
+        self.trace_api_call(&format!("set {} {}", name, val));
         self.require_valid();
         if name != "log" && name != "quiet" && name != "report" && name != "verbose" {
             assert!(
@@ -1789,11 +2704,13 @@ impl Solver {
     }
 
     pub fn optimize(&mut self, val: i32) {
+        self.trace_api_call(&format!("optimize {}", val));
         self.require_valid();
         self.internal_mut().opts.optimize(val);
     }
 
     pub fn limit(&mut self, name: &str, val: i32) -> bool {
+        self.trace_api_call(&format!("limit {} {}", name, val));
         self.require_valid();
         assert!(
             name != "preprocessing" || val <= i32::MAX,
@@ -1820,6 +2737,7 @@ impl Solver {
     }
 
     pub fn configure(&mut self, name: &str) -> bool {
+        self.trace_api_call(&format!("configure {}", name));
         self.require_valid();
         assert!(
             self.state == State::Configuring,
@@ -1874,6 +2792,7 @@ impl Solver {
     ///   here (the 'cadical.hpp' ensure states the usual post-state,
     ///   but 'solver.cpp' only stores the pointer)
     pub fn connect_terminator(&mut self, terminator: Box<dyn Terminator>) {
+        self.trace_api_call("connect_terminator");
         self.require_valid();
         if self.internal_ref().terminator.is_some() {
             crate::LOG!("connecting new terminator (disconnecting previous one)");
@@ -1882,6 +2801,7 @@ impl Solver {
     }
 
     pub fn disconnect_terminator(&mut self) {
+        self.trace_api_call("disconnect_terminator");
         self.require_valid();
         self.internal_mut().terminator = None;
     }
@@ -1891,11 +2811,13 @@ impl Solver {
     ///   require (VALID)
     ///   ensure (VALID)
     pub fn connect_learner(&mut self, learner: Box<dyn Learner>) {
+        self.trace_api_call("connect_learner");
         self.require_valid();
         self.internal_mut().learner = Some(learner);
     }
 
     pub fn disconnect_learner(&mut self) {
+        self.trace_api_call("disconnect_learner");
         self.require_valid();
         self.internal_mut().learner = None;
     }
@@ -1910,13 +2832,19 @@ impl Solver {
         &mut self,
         fixed_listener: Box<dyn FixedAssignmentListener>,
     ) {
+        self.trace_api_call("connect_fixed_listener");
         self.require_valid();
-        // Upstream explicitly disconnects a previous listener first;
+        // Upstream explicitly disconnects a previous listener first
+        // (nested 'disconnect_fixed_listener' trace line);
         // replacing the boxed object has the same effect.
+        if self.internal_ref().fixed_listener.is_some() {
+            self.trace_api_call("disconnect_fixed_listener");
+        }
         self.internal_mut().fixed_listener = Some(fixed_listener);
     }
 
     pub fn disconnect_fixed_listener(&mut self) {
+        self.trace_api_call("disconnect_fixed_listener");
         self.require_valid();
         self.internal_mut().fixed_listener = None;
     }
@@ -1932,6 +2860,7 @@ impl Solver {
         &mut self,
         propagator: Box<dyn ExternalPropagator>,
     ) {
+        self.trace_api_call("connect_external_propagator");
         self.require_ready();
         assert!(
             !self.propagator_connected(),
@@ -1954,6 +2883,7 @@ impl Solver {
     ///   require (READY)
     ///   ensure (STEADY)
     pub fn disconnect_external_propagator(&mut self) {
+        self.trace_api_call("disconnect_external_propagator");
         self.require_ready();
         assert!(
             self.propagator_connected(),
@@ -2088,6 +3018,7 @@ impl Solver {
     ///   require (VALID || SOLVING)
     ///   ensure (STEADY || ADDING || ADDING_CONSTRAINT || SOLVING)
     pub fn add_observed_var(&mut self, elit: i32) {
+        self.trace_api_call(&format!("observe {}", elit));
         self.require_valid_or_solving();
         self.require_valid_molten_lit(elit);
         assert!(
@@ -2116,6 +3047,7 @@ impl Solver {
     ///   require (VALID || SOLVING)
     ///   ensure (STEADY || ADDING || ADDING_CONSTRAINT || SOLVING)
     pub fn remove_observed_var(&mut self, elit: i32) {
+        self.trace_api_call(&format!("unobserve {}", elit));
         self.require_valid_or_solving();
         self.require_valid_lit(elit);
         assert!(
@@ -2159,6 +3091,7 @@ impl Solver {
     ///   require (VALID || SOLVING)
     ///   ensure (STEADY || ADDING || ADDING_CONSTRAINT || SOLVING)
     pub fn reset_observed_vars(&mut self) {
+        self.trace_api_call("reset_observed");
         self.require_valid_or_solving();
         assert!(
             self.propagator_connected(),
@@ -2173,6 +3106,7 @@ impl Solver {
     /// ('Solver::observed' in legacy/src/solver.cpp: whether the
     /// external variable is currently observed.)
     pub fn observed(&self, elit: i32) -> bool {
+        self.trace_api_call(&format!("observed {}", elit));
         self.require_valid_or_solving();
         self.require_valid_lit(elit);
         let internal = self.internal_ref();
@@ -2199,6 +3133,7 @@ impl Solver {
     ///   require (VALID || SOLVING)
     ///   ensure (VALID || SOLVING)
     pub fn is_decision(&self, elit: i32) -> bool {
+        self.trace_api_call(&format!("is_decision {}", elit));
         self.require_valid_or_solving();
         self.require_valid_lit(elit);
         let internal = self.internal_ref();
@@ -2225,6 +3160,14 @@ impl Solver {
     ///   require (SOLVING)
     ///   ensure (SOLVING)
     pub fn force_backtrack(&mut self, new_level: i32) {
+        self.trace_api_call(&format!("force_backtrack {}", new_level));
+        self.force_backtrack_impl(new_level);
+    }
+
+    /// Untraced body of 'force_backtrack' (upstream
+    /// 'External::force_backtrack', also used directly by
+    /// 'force_unassign' without a nested trace line).
+    fn force_backtrack_impl(&mut self, new_level: i32) {
         assert!(
             self.state == State::Solving,
             "can not force backtrack outside of solving"
@@ -2259,6 +3202,7 @@ impl Solver {
     ///   require (SOLVING)
     ///   ensure (SOLVING)
     pub fn force_unassign(&mut self, elit: i32) -> bool {
+        self.trace_api_call(&format!("force_unassign {}", elit));
         assert!(
             self.state == State::Solving,
             "can not force unassign outside of solving"
@@ -2268,7 +3212,18 @@ impl Solver {
             "can not force unassign without a connected propagator"
         );
         self.require_valid_lit(elit);
-        assert!(self.observed(elit), "can only force unassign observed variables");
+        // Untraced 'observed' test (upstream checks 'External::
+        // observed' directly, without a nested trace line).
+        {
+            let internal = self.internal_ref();
+            let eidx = elit.unsigned_abs() as usize;
+            assert!(
+                (elit.unsigned_abs() as i32) <= internal.ext_max_var
+                    && eidx < internal.is_observed.len()
+                    && internal.is_observed[eidx],
+                "can only force unassign observed variables"
+            );
+        }
         assert!(
             !self.internal_ref().force_no_backtrack,
             "can not force unassign during conflict analysis"
@@ -2296,7 +3251,7 @@ impl Solver {
             if level == 0 {
                 return false;
             }
-            self.force_backtrack(level - 1);
+            self.force_backtrack_impl(level - 1);
             self.internal_mut().propagate();
             assert!(self.internal_ref().conflict.is_null());
         }
@@ -2308,6 +3263,7 @@ impl Solver {
     /// legacy/src/solver.cpp; 'External::constrain' in
     /// legacy/src/external.cpp).
     pub fn constrain(&mut self, lit: i32) {
+        self.trace_api_call(&format!("constrain {}", lit));
         assert!(
             self.state_in(State::READY | State::AddingConstraint.bit()),
             "state not ready or adding constraint"
@@ -2363,6 +3319,7 @@ impl Solver {
     }
 
     pub fn constraint_failed(&self) -> bool {
+        self.trace_api_call("constraint_failed");
         self.require_valid();
         assert!(
             self.state == State::Unsatisfied,
@@ -2381,16 +3338,19 @@ impl Solver {
     }
 
     pub fn active(&self) -> i32 {
+        self.trace_api_call("active");
         self.require_valid();
         self.internal_ref().stats.vars_active as i32
     }
 
     pub fn redundant(&self) -> i64 {
+        self.trace_api_call("redundant");
         self.require_valid();
         self.internal_ref().stats.clauses_now_red
     }
 
     pub fn irredundant(&self) -> i64 {
+        self.trace_api_call("irredundant");
         self.require_valid();
         self.internal_ref().stats.clauses_now_irr
     }
@@ -2399,12 +3359,14 @@ impl Solver {
     // Freezing, fixing and phases.
 
     pub fn frozen(&self, lit: i32) -> bool {
+        self.trace_api_call(&format!("frozen {}", lit));
         self.require_valid();
         self.require_valid_lit(lit);
         solver_frozen_elit(self.internal_ref(), lit)
     }
 
     pub fn freeze(&mut self, lit: i32) {
+        self.trace_api_call(&format!("freeze {}", lit));
         self.require_ready();
         self.require_valid_molten_lit(lit);
         self.transition_to_steady_state();
@@ -2426,6 +3388,7 @@ impl Solver {
     }
 
     pub fn melt(&mut self, lit: i32) {
+        self.trace_api_call(&format!("melt {}", lit));
         self.require_valid();
         self.require_valid_molten_lit(lit);
         assert!(
@@ -2450,12 +3413,14 @@ impl Solver {
     }
 
     pub fn fixed(&self, lit: i32) -> i32 {
+        self.trace_api_call(&format!("fixed {}", lit));
         self.require_valid_or_solving();
         self.require_valid_lit(lit);
         solver_fixed_elit(self.internal_ref(), lit)
     }
 
     pub fn phase(&mut self, lit: i32) {
+        self.trace_api_call(&format!("phase {}", lit));
         self.require_ready_or_solving();
         self.require_valid_molten_lit(lit);
         if self.state != State::Solving {
@@ -2491,6 +3456,7 @@ impl Solver {
     }
 
     pub fn unphase(&mut self, lit: i32) {
+        self.trace_api_call(&format!("unphase {}", lit));
         self.require_ready_or_solving();
         self.require_valid_molten_lit(lit);
         if self.state != State::Solving {
@@ -2532,6 +3498,7 @@ impl Solver {
 
     /// ('Solver::copy' in legacy/src/solver.cpp.)
     pub fn copy(&self, other: &mut Solver) {
+        self.trace_api_call("copy");
         self.require_ready();
         assert!(
             other.state_in(State::Configuring.bit()),
@@ -2545,7 +3512,13 @@ impl Solver {
             }
         }
         let nvars = self.internal_ref().ext_max_var;
+        // Upstream 'other.resize (vars ())': the 'vars' call on
+        // 'this' and the 'resize' on 'other' trace on their own
+        // instances; the traversals below trace the nested
+        // 'traverse_*' lines on 'this'.
+        self.trace_api_call("vars");
         other.resize(nvars);
+        self.trace_api_call("traverse_clauses");
         let clauses = solver_collect_clauses(self.internal_ref());
         for clause in &clauses {
             for &lit in clause {
@@ -2555,6 +3528,7 @@ impl Solver {
         }
         // Witnesses forward, including the non-frozen units (as in
         // 'Solver::traverse_witnesses_forward').
+        self.trace_api_call("traverse_witnesses_forward");
         let mut collector = SolverWitnessCollector::default();
         self.internal_mut_from_ref()
             .traverse_witnesses_forward(&mut collector);
@@ -2647,6 +3621,7 @@ impl Solver {
         if self.state == State::Deleting {
             return;
         }
+        self.trace_api_call("stats");
         self.require_valid_or_solving();
         self.solver_print_statistics();
     }
@@ -2728,6 +3703,7 @@ impl Solver {
         if self.state == State::Deleting {
             return;
         }
+        self.trace_api_call("resources");
         self.require_valid_or_solving();
         // 'Internal::print_resource_usage' in legacy/src/stats.cpp
         // (plain-text copy, see the header comment).
@@ -2800,6 +3776,7 @@ impl Solver {
     }
 
     pub fn conclude(&mut self) {
+        self.trace_api_call("conclude");
         self.require_valid();
         assert!(
             self.state == State::Unsatisfied
@@ -2843,6 +3820,7 @@ impl Solver {
     /// selected by the proof-format options.  Returns 'false' if
     /// the file cannot be opened.
     pub fn trace_proof(&mut self, path: &str) -> bool {
+        self.trace_api_call(&format!("trace_proof {}", path));
         self.require_valid();
         assert!(
             self.state == State::Configuring,
@@ -2866,6 +3844,7 @@ impl Solver {
     /// Connect the proof tracer writing to '<stdout>' (the Rust
     /// equivalent of upstream 'trace_proof (stdout, "<stdout>")').
     pub fn trace_proof_stdout(&mut self) -> bool {
+        self.trace_api_call("trace_proof <stdout>");
         self.require_valid();
         assert!(
             self.state == State::Configuring,
@@ -2885,6 +3864,7 @@ impl Solver {
     /// Flush the proof trace file(s) ('Internal::flush_trace').
     /// Can be called multiple times; a no-op if already closed.
     pub fn flush_proof_trace(&mut self, print: bool) {
+        self.trace_api_call("flush_proof_trace");
         self.require_valid();
         assert!(
             !self.internal_ref().file_tracers.is_empty(),
@@ -2909,6 +3889,7 @@ impl Solver {
     /// Close the proof trace file(s) ('Internal::close_trace').
     /// A second call is a no-op (see the deviation note above).
     pub fn close_proof_trace(&mut self, print: bool) {
+        self.trace_api_call("close_proof_trace");
         self.require_valid();
         assert!(
             !self.internal_ref().file_tracers.is_empty(),
@@ -2958,6 +3939,523 @@ impl Solver {
             }
         }
     }
+
+    /*------------------------------------------------------------------*/
+    // Traversal, dumping and file IO ('Solver::traverse_*',
+    // 'dump_cnf', 'is_witness', 'read_dimacs', 'write_dimacs',
+    // 'write_extension' and 'read_solution' in
+    // legacy/src/solver.cpp).  The 'read_dimacs' methods return
+    // 'None' on success and the upstream error message as
+    // 'Some(String)' otherwise (the C++ 'const char *' return);
+    // 'strict' is 0 (forced), 1 (relaxed, the upstream default of
+    // the two-argument overload) or 2 (strict).
+
+    /// Traverse irredundant clauses in external literals
+    /// ('Solver::traverse_clauses' in legacy/src/solver.cpp: frozen
+    /// units first, then the internal clauses; a falsified literal
+    /// is skipped and satisfied clauses are not traversed).
+    ///
+    ///   require (VALID)
+    ///   ensure (VALID)
+    pub fn traverse_clauses(&self, it: &mut dyn ClauseIterator) -> bool {
+        self.trace_api_call("traverse_clauses");
+        self.require_valid();
+        for clause in solver_collect_clauses(self.internal_ref()) {
+            if !it.clause(&clause) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Traverse the constraint clause ('Solver::
+    /// traverse_constraint' in legacy/src/solver.cpp).
+    ///
+    ///   require (VALID)
+    ///   ensure (VALID)
+    pub fn traverse_constraint(&self, it: &mut dyn ClauseIterator) -> bool {
+        self.trace_api_call("traverse_constraint");
+        self.require_valid();
+        let internal = self.internal_ref();
+        if internal.constraint.is_empty() && !internal.unsat_constraint {
+            return true;
+        }
+        if internal.unsat {
+            return it.clause(&[]);
+        }
+        let mut satisfied = false;
+        let mut eclause: Vec<i32> = Vec::new();
+        for &ilit in &internal.constraint {
+            let tmp = internal.fixed(ilit);
+            if tmp > 0 {
+                satisfied = true;
+                break;
+            }
+            if tmp < 0 {
+                continue;
+            }
+            eclause.push(internal.externalize(ilit));
+        }
+        if !satisfied && !it.clause(&eclause) {
+            return false;
+        }
+        true
+    }
+
+    /// Traverse extension-stack witnesses backward, including the
+    /// non-frozen units first ('Solver::
+    /// traverse_witnesses_backward' in legacy/src/solver.cpp).
+    ///
+    ///   require (VALID)
+    ///   ensure (VALID)
+    pub fn traverse_witnesses_backward(
+        &self,
+        it: &mut dyn WitnessIterator,
+    ) -> bool {
+        self.trace_api_call("traverse_witnesses_backward");
+        self.require_valid();
+        if !solver_traverse_non_frozen_units(self.internal_ref(), it) {
+            return false;
+        }
+        self.internal_mut_from_ref().traverse_witnesses_backward(it)
+    }
+
+    /// Traverse extension-stack witnesses forward, including the
+    /// non-frozen units last ('Solver::
+    /// traverse_witnesses_forward' in legacy/src/solver.cpp).
+    ///
+    ///   require (VALID)
+    ///   ensure (VALID)
+    pub fn traverse_witnesses_forward(
+        &self,
+        it: &mut dyn WitnessIterator,
+    ) -> bool {
+        self.trace_api_call("traverse_witnesses_forward");
+        self.require_valid();
+        if !self
+            .internal_mut_from_ref()
+            .traverse_witnesses_forward(it)
+        {
+            return false;
+        }
+        solver_traverse_non_frozen_units(self.internal_ref(), it)
+    }
+
+    /// Print the internal CNF to stdout ('Solver::dump_cnf' /
+    /// 'Internal::dump' in legacy/src/solver.cpp/internal.cpp).
+    pub fn dump_cnf(&self) {
+        self.trace_api_call("dump");
+        assert!(
+            self.state != State::Initializing && self.state != State::Deleting,
+            "solver not initialized"
+        );
+        let internal = self.internal_ref();
+        let mut out = String::new();
+        let mut m = internal.assumptions.len() as i64;
+        let mut fixed_units: Vec<i32> = Vec::new();
+        for idx in 1..=internal.max_var {
+            let tmp = internal.fixed(idx);
+            if tmp != 0 {
+                m += 1;
+                fixed_units.push(if tmp < 0 { -idx } else { idx });
+            }
+        }
+        let mut clause_lines: Vec<String> = Vec::new();
+        for c in internal.clauses.clone() {
+            let clause = unsafe { &*c };
+            if clause.garbage {
+                continue;
+            }
+            m += 1;
+            let mut line = String::new();
+            for lit in &clause.literals {
+                line.push_str(&format!("{} ", lit));
+            }
+            line.push_str("0\n");
+            clause_lines.push(line);
+        }
+        out.push_str(&format!("p cnf {} {}\n", internal.max_var, m));
+        for u in fixed_units {
+            out.push_str(&format!("{} 0\n", u));
+        }
+        for l in clause_lines {
+            out.push_str(&l);
+        }
+        for a in &internal.assumptions {
+            out.push_str(&format!("{} 0\n", a));
+        }
+        print!("{}", out);
+        let _ = std::io::stdout().flush();
+    }
+
+    /// Whether the external literal is a witness on the extension
+    /// stack ('Solver::is_witness' in legacy/src/solver.cpp).
+    ///
+    ///   require (VALID || SOLVING)
+    ///   ensure (VALID || SOLVING)
+    pub fn is_witness(&self, elit: i32) -> bool {
+        self.trace_api_call(&format!("is_witness {}", elit));
+        self.require_valid_or_solving();
+        self.require_valid_lit(elit);
+        let internal = self.internal_ref();
+        let eidx = elit.unsigned_abs() as i32;
+        eidx <= internal.ext_max_var
+            && (solver_marked_ext(&internal.witness, elit)
+                || solver_marked_ext(&internal.witness, -elit))
+    }
+
+    fn read_dimacs_impl(
+        &mut self,
+        path: &str,
+        vars: &mut i32,
+        strict: i32,
+        mut incremental_out: Option<(&mut bool, &mut Vec<i32>)>,
+    ) -> Option<String> {
+        self.require_valid();
+        assert!(
+            self.state == State::Configuring,
+            "can only read DIMACS file right after initialization"
+        );
+        let data = match solver_read_input_bytes(
+            path,
+            &format!("failed to read DIMACS file '{}'", path),
+        ) {
+            Ok(d) => d,
+            Err(e) => return Some(e),
+        };
+        let want_incremental = incremental_out.is_some();
+        if let Some((inc, _)) = incremental_out.as_mut() {
+            **inc = false;
+        }
+        let mut parser = SolverDimacsParser {
+            solver: self,
+            input: SolverInput::new(data, path),
+            want_incremental,
+        };
+        match parser.parse(strict) {
+            Ok((v, incremental, cubes)) => {
+                *vars = v;
+                if let Some((inc, out)) = incremental_out {
+                    *inc = incremental;
+                    out.extend(cubes);
+                }
+                None
+            }
+            Err(e) => Some(e),
+        }
+    }
+
+    /// Read a DIMACS file, adding its clauses through 'add'
+    /// ('Solver::read_dimacs (const char *, int &, int)' in
+    /// legacy/src/solver.cpp).  Returns 'None' on success and the
+    /// error message otherwise; '*vars' receives the declared
+    /// (or, when forced, the actual) maximum variable.
+    ///
+    ///   require (CONFIGURING)
+    ///   ensure (VALID)
+    pub fn read_dimacs(
+        &mut self,
+        path: &str,
+        vars: &mut i32,
+        strict: i32,
+    ) -> Option<String> {
+        self.read_dimacs_impl(path, vars, strict, None)
+    }
+
+    /// As 'read_dimacs', but also parse 'p inccnf' files: returns
+    /// the cubes (each terminated by zero) and whether the input
+    /// was incremental ('Solver::read_dimacs' with 'incremental'
+    /// and 'cubes' out-parameters in legacy/src/solver.cpp).
+    pub fn read_dimacs_incremental(
+        &mut self,
+        path: &str,
+        vars: &mut i32,
+        strict: i32,
+        incremental: &mut bool,
+        cubes: &mut Vec<i32>,
+    ) -> Option<String> {
+        self.read_dimacs_impl(path, vars, strict, Some((incremental, cubes)))
+    }
+
+    /// Write the current irredundant clauses (restoring weakened
+    /// clauses first) in DIMACS format ('Solver::write_dimacs' in
+    /// legacy/src/solver.cpp).  Returns 'None' on success and the
+    /// error message otherwise.
+    ///
+    ///   require (READY)
+    ///   ensure (VALID)
+    pub fn write_dimacs(&mut self, path: &str, min_max_var: i32) -> Option<String> {
+        self.trace_api_call(&format!("write_dimacs {} {}", path, min_max_var));
+        self.require_ready();
+        let start = crate::resources::absolute_process_time();
+        solver_restore_clauses_if_needed(self);
+        // Upstream traverses twice (a 'ClauseCounter', then the
+        // 'ClauseWriter'); both traversals trace on 'this'.
+        self.trace_api_call("traverse_clauses");
+        let clauses = solver_collect_clauses(self.internal_ref());
+        let mut counter_vars: i32 = 0;
+        for clause in &clauses {
+            for &lit in clause {
+                counter_vars = counter_vars.max(lit.unsigned_abs() as i32);
+            }
+        }
+        self.trace_api_call("traverse_clauses");
+        let actual_max_vars = min_max_var.max(counter_vars);
+        solver_parser_message(
+            self,
+            &format!(
+                "writing 'p cnf {} {}' header",
+                actual_max_vars,
+                clauses.len()
+            ),
+        );
+        let mut text = format!("p cnf {} {}\n", actual_max_vars, clauses.len());
+        for clause in &clauses {
+            for &lit in clause {
+                text.push_str(&format!("{} ", lit));
+            }
+            text.push_str("0\n");
+        }
+        match std::fs::write(path, &text) {
+            Ok(()) => {
+                let elapsed = crate::resources::absolute_process_time() - start;
+                let what = if self.internal_ref().opts.realtime != 0 {
+                    "real"
+                } else {
+                    "process"
+                };
+                solver_parser_message(
+                    self,
+                    &format!(
+                        "wrote {} clauses in {:.2} seconds {} time",
+                        clauses.len(),
+                        elapsed,
+                        what
+                    ),
+                );
+                None
+            }
+            Err(_) => Some(format!(
+                "failed to open DIMACS file '{}' for writing",
+                path
+            )),
+        }
+    }
+
+    /// Write the extension stack (backward witness traversal) to
+    /// 'path' ('Solver::write_extension' in
+    /// legacy/src/solver.cpp).  Returns 'None' on success and the
+    /// error message otherwise.
+    ///
+    ///   require (VALID)
+    ///   ensure (VALID)
+    pub fn write_extension(&mut self, path: &str) -> Option<String> {
+        self.trace_api_call(&format!("write_extension {}", path));
+        self.require_valid();
+        let start = crate::resources::absolute_process_time();
+        self.trace_api_call("traverse_witnesses_backward");
+        let mut writer = SolverExtensionWriter {
+            text: String::new(),
+            witnesses: 0,
+        };
+        if !solver_traverse_non_frozen_units(self.internal_ref(), &mut writer) {
+            return Some(format!("writing to DIMACS file '{}' failed", path));
+        }
+        if !self
+            .internal_mut_from_ref()
+            .traverse_witnesses_backward(&mut writer)
+        {
+            return Some(format!("writing to DIMACS file '{}' failed", path));
+        }
+        match std::fs::write(path, &writer.text) {
+            Ok(()) => {
+                let elapsed = crate::resources::absolute_process_time() - start;
+                let what = if self.internal_ref().opts.realtime != 0 {
+                    "real"
+                } else {
+                    "process"
+                };
+                solver_parser_message(
+                    self,
+                    &format!(
+                        "wrote {} witnesses in {:.2} seconds {} time",
+                        writer.witnesses,
+                        elapsed,
+                        what
+                    ),
+                );
+                None
+            }
+            Err(_) => Some(format!(
+                "failed to open extension file '{}' for writing",
+                path
+            )),
+        }
+    }
+
+    /// Read a solution in competition format, store it in
+    /// 'Internal::solution' and validate it ('Solver::
+    /// read_solution' + 'Parser::parse_solution_non_profiled' +
+    /// 'External::check_assignment (&External::sol)' in
+    /// legacy/src/solver.cpp/parse.cpp/external.cpp).  Returns
+    /// 'None' on success and the error message otherwise
+    /// (upstream aborts on a validation failure; see the header
+    /// comment for the validated clause set).
+    ///
+    ///   require (VALID)
+    ///   ensure (VALID)
+    pub fn read_solution(&mut self, path: &str) -> Option<String> {
+        self.trace_api_call(&format!("read_solution {}", path));
+        self.require_valid();
+        let ext_max_var = self.internal_ref().ext_max_var;
+        let data = match solver_read_input_bytes(
+            path,
+            &format!("failed to read solution file '{}'", path),
+        ) {
+            Ok(d) => d,
+            Err(e) => return Some(e),
+        };
+        let mut input = SolverInput::new(data, path);
+        let mut solution: Vec<i8> = vec![0; (ext_max_var.max(0) as usize) + 1];
+        let mut vars = ext_max_var;
+        let mut ch: i32;
+
+        loop {
+            if self.internal_mut_from_ref().terminated_asynchronously() {
+                return Some("parsing solution interrupted by signal".to_string());
+            }
+            ch = input.get();
+            if ch == -1 {
+                return Some(input.perr("missing 's' line".to_string()));
+            } else if ch == 'c' as i32 {
+                loop {
+                    ch = input.get();
+                    if ch == '\n' as i32 {
+                        break;
+                    }
+                    if ch == -1 {
+                        return Some(input
+                            .perr("unexpected end-of-file in comment".to_string()));
+                    }
+                }
+            } else if ch == 's' as i32 {
+                break;
+            } else {
+                return Some(input.perr("expected 'c' or 's'".to_string()));
+            }
+        }
+        if let Err(e) = input.parse_string(" SATISFIABLE", 's') {
+            return Some(e);
+        }
+        ch = input.get();
+        if ch == '\r' as i32 {
+            ch = input.get();
+        }
+        if ch != '\n' as i32 {
+            return Some(input
+                .perr("expected new-line after 's SATISFIABLE'".to_string()));
+        }
+        let mut count: i32 = 0;
+        'lines: loop {
+            ch = input.get();
+            if ch != 'v' as i32 {
+                return Some(input.perr("expected 'v' at start-of-line".to_string()));
+            }
+            if input.get() != ' ' as i32 {
+                return Some(input.perr(format!(
+                    "expected ' ' after 'v', got '{}' instead",
+                    solver_ch_as_char(ch)
+                )));
+            }
+            let mut lit: i32;
+            ch = input.get();
+            loop {
+                if ch == ' ' as i32 || ch == '\t' as i32 {
+                    ch = input.get();
+                    continue;
+                }
+                // 'parse.cpp' passes 'strict == false' (FORCED)
+                // here, so 'vars' may grow; grow the solution
+                // table with it instead of overflowing it as in C++.
+                match input.parse_lit(&mut ch, &mut vars, SOLVER_FORCED) {
+                    Ok(v) => lit = v,
+                    Err(e) => return Some(e),
+                }
+                if (lit.unsigned_abs() as usize) >= solution.len() {
+                    solution.resize(lit.unsigned_abs() as usize + 1, 0);
+                }
+                if ch == 'c' as i32 {
+                    return Some(input.perr("unexpected comment".to_string()));
+                }
+                if lit == 0 {
+                    break;
+                }
+                let idx = lit.unsigned_abs() as usize;
+                if solution[idx] != 0 {
+                    return Some(input
+                        .perr(format!("variable {} occurs twice", lit.unsigned_abs())));
+                }
+                solution[idx] = if lit > 0 { 1 } else { -1 };
+                count += 1;
+                if ch == '\r' as i32 {
+                    ch = input.get();
+                }
+                if ch == '\n' as i32 {
+                    break;
+                }
+                if ch == -1 {
+                    return Some(
+                        input.perr("expected 'v' at start-of-line".to_string())
+                    );
+                }
+            }
+            if lit == 0 {
+                break 'lines;
+            }
+        }
+        solver_parser_message(
+            self,
+            &format!(
+                "parsed {} values {:.2}%",
+                count,
+                crate::util::percent(count as f64, ext_max_var as f64)
+            ),
+        );
+
+        {
+            let internal = self.internal_mut();
+            internal.solution = solution;
+            internal.solution_size = ext_max_var;
+        }
+
+        // 'External::check_assignment (&External::sol)': every
+        // variable assigned, and every clause satisfied.  The
+        // saved original clause list is not kept in this port
+        // (see the header comment), so the current irredundant
+        // clauses (after restoring weakened ones) are checked.
+        solver_restore_clauses_if_needed(self);
+        {
+            let internal = self.internal_ref();
+            for idx in 1..=ext_max_var {
+                if internal.sol(idx) == 0 {
+                    return Some(format!("unassigned variable: {}", idx));
+                }
+            }
+        }
+        for clause in solver_collect_clauses(self.internal_ref()) {
+            let internal = self.internal_ref();
+            let satisfied = clause.iter().any(|&lit| internal.sol(lit) == lit);
+            if !satisfied {
+                let mut text = String::from("unsatisfied clause:\n");
+                for lit in &clause {
+                    text.push_str(&format!("{} ", lit));
+                }
+                text.push('0');
+                return Some(text);
+            }
+        }
+        None
+    }
 }
 
 /// Call 'Internal::print_tier_usage_statistics' through a helper so
@@ -2969,8 +4467,16 @@ fn internal_print_tier_usage(solver: &mut Solver) {
 
 impl Drop for Solver {
     fn drop(&mut self) {
+        // 'TRACE (reset, "reset")' in 'Solver::~Solver' (C++),
+        // while the trace file is still open.
+        self.trace_api_call("reset");
         self.state = State::Deleting;
         if self.internal.is_null() {
+            if self.trace_via_env {
+                self.trace_via_env = false;
+                TRACING_API_VIA_ENV.store(false, Ordering::SeqCst);
+            }
+            self.trace_api_file = None;
             return;
         }
         let ptr = self.internal;
@@ -3062,6 +4568,15 @@ impl Drop for Solver {
         unsafe {
             drop(Box::from_raw(ptr));
         }
+        // Close the API-trace file (and release the
+        // environment-variable guard if this instance owned it), as
+        // in 'Solver::~Solver' in C++.
+        if self.trace_via_env {
+            self.trace_via_env = false;
+            TRACING_API_VIA_ENV.store(false, Ordering::SeqCst);
+        }
+        self.close_trace_api_file = false;
+        self.trace_api_file = None;
     }
 }
 
@@ -4719,5 +6234,221 @@ mod tests {
             "reason clause [-1, 2, 0] was not read ({} calls)",
             rec.reason_calls
         );
+    }
+
+    /*------------------------------------------------------------------*/
+    // API-trace and DIMACS/extension/solution IO tests.
+
+    fn io_tmp_path(tag: &str, ext: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "cadical_solver_io_{}_{}.{}",
+            tag,
+            std::process::id(),
+            ext
+        ))
+    }
+
+    #[test]
+    fn test_api_trace_env_session() {
+        // 'CADICAL_API_TRACE' (checked in a child process, so the
+        // process-wide environment-variable guard and the trace
+        // file of this single solver do not race the other tests
+        // running in this process): the constructor opens the
+        // trace file and writes 'init', every API call traces its
+        // upstream begin-of-call line, and the destructor writes
+        // 'reset'.
+        if std::env::var_os("CADICAL_TEST_API_TRACE_CHILD").is_none() {
+            let path = io_tmp_path("api_trace_env", "trace");
+            let _ = std::fs::remove_file(&path);
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe)
+                .arg("test_api_trace_env_session")
+                .env("CADICAL_API_TRACE", &path)
+                .env("CADICAL_TEST_API_TRACE_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "child trace session failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let text = std::fs::read_to_string(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(
+                lines,
+                [
+                    "init", "set elim 0", "add 1", "add 0", "solve", "val 1 1",
+                    "reset"
+                ]
+            );
+        } else {
+            let mut solver = Solver::new();
+            assert!(solver.set("elim", 0));
+            solver.add(1);
+            solver.add(0);
+            assert_eq!(solver.solve(), 10);
+            assert_eq!(solver.val(1, true), 1);
+            drop(solver);
+        }
+    }
+
+    #[test]
+    fn test_trace_api_calls_path() {
+        // Explicit 'trace_api_calls (path)': writes 'init' when
+        // enabled and 'reset' on destruction; a second enable
+        // attempt is rejected ('called twice').
+        let path = io_tmp_path("trace_api_calls", "trace");
+        let _ = std::fs::remove_file(&path);
+        let mut solver = Solver::new();
+        solver.trace_api_calls(path.to_str().unwrap());
+        assert!(solver.is_tracing_api_calls());
+        let twice = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            solver.trace_api_calls(path.to_str().unwrap());
+        }));
+        assert!(twice.is_err(), "second 'trace_api_calls' did not abort");
+        solver.clause(&[1, 2]);
+        assert_eq!(solver.solve(), 10);
+        assert_eq!(solver.val(2, true), 2);
+        drop(solver);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "init", "add 1", "add 2", "add 0", "solve", "val 2 1", "reset"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_read_dimacs_then_solve() {
+        let path = io_tmp_path("read_dimacs", "cnf");
+        std::fs::write(&path, "p cnf 2 3\n1 2 0\n-1 2 0\n1 -2 0\n").unwrap();
+        let mut solver = Solver::new();
+        let mut vars = -1;
+        assert_eq!(solver.read_dimacs(path.to_str().unwrap(), &mut vars, 1), None);
+        assert_eq!(vars, 2);
+        assert_eq!(solver.solve(), 10);
+        assert_eq!(solver.val(1, true), 1);
+        assert_eq!(solver.val(2, true), 2);
+        let _ = std::fs::remove_file(&path);
+
+        // A missing file reports the upstream error message.
+        let mut solver = Solver::new();
+        let mut vars = -1;
+        let missing = io_tmp_path("read_dimacs_missing", "cnf");
+        let err = solver
+            .read_dimacs(missing.to_str().unwrap(), &mut vars, 1)
+            .unwrap();
+        assert!(
+            err.contains("failed to read DIMACS file"),
+            "unexpected error: {}",
+            err
+        );
+
+        // A strict-mode clause-count mismatch is a parse error.
+        let path = io_tmp_path("read_dimacs_bad", "cnf");
+        std::fs::write(&path, "p cnf 1 2\n1 0\n").unwrap();
+        let mut solver = Solver::new();
+        let err = solver
+            .read_dimacs(path.to_str().unwrap(), &mut vars, 2)
+            .unwrap();
+        assert!(err.contains("clause missing"), "unexpected error: {}", err);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_write_dimacs_round_trip() {
+        // The unit clauses are all four binary clauses over two
+        // variables: unsatisfiable.  'write_dimacs' output must
+        // re-read to the same verdict in a fresh solver.
+        let mut solver = Solver::new();
+        for clause in [[1, 2], [-1, 2], [1, -2], [-1, -2]] {
+            solver.clause(&clause);
+        }
+        let path = io_tmp_path("write_dimacs", "cnf");
+        assert_eq!(solver.write_dimacs(path.to_str().unwrap(), 0), None);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.starts_with("p cnf 2 4\n"),
+            "unexpected DIMACS header: {:?}",
+            text
+        );
+        assert_eq!(solver.solve(), 20);
+
+        let mut other = Solver::new();
+        let mut vars = -1;
+        assert_eq!(other.read_dimacs(path.to_str().unwrap(), &mut vars, 1), None);
+        assert_eq!(vars, 2);
+        assert_eq!(other.solve(), 20);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_write_extension_and_read_solution() {
+        // Eliminating variable 1 from (1 2), (-1 3) leaves a
+        // witness on the extension stack.
+        let mut solver = Solver::new();
+        assert!(solver.set("inprobing", 0));
+        assert!(solver.set("quiet", 1));
+        solver.clause(&[1, 2]);
+        solver.clause(&[-1, 3]);
+        assert_eq!(solver.simplify(1), 0);
+        assert!(
+            solver.internal_ref().stats.vars_all_elim
+                + solver.internal_ref().stats.vars_all_elim_fast
+                > 0,
+            "variable 1 was not eliminated during preprocessing"
+        );
+        let path = io_tmp_path("write_extension", "txt");
+        assert_eq!(solver.write_extension(path.to_str().unwrap()), None);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            text.lines().any(|l| l.contains(" 0 ")),
+            "no witness lines in extension file: {:?}",
+            text
+        );
+
+        // 'read_solution': a satisfying assignment is stored in
+        // 'Internal::solution' ('sol' reads it back) and accepted;
+        // a falsifying assignment is rejected.
+        let mut solver = Solver::new();
+        assert!(solver.set("quiet", 1));
+        solver.clause(&[1, 2]);
+        solver.clause(&[-1, 2]);
+        let good = io_tmp_path("solution_good", "sol");
+        std::fs::write(&good, "s SATISFIABLE\nv 1 2 0\n").unwrap();
+        assert_eq!(solver.read_solution(good.to_str().unwrap()), None);
+        assert_eq!(solver.internal_ref().sol(1), 1);
+        assert_eq!(solver.internal_ref().sol(2), 2);
+        // 'sol' returns the literal that is true under the stored
+        // assignment, for either sign of the query.
+        assert_eq!(solver.internal_ref().sol(-1), 1);
+        assert_eq!(solver.internal_ref().sol(-2), 2);
+        let _ = std::fs::remove_file(&good);
+
+        let bad = io_tmp_path("solution_bad", "sol");
+        std::fs::write(&bad, "s SATISFIABLE\nv -1 -2 0\n").unwrap();
+        let err = solver.read_solution(bad.to_str().unwrap()).unwrap();
+        assert!(
+            err.contains("unsatisfied clause"),
+            "unexpected error: {}",
+            err
+        );
+        let _ = std::fs::remove_file(&bad);
+
+        // An incomplete assignment is rejected as well.
+        let partial = io_tmp_path("solution_partial", "sol");
+        std::fs::write(&partial, "s SATISFIABLE\nv 1 0\n").unwrap();
+        let err = solver.read_solution(partial.to_str().unwrap()).unwrap();
+        assert!(
+            err.contains("unassigned variable: 2"),
+            "unexpected error: {}",
+            err
+        );
+        let _ = std::fs::remove_file(&partial);
     }
 }

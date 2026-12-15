@@ -165,42 +165,40 @@
 //    crash after a forced failure still maps to codes 3/4/5 in
 //    forked execution (child exit-code adjustment + shared
 //    signal-call records), as upstream's SIGUSR1/SIGUSR2/SIGTSTP.
-//  * API tracing ('--trace') IS implemented mobical-side: the Rust
-//    'Solver' has no 'trace_api_calls' facility (see solver.rs
-//    header), so the executor records the traced line of every
-//    solver API call it actually attempts (upstream 'TRACE' macro
-//    formats in legacy/src/solver.cpp, with external literals
-//    after extend-mapping), writes 'init' when tracing is enabled
-//    right after 'init' executes (and not the preceding
-//    'set log 1'), and 'reset' when the solver is dropped.  The
-//    same writer is used for the upstream
-//    'CADICAL_API_TRACE'/'CADICALAPITRACE' environment variables
-//    (opened by 'Mobical::new'; upstream opens it in the 'Solver'
-//    constructor with a single-instance guard -- here each
-//    'Mobical' truncates that file, a documented deviation).
-//    Propagator callbacks are traced in the 'extprop.cpp' formats
-//    when the solver option 'exttracecalls' is set (its default).
-//    Deviations: calls the mobical executor itself catches
-//    (contract guards) are not traced (in the upstream EXCEPTIONS
-//    build the 'TRACE' line would precede the caught exception),
-//    and nested solver calls made inside 'write_dimacs' /
-//    'write_extension' / 'copy' are traced as the two
-//    'traverse_*' lines upstream's implementations emit.
-//    'trace_proof'/'flush_proof_trace'/'close_proof_trace' use
-//    'Solver::trace_proof' & friends (exist in this port), 'dump'
-//    mirrors 'Internal::dump' to stdout, 'traverse_clauses' /
-//    'traverse_constraint' mirror the upstream traversals with a
-//    discarding mock iterator (as upstream's Mock*Iterator),
-//    'traverse_witnesses_*' use 'Internal::traverse_witnesses_*'
-//    plus the non-frozen/frozen unit handling of
-//    'Solver::traverse_*', and 'write_extension' writes the
-//    backward witness traversal to the named file (as
-//    'Solver::write_extension').  'read_dimacs' is implemented on
-//    top of the local DIMACS parser (upstream's 'read_dimacs' has
-//    its 'TRACE' commented out, so it produces no trace line),
-//    'write_dimacs' writes the clauses tracked by the executor,
-//    'read_solution' parses a solution file and checks it against
-//    the tracked clauses, and 'copy' uses 'Solver::copy'.
+//  * API tracing ('--trace' and the environment variables) is
+//    delegated to the 'Solver'-level facility in 'solver.rs'
+//    ('trace_api_calls'/'CADICAL_API_TRACE'), as upstream: the
+//    '--trace' output file is handed to the solver (a cloned
+//    descriptor, so it survives 'init'/'reset' cycles) right
+//    after 'init' executes ('Trace::execute(FILE *)' in C++,
+//    after the untraced 'set log 1'), and that writer traces
+//    'init' and every attempted solver call in the upstream
+//    'TRACE' formats (with external literals after
+//    extend-mapping, including the guarded solver calls the
+//    executor and the extend-map make, as upstream).  The
+//    'CADICAL_API_TRACE'/'CADICALAPITRACE' variables are opened
+//    by the 'Solver' constructor with its single-instance guard,
+//    as upstream (not by 'Mobical::new').  Propagator callbacks
+//    are traced in the 'extprop.cpp' formats to the solver's
+//    trace file when the solver option 'exttracecalls' is set
+//    (its default).  Deviations: calls the mobical executor
+//    itself catches (contract guards) are not traced (in the
+//    upstream EXCEPTIONS build the 'TRACE' line would precede
+//    the caught exception), and the executor-tracked
+//    implementations of 'write_dimacs' / 'write_extension' /
+//    'read_solution' emit their (and their nested 'traverse_*')
+//    trace lines through the solver's trace writer instead of
+//    calling the corresponding 'Solver' methods.  'dump' and
+//    the 'traverse_*' / 'is_witness' calls use the 'Solver'
+//    methods (with discarding mock iterators, as upstream's
+//    Mock*Iterator).  'read_dimacs' is implemented on top of the
+//    local DIMACS parser (upstream's 'read_dimacs' has its
+//    'TRACE' commented out, so it produces no trace line of its
+//    own; the clause additions it makes trace through the
+//    solver), 'write_dimacs' writes the clauses tracked by the
+//    executor, 'read_solution' parses a solution file and checks
+//    it against the tracked clauses, and 'copy' uses
+//    'Solver::copy'.
 //  * Model checking is always on in the executor (C++ relies on the
 //    solver's internal 'check' option for this).  Replaying
 //    test/trace/reg*.trace through this port passes all 79 traces
@@ -388,7 +386,7 @@ use crate::config::Config;
 use crate::extend::WitnessIterator;
 use crate::random::Random;
 use crate::signal::{Handler, Signal};
-use crate::solver::{ExternalPropagator, FixedAssignmentListener, Solver, State, Terminator};
+use crate::solver::{ClauseIterator, ExternalPropagator, FixedAssignmentListener, Solver, State, Terminator};
 use crate::terminal::Terminal;
 use crate::util::{is_color_option, is_no_color_option, parse_int_str, percent};
 use std::cell::RefCell;
@@ -3469,7 +3467,18 @@ fn check_model_after_solve(
         return Ok(());
     }
     for (ci, clause) in clauses.iter().enumerate() {
-        let satisfied = clause.iter().any(|&lit| solver.val(lit, true) == lit);
+        // Read the model directly (untraced): upstream checks the
+        // model through the solver's internal 'check' option, so
+        // this executor-side check must not appear in API traces.
+        let satisfied = clause.iter().any(|&lit| {
+            let internal: &mut crate::internal::Internal =
+                unsafe { &mut *solver.internal };
+            if !internal.extended {
+                internal.extend();
+            }
+            internal.conclude_sat();
+            internal.ext_ival(lit) == lit
+        });
         if !satisfied {
             return Err(format!("model falsifies clause {} {:?}", ci, clause));
         }
@@ -4804,6 +4813,18 @@ fn traverse_constraint_mock(solver: &Solver) {
     let _ = (eclause, satisfied);
 }
 
+/// Mock 'ClauseIterator' ('MockClauseIterator' in C++).
+struct MockClauseSink {
+    count: usize,
+}
+
+impl ClauseIterator for MockClauseSink {
+    fn clause(&mut self, _clause: &[i32]) -> bool {
+        self.count += 1;
+        true
+    }
+}
+
 /// Mock 'WitnessIterator' ('MockWitnessIterator' in C++).
 struct MockWitnessSink {
     count: usize,
@@ -4945,10 +4966,16 @@ fn execute_one(
                 }
             }
             // Upstream enables tracing right after 'init' executes
-            // ('trace_api_calls' writes the 'init' line), before
-            // the fixed options are forced; the preceding
-            // 'set log 1' is not traced.
-            mob.trace_api("init");
+            // ('Trace::execute(FILE *)': 'trace_api_calls' writes
+            // the 'init' line), before the fixed options are
+            // forced; the preceding 'set log 1' is not traced.
+            // A cloned descriptor keeps the mobical file open
+            // across later 'init'/'reset' cycles.
+            if mob.trace_file.is_some() {
+                if let Ok(file) = mob.trace_file.as_ref().unwrap().try_clone() {
+                    solver_opt.as_mut().unwrap().trace_api_calls_file(file);
+                }
+            }
             // MOBICAL_TERMINATE: connect the terminator (never
             // disconnected, as upstream).
             if mob.terminator {
@@ -5387,12 +5414,17 @@ fn execute_one(
             }
         }
         CallType::WriteDimacs => {
-            mob.trace_api(&format!("write_dimacs {} {}", call.name, call.arg));
-            mob.trace_api("traverse_clauses");
-            mob.trace_api("traverse_clauses");
+            // The executor-tracked implementation below does not
+            // call 'Solver::write_dimacs'; emit its trace lines
+            // (and the two nested 'traverse_clauses' lines) through
+            // the solver's trace writer.
+            solver.trace_api_call(&format!("write_dimacs {} {}", call.name, call.arg));
+            solver.trace_api_call("traverse_clauses");
+            solver.trace_api_call("traverse_clauses");
             let path = call.name.clone();
             let mut out = String::new();
-            let nv = (solver.vars().max(call.arg)).max(0) as usize;
+            let ext_max_var = unsafe { (*solver.internal).ext_max_var };
+            let nv = (ext_max_var.max(call.arg)).max(0) as usize;
             out.push_str(&format!("p cnf {} {}\n", nv, tracked.len()));
             for clause in tracked.iter() {
                 for &l in clause {
@@ -5409,7 +5441,7 @@ fn execute_one(
             }
         }
         CallType::ReadSolution => {
-            mob.trace_api(&format!("read_solution {}", call.name));
+            solver.trace_api_call(&format!("read_solution {}", call.name));
             let path = call.name.clone();
             let text = match read_text_file(&path) {
                 Ok(t) => t,
@@ -5629,8 +5661,7 @@ fn execute_one(
                 }
                 return Err("invalid literal for 'is_witness'".to_string());
             }
-            mob.trace_api(&format!("is_witness {}", lit));
-            call.res = ext_is_witness(solver, lit) as i64;
+            call.res = solver.is_witness(lit) as i64;
         }
         CallType::Observed => {
             let lit = map_arg(mob, call, solver, map, true);
@@ -5746,8 +5777,7 @@ fn execute_one(
             }
         }
         CallType::Dump => {
-            mob.trace_api("dump");
-            dump_solver_cnf(solver);
+            solver.dump_cnf();
         }
         CallType::TraceProof => {
             if catching && state != State::Configuring {
@@ -5794,24 +5824,24 @@ fn execute_one(
             }
         }
         CallType::TraverseClauses => {
-            mob.trace_api("traverse_clauses");
-            traverse_clauses_mock(solver);
+            let mut sink = MockClauseSink { count: 0 };
+            solver.traverse_clauses(&mut sink);
         }
         CallType::TraverseConstraint => {
-            mob.trace_api("traverse_constraint");
-            traverse_constraint_mock(solver);
+            let mut sink = MockClauseSink { count: 0 };
+            solver.traverse_constraint(&mut sink);
         }
         CallType::TraverseWitnessesBackward => {
-            mob.trace_api("traverse_witnesses_backward");
-            traverse_witnesses_mock(solver, false);
+            let mut sink = MockWitnessSink { count: 0 };
+            solver.traverse_witnesses_backward(&mut sink);
         }
         CallType::TraverseWitnessesForward => {
-            mob.trace_api("traverse_witnesses_forward");
-            traverse_witnesses_mock(solver, true);
+            let mut sink = MockWitnessSink { count: 0 };
+            solver.traverse_witnesses_forward(&mut sink);
         }
         CallType::WriteExtension => {
-            mob.trace_api(&format!("write_extension {}", call.name));
-            mob.trace_api("traverse_witnesses_backward");
+            solver.trace_api_call(&format!("write_extension {}", call.name));
+            solver.trace_api_call("traverse_witnesses_backward");
             match write_extension_to_path(solver, &call.name.clone()) {
                 Ok(()) => {}
                 Err(e) => {
@@ -7986,10 +8016,11 @@ pub struct Mobical {
     /// 'Mobical' and unmapped on drop.
     pub shared_addr: usize,
     /// API trace output ('Solver::trace_api_calls' in upstream):
-    /// every attempted solver API call is recorded here in the
-    /// upstream 'TRACE' formats while set.  Set by '--trace' in
-    /// 'main' or from the 'CADICAL_API_TRACE' environment variable
-    /// in 'new'.
+    /// the '--trace' file, handed (cloned) to the solver at
+    /// 'init', which then records every attempted solver API call
+    /// in the upstream 'TRACE' formats.  The
+    /// 'CADICAL_API_TRACE' environment variable is handled by the
+    /// 'Solver' constructor instead.
     pub trace_file: Option<std::fs::File>,
     /// MOBICAL_MEMORY records (upstream 'Shared::bad_alloc' /
     /// 'Shared::leak_alloc' scalars of the implemented subset).
@@ -8121,7 +8152,11 @@ impl Mobical {
             failure_message: None,
             warnings: Vec::new(),
             shared_addr: create_shared_mapping(),
-            trace_file: api_trace_env_file(),
+            // Upstream opens the 'CADICAL_API_TRACE' file in the
+            // 'Solver' constructor (single-instance guard); this
+            // file is only the '--trace' output, set in 'main'
+            // and handed (cloned) to the solver at 'init'.
+            trace_file: None,
             bad_alloc_call_index: 0,
             bad_alloc_signal_call_index: 0,
             leak_alloc_call_index: 0,
@@ -8196,22 +8231,23 @@ impl Mobical {
         Some(res)
     }
 
-    /// Record one API trace line ('Solver::trace_api_call': the
-    /// line plus a flush per call), if tracing is active.
-    fn trace_api(&mut self, line: &str) {
-        if let Some(f) = self.trace_file.as_mut() {
-            use std::io::Write as _;
-            let _ = writeln!(f, "{}", line);
-            let _ = f.flush();
-        }
-    }
+    /// Record one API trace line.  Delegated to the 'Solver'-level
+    /// tracing in 'solver.rs' (the solver traces every call it
+    /// receives itself), so this is a no-op: recording here as
+    /// well would double-record.  Calls that do not go through a
+    /// 'Solver' method traced upstream (the executor-tracked
+    /// 'write_dimacs'/'write_extension'/'read_solution') write
+    /// their lines through 'Solver::trace_api_call' directly.
+    fn trace_api(&mut self, _line: &str) {}
 
     /// Record a propagator-callback trace line ('extprop.cpp'):
     /// only if the solver option 'exttracecalls' is set (upstream
-    /// checks it for every callback interaction).
+    /// checks it for every callback interaction), to the solver's
+    /// trace file (upstream copies 'trace_api_file' to the
+    /// external layer on 'connect_external_propagator').
     fn trace_api_ext(&mut self, solver: &Solver, line: &str) {
-        if self.trace_file.is_some() && solver.get("exttracecalls") != 0 {
-            self.trace_api(line);
+        if solver.get("exttracecalls") != 0 {
+            solver.trace_api_call(line);
         }
     }
 
@@ -9006,8 +9042,8 @@ impl Mobical {
             if tracing {
                 // Upstream: execute directly (no fork, no shrink)
                 // with the solver tracing API calls to <output>
-                // ('Trace::execute(FILE *)'); here the executor
-                // records the calls itself (see the header).
+                // ('Trace::execute(FILE *)' hands the file to the
+                // solver at 'init'; see the header).
                 let out = output_path.clone().unwrap_or_default();
                 let file = std::fs::File::create(&out)
                     .map_err(|e| format!("could not open '{}': {}", out, e))?;
@@ -10041,9 +10077,11 @@ mod tests {
 
     #[test]
     fn test_api_trace_records_calls() {
-        // '--trace' recording: the executor writes the upstream
-        // Solver 'TRACE' lines (init on trace enable, reset on
-        // solver destruction, external literals after mapping).
+        // '--trace' recording: the solver writes the upstream
+        // 'TRACE' lines (init on trace enable, reset on solver
+        // destruction, external literals after mapping), including
+        // the 'declare_var' calls the extend-map's 'map_arg' makes
+        // when it declares a new variable, as upstream.
         let text = "\
 0 init
 1 set check 1
@@ -10070,7 +10108,7 @@ mod tests {
         let lines: Vec<&str> = traced.lines().collect();
         assert_eq!(
             lines,
-            ["init", "set check 1", "add 1", "add 0", "add -1", "add 2", "add 0", "solve", "val 1 1", "dump", "stats", "reset"]
+            ["init", "set check 1", "declare_var", "add 1", "add 0", "add -1", "declare_var", "add 2", "add 0", "solve", "val 1 1", "dump", "stats", "reset"]
         );
         // The traced file replays through the mobical reader.
         let mut mob2 = quiet_mobical();
