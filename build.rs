@@ -20,12 +20,12 @@ fn main() {
         }
     }
     build.compile("cadicalcpp");
-    // compile kitten.c as C
+    // compile citten.c as C (the 'kitten' sub-solver, renamed in 3.1.0)
     let mut cbuild = cc::Build::new();
     cbuild.opt_level(3);
     cbuild.define("NDEBUG", None);
     cbuild.include(&src);
-    cbuild.file(src.join("kitten.c"));
+    cbuild.file(src.join("citten.c"));
     cbuild.compile("kitten");
     println!("cargo:rustc-link-lib=stdc++");
 }

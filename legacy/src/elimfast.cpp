@@ -57,13 +57,16 @@ bool Internal::elimfast_resolvents_are_bounded (Eliminator &eliminator,
   assert (eliminator.gates.empty ());
   assert (!eliminator.definition_unit);
 
-  stats.elimtried++;
+  stats.eliminate_tried++;
 
   assert (!unsat);
   assert (active (pivot));
 
   const Occs &ps = occs (pivot);
   const Occs &ns = occs (-pivot);
+  // loose assumption: stays in cache
+  eliminator.ticks += 1 + cache_lines (ps.size (), sizeof (ps.begin ()));
+  eliminator.ticks += 1 + cache_lines (ns.size (), sizeof (ns.begin ()));
 
   int64_t pos = ps.size ();
   int64_t neg = ns.size ();
@@ -97,14 +100,16 @@ bool Internal::elimfast_resolvents_are_bounded (Eliminator &eliminator,
   for (const auto &c : ps) {
     if (terminated_asynchronously ())
       return false;
+    ++eliminator.ticks;
     assert (!c->redundant);
     if (c->garbage)
       continue;
     for (const auto &d : ns) {
+      ++eliminator.ticks;
       assert (!d->redundant);
       if (d->garbage)
         continue;
-      if (resolve_clauses (eliminator, c, pivot, d, true)) {
+      if (resolve_clauses (eliminator, c, pivot, d, true, false)) {
         resolvents++;
         int size = clause.size ();
         clause.clear ();
@@ -139,7 +144,6 @@ bool Internal::elimfast_resolvents_are_bounded (Eliminator &eliminator,
 
 /*------------------------------------------------------------------------*/
 // Add all resolvents on 'pivot' and connect them.
-
 inline void Internal::elimfast_add_resolvents (Eliminator &eliminator,
                                                int pivot) {
 
@@ -153,20 +157,28 @@ inline void Internal::elimfast_add_resolvents (Eliminator &eliminator,
 
   const Occs &ps = occs (pivot);
   const Occs &ns = occs (-pivot);
+  eliminator.ticks += 1 + cache_lines (ps.size (), sizeof (ps.begin ()));
+  eliminator.ticks += 1 + cache_lines (ns.size (), sizeof (ns.begin ()));
+
 #ifdef LOGGING
   int64_t resolvents = 0;
 #endif
   for (auto &c : ps) {
+    ++eliminator.ticks;
     if (unsat)
       break;
     if (c->garbage)
       continue;
     for (auto &d : ns) {
+      ++eliminator.ticks;
       if (unsat)
         break;
       if (d->garbage)
         continue;
-      if (!resolve_clauses (eliminator, c, pivot, d, false))
+      // Similar to elim (see the comment there), we cannot propagate
+      // eagerly. This means that we miss more units than in elim due
+      // to the `product <= bound` path.
+      if (!resolve_clauses (eliminator, c, pivot, d, false, true))
         continue;
       assert (!lrat || !lrat_chain.empty ());
       Clause *r = new_resolved_irredundant_clause ();
@@ -238,6 +250,9 @@ void Internal::try_to_fasteliminate_variable (Eliminator &eliminator,
   stable_sort (ps.begin (), ps.end (), clause_smaller_size ());
   Occs &ns = occs (-pivot);
   stable_sort (ns.begin (), ns.end (), clause_smaller_size ());
+  // loose approximation of ticks for sorting
+  eliminator.ticks += 1 + cache_lines (ps.size (), sizeof (ps.begin ()));
+  eliminator.ticks += 1 + cache_lines (ns.size (), sizeof (ns.begin ()));
 
   if (!unsat && !val (pivot)) {
     if (product <= bound ||
@@ -274,28 +289,29 @@ int Internal::elimfast_round (bool &completed,
   if (terminated_asynchronously ())
     return 0;
 
-  START_SIMPLIFIER (fastelim, ELIM);
-
-  stats.elimfastrounds++;
+  MODE_SCOPE_SIMPLIFY (ELIM);
+  PROFILE_SCOPE_SIMPLIFY (fastelim);
+  stats.eliminate_fast_rounds++;
 
   assert (!level);
 
   int64_t resolution_limit;
 
   if (opts.elimlimited) {
-    int64_t delta = stats.propagations.search;
-    delta *= 1e-3 * opts.elimeffort;
+    int64_t delta = stats.propagations_search;
+    delta *= opts.elimeffort;
     if (delta < opts.elimmineff)
       delta = opts.elimmineff;
     if (delta > opts.elimmaxeff)
       delta = opts.elimmaxeff;
 
-    PHASE ("fastelim-round", stats.elimfastrounds,
+    PHASE ("fastelim-round", stats.eliminate_fast_rounds,
            "limit of %" PRId64 " resolutions", delta);
 
-    resolution_limit = stats.elimres + delta;
+    resolution_limit = stats.eliminate_resolved + delta;
   } else {
-    PHASE ("fastelim-round", stats.elimfastrounds, "resolutions unlimited");
+    PHASE ("fastelim-round", stats.eliminate_fast_rounds,
+           "resolutions unlimited");
     resolution_limit = LONG_MAX;
   }
 
@@ -350,6 +366,8 @@ int Internal::elimfast_round (bool &completed,
       continue;
     if (!flags (idx).elim)
       continue;
+    if (!opts.fastelimfactor && flags (idx).factored)
+      continue;
     LOG ("scheduling %d for elimination initially", idx);
     schedule.push_back (idx);
   }
@@ -360,7 +378,7 @@ int Internal::elimfast_round (bool &completed,
   int64_t scheduled = schedule.size ();
 #endif
 
-  PHASE ("fastelim-round", stats.elimfastrounds,
+  PHASE ("fastelim-round", stats.eliminate_fast_rounds,
          "scheduled %" PRId64 " variables %.0f%% for elimination",
          scheduled, percent (scheduled, active ()));
 
@@ -374,17 +392,17 @@ int Internal::elimfast_round (bool &completed,
         if (active (lit))
           occs (lit).push_back (c);
   }
-
 #ifndef QUIET
-  const int64_t old_resolutions = stats.elimres;
+  const int64_t old_resolutions = stats.eliminate_resolved;
 #endif
-  const int old_eliminated = stats.all.eliminated;
-  const int old_fixed = stats.all.fixed;
+  const int old_eliminated = stats.vars_all_elim;
+  const int old_fixed = stats.vars_all_fixed;
 
   // Limit on garbage literals during variable elimination. If the limit is
   // hit a garbage collection is performed.
   //
-  const int64_t garbage_limit = (2 * stats.irrlits / 3) + (1 << 20);
+  const int64_t garbage_limit =
+      (2 * stats.irredundant_literals / 3) + (1 << 20);
 
   // Main loops tries to eliminate variables according to the schedule. The
   // schedule is updated dynamically and variables are potentially
@@ -393,8 +411,10 @@ int Internal::elimfast_round (bool &completed,
 #ifndef QUIET
   int64_t tried = 0;
 #endif
+
   while (!unsat && !terminated_asynchronously () &&
-         stats.elimres <= resolution_limit && !schedule.empty ()) {
+         stats.eliminate_resolved <= resolution_limit &&
+         !schedule.empty ()) {
     int idx = schedule.front ();
     schedule.pop_front ();
     flags (idx).elim = false;
@@ -402,9 +422,10 @@ int Internal::elimfast_round (bool &completed,
 #ifndef QUIET
     tried++;
 #endif
-    if (stats.garbage.literals <= garbage_limit)
+    if (stats.garbage_literals <= garbage_limit)
       continue;
-    mark_redundant_clauses_with_eliminated_variables_as_garbage ();
+    mark_redundant_clauses_with_eliminated_variables_as_garbage (
+        eliminator.ticks);
     garbage_collection ();
   }
 
@@ -414,7 +435,7 @@ int Internal::elimfast_round (bool &completed,
   //
   completed = !schedule.size ();
 
-  PHASE ("fastelim-round", stats.elimfastrounds,
+  PHASE ("fastelim-round", stats.eliminate_fast_rounds,
          "tried to eliminate %" PRId64 " variables %.0f%% (%zd remain)",
          tried, percent (tried, scheduled), schedule.size ());
 
@@ -426,21 +447,23 @@ int Internal::elimfast_round (bool &completed,
   // Mark all redundant clauses with eliminated variables as garbage.
   //
   if (!unsat)
-    mark_redundant_clauses_with_eliminated_variables_as_garbage ();
+    mark_redundant_clauses_with_eliminated_variables_as_garbage (
+        eliminator.ticks);
 
-  int eliminated = stats.all.eliminated - old_eliminated;
-  stats.all.fasteliminated += eliminated;
+  int eliminated = stats.vars_all_elim - old_eliminated;
+  stats.vars_all_elim_fast += eliminated;
+  stats.ticks_fastelim += eliminator.ticks;
+  stats.ticks += eliminator.ticks;
+
 #ifndef QUIET
-  int64_t resolutions = stats.elimres - old_resolutions;
-  PHASE ("fastelim-round", stats.elimfastrounds,
+  int64_t resolutions = stats.eliminate_resolved - old_resolutions;
+  PHASE ("fastelim-round", stats.eliminate_fast_rounds,
          "eliminated %d variables %.0f%% in %" PRId64 " resolutions",
          eliminated, percent (eliminated, scheduled), resolutions);
 #endif
 
-  const int units = stats.all.fixed - old_fixed;
+  const int units = stats.vars_all_fixed - old_fixed;
   report ('e', !opts.reportall && !(eliminated + units));
-  STOP_SIMPLIFIER (fastelim, ELIM);
-
   return eliminated; // non-zero if successful
 }
 
@@ -448,6 +471,8 @@ int Internal::elimfast_round (bool &completed,
 
 void Internal::elimfast () {
 
+  if (!opts.fastelim)
+    return;
   if (unsat)
     return;
   if (terminated_asynchronously ())
@@ -459,8 +484,8 @@ void Internal::elimfast () {
     return;
   }
 
-  stats.elimfastphases++;
-  PHASE ("fastelim-phase", stats.elimfastphases,
+  stats.eliminate_fast_phases++;
+  PHASE ("fastelim-phase", stats.eliminate_fast_phases,
          "starting at most %d elimination rounds", opts.fastelimrounds);
 
   if (external_prop) {
@@ -470,7 +495,7 @@ void Internal::elimfast () {
 
 #ifndef QUIET
   int old_active_variables = active ();
-  int old_eliminated = stats.all.eliminated;
+  int old_eliminated = stats.vars_all_elim;
 #endif
 
   reset_watches (); // saves lots of memory
@@ -501,7 +526,7 @@ void Internal::elimfast () {
         elimfast_round (round_complete, deleted_binary_clause);
 
     if (!round_complete) {
-      PHASE ("fastelim-phase", stats.elimphases,
+      PHASE ("fastelim-phase", stats.eliminate_phases,
              "last round %d incomplete %s", round,
              eliminated ? "but successful" : "and unsuccessful");
       assert (!phase_complete);
@@ -509,8 +534,8 @@ void Internal::elimfast () {
     }
 
     if (round++ >= opts.fastelimrounds) {
-      PHASE ("fastelim-phase", stats.elimphases, "round limit %d hit (%s)",
-             round - 1,
+      PHASE ("fastelim-phase", stats.eliminate_phases,
+             "round limit %d hit (%s)", round - 1,
              eliminated ? "though last round successful"
                         : "last round unsuccessful anyhow");
       assert (!phase_complete);
@@ -526,7 +551,7 @@ void Internal::elimfast () {
     // variable elimination round, neither through subsumption, nor blocked,
     // nor covered clause elimination.
     //
-    PHASE ("fastelim-phase", stats.elimphases,
+    PHASE ("fastelim-phase", stats.eliminate_phases,
            "no new variable elimination candidates");
 
     assert (round_complete);
@@ -539,16 +564,16 @@ void Internal::elimfast () {
   }
 
   if (phase_complete) {
-    stats.elimcompleted++;
-    PHASE ("fastelim-phase", stats.elimphases,
+    stats.eliminate_complete++;
+    PHASE ("fastelim-phase", stats.eliminate_phases,
            "fully completed elimination %" PRId64
            " at elimination bound %" PRId64 "",
-           stats.elimcompleted, lim.elimbound);
+           stats.eliminate_complete, lim.elimbound);
   } else {
-    PHASE ("fastelim-phase", stats.elimphases,
+    PHASE ("fastelim-phase", stats.eliminate_phases,
            "incomplete elimination %" PRId64
            " at elimination bound %" PRId64 "",
-           stats.elimcompleted + 1, lim.elimbound);
+           stats.eliminate_complete + 1, lim.elimbound);
   }
 
   if (deleted_binary_clause)
@@ -568,8 +593,8 @@ void Internal::elimfast () {
   }
 
 #ifndef QUIET
-  eliminated = stats.all.eliminated - old_eliminated;
-  PHASE ("fastelim-phase", stats.elimphases,
+  eliminated = stats.vars_all_elim - old_eliminated;
+  PHASE ("fastelim-phase", stats.eliminate_phases,
          "eliminated %d variables %.2f%%", eliminated,
          percent (eliminated, old_active_variables));
 #endif

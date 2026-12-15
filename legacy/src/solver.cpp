@@ -2,6 +2,7 @@
 #include "contract.hpp"
 #include "internal.hpp"
 #include <atomic>
+#include <cstdint>
 
 /*------------------------------------------------------------------------*/
 
@@ -53,17 +54,24 @@ void Solver::transition_to_steady_state () {
     external->reset_assumptions ();
     external->reset_concluded ();
     external->reset_constraint ();
+    external->reset_extended ();
   } else if (state () == UNSATISFIED) {
     LOG ("API leaves state %sUNSATISFIED%s", tout.emph_code (),
          tout.normal_code ());
     external->reset_assumptions ();
     external->reset_concluded ();
     external->reset_constraint ();
+    external->reset_extended ();
   } else if (state () == INCONCLUSIVE) {
+    LOG ("API leaves state %sINCONCLUSIVE%s", tout.emph_code (),
+         tout.normal_code ());
     external->reset_assumptions ();
     external->reset_concluded ();
     external->reset_constraint ();
+    external->reset_extended ();
   }
+  if (state () == ADDING || state () == ADDING_CONSTRAINT)
+    return;
   if (state () != STEADY)
     STATE (STEADY);
 }
@@ -115,6 +123,12 @@ static void log_api_call (Internal *internal, const char *name,
                tout.api_code (), name, a1, a2, tout.log_code (), s);
 }
 
+static void log_api_call_large (Internal *internal, const char *name,
+                                const char *a1, int64_t a2, const char *s) {
+  Logger::log (internal, "API call %s'%s (\"%s\", %" PRId64 ")'%s %s",
+               tout.api_code (), name, a1, a2, tout.log_code (), s);
+}
+
 /*------------------------------------------------------------------------*/
 
 // We factored out API call begin/end logging and use overloaded functions.
@@ -146,6 +160,12 @@ static void log_api_call_begin (Internal *internal, const char *name,
                                 const char *arg1, int arg2) {
   Logger::log_empty_line (internal);
   log_api_call (internal, name, arg1, arg2, "started");
+}
+
+static void log_api_call_begin_large (Internal *internal, const char *name,
+                                      const char *arg1, int64_t arg2) {
+  Logger::log_empty_line (internal);
+  log_api_call_large (internal, name, arg1, arg2, "started");
 }
 
 /*------------------------------------------------------------------------*/
@@ -235,6 +255,13 @@ static void log_api_call_returns (Internal *internal, const char *name,
 
 /*------------------------------------------------------------------------*/
 
+#define LOG_API_CALL_BEGIN_LARGE(...) \
+  do { \
+    if (!internal->opts.log) \
+      break; \
+    log_api_call_begin_large (internal, __VA_ARGS__); \
+  } while (0)
+
 #define LOG_API_CALL_BEGIN(...) \
   do { \
     if (!internal->opts.log) \
@@ -260,6 +287,9 @@ static void log_api_call_returns (Internal *internal, const char *name,
 #else // end of 'then' part of 'ifdef LOGGING'
 /*------------------------------------------------------------------------*/
 
+#define LOG_API_CALL_BEGIN_LARGE(...) \
+  do { \
+  } while (0)
 #define LOG_API_CALL_BEGIN(...) \
   do { \
   } while (0)
@@ -278,11 +308,24 @@ static void log_api_call_returns (Internal *internal, const char *name,
 #ifndef NTRACING
 /*------------------------------------------------------------------------*/
 
-#define TRACE(...) \
+#define TRACE_LARGE(NAME, ...) \
   do { \
     /*if ((this == 0)) break; */ /* gcc-12 produces warning */ \
     if ((internal == 0)) \
       break; \
+    internal->stats.api_##NAME++; \
+    LOG_API_CALL_BEGIN_LARGE (__VA_ARGS__); \
+    if (!trace_api_file) \
+      break; \
+    trace_api_call_large (__VA_ARGS__); \
+  } while (0)
+
+#define TRACE(NAME, ...) \
+  do { \
+    /*if ((this == 0)) break; */ /* gcc-12 produces warning */ \
+    if ((internal == 0)) \
+      break; \
+    internal->stats.api_##NAME++; \
     LOG_API_CALL_BEGIN (__VA_ARGS__); \
     if (!trace_api_file) \
       break; \
@@ -293,6 +336,13 @@ void Solver::trace_api_call (const char *s0) const {
   assert (trace_api_file);
   LOG ("TRACE %s", s0);
   fprintf (trace_api_file, "%s\n", s0);
+  fflush (trace_api_file);
+}
+
+void Solver::trace_api_call_large (const char *s0, int64_t i1) const {
+  assert (trace_api_file);
+  LOG ("TRACE %s %" PRId64, s0, i1);
+  fprintf (trace_api_file, "%s %" PRId64 "\n", s0, i1);
   fflush (trace_api_file);
 }
 
@@ -324,6 +374,14 @@ void Solver::trace_api_call (const char *s0, const char *s1, int i2) const {
   fflush (trace_api_file);
 }
 
+void Solver::trace_api_call_large (const char *s0, const char *s1,
+                                   int64_t i2) const {
+  assert (trace_api_file);
+  LOG ("TRACE %s %s %" PRId64, s0, s1, i2);
+  fprintf (trace_api_file, "%s %s %" PRId64 "\n", s0, s1, i2);
+  fflush (trace_api_file);
+}
+
 /*------------------------------------------------------------------------*/
 
 // The global 'tracing_api_calls_through_environment_variable_method' flag
@@ -344,10 +402,34 @@ static atomic<bool> tracing_api_calls_through_environment_variable_method{
     false};
 
 /*------------------------------------------------------------------------*/
+#elif LOGGING // NTRACING
+/*------------------------------------------------------------------------*/
+
+#define TRACE_LARGE(NAME, ...) \
+  do { \
+    /*if ((this == 0)) break; */ /* gcc-12 produces warning */ \
+    if ((internal == 0)) \
+      break; \
+    LOG_API_CALL_BEGIN_LARGE (__VA_ARGS__); \
+  } while (0)
+
+#define TRACE(NAME, ...) \
+  do { \
+    /*if ((this == 0)) break; */ /* gcc-12 produces warning */ \
+    if ((internal == 0)) \
+      break; \
+    LOG_API_CALL_BEGIN (__VA_ARGS__); \
+  } while (0)
+
+/*------------------------------------------------------------------------*/
 #else // NTRACING
 /*------------------------------------------------------------------------*/
 
 #define TRACE(...) \
+  do { \
+  } while (0)
+
+#define TRACE_LARGE(...) \
   do { \
   } while (0)
 
@@ -392,7 +474,7 @@ Solver::Solver () {
   _state = INITIALIZING;
   internal = new Internal ();
   DeferDeletePtr<Internal> delete_internal (internal);
-  TRACE ("init");
+  TRACE (init, "init");
   external = new External (internal);
   DeferDeletePtr<External> delete_external (external);
   STATE (CONFIGURING);
@@ -425,8 +507,8 @@ Solver::Solver () {
 
 Solver::~Solver () {
 
-  TRACE ("reset");
-  REQUIRE_VALID_OR_SOLVING_STATE ();
+  TRACE (reset, "reset");
+  // REQUIRE_VALID_OR_SOLVING_STATE ();
   STATE (DELETING);
 
   tracing_nb_lidrup_env_var_method = false;
@@ -469,8 +551,8 @@ Solver::~Solver () {
 
 /*------------------------------------------------------------------------*/
 
-int Solver::vars () {
-  TRACE ("vars");
+int Solver::vars () const {
+  TRACE (vars, "vars");
   REQUIRE_VALID_OR_SOLVING_STATE ();
   int res = external->max_var;
   LOG_API_CALL_RETURNS ("vars", res);
@@ -478,33 +560,40 @@ int Solver::vars () {
 }
 
 void Solver::resize (int min_max_var) {
-  TRACE ("resize", min_max_var);
-  REQUIRE_VALID_STATE ();
-  transition_to_steady_state ();
-  external->reset_extended ();
-  external->init (min_max_var);
+  TRACE (resize, "resize", min_max_var);
+  REQUIRE_VALID_OR_SOLVING_STATE ();
+  if (state () != SOLVING)
+    transition_to_steady_state ();
+  if (min_max_var <= external->max_var) {
+    LOG ("do nothing");
+  } else {
+    external->reserve (min_max_var);
+  }
   LOG_API_CALL_END ("resize", min_max_var);
 }
 
 int Solver::declare_more_variables (int number_of_vars) {
-  TRACE ("declare_more_variables", number_of_vars);
-  REQUIRE_VALID_STATE ();
-  transition_to_steady_state ();
-  external->reset_extended ();
+  TRACE (declare_vars, "declare_vars", number_of_vars);
+  REQUIRE_VALID_OR_SOLVING_STATE ();
+  REQUIRE (number_of_vars <= INT32_MAX - external->max_var,
+           "cannot declare more than 32-bit literals");
+  if (state () != SOLVING)
+    transition_to_steady_state ();
   int new_max_var = external->max_var + number_of_vars;
-  external->init (new_max_var);
-  LOG_API_CALL_END ("declare_more_variables", number_of_vars);
+  if (number_of_vars)
+    external->reserve (new_max_var);
+  LOG_API_CALL_END ("declare_vars", number_of_vars);
   return new_max_var;
 }
 
 int Solver::declare_one_more_variable () {
-  TRACE ("declare_one_more_variable");
-  REQUIRE_VALID_STATE ();
-  transition_to_steady_state ();
-  external->reset_extended ();
+  TRACE (declare_var, "declare_var");
+  REQUIRE_VALID_OR_SOLVING_STATE ();
+  if (state () != SOLVING)
+    transition_to_steady_state ();
   int new_max_var = external->max_var + 1;
   external->init (new_max_var);
-  LOG_API_CALL_END ("declare_one_more_variable");
+  LOG_API_CALL_END ("declare_var");
   return new_max_var;
 }
 
@@ -520,6 +609,26 @@ void Solver::trace_api_calls (FILE *file) {
            "using environment variable 'CADICAL_API_TRACE'");
   REQUIRE (!trace_api_file, "called twice");
   trace_api_file = file;
+  LOG_API_CALL_END ("trace_api_calls");
+  trace_api_call ("init");
+}
+
+void Solver::trace_api_calls (const char *path) {
+  LOG_API_CALL_BEGIN ("trace_api_calls");
+  REQUIRE_VALID_STATE ();
+  // REQUIRE (file != 0, "invalid zero file argument");
+  REQUIRE (!tracing_api_calls_through_environment_variable_method,
+           "already tracing API calls "
+           "using environment variable 'CADICAL_API_TRACE'");
+  REQUIRE (!trace_api_file, "called twice");
+
+  FILE *file = fopen (path, "w");
+  if (!file) {
+    WARNING ("failed to open '%s' to trace API calls", path);
+    return;
+  }
+  trace_api_file = file;
+  close_trace_api_file = true;
   LOG_API_CALL_END ("trace_api_calls");
   trace_api_call ("init");
 }
@@ -547,7 +656,7 @@ int Solver::get (const char *arg) {
 }
 
 bool Solver::set (const char *arg, int val) {
-  TRACE ("set", arg, val);
+  TRACE (set, "set", arg, val);
   REQUIRE_VALID_STATE ();
   if (strcmp (arg, "log") && strcmp (arg, "quiet") &&
       strcmp (arg, "report") && strcmp (arg, "verbose")) {
@@ -557,13 +666,23 @@ bool Solver::set (const char *arg, int val) {
         arg, val);
   }
   bool res = internal->opts.set (arg, val);
+  // these options need to be applied in the first add, so we must
+  // update the value immediately
+  if (!strcmp (arg, "varinitswitch")) {
+    external->e2i.limit_to_check = val;
+    LOG ("updating varinitswitch");
+  }
+  if (!strcmp (arg, "checkfrozen")) {
+    external->checkfrozen = val;
+    LOG ("updating checkfrozen");
+  }
   LOG_API_CALL_END ("set", arg, val, res);
 
   return res;
 }
 
 bool Solver::set_long_option (const char *arg) {
-  LOG_API_CALL_BEGIN ("set", arg);
+  LOG_API_CALL_BEGIN ("set_long_option", arg);
   REQUIRE_VALID_STATE ();
   REQUIRE (state () == CONFIGURING,
            "can only set option '%s' right after initialization", arg);
@@ -582,15 +701,20 @@ bool Solver::set_long_option (const char *arg) {
 }
 
 void Solver::optimize (int arg) {
-  LOG_API_CALL_BEGIN ("optimize", arg);
+  TRACE (optimize, "optimize", arg);
   REQUIRE_VALID_STATE ();
   internal->opts.optimize (arg);
   LOG_API_CALL_END ("optimize", arg);
 }
 
-bool Solver::limit (const char *arg, int val) {
-  TRACE ("limit", arg, val);
+bool Solver::limit (const char *arg, int64_t val) {
+  TRACE_LARGE (limit, "limit", arg, val);
   REQUIRE_VALID_STATE ();
+  REQUIRE (std::string (arg) != "preprocessing" || val <= INT32_MAX,
+           "cannot set preprocessing limit to more than INT32_MAX");
+  REQUIRE (std::string (arg) != "localsearch" || val <= INT32_MAX,
+           "cannot set the number of local search before startup to more "
+           "than INT32_MAX");
   bool res = internal->limit (arg, val);
   LOG_API_CALL_END ("limit", arg, val, res);
   return res;
@@ -612,7 +736,7 @@ bool Solver::is_valid_configuration (const char *name) {
 }
 
 bool Solver::configure (const char *name) {
-  TRACE ("configure", name);
+  TRACE (configure, "configure", name);
   LOG_API_CALL_BEGIN ("configure", name);
   REQUIRE_VALID_STATE ();
   REQUIRE (state () == CONFIGURING,
@@ -626,9 +750,10 @@ bool Solver::configure (const char *name) {
 /*===== IPASIR BEGIN =====================================================*/
 
 void Solver::add (int lit) {
-  TRACE ("add", lit);
-  REQUIRE_VALID_STATE ();
+  TRACE (add, "add", lit);
+  REQUIRE (state () & (READY | ADDING), "state not ready or adding");
   if (lit) {
+    REQUIRE_VALID_MOLTEN_LIT (lit);
     if (internal->opts.factor && internal->opts.factorcheck == 1)
       REQUIRE (
           abs (lit) <= external->max_var,
@@ -643,15 +768,19 @@ void Solver::add (int lit) {
           "(checking that user variables are declared explicitly failed "
           "as 'factorcheck == 2' even if 'factor' is disabled)",
           lit, (int) abs (lit));
+    REQUIRE (external->is_valid_input ((int) lit),
+             "extension variable '%d' defined by the solver internally "
+             "(all user variables have to be declared explicitly "
+             "if 'factor' is enabled)",
+             (int) abs (lit));
   }
-  if (lit)
-    REQUIRE_VALID_LIT (lit);
+  assert (!adding_constraint);
   transition_to_steady_state ();
   external->add (lit);
   adding_clause = lit;
   if (adding_clause)
     STATE (ADDING);
-  else if (!adding_constraint)
+  else
     STATE (STEADY);
   LOG_API_CALL_END ("add", lit);
 }
@@ -714,89 +843,105 @@ void Solver::clause (const std::vector<int> &lits) {
 bool Solver::inconsistent () { return internal->unsat; }
 
 void Solver::constrain (int lit) {
-  TRACE ("constrain", lit);
-  REQUIRE_VALID_STATE ();
+  TRACE (constrain, "constrain", lit);
+  REQUIRE (state () & (READY | ADDING_CONSTRAINT),
+           "state not ready or adding constraint");
   if (lit)
-    REQUIRE_VALID_LIT (lit);
+    REQUIRE_VALID_MOLTEN_LIT (lit);
+  assert (!adding_clause);
   transition_to_steady_state ();
   external->constrain (lit);
   adding_constraint = lit;
   if (adding_constraint)
-    STATE (ADDING);
-  else if (!adding_clause)
+    STATE (ADDING_CONSTRAINT);
+  else
     STATE (STEADY);
   LOG_API_CALL_END ("constrain", lit);
 }
 
 void Solver::assume (int lit) {
-  TRACE ("assume", lit);
-  REQUIRE_VALID_STATE ();
-  REQUIRE_VALID_LIT (lit);
+  TRACE (assume, "assume", lit);
+  REQUIRE_READY_STATE ();
+  REQUIRE_VALID_MOLTEN_LIT (lit);
   transition_to_steady_state ();
   external->assume (lit);
   LOG_API_CALL_END ("assume", lit);
 }
 
 int Solver::lookahead () {
-  TRACE ("lookahead");
-  REQUIRE_VALID_OR_SOLVING_STATE ();
+  TRACE (lookahead, "lookahead");
+  REQUIRE_READY_STATE ();
+  REQUIRE (state () != SATISFIED && state () != UNSATISFIED,
+           "cannot call when the problem is already solved");
   transition_to_steady_state ();
-  int lit = external->lookahead ();
-  LOG_API_CALL_END ("lookahead", lit);
-  return lit;
-}
-
-Solver::CubesWithStatus Solver::generate_cubes (int depth, int min_depth) {
-  TRACE ("lookahead_cubes");
-  REQUIRE_VALID_OR_SOLVING_STATE ();
-  auto cubes = external->generate_cubes (depth, min_depth);
-  TRACE ("lookahead_cubes");
-
-  CubesWithStatus cubes2;
-  cubes2.status = cubes.status;
-  cubes2.cubes = cubes.cubes;
-  return cubes2;
-}
-
-void Solver::reset_assumptions () {
-  TRACE ("reset_assumptions");
-  REQUIRE_VALID_STATE ();
-  transition_to_steady_state ();
-  external->reset_assumptions ();
-  external->reset_concluded ();
-  LOG_API_CALL_END ("reset_assumptions");
-}
-
-void Solver::reset_constraint () {
-  TRACE ("reset_constraint");
-  REQUIRE_VALID_STATE ();
-  transition_to_steady_state ();
-  external->reset_constraint ();
-  external->reset_concluded ();
-  LOG_API_CALL_END ("reset_constraint");
-}
-
-/*------------------------------------------------------------------------*/
-
-int Solver::propagate () {
-  TRACE ("propagate_assumptions");
-  REQUIRE_VALID_STATE ();
-  transition_to_steady_state ();
-  const int res = external->propagate_assumptions ();
-  if (tracing_nb_lidrup_env_var_method)
-    flush_proof_trace (true);
-  LOG_API_CALL_RETURNS ("propagate_assumptions", res);
+  STATE (SOLVING);
+  int lit = 0;
+  int res = external->lookahead (lit);
   if (res == 10)
     STATE (SATISFIED);
   else if (res == 20)
     STATE (UNSATISFIED);
   else
     STATE (INCONCLUSIVE);
+  LOG_API_CALL_END ("lookahead", lit);
+  return lit;
+}
+
+Solver::CubesWithStatus Solver::generate_cubes (int depth, int min_depth) {
+  TRACE (generate_cubes, "generate_cubes", depth, min_depth);
+  REQUIRE_READY_STATE ();
+  REQUIRE (state () != SATISFIED && state () != UNSATISFIED,
+           "cannot call when the problem is already solved");
+  transition_to_steady_state ();
+  STATE (SOLVING);
+
+  auto cubes = external->generate_cubes (depth, min_depth);
+
+  CubesWithStatus cubes2;
+  cubes2.status = cubes.status;
+  cubes2.cubes = cubes.cubes;
+  if (cubes2.status == 10)
+    STATE (SATISFIED);
+  else if (cubes2.status == 20)
+    STATE (UNSATISFIED);
+  else
+    STATE (INCONCLUSIVE);
+  LOG_API_CALL_RETURNS ("generate_cubes", cubes2.status);
+  return cubes2;
+}
+
+void Solver::reset_assumptions () {
+  TRACE (reset_assumptions, "reset_assumptions");
+  REQUIRE_READY_STATE ();
+  transition_to_steady_state ();
+  external->reset_assumptions ();
+  external->reset_concluded ();
+  external->reset_constraint ();
+  LOG_API_CALL_END ("reset_assumptions");
+}
+
+/*------------------------------------------------------------------------*/
+
+int Solver::propagate () {
+  TRACE (propagate_assumptions, "propagate_assumptions");
+  REQUIRE_READY_STATE ();
+  transition_to_steady_state ();
+  STATE (SOLVING);
+  const int res = external->propagate_assumptions ();
+  if (tracing_nb_lidrup_env_var_method)
+    flush_proof_trace (true);
+  if (res == 10)
+    STATE (SATISFIED);
+  else if (res == 20)
+    STATE (UNSATISFIED);
+  else
+    STATE (INCONCLUSIVE);
+  LOG_API_CALL_RETURNS ("propagate_assumptions", res);
   return res;
 }
 
 void Solver::implied (std::vector<int> &entrailed) {
-  TRACE ("implied");
+  TRACE (implied, "implied");
   REQUIRE_VALID_STATE ();
   REQUIRE (
       state () == INCONCLUSIVE || state () == SATISFIED,
@@ -856,7 +1001,7 @@ int Solver::call_external_solve_and_check_results (bool preprocess_only) {
 }
 
 int Solver::solve () {
-  TRACE ("solve");
+  TRACE (solve, "solve");
   REQUIRE_READY_STATE ();
   const int res = call_external_solve_and_check_results (false);
   LOG_API_CALL_RETURNS ("solve", res);
@@ -866,7 +1011,8 @@ int Solver::solve () {
 }
 
 int Solver::simplify (int rounds) {
-  TRACE ("simplify", rounds);
+#if !defined(NOPTIONS)
+  TRACE (simplify, "simplify", rounds);
   REQUIRE_READY_STATE ();
   REQUIRE (rounds >= 0, "negative number of simplification rounds '%d'",
            rounds);
@@ -877,15 +1023,19 @@ int Solver::simplify (int rounds) {
   internal->opts.lucky = lucky;
   LOG_API_CALL_RETURNS ("simplify", rounds, res);
   return res;
+#else
+  (void) rounds;
+  REQUIRE (false, "cannot call simplify when compiled with NOPTIONS");
+  return 0;
+#endif
 }
 
 /*------------------------------------------------------------------------*/
 
 int Solver::val (
     int lit, bool use_default_value_for_declared_but_not_used_variable) {
-  LOG_API_CALL_BEGIN (
-      "val", lit,
-      (int) use_default_value_for_declared_but_not_used_variable);
+  TRACE (val, "val", lit,
+         (int) use_default_value_for_declared_but_not_used_variable);
   REQUIRE_VALID_STATE ();
   REQUIRE_VALID_LIT (lit);
   REQUIRE (state () == SATISFIED, "can only get value in satisfied state");
@@ -904,7 +1054,7 @@ int Solver::val (
 }
 
 bool Solver::flip (int lit) {
-  TRACE ("flip", lit);
+  TRACE (flip, "flip", lit);
   REQUIRE_VALID_STATE ();
   REQUIRE_VALID_LIT (lit);
   REQUIRE (state () == SATISFIED, "can only flip value in satisfied state");
@@ -917,7 +1067,7 @@ bool Solver::flip (int lit) {
 }
 
 bool Solver::flippable (int lit) {
-  TRACE ("flippable", lit);
+  TRACE (flippable, "flippable", lit);
   REQUIRE_VALID_STATE ();
   REQUIRE_VALID_LIT (lit);
   REQUIRE (state () == SATISFIED, "can only flip value in satisfied state");
@@ -930,7 +1080,7 @@ bool Solver::flippable (int lit) {
 }
 
 bool Solver::failed (int lit) {
-  TRACE ("failed", lit);
+  TRACE (failed, "failed", lit);
   REQUIRE_VALID_STATE ();
   REQUIRE_VALID_LIT (lit);
   REQUIRE (state () == UNSATISFIED,
@@ -942,7 +1092,7 @@ bool Solver::failed (int lit) {
 }
 
 bool Solver::constraint_failed () {
-  TRACE ("constraint_failed");
+  TRACE (constraint_failed, "constraint_failed");
   REQUIRE_VALID_STATE ();
   REQUIRE (state () == UNSATISFIED,
            "can only determine if constraint failed in unsatisfied state");
@@ -953,8 +1103,8 @@ bool Solver::constraint_failed () {
 }
 
 int Solver::fixed (int lit) const {
-  TRACE ("fixed", lit);
-  REQUIRE_VALID_STATE ();
+  TRACE (fixed, "fixed", lit);
+  REQUIRE_VALID_OR_SOLVING_STATE ();
   REQUIRE_VALID_LIT (lit);
   int res = external->fixed (lit);
   LOG_API_CALL_RETURNS ("fixed", lit, res);
@@ -962,17 +1112,21 @@ int Solver::fixed (int lit) const {
 }
 
 void Solver::phase (int lit) {
-  TRACE ("phase", lit);
-  REQUIRE_VALID_OR_SOLVING_STATE ();
-  REQUIRE_VALID_LIT (lit);
+  TRACE (phase, "phase", lit);
+  REQUIRE_READY_OR_SOLVING_STATE ();
+  REQUIRE_VALID_MOLTEN_LIT (lit);
+  if (state () != SOLVING)
+    transition_to_steady_state ();
   external->phase (lit);
   LOG_API_CALL_END ("phase", lit);
 }
 
 void Solver::unphase (int lit) {
-  TRACE ("unphase", lit);
-  REQUIRE_VALID_OR_SOLVING_STATE ();
-  REQUIRE_VALID_LIT (lit);
+  TRACE (unphase, "unphase", lit);
+  REQUIRE_READY_OR_SOLVING_STATE ();
+  REQUIRE_VALID_MOLTEN_LIT (lit);
+  if (state () != SOLVING)
+    transition_to_steady_state ();
   external->unphase (lit);
   LOG_API_CALL_END ("unphase", lit);
 }
@@ -980,14 +1134,13 @@ void Solver::unphase (int lit) {
 /*------------------------------------------------------------------------*/
 
 void Solver::terminate () {
-  LOG_API_CALL_BEGIN ("terminate");
-  REQUIRE_VALID_OR_SOLVING_STATE ();
+  // Since 'terminate' is asynchronous it should not print anything
+  // REQUIRE_VALID_OR_SOLVING_STATE ();
   external->terminate ();
-  LOG_API_CALL_END ("terminate");
 }
 
 void Solver::connect_terminator (Terminator *terminator) {
-  LOG_API_CALL_BEGIN ("connect_terminator");
+  TRACE (connect_terminator, "connect_terminator");
   REQUIRE_VALID_STATE ();
   REQUIRE (terminator, "can not connect zero terminator");
 #ifdef LOGGING
@@ -1001,7 +1154,7 @@ void Solver::connect_terminator (Terminator *terminator) {
 }
 
 void Solver::disconnect_terminator () {
-  LOG_API_CALL_BEGIN ("disconnect_terminator");
+  TRACE (disconnect_terminator, "disconnect_terminator");
   REQUIRE_VALID_STATE ();
 #ifdef LOGGING
   if (external->terminator)
@@ -1016,7 +1169,7 @@ void Solver::disconnect_terminator () {
 /*------------------------------------------------------------------------*/
 
 void Solver::connect_learner (Learner *learner) {
-  LOG_API_CALL_BEGIN ("connect_learner");
+  TRACE (connect_learner, "connect_learner");
   REQUIRE_VALID_STATE ();
   REQUIRE (learner, "can not connect zero learner");
 #ifdef LOGGING
@@ -1030,7 +1183,7 @@ void Solver::connect_learner (Learner *learner) {
 }
 
 void Solver::disconnect_learner () {
-  LOG_API_CALL_BEGIN ("disconnect_learner");
+  TRACE (disconnect_learner, "disconnect_learner");
   REQUIRE_VALID_STATE ();
 #ifdef LOGGING
   if (external->learner)
@@ -1046,7 +1199,7 @@ void Solver::disconnect_learner () {
 
 void Solver::connect_fixed_listener (
     FixedAssignmentListener *fixed_listener) {
-  LOG_API_CALL_BEGIN ("connect_fixed_listener");
+  TRACE (connect_fixed_listener, "connect_fixed_listener");
   REQUIRE_VALID_STATE ();
   REQUIRE (fixed_listener, "can not connect zero fixed listener");
 
@@ -1068,7 +1221,7 @@ void Solver::connect_fixed_listener (
 }
 
 void Solver::disconnect_fixed_listener () {
-  LOG_API_CALL_BEGIN ("disconnect_fixed_listener");
+  TRACE (disconnect_fixed_listener, "disconnect_fixed_listener");
   REQUIRE_VALID_STATE ();
 #ifdef LOGGING
   if (external->fixed_listener)
@@ -1084,16 +1237,18 @@ void Solver::disconnect_fixed_listener () {
 /*===== IPASIR-UP BEGIN ==================================================*/
 
 void Solver::connect_external_propagator (ExternalPropagator *propagator) {
-  LOG_API_CALL_BEGIN ("connect_external_propagator");
-  REQUIRE_VALID_STATE ();
+  TRACE (connect_propagator, "connect_external_propagator");
+  // LOG_API_CALL_BEGIN ("connect_external_propagator");
+  REQUIRE_READY_STATE ();
   REQUIRE (propagator, "can not connect zero propagator");
   REQUIRE (!external->propagator,
            "can not connect more than one propagator");
 
-  if (external->propagator)
-    disconnect_external_propagator ();
-
+  transition_to_steady_state ();
   external->propagator = propagator;
+#ifndef NTRACING
+  external->trace_api_file = trace_api_file;
+#endif
   internal->connect_propagator ();
   internal->external_prop = true;
   internal->external_prop_is_lazy = propagator->is_lazy;
@@ -1101,13 +1256,16 @@ void Solver::connect_external_propagator (ExternalPropagator *propagator) {
 }
 
 void Solver::disconnect_external_propagator () {
-  LOG_API_CALL_BEGIN ("disconnect_external_propagator");
-  REQUIRE_VALID_STATE ();
+  TRACE (disconnect_propagator, "disconnect_external_propagator");
+  // LOG_API_CALL_BEGIN ("disconnect_external_propagator");
+  REQUIRE_READY_STATE ();
   REQUIRE (external->propagator,
            "can not disconnect propagator without a connected propagator");
+  transition_to_steady_state ();
   external->reset_observed_vars ();
 
   external->propagator = 0;
+  external->trace_api_file = 0;
   internal->set_changed_val ();
   internal->external_prop = false;
   internal->external_prop_is_lazy = true;
@@ -1116,39 +1274,53 @@ void Solver::disconnect_external_propagator () {
 }
 
 void Solver::add_observed_var (int idx) {
-  TRACE ("observe", idx);
+  TRACE (observe, "observe", idx);
   REQUIRE_VALID_OR_SOLVING_STATE ();
-  REQUIRE_VALID_LIT (idx);
+  REQUIRE_VALID_MOLTEN_LIT (idx);
   REQUIRE (external->propagator,
            "can not observe variables without a connected propagator");
+  REQUIRE (abs (idx) > external->max_var ||
+               (!external->marked (external->witness, abs (idx)) &&
+                !external->marked (external->witness, -abs (idx))),
+           "Only clean variables are allowed to be observed.");
+  if (state () != SOLVING)
+    transition_to_steady_state ();
   external->add_observed_var (idx);
   LOG_API_CALL_END ("observe", idx);
 }
 
 void Solver::remove_observed_var (int idx) {
-  TRACE ("unobserve", idx);
+  TRACE (unobserve, "unobserve", idx);
   REQUIRE_VALID_OR_SOLVING_STATE ();
   REQUIRE_VALID_LIT (idx);
   REQUIRE (external->propagator,
            "can not unobserve variables without a connected propagator");
+  REQUIRE (!internal->level || external->fixed (idx) ||
+               !external->observed (idx) || !external->current_val (idx) ||
+               !internal->conflict,
+           "can not unobserve assigned variable during conflict analysis");
+  if (state () != SOLVING)
+    transition_to_steady_state ();
   external->remove_observed_var (idx);
   LOG_API_CALL_END ("unobserve", idx);
 }
 
 void Solver::reset_observed_vars () {
-  TRACE ("reset_observed_vars");
+  TRACE (reset_observed, "reset_observed");
   REQUIRE_VALID_OR_SOLVING_STATE ();
   REQUIRE (
       external->propagator,
       "can not reset observed variables without a connected propagator");
+  if (state () != SOLVING)
+    transition_to_steady_state ();
   external->reset_observed_vars ();
-  LOG_API_CALL_END ("reset_observed_vars");
+  LOG_API_CALL_END ("reset_observed");
 }
 
 /*===== IPASIR-UP END ====================================================*/
 
 int Solver::active () const {
-  TRACE ("active");
+  TRACE (active, "active");
   REQUIRE_VALID_STATE ();
   int res = internal->active ();
   LOG_API_CALL_RETURNS ("active", res);
@@ -1156,7 +1328,7 @@ int Solver::active () const {
 }
 
 int64_t Solver::redundant () const {
-  TRACE ("redundant");
+  TRACE (redundant, "redundant");
   REQUIRE_VALID_STATE ();
   int64_t res = internal->redundant ();
   LOG_API_CALL_RETURNS ("redundant", res);
@@ -1164,7 +1336,7 @@ int64_t Solver::redundant () const {
 }
 
 int64_t Solver::irredundant () const {
-  TRACE ("irredundant");
+  TRACE (irredundant, "irredundant");
   REQUIRE_VALID_STATE ();
   int64_t res = internal->irredundant ();
   LOG_API_CALL_RETURNS ("irredundant", res);
@@ -1174,25 +1346,27 @@ int64_t Solver::irredundant () const {
 /*------------------------------------------------------------------------*/
 
 void Solver::freeze (int lit) {
-  TRACE ("freeze", lit);
-  REQUIRE_VALID_STATE ();
-  REQUIRE_VALID_LIT (lit);
+  TRACE (freeze, "freeze", lit);
+  REQUIRE_READY_STATE ();
+  REQUIRE_VALID_MOLTEN_LIT (lit);
+  transition_to_steady_state ();
   external->freeze (lit);
   LOG_API_CALL_END ("freeze", lit);
 }
 
 void Solver::melt (int lit) {
-  TRACE ("melt", lit);
+  TRACE (melt, "melt", lit);
   REQUIRE_VALID_STATE ();
-  REQUIRE_VALID_LIT (lit);
+  REQUIRE_VALID_MOLTEN_LIT (lit);
   REQUIRE (external->frozen (lit),
            "can not melt completely melted literal '%d'", lit);
+  transition_to_steady_state ();
   external->melt (lit);
   LOG_API_CALL_END ("melt", lit);
 }
 
 bool Solver::frozen (int lit) const {
-  TRACE ("frozen", lit);
+  TRACE (frozen, "frozen", lit);
   REQUIRE_VALID_STATE ();
   REQUIRE_VALID_LIT (lit);
   bool res = external->frozen (lit);
@@ -1203,35 +1377,45 @@ bool Solver::frozen (int lit) const {
 /*------------------------------------------------------------------------*/
 
 bool Solver::trace_proof (FILE *external_file, const char *name) {
-  TRACE ("trace_proof", name);
+  TRACE (trace_proof, "trace_proof", name);
   REQUIRE_VALID_STATE ();
   REQUIRE (
       state () == CONFIGURING,
       "can only start proof tracing to '%s' right after initialization",
       name);
+  REQUIRE (internal->file_tracers.empty () ||
+               !internal->file_tracers.back ()->closed (),
+           "proof trace already closed");
   File *internal_file = File::write (internal, external_file, name);
-  assert (internal_file);
+  bool res = (internal_file != 0);
+  DeferDeletePtr<File> delete_file ((File *) internal_file);
   internal->trace (internal_file);
-  LOG_API_CALL_RETURNS ("trace_proof", name, true);
-  return true;
+  delete_file.release ();
+  LOG_API_CALL_RETURNS ("trace_proof", name, res);
+  return res;
 }
 
 bool Solver::trace_proof (const char *path) {
-  TRACE ("trace_proof", path);
+  TRACE (trace_proof, "trace_proof", path);
   REQUIRE_VALID_STATE ();
   REQUIRE (
       state () == CONFIGURING,
       "can only start proof tracing to '%s' right after initialization",
       path);
+  REQUIRE (internal->file_tracers.empty () ||
+               !internal->file_tracers.back ()->closed (),
+           "proof trace already closed");
   File *internal_file = File::write (internal, path);
   bool res = (internal_file != 0);
+  DeferDeletePtr<File> delete_file ((File *) internal_file);
   internal->trace (internal_file);
+  delete_file.release ();
   LOG_API_CALL_RETURNS ("trace_proof", path, res);
   return res;
 }
 
 void Solver::flush_proof_trace (bool print_statistics_unless_quiet) {
-  TRACE ("flush_proof_trace");
+  TRACE (flush_proof_trace, "flush_proof_trace");
   REQUIRE_VALID_STATE ();
   REQUIRE (!internal->file_tracers.empty (), "proof is not traced");
   REQUIRE (!internal->file_tracers.back ()->closed (),
@@ -1241,7 +1425,7 @@ void Solver::flush_proof_trace (bool print_statistics_unless_quiet) {
 }
 
 void Solver::close_proof_trace (bool print_statistics_unless_quiet) {
-  TRACE ("close_proof_trace");
+  TRACE (close_proof_trace, "close_proof_trace");
   REQUIRE_VALID_STATE ();
   REQUIRE (!internal->file_tracers.empty (), "proof is not traced");
   REQUIRE (!internal->file_tracers.back ()->closed (),
@@ -1254,7 +1438,7 @@ void Solver::close_proof_trace (bool print_statistics_unless_quiet) {
 
 void Solver::connect_proof_tracer (Tracer *tracer, bool antecedents,
                                    bool finalize_clauses) {
-  LOG_API_CALL_BEGIN ("connect proof tracer");
+  TRACE (connect_proof_tracer, "connect_proof_tracer");
   REQUIRE_VALID_STATE ();
   REQUIRE (state () == CONFIGURING,
            "can only start proof tracing to right after initialization");
@@ -1265,7 +1449,7 @@ void Solver::connect_proof_tracer (Tracer *tracer, bool antecedents,
 
 void Solver::connect_proof_tracer (InternalTracer *tracer, bool antecedents,
                                    bool finalize_clauses) {
-  LOG_API_CALL_BEGIN ("connect proof tracer");
+  TRACE (connect_proof_tracer, "connect_proof_tracer");
   REQUIRE_VALID_STATE ();
   REQUIRE (state () == CONFIGURING,
            "can only start proof tracing to right after initialization");
@@ -1276,7 +1460,7 @@ void Solver::connect_proof_tracer (InternalTracer *tracer, bool antecedents,
 
 void Solver::connect_proof_tracer (StatTracer *tracer, bool antecedents,
                                    bool finalize_clauses) {
-  LOG_API_CALL_BEGIN ("connect proof tracer with stats");
+  TRACE (connect_proof_tracer, "connect_proof_tracer");
   REQUIRE_VALID_STATE ();
   REQUIRE (state () == CONFIGURING,
            "can only start proof tracing to right after initialization");
@@ -1287,7 +1471,7 @@ void Solver::connect_proof_tracer (StatTracer *tracer, bool antecedents,
 
 void Solver::connect_proof_tracer (FileTracer *tracer, bool antecedents,
                                    bool finalize_clauses) {
-  LOG_API_CALL_BEGIN ("connect proof tracer with file");
+  TRACE (connect_proof_tracer, "connect_proof_tracer");
   REQUIRE_VALID_STATE ();
   REQUIRE (state () == CONFIGURING,
            "can only start proof tracing right after initialization");
@@ -1297,7 +1481,7 @@ void Solver::connect_proof_tracer (FileTracer *tracer, bool antecedents,
 }
 
 bool Solver::disconnect_proof_tracer (Tracer *tracer) {
-  LOG_API_CALL_BEGIN ("disconnect proof tracer");
+  TRACE (disconnect_proof_tracer, "disconnect_proof_tracer");
   REQUIRE_VALID_STATE ();
   REQUIRE (tracer, "can not disconnect zero tracer");
   bool res = internal->disconnect_proof_tracer (tracer);
@@ -1306,7 +1490,7 @@ bool Solver::disconnect_proof_tracer (Tracer *tracer) {
 }
 
 bool Solver::disconnect_proof_tracer (StatTracer *tracer) {
-  LOG_API_CALL_BEGIN ("disconnect proof tracer");
+  TRACE (disconnect_proof_tracer, "disconnect_proof_tracer");
   REQUIRE_VALID_STATE ();
   REQUIRE (tracer, "can not disconnect zero tracer");
   bool res = internal->disconnect_proof_tracer (tracer);
@@ -1315,7 +1499,7 @@ bool Solver::disconnect_proof_tracer (StatTracer *tracer) {
 }
 
 bool Solver::disconnect_proof_tracer (FileTracer *tracer) {
-  LOG_API_CALL_BEGIN ("disconnect proof tracer");
+  TRACE (disconnect_proof_tracer, "disconnect_proof_tracer");
   REQUIRE_VALID_STATE ();
   REQUIRE (tracer, "can not disconnect zero tracer");
   bool res = internal->disconnect_proof_tracer (tracer);
@@ -1326,7 +1510,7 @@ bool Solver::disconnect_proof_tracer (FileTracer *tracer) {
 /*------------------------------------------------------------------------*/
 
 void Solver::conclude () {
-  TRACE ("conclude");
+  TRACE (conclude, "conclude");
   REQUIRE_VALID_STATE ();
   REQUIRE (
       state () == UNSATISFIED || state () == SATISFIED ||
@@ -1426,7 +1610,7 @@ void Solver::configurations () { Config::usage (); }
 void Solver::statistics () {
   if (state () == DELETING)
     return;
-  TRACE ("stats");
+  TRACE (stats, "stats");
   REQUIRE_VALID_OR_SOLVING_STATE ();
   internal->print_statistics ();
   LOG_API_CALL_END ("stats");
@@ -1435,7 +1619,7 @@ void Solver::statistics () {
 void Solver::resources () {
   if (state () == DELETING)
     return;
-  TRACE ("resources");
+  TRACE (resources, "resources");
   REQUIRE_VALID_OR_SOLVING_STATE ();
   internal->print_resource_usage ();
   LOG_API_CALL_END ("resources");
@@ -1445,6 +1629,7 @@ void Solver::resources () {
 
 const char *Solver::read_dimacs (File *file, int &vars, int strict,
                                  bool *incremental, vector<int> *cubes) {
+  // TRACE (read_dimacs, "read_dimacs", file->name (), strict);
   REQUIRE_VALID_STATE ();
   REQUIRE (state () == CONFIGURING,
            "can only read DIMACS file right after initialization");
@@ -1456,29 +1641,36 @@ const char *Solver::read_dimacs (File *file, int &vars, int strict,
 
 const char *Solver::read_dimacs (FILE *external_file, const char *name,
                                  int &vars, int strict) {
-  LOG_API_CALL_BEGIN ("read_dimacs", name);
+  LOG_API_CALL_BEGIN ("read_dimacs", name, strict);
   REQUIRE_VALID_STATE ();
   REQUIRE (state () == CONFIGURING,
            "can only read DIMACS file right after initialization");
   File *file = File::read (internal, external_file, name);
-  assert (file);
-  const char *err = read_dimacs (file, vars, strict);
-  delete file;
+  DeferDeletePtr<File> delete_file ((File *) file);
+  const char *err = 0;
+  if (!file)
+    err = internal->error_message.init ("failed to read DIMACS file '%s'",
+                                        name);
+  else
+    err = read_dimacs (file, vars, strict);
   LOG_API_CALL_RETURNS ("read_dimacs", name, err);
   return err;
 }
 
 const char *Solver::read_dimacs (const char *path, int &vars, int strict) {
-  LOG_API_CALL_BEGIN ("read_dimacs", path);
+  LOG_API_CALL_BEGIN ("read_dimacs", path, strict);
   REQUIRE_VALID_STATE ();
   REQUIRE (state () == CONFIGURING,
            "can only read DIMACS file right after initialization");
   File *file = File::read (internal, path);
-  if (!file)
-    return internal->error_message.init ("failed to read DIMACS file '%s'",
-                                         path);
-  const char *err = read_dimacs (file, vars, strict);
-  delete file;
+  DeferDeletePtr<File> delete_file ((File *) file);
+  const char *err = 0;
+  if (!file) {
+    err = internal->error_message.init ("failed to read DIMACS file '%s'",
+                                        path);
+  } else {
+    err = read_dimacs (file, vars, strict);
+  }
   LOG_API_CALL_RETURNS ("read_dimacs", path, err);
   return err;
 }
@@ -1486,45 +1678,56 @@ const char *Solver::read_dimacs (const char *path, int &vars, int strict) {
 const char *Solver::read_dimacs (FILE *external_file, const char *name,
                                  int &vars, int strict, bool &incremental,
                                  vector<int> &cubes) {
-  LOG_API_CALL_BEGIN ("read_dimacs", name);
+  LOG_API_CALL_BEGIN ("read_dimacs", name, strict);
   REQUIRE_VALID_STATE ();
   REQUIRE (state () == CONFIGURING,
            "can only read DIMACS file right after initialization");
   File *file = File::read (internal, external_file, name);
-  assert (file);
-  const char *err = read_dimacs (file, vars, strict, &incremental, &cubes);
-  delete file;
+  DeferDeletePtr<File> delete_file ((File *) file);
+  const char *err = 0;
+  if (!file) {
+    err = internal->error_message.init ("failed to read DIMACS file '%s'",
+                                        name);
+  } else {
+    err = read_dimacs (file, vars, strict, &incremental, &cubes);
+  }
   LOG_API_CALL_RETURNS ("read_dimacs", name, err);
   return err;
 }
 
 const char *Solver::read_dimacs (const char *path, int &vars, int strict,
                                  bool &incremental, vector<int> &cubes) {
-  LOG_API_CALL_BEGIN ("read_dimacs", path);
+  LOG_API_CALL_BEGIN ("read_dimacs", path, strict);
   REQUIRE_VALID_STATE ();
   REQUIRE (state () == CONFIGURING,
            "can only read DIMACS file right after initialization");
   File *file = File::read (internal, path);
-  if (!file)
-    return internal->error_message.init ("failed to read DIMACS file '%s'",
-                                         path);
-  const char *err = read_dimacs (file, vars, strict, &incremental, &cubes);
-  delete file;
+  DeferDeletePtr<File> delete_file ((File *) file);
+  const char *err = 0;
+  if (!file) {
+    err = internal->error_message.init ("failed to read DIMACS file '%s'",
+                                        path);
+  } else {
+    err = read_dimacs (file, vars, strict, &incremental, &cubes);
+  }
   LOG_API_CALL_RETURNS ("read_dimacs", path, err);
   return err;
 }
 
 const char *Solver::read_solution (const char *path) {
-  LOG_API_CALL_BEGIN ("solution", path);
+  TRACE (read_solution, "read_solution", path);
   REQUIRE_VALID_STATE ();
   File *file = File::read (internal, path);
-  if (!file)
-    return internal->error_message.init (
+  DeferDeletePtr<File> delete_file ((File *) file);
+  if (!file) {
+    const char *err = internal->error_message.init (
         "failed to read solution file '%s'", path);
+    LOG_API_CALL_RETURNS ("read_solution", path, err);
+    return err;
+  }
   Parser *parser = new Parser (this, file, 0, 0);
+  DeferDeletePtr<Parser> delete_parser ((Parser *) parser);
   const char *err = parser->parse_solution ();
-  delete parser;
-  delete file;
   if (!err)
     external->check_assignment (&External::sol);
   LOG_API_CALL_RETURNS ("read_solution", path, err);
@@ -1534,7 +1737,7 @@ const char *Solver::read_solution (const char *path) {
 /*------------------------------------------------------------------------*/
 
 void Solver::dump_cnf () {
-  TRACE ("dump");
+  TRACE (dump, "dump");
   REQUIRE_INITIALIZED ();
   internal->dump ();
   LOG_API_CALL_END ("dump");
@@ -1547,7 +1750,7 @@ ExternalPropagator *Solver::get_propagator () {
 }
 
 bool Solver::observed (int lit) {
-  TRACE ("observed", lit);
+  TRACE (observed, "observed", lit);
   REQUIRE_VALID_OR_SOLVING_STATE ();
   REQUIRE_VALID_LIT (lit);
   bool res = external->observed (lit);
@@ -1555,17 +1758,21 @@ bool Solver::observed (int lit) {
   return res;
 }
 
-bool Solver::is_witness (int lit) {
-  TRACE ("is_witness", lit);
+/*
+signed char Solver::current_value (int lit) {
+  TRACE (current_value, "current_value", lit);
   REQUIRE_VALID_OR_SOLVING_STATE ();
   REQUIRE_VALID_LIT (lit);
-  bool res = external->is_witness (lit);
-  LOG_API_CALL_RETURNS ("is_witness", lit, res);
+  REQUIRE (external->observed (lit),
+           "can only ask for values of observed variables");
+  signed char res = external->current_val (lit);
+  LOG_API_CALL_RETURNS ("current_value", lit, res);
   return res;
 }
+*/
 
 bool Solver::is_decision (int lit) {
-  TRACE ("is_decision", lit);
+  TRACE (is_decision, "is_decision", lit);
   REQUIRE_VALID_OR_SOLVING_STATE ();
   REQUIRE_VALID_LIT (lit);
   bool res = external->is_decision (lit);
@@ -1574,27 +1781,71 @@ bool Solver::is_decision (int lit) {
 }
 
 void Solver::force_backtrack (int new_level) {
-  TRACE ("force_backtrack", new_level);
-  REQUIRE_VALID_OR_SOLVING_STATE ();
+  TRACE (force_backtrack, "force_backtrack", new_level);
+  REQUIRE (state () == SOLVING,
+           "can not force backtrack outside of solving");
+  REQUIRE (state () != UNSATISFIED,
+           "can not backtrack in unsatisfied state");
   REQUIRE (external->propagator,
            "can not force backtrack without a connected propagator");
+  REQUIRE (internal->forced_backt_allowed,
+           "not allowed to force backtrack in that state of the solver.");
+  REQUIRE (new_level >= 0,
+           "the target level of a forced backtrack must be non-negative.");
+  REQUIRE (new_level < internal->level,
+           "the target level of a forced backtrack must be smaller than "
+           "the current decision level.");
   external->force_backtrack (new_level);
+}
+
+bool Solver::is_witness (int lit) {
+  TRACE (is_witness, "is_witness", lit);
+  REQUIRE_VALID_OR_SOLVING_STATE ();
+  REQUIRE_VALID_LIT (lit);
+  bool res = external->is_witness (lit);
+  LOG_API_CALL_RETURNS ("is_witness", lit, res);
+  return res;
+}
+
+bool Solver::force_unassign (int lit) {
+  TRACE (force_unassign, "force_unassign", lit);
+  REQUIRE (state () == SOLVING,
+           "can not force backtrack outside of solving");
+  REQUIRE (state () != UNSATISFIED,
+           "can not backtrack in unsatisfied state");
+  REQUIRE (external->propagator,
+           "can not force unassign without a connected propagator");
+  REQUIRE_VALID_LIT (lit);
+  REQUIRE (external->observed (lit),
+           "can only force unassign observed variables");
+  REQUIRE (!internal->force_no_backtrack,
+           "can not force unassign during conflict analysis");
+  bool const res = external->force_unassign (lit);
+  LOG_API_CALL_RETURNS ("force_unassign", lit, res);
+  return res;
 }
 
 /*------------------------------------------------------------------------*/
 
 bool Solver::traverse_clauses (ClauseIterator &it) const {
-  LOG_API_CALL_BEGIN ("traverse_clauses");
+  TRACE (traverse_clauses, "traverse_clauses");
   REQUIRE_VALID_STATE ();
   bool res = external->traverse_all_frozen_units_as_clauses (it) &&
-             internal->traverse_clauses (it) &&
-             internal->traverse_constraint (it);
+             internal->traverse_clauses (it);
   LOG_API_CALL_RETURNS ("traverse_clauses", res);
   return res;
 }
 
+bool Solver::traverse_constraint (ClauseIterator &it) const {
+  TRACE (traverse_constraint, "traverse_constraint");
+  REQUIRE_VALID_STATE ();
+  bool res = internal->traverse_constraint (it);
+  LOG_API_CALL_RETURNS ("traverse_constrain", res);
+  return res;
+}
+
 bool Solver::traverse_witnesses_backward (WitnessIterator &it) const {
-  LOG_API_CALL_BEGIN ("traverse_witnesses_backward");
+  TRACE (traverse_witness_backward, "traverse_witnesses_backward");
   REQUIRE_VALID_STATE ();
   bool res = external->traverse_all_non_frozen_units_as_witnesses (it) &&
              external->traverse_witnesses_backward (it);
@@ -1603,7 +1854,7 @@ bool Solver::traverse_witnesses_backward (WitnessIterator &it) const {
 }
 
 bool Solver::traverse_witnesses_forward (WitnessIterator &it) const {
-  LOG_API_CALL_BEGIN ("traverse_witnesses_forward");
+  TRACE (traverse_witness_forward, "traverse_witnesses_forward");
   REQUIRE_VALID_STATE ();
   bool res = external->traverse_witnesses_forward (it) &&
              external->traverse_all_non_frozen_units_as_witnesses (it);
@@ -1647,8 +1898,8 @@ public:
 };
 
 const char *Solver::write_dimacs (const char *path, int min_max_var) {
-  LOG_API_CALL_BEGIN ("write_dimacs", path, min_max_var);
-  REQUIRE_VALID_STATE ();
+  TRACE (write_dimacs, "write_dimacs", path, min_max_var);
+  REQUIRE_READY_STATE ();
 #ifndef QUIET
   const double start = internal->time ();
 #endif
@@ -1658,6 +1909,7 @@ const char *Solver::write_dimacs (const char *path, int min_max_var) {
   LOG ("found maximal variable %d and %" PRId64 " clauses", counter.vars,
        counter.clauses);
   File *file = File::write (internal, path);
+  DeferDeletePtr<File> delete_file ((File *) file);
   const char *res = 0;
   if (file) {
     int actual_max_vars = max (min_max_var, counter.vars);
@@ -1672,7 +1924,6 @@ const char *Solver::write_dimacs (const char *path, int min_max_var) {
     if (!traverse_clauses (writer))
       res = internal->error_message.init (
           "writing to DIMACS file '%s' failed", path);
-    delete file;
   } else
     res = internal->error_message.init (
         "failed to open DIMACS file '%s' for writing", path);
@@ -1718,19 +1969,19 @@ struct WitnessWriter : public WitnessIterator {
 };
 
 const char *Solver::write_extension (const char *path) {
-  LOG_API_CALL_BEGIN ("write_extension", path);
+  TRACE (write_extension, "write_extension", path);
   REQUIRE_VALID_STATE ();
   const char *res = 0;
 #ifndef QUIET
   const double start = internal->time ();
 #endif
   File *file = File::write (internal, path);
+  DeferDeletePtr<File> delete_file ((File *) file);
   WitnessWriter writer (file);
   if (file) {
     if (!traverse_witnesses_backward (writer))
       res = internal->error_message.init (
           "writing to DIMACS file '%s' failed", path);
-    delete file;
   } else
     res = internal->error_message.init (
         "failed to open extension file '%s' for writing", path);
@@ -1767,15 +2018,17 @@ struct WitnessCopier : public WitnessIterator {
 public:
   WitnessCopier (External *d) : dst (d) {}
   bool witness (const vector<int> &c, const vector<int> &w, int64_t id) {
-    dst->push_external_clause_and_witness_on_extension_stack (c, w, id);
+    dst->push_external_clause_and_witness_on_extension (c, w, id);
     return true;
   }
 };
 
 void Solver::copy (Solver &other) const {
+  TRACE (copy, "copy");
   REQUIRE_READY_STATE ();
   REQUIRE (other.state () & CONFIGURING, "target solver already modified");
   internal->opts.copy (other.internal->opts);
+  other.resize (vars ());
   ClauseCopier clause_copier (other);
   traverse_clauses (clause_copier);
   WitnessCopier witness_copier (other.external);
@@ -1850,23 +2103,23 @@ int64_t Solver::get_statistic_value (const char *opt) const {
   if (!strcmp (opt, "decisions"))
     return internal->stats.decisions;
   if (!strcmp (opt, "ticks"))
-    return internal->stats.ticks.search[0] +
-           internal->stats.ticks.search[1];
+    return internal->stats.ticks_search_unstable +
+           internal->stats.ticks_search_stable;
   if (!strcmp (opt, "propagations"))
-    return internal->stats.propagations.search;
+    return internal->stats.propagations_search;
   if (!strcmp (opt, "clauses"))
-    return internal->stats.current.total;
+    return internal->stats.clauses_now_total;
   if (!strcmp (opt, "redundant"))
-    return internal->stats.current.redundant;
+    return internal->stats.clauses_now_red;
   if (!strcmp (opt, "irredundant"))
-    return internal->stats.current.irredundant;
+    return internal->stats.clauses_now_irr;
   if (!strcmp (opt, "fixed"))
-    return internal->stats.all.fixed;
+    return internal->stats.vars_all_fixed;
   if (!strcmp (opt, "eliminated"))
-    return internal->stats.all.eliminated +
-           internal->stats.all.fasteliminated;
-  if (!strcmp (opt, "subsitutued"))
-    return internal->stats.all.substituted;
+    return internal->stats.vars_all_elim +
+           internal->stats.vars_all_elim_fast;
+  if (!strcmp (opt, "substituted"))
+    return internal->stats.vars_all_substituted;
   return -1;
 }
 } // namespace CaDiCaL

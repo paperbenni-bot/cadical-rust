@@ -1,4 +1,6 @@
 #include "internal.hpp"
+#include "flags.hpp"
+#include "profile.hpp"
 
 namespace CaDiCaL {
 
@@ -16,23 +18,24 @@ Internal::Internal ()
       out_of_order_trail (-1), rephased (0), vsize (0), max_var (0),
       clause_id (0), original_id (0), reserved_ids (0), conflict_id (0),
       saved_decisions (0), concluded (false), lrat (false), frat (false),
-      level (0), vals (0), score_inc (1.0), scores (this), conflict (0),
-      ignore (0), external_reason (&external_reason_clause),
-      newest_clause (0), force_no_backtrack (false),
-      from_propagator (false), ext_clause_forgettable (false),
-      changed_val (0), notified (0), notified_level (0), probe_reason (0),
-      propagated (0), propagated2 (0), propergated (0), best_assigned (0),
-      target_assigned (0), no_conflict_until (0), unsat_constraint (false),
+      new_binary_since_dedup (true), level (0), vals (0), score_inc (1.0),
+      scores (this), conflict (0), ignore (0),
+      external_reason (&external_reason_clause), newest_clause (0),
+      force_no_backtrack (false), from_propagator (false),
+      ext_clause_forgettable (false), unsat_constraint (false),
       marked_failed (true), sweep_incomplete (false),
-      randomized_deciding (false), citten (0), num_assigned (0), proof (0),
-      opts (this),
+      earliest_changed_val (0), notified (0), notified_level (0),
+      probe_reason (0), propagated (0), propagated2 (0), propergated (0),
+      best_assigned (0), target_assigned (0), no_conflict_until (0),
+      randomized_deciding (false), citten (nullptr), num_assigned (0),
+      proof (0), opts (this),
 #ifndef QUIET
       profiles (this), force_phase_messages (false),
 #endif
       arena (this), prefix ("c "), internal (this), external (0),
       termination_forced (false), vars (this->max_var),
       lits (this->max_var) {
-  control.push_back (Level (0, 0));
+  control.emplace_back (0, 0);
 
   // The 'dummy_binary' is used in 'try_to_subsume_clause' to fake a real
   // clause (which then can be used to subsume or strengthen the given
@@ -55,14 +58,6 @@ Internal::Internal ()
 }
 
 Internal::~Internal () {
-  // If a memory exception ocurred a profile might still be active.
-#ifndef QUIET
-#define PROFILE(NAME, LEVEL) \
-  if (PROFILE_ACTIVE (NAME)) \
-    STOP (NAME);
-  PROFILES
-#undef PROFILE
-#endif
   delete[] (char *) dummy_binary;
   for (const auto &c : clauses)
     delete_clause (c);
@@ -83,30 +78,24 @@ Internal::~Internal () {
 /*------------------------------------------------------------------------*/
 
 // Values in 'vals' can be accessed in the range '[-max_var,max_var]' that
-// is directly by a literal.  This is crucial for performance.  By
-// shifting the start of 'vals' appropriately, we achieve that negative
-// offsets from the start of 'vals' can be used.  We also need to set both
-// values at 'lit' and '-lit' during assignments.  In MiniSAT integer
-// literals are encoded, using the least significant bit as negation. This
-// avoids taking the 'abs ()' (as in our solution) and thus also avoids a
-// branch in the hot-spot of the solver (clause traversal in propagation).
-// That solution requires another (branch less) negation of the values
-// though and debugging is harder since literals occur only encoded in
-// clauses. The main draw-back of our solution is that we have to shift
-// the memory and access it through negative indices, which looks less
-// clean (but still as far I can tell is properly defined C / C++).   You
-// might get a warning by static analyzers though.  Clang with '--analyze'
-// thought that this idiom would generate a memory leak thus we use the
-// following dummy.
-
-static signed char *ignore_clang_analyze_memory_leak_warning;
+// is directly by a literal.  This is crucial for performance.  By shifting
+// the start of 'vals' appropriately, we achieve that negative offsets from
+// the start of 'vals' can be used.  We also need to set both values at
+// 'lit' and '-lit' during assignments.  In MiniSAT integer literals are
+// encoded, using the least significant bit as negation.  This avoids taking
+// the 'abs ()' (as in our solution) and thus also avoids a branch in the
+// hot-spot of the solver (clause traversal in propagation).  That solution
+// requires another (branch less) negation of the values though and
+// debugging is harder since literals occur only encoded in clauses.
+// The main draw-back of our solution is that we have to shift the memory
+// and access it through negative indices, which looks less clean (but still
+// as far I can tell is properly defined C / C++).
 
 void Internal::enlarge_vals (size_t new_vsize) {
   signed char *new_vals;
   const size_t bytes = 2u * new_vsize;
   new_vals = new signed char[bytes]; // g++-4.8 does not like ... { 0 };
   memset (new_vals, 0, bytes);
-  ignore_clang_analyze_memory_leak_warning = new_vals;
   new_vals += new_vsize;
 
   if (vals) {
@@ -119,19 +108,29 @@ void Internal::enlarge_vals (size_t new_vsize) {
 }
 
 /*------------------------------------------------------------------------*/
-
+// This function enlarges all data structures. You should use it only if you
+// add many literals at once. Otherwise, use `reserve_vars` followed by
+// importing all variables.
+//
+// Remark: for the first literal we cannot distinguish between not watching
+// and watching. Therefore, we resize the watch lists, because we are
+// watching anyway.
 void Internal::enlarge (int new_max_var) {
-  // New variables can be created that can invoke enlarge anytime (via
-  // calls during ipasir-up call-backs), thus assuming (!level) is not
-  // correct
-  size_t new_vsize = vsize ? 2 * vsize : 1 + (size_t) new_max_var;
+  // New variables can be created that can invoke enlarge anytime (via calls
+  // during ipasir-up call-backs), thus assuming (!level) is not correct
+  size_t new_vsize = vsize ? vsize : 1 + (size_t) new_max_var;
   while (new_vsize <= (size_t) new_max_var)
     new_vsize *= 2;
   LOG ("enlarge internal size from %zd to new size %zd", vsize, new_vsize);
   // Ordered in the size of allocated memory (larger block first).
   if (lrat || frat)
-    enlarge_zero (unit_clauses_idx, 2 * new_vsize);
-  enlarge_only (wtab, 2 * new_vsize);
+    enlarge_zero (unit_clause_idx, 2 * new_vsize);
+  if (!vsize || watching ())
+    enlarge_init (wtab, 2 * new_vsize, {});
+  if (!otab.empty ())
+    enlarge_init (otab, 2 * new_vsize, Occs ());
+  if (!ntab.empty ())
+    enlarge_zero (ntab, 2 * new_vsize);
   enlarge_only (vtab, new_vsize);
   enlarge_zero (parents, new_vsize);
   enlarge_only (links, new_vsize);
@@ -140,9 +139,7 @@ void Internal::enlarge (int new_max_var) {
   enlarge_zero (stab, new_vsize);
   enlarge_init (ptab, 2 * new_vsize, -1);
   enlarge_only (ftab, new_vsize);
-  enlarge_vals (new_vsize);
-  vsize = new_vsize;
-  if (external)
+  if (external->propagator)
     enlarge_zero (relevanttab, new_vsize);
   const signed char val = opts.phase ? 1 : -1;
   enlarge_init (phases.saved, new_vsize, val);
@@ -151,37 +148,51 @@ void Internal::enlarge (int new_max_var) {
   enlarge_zero (phases.best, new_vsize);
   enlarge_zero (phases.prev, new_vsize);
   enlarge_zero (marks, new_vsize);
+  // keep this last to avoid memory issues on deallocation.
+  enlarge_vals (new_vsize);
+  vsize = new_vsize;
 }
 
-void Internal::init_vars (int new_max_var) {
-  if (new_max_var <= max_var)
+// This function enlarges enough to do backtracking (without updating the
+// phases only!) and (if needed) watched and occurrence table, but it does
+// not enlarge everything. This is done later when importing all variables.
+// It does enlarge watch lists (only if you watching) and occurrence lists
+// (only if you are having occs).
+//
+// Remark: for the first literal we cannot distinguish between not watching
+// and watching. Therefore, we resize the watch lists, because we are
+// watching anyway.
+void Internal::reserve_vars (int new_min_vsize) {
+  if ((size_t) new_min_vsize < vsize)
     return;
-  // New variables can be created that can invoke enlarge anytime (via
-  // calls during ipasir-up call-backs), thus assuming (!level) is not
-  // correct
-  LOG ("initializing %d internal variables from %d to %d",
-       new_max_var - max_var, max_var + 1, new_max_var);
-  if ((size_t) new_max_var >= vsize)
-    enlarge (new_max_var);
-#ifndef NDEBUG
-  for (int64_t i = -new_max_var; i < -max_var; i++)
-    assert (!vals[i]);
-  for (unsigned i = max_var + 1; i <= (unsigned) new_max_var; i++)
-    assert (!vals[i]), assert (!btab[i]), assert (!gtab[i]);
-  for (uint64_t i = 2 * ((uint64_t) max_var + 1);
-       i <= 2 * (uint64_t) new_max_var + 1; i++)
-    assert (ptab[i] == -1);
-#endif
-  assert (!btab[0]);
-  int old_max_var = max_var;
-  max_var = new_max_var;
-  init_queue (old_max_var, new_max_var);
-  init_scores (old_max_var, new_max_var);
-  int initialized = new_max_var - old_max_var;
-  stats.vars += initialized;
-  stats.unused += initialized;
-  stats.inactive += initialized;
-  LOG ("finished initializing %d internal variables", initialized);
+  size_t new_vsize = vsize ? 2 * vsize : 1 + (size_t) max_var;
+  while (new_vsize <= (size_t) new_min_vsize)
+    new_vsize *= 2;
+
+  LOG ("reserving %d new internal variables, reserved so far: %d",
+       (int) new_vsize - max_var, max_var);
+
+  if (lrat || frat)
+    enlarge_zero (unit_clause_idx, 2 * new_vsize);
+  // keep this before enlarge_vals
+  if (!vsize || watching ()) {
+    enlarge_only (wtab, 2 * new_vsize);
+  }
+  if (!otab.empty ())
+    enlarge_init (otab, 2 * new_vsize, Occs ());
+  if (!ntab.empty ())
+    enlarge_zero (ntab, 2 * new_vsize);
+  enlarge_only (vtab, new_vsize);
+  enlarge_zero (btab, new_vsize);
+  enlarge_zero (stab, new_vsize);
+  enlarge_only (ftab, new_vsize);
+  if (external)
+    enlarge_zero (relevanttab, new_vsize);
+  enlarge_only (phases.saved, new_vsize);
+  enlarge_zero (marks, new_vsize);
+  // keep this last to avoid memory issues on deallocation.
+  enlarge_vals (new_vsize);
+  vsize = new_vsize;
 }
 
 void Internal::add_original_lit (int lit) {
@@ -203,9 +214,12 @@ void Internal::add_original_lit (int lit) {
       if (forgettable && opts.check) {
         assert (!original.size () || !external->eclause.empty ());
 
+        // initialize the vector to the correct size directly
+        external->forgettable_original[id].reserve (
+            1 + external->eclause.size ());
         // First integer is the presence-flag (even if the clause is
         // empty)
-        external->forgettable_original[id] = {1};
+        external->forgettable_original[id].push_back (1);
 
         for (auto const &elit : external->eclause)
           external->forgettable_original[id].push_back (elit);
@@ -234,9 +248,9 @@ void Internal::finish_added_clause_with_id (int64_t id, bool restore) {
 
 /*------------------------------------------------------------------------*/
 
-void Internal::reserve_ids (int number) {
+void Internal::reserve_ids (int64_t number) {
   // return;
-  LOG ("reserving %d ids", number);
+  LOG ("reserving %" PRId64 " ids", number);
   assert (number >= 0);
   assert (!clause_id && !reserved_ids && !original_id);
   clause_id = reserved_ids = number;
@@ -281,13 +295,11 @@ int Internal::cdcl_loop_with_inprocessing () {
 
   int res = 0;
 
-  START (search);
+  PROFILE_SCOPE_SEARCH (search, stable);
 
   if (stable) {
-    START (stable);
     report ('[');
   } else {
-    START (unstable);
     report ('{');
   }
 
@@ -338,30 +350,27 @@ int Internal::cdcl_loop_with_inprocessing () {
   }
 
   if (stable) {
-    STOP (stable);
     report (']');
   } else {
-    STOP (unstable);
     report ('}');
   }
-
-  STOP (search);
 
   return res;
 }
 
 int Internal::propagate_assumptions () {
+  activating_all_new_imported_literals ();
   if (proof)
     proof->solve_query ();
   if (opts.ilb) {
     sort_and_reuse_assumptions ();
     assert (opts.ilb == 2 || (size_t) level <= assumptions.size ());
-    stats.ilbtriggers++;
-    stats.ilbsuccess += (level > 0);
-    stats.levelsreused += level;
+    stats.ilb_triggers++;
+    stats.ilb_success += (level > 0);
+    stats.ilb_reuse_levels += level;
     if (level) {
       assert (control.size () > 1);
-      stats.literalsreused += num_assigned - control[1].trail;
+      stats.ilb_reuse_literals += num_assigned - control[1].trail;
     }
   }
   init_search_limits ();
@@ -423,8 +432,6 @@ int Internal::propagate_assumptions () {
 
 void Internal::implied (std::vector<int> &entrailed) {
   int last_assumption_level = assumptions.size ();
-  if (constraint.size ())
-    last_assumption_level++;
 
   size_t trail_limit = trail.size ();
   if (level > last_assumption_level)
@@ -490,7 +497,8 @@ void Internal::init_preprocessing_limits () {
   if (incremental)
     mode = "keeping";
   else {
-    double delta = log10 (stats.added.irredundant + 10);
+    double delta =
+        stats.clauses_irredundant ? log10 (stats.clauses_irredundant) : 100;
     delta = delta * delta;
     lim.inprobe = stats.conflicts + opts.inprobeint * delta;
     mode = "initial";
@@ -521,6 +529,9 @@ void Internal::init_preprocessing_limits () {
     lim.preprocessing = inc.preprocessing;
     LOG ("limiting to %" PRId64 " preprocessing rounds", lim.preprocessing);
   }
+#ifndef LOGGING
+  (void) mode;
+#endif
 }
 
 void Internal::init_search_limits () {
@@ -599,8 +610,8 @@ void Internal::init_search_limits () {
   inc.stabilize = 0;
   last.stabilize.conflicts = stats.conflicts;
   lim.stabilize = stats.conflicts + opts.stabilizeinit;
-  last.stabilize.ticks = stats.ticks.search[0];
-  stats.stabphases = 0;
+  last.stabilize.ticks = stats.ticks_search_unstable;
+  stats.stable_phases_current = 0;
   LOG ("new ticks-based stabilize limit %" PRId64 " after %d conflicts",
        lim.stabilize, (int) opts.stabilizeinit);
 
@@ -639,7 +650,8 @@ void Internal::init_search_limits () {
     lim.ticks = -1;
     LOG ("no limit on ticks");
   } else {
-    lim.ticks = stats.ticks.search[0] + stats.ticks.search[1] + inc.ticks;
+    lim.ticks =
+        stats.ticks_search_unstable + stats.ticks_search_stable + inc.ticks;
     LOG ("ticks limit after %" PRId64 " ticks at %" PRId64 " ticks",
          inc.ticks, lim.ticks);
   }
@@ -662,12 +674,13 @@ void Internal::init_search_limits () {
     for (auto m : {true, false})
       for (auto &u : stats.used[m])
         u = 0;
-    stats.bump_used = {0, 0};
+    stats.bump_used[0] = 0;
+    stats.bump_used[1] = 0;
     for (auto u : {true, false}) {
       tier1[u] = max (tier1[u], opts.tier1minglue ? opts.tier1minglue : 2);
       tier2[u] = max (tier2[u], opts.tier2minglue ? opts.tier2minglue : 6);
     }
-    stats.tierecomputed = 0;
+    stats.recomputed_tiers = 0;
   }
 
   /*----------------------------------------------------------------------*/
@@ -698,7 +711,7 @@ void Internal::init_search_limits () {
 
 /*------------------------------------------------------------------------*/
 
-bool Internal::preprocess_round (int round) {
+bool Internal::preprocess_round (int round, bool &triggered) {
   (void) round;
   if (unsat)
     return false;
@@ -706,12 +719,14 @@ bool Internal::preprocess_round (int round) {
     return false;
   if (terminated_asynchronously ())
     return false;
-  START (preprocess);
+  PROFILE_SCOPE (preprocess);
+  if (!triggered)
+    report ('('), triggered = true;
   struct {
     int64_t vars, clauses;
   } before, after;
   before.vars = active ();
-  before.clauses = stats.current.irredundant;
+  before.clauses = stats.clauses_now_irr;
   stats.preprocessings++;
   assert (!preprocessing);
   preprocessing = true;
@@ -720,34 +735,35 @@ bool Internal::preprocess_round (int round) {
          " clauses",
          round, before.vars, before.clauses);
   int old_elimbound = lim.elimbound;
+  int old_eliminated = stats.vars_all_elim;
   if (opts.inprobing)
     inprobe (false);
   if (opts.elim)
     elim (false);
   if (opts.condition)
     condition (false);
-
   after.vars = active ();
-  after.clauses = stats.current.irredundant;
+  after.clauses = stats.clauses_now_irr;
   assert (preprocessing);
   preprocessing = false;
   PHASE ("preprocessing", stats.preprocessings,
          "finished round %d with %" PRId64 " variables and %" PRId64
          " clauses",
          round, after.vars, after.clauses);
-  STOP (preprocess);
   report ('P');
   if (unsat)
     return false;
-  if (after.vars < before.vars)
+  if (after.vars != before.vars)
     return true;
   if (old_elimbound < lim.elimbound)
+    return true;
+  if (old_eliminated < stats.vars_all_elim)
     return true;
   return false;
 }
 
 // for now counts as one of the preprocessing rounds TODO: change this?
-void Internal::preprocess_quickly (bool always) {
+void Internal::preprocess_quickly (bool always, bool &triggered) {
   if (unsat)
     return;
   if (!max_var)
@@ -758,64 +774,58 @@ void Internal::preprocess_quickly (bool always) {
     return;
   if (!always && stats.searches > 1)
     return;
-  START (preprocess);
+  PROFILE_SCOPE (preprocess);
 #ifndef QUIET
   struct {
     int64_t vars, clauses;
   } before, after;
   before.vars = active ();
-  before.clauses = stats.current.irredundant;
+  before.clauses = stats.clauses_now_irr;
 #endif
   // stats.preprocessings++;
   assert (!preprocessing);
   preprocessing = true;
+  triggered = true;
   report ('(');
   PHASE ("preprocessing", stats.preprocessings,
          "starting with %" PRId64 " variables and %" PRId64 " clauses",
          before.vars, before.clauses);
-
   if (extract_gates (true))
     decompose ();
   binary_clauses_backbone ();
-
   if (sweep ())
     decompose ();
-
-  if (opts.factor)
-    factor ();
+  mark_duplicated_binary_clauses_as_garbage ();
+  factor ();
 
   if (opts.fastelim)
     elimfast ();
-  // if (opts.condition)
-  // condition (false);
 #ifndef QUIET
   after.vars = active ();
-  after.clauses = stats.current.irredundant;
+  after.clauses = stats.clauses_now_irr;
 #endif
   assert (preprocessing);
   preprocessing = false;
   PHASE ("preprocessing", stats.preprocessings,
          "finished with %" PRId64 " variables and %" PRId64 " clauses",
          after.vars, after.clauses);
-  STOP (preprocess);
   report ('P');
 }
 
 int Internal::preprocess (bool always) {
   int res = 0;
-  if (!level && !unsat && opts.luckyearly)
-    res = lucky_phases ();
   if (res)
     return res;
+  bool preprecessing_triggered = false;
 
-  if (opts.deduplicateallinit && !stats.deduplicatedinitrounds)
+  if (opts.deduplicateallinit && !stats.deduplicate_rounds)
     deduplicate_all_clauses ();
-
-  preprocess_quickly (always);
+  preprocess_quickly (always, preprecessing_triggered);
   for (int i = 0; i < lim.preprocessing; i++)
-    if (!preprocess_round (i))
+    if (!preprocess_round (i, preprecessing_triggered))
       break;
-  report (')');
+  if (preprecessing_triggered)
+    report (')');
   if (unsat)
     return 20;
   return 0;
@@ -896,14 +906,17 @@ int Internal::local_search_round (int round) {
     return false;
   if (!max_var)
     return false;
+  if (terminated_asynchronously ())
+    return false;
 
-  START_OUTER_WALK ();
+  MODE_SCOPE_WALK (WALK);
+  PROFILE_SCOPE_WALK (walk);
   assert (!localsearching);
   localsearching = true;
 
   // Determine propagation limit quadratically scaled with rounds.
   //
-  int64_t limit = opts.walkmineff;
+  int64_t limit = opts.walkmineffinit;
   limit *= round;
   if (LONG_MAX / round > limit)
     limit *= round;
@@ -911,15 +924,13 @@ int Internal::local_search_round (int round) {
     limit = LONG_MAX;
 
   int res;
-  if (opts.walkfullocc)
-    res = walk_full_occs_round (limit, true);
+  if (opts.walkalgo == 1)
+    res = walk_ddfw_round (limit, true);
   else
     res = walk_round (limit, true);
 
   assert (localsearching);
   localsearching = false;
-  STOP_OUTER_WALK ();
-
   report ('L');
 
   return res;
@@ -935,20 +946,23 @@ int Internal::local_search () {
     return 0;
   if (constraint.size ())
     return 0;
+  if (!lim.localsearch)
+    return 0;
 
   int res = 0;
+  assert (imports.empty ());
+  assert (!level);
 
   for (int i = 1; !res && i <= lim.localsearch; i++)
     res = local_search_round (i);
 
   if (res == 10) {
     LOG ("local search determined formula to be satisfiable");
-    assert (!stats.walk.minimum);
+    assert (!stats.walk_minimum);
     res = try_to_satisfy_formula_by_saved_phases ();
   } else if (res == 20) {
     LOG ("local search determined assumptions to be inconsistent");
     assert (!assumptions.empty ());
-    produce_failed_assumptions ();
   }
 
   return res;
@@ -962,18 +976,19 @@ int Internal::local_search () {
 int Internal::solve (bool preprocess_only) {
   assert (clause.empty ());
   stats.searches++;
-  START (solve);
+  PROFILE_SCOPE (solve);
+  activating_all_new_imported_literals ();
   if (proof)
     proof->solve_query ();
   if (opts.ilb) {
     sort_and_reuse_assumptions ();
     assert (opts.ilb || (size_t) level <= assumptions.size ());
-    stats.ilbtriggers++;
-    stats.ilbsuccess += (level > 0);
-    stats.levelsreused += level;
+    stats.ilb_triggers++;
+    stats.ilb_success += (level > 0);
+    stats.ilb_reuse_levels += level;
     if (level) {
       assert (control.size () > 1);
-      stats.literalsreused += num_assigned - control[1].trail;
+      stats.ilb_reuse_literals += num_assigned - control[1].trail;
     }
     if (external->propagator)
       renotify_trail_after_ilb ();
@@ -997,11 +1012,25 @@ int Internal::solve (bool preprocess_only) {
     if (!res && !level)
       res = local_search ();
   }
+  bool run_lucky =
+      (stats.conflicts >=
+       lim.lucky); // cannot be in lucky, because we run it twice
+  bool update_lucky_limits = !opts.luckylate; // update in the second
+  // run if there is any only run lucky late if some preprocessing was
+  // done, which corresponds to preprocesslight (only done during the
+  // first search), or if the user forced preprocessing, or there are
+  // full preprocessing round.
+  bool will_do_any_preprocessing =
+      ((opts.preprocesslight && stats.searches <= 1) || preprocess_only ||
+       lim.preprocessing);
+  if (!preprocess_only && !res && !level && opts.luckyearly && run_lucky)
+    res = lucky_phases (update_lucky_limits);
   if (!res && !level)
     res = preprocess (preprocess_only);
   if (!preprocess_only) {
-    if (!res && !level && opts.luckylate)
-      res = lucky_phases ();
+    if (!res && !level && will_do_any_preprocessing && opts.luckylate &&
+        run_lucky)
+      res = lucky_phases (true);
     if (!res && !level)
       res = local_search ();
     if (!res)
@@ -1015,7 +1044,6 @@ int Internal::solve (bool preprocess_only) {
   finalize (res);
   reset_solving ();
   report_solving (res);
-  STOP (solve);
   return res;
 }
 
@@ -1065,13 +1093,13 @@ void Internal::reset_solving () {
 
 int Internal::restore_clauses () {
   int res = 0;
-  if (opts.restoreall <= 1 && external->tainted.empty ()) {
+  if (!opts.restoreall && external->tainted.empty ()) {
     LOG ("no tainted literals and nothing to restore");
     report ('*');
   } else {
     report ('+');
     // remove_garbage_binaries ();
-    external->restore_clauses ();
+    external->restore ();
     internal->report ('r');
     if (!unsat && !level && !propagate ()) {
       LOG ("root level propagation after restore produces conflict");
@@ -1081,12 +1109,16 @@ int Internal::restore_clauses () {
   }
   return res;
 }
+CubesWithStatus Internal::solve_and_generate_cubes (int depth,
+                                                    int min_depth) {
 
-int Internal::lookahead () {
   assert (clause.empty ());
-  START (lookahead);
+  PROFILE_SCOPE (lookahead);
   assert (!lookingahead);
   lookingahead = true;
+  if (proof)
+    proof->solve_query ();
+  activating_all_new_imported_literals ();
   if (external_prop) {
     if (level) {
       // Combining lookahead with external propagator is limited
@@ -1096,19 +1128,71 @@ int Internal::lookahead () {
     LOG ("external notifications are turned off during preprocessing.");
     private_steps = true;
   }
-  int tmp = already_solved ();
-  if (!tmp)
-    tmp = restore_clauses ();
-  int res = 0;
-  if (!tmp)
-    res = lookahead_probing ();
-  if (res == INT_MIN)
-    res = 0;
+
+  CubesWithStatus cubes;
+  int res = already_solved ();
+  if (res == 0)
+    res = restore_clauses ();
+  if (unsat)
+    res = 20;
+  if (res != 0)
+    res = solve (true);
+  cubes.status = res;
+  if (!res)
+    cubes = generate_cubes (depth, min_depth);
+  lookingahead = false;
+  res = cubes.status;
+  finalize (res);
   reset_solving ();
-  report_solving (tmp);
+  report_solving (res);
+  PROFILE_SCOPE_EARLY_EXIT (lookahead);
+  if (external_prop) {
+    private_steps = false;
+    LOG ("external notifications are turned back on.");
+    notify_assignments (); // In case fixed assignments were found.
+  }
+  return cubes;
+}
+
+int Internal::lookahead (int &lit) {
+  assert (clause.empty ());
+  PROFILE_SCOPE (lookahead);
+  assert (!lookingahead);
+  lookingahead = true;
+  if (proof)
+    proof->solve_query ();
+  activating_all_new_imported_literals ();
+  if (external_prop) {
+    if (level) {
+      // Combining lookahead with external propagator is limited
+      // Note that lookahead_probing (); would also force backtrack anyway
+      backtrack ();
+    }
+    LOG ("external notifications are turned off during preprocessing.");
+    private_steps = true;
+  }
+  int res = already_solved ();
+  if (!res)
+    res = restore_clauses ();
+  if (unsat) // restore_clauses only returns 20 if the propagation returns
+             // unsat
+    res = 20;
+  if (!res)
+    lit = lookahead_probing ();
+  else if (res == 20)
+    lit = INT_MIN;
+  if (lit == INT_MIN) {
+    assert (unsat || unsat_constraint);
+    res = 20;
+    lit = 0;
+  } else
+    assert (!unsat && !unsat_constraint);
+  finalize (res);
+  reset_solving ();
+  report_solving (res);
   assert (lookingahead);
   lookingahead = false;
-  STOP (lookahead);
+  PROFILE_SCOPE_EARLY_EXIT (lookahead);
   if (external_prop) {
     private_steps = false;
     LOG ("external notifications are turned back on.");
@@ -1272,4 +1356,100 @@ bool Internal::traverse_clauses (ClauseIterator &it) {
   return true;
 }
 
+void Internal::declare_variable (int ilit) {
+  int iidx = abs (ilit);
+  reserve_vars (iidx);
+  assert ((size_t) iidx < vsize);
+  if (iidx >= max_var) {
+    stats.vars_unused += (iidx - max_var);
+    stats.vars_inactive += (iidx - max_var);
+    max_var = iidx;
+  }
+  Flags &f = internal->flags (ilit);
+  if (f.declared ())
+    return;
+
+  LOG ("declaring %s", LOGLIT (ilit));
+  mark_declared (ilit);
+  imports.push_back (vidx (ilit));
+}
+
+// Now we come to the part where we import literals. We either import
+// them in order of appearance, in order of numbering, or the reversed
+// versions of that. The sorting is based on the external ordering not
+// the internal ordering.
+void Internal::activating_all_new_imported_literals () {
+  LOG (imports, "activating all new variables");
+  if (imports.empty ())
+    return;
+  int new_max_var = 0;
+  if (opts.varindexorder) {
+    // I experimented with MSORT, but this was slower on
+    // lru_10.sanitized (14 vs 16s)
+    std::sort (begin (imports), end (imports), [&] (int l, int o) {
+      assert (l > 0 && o > 0);
+      return i2e[vidx (l)] < i2e[vidx (o)];
+    });
+    new_max_var = imports.back ();
+  } else {
+    auto max_it =
+        std::max_element (imports.begin (), imports.end (),
+                          [] (int a, int b) { return (a) < (b); });
+    assert (max_it != imports.end ());
+    new_max_var = *max_it;
+  }
+  enlarge (new_max_var);
+
+  if (!opts.varprioritizefirst)
+    std::reverse (begin (imports), end (imports));
+
+  for (auto idx : imports) {
+    assert (idx > 0);
+    auto &f = flags (idx);
+    // the user asked for it but did not put the literal in any
+    // clause, we still should declare it (for future use by the user)
+    if (f.unused ())
+      mark_declared (idx);
+    // for units, we do have to enqueue (in case we backtracked and already
+    // added it)
+    if (f.fixed ()) {
+      continue;
+    }
+
+    if (f.declared ())
+      mark_active (idx);
+    // otherwise, reactivating literal
+    init_enqueue (idx);
+
+    // due to propagation and backtracking, the literal might have already
+    // been added
+    if (!scores.contains (idx)) {
+      LOG ("pushing %s to the scores", LOGLIT (idx));
+      scores.push_back (idx);
+    }
+    assert (scores.contains (idx));
+    assert (f.active () || f.fixed ());
+  }
+
+  stats.vars += imports.size ();
+  imports.clear ();
+  check_var_stats ();
+#ifndef NDEBUG
+  for (auto c : clauses) {
+    if (c->garbage)
+      continue;
+    for (auto lit : *c) {
+      assert (flags (lit).active () || flags (lit).fixed () ||
+              flags (lit).eliminated ());
+    }
+  }
+  for (auto v : vars) {
+    assert (flags (v).unused () || internal->val (v) ||
+            scores.contains (v));
+    if (flags (v).unused ())
+      assert (!scores.contains (v));
+  }
+  check_queue ();
+#endif
+}
 } // namespace CaDiCaL

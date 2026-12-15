@@ -14,7 +14,7 @@ namespace CaDiCaL {
 inline void Internal::warmup_assign (int lit, Clause *reason) {
 
   assert (level); // no need to learn unit clauses here
-  require_mode (SEARCH);
+  MODE_REQUIRE (SEARCH);
 
   const int idx = vidx (lit);
   assert (reason != external_reason);
@@ -33,7 +33,7 @@ inline void Internal::warmup_assign (int lit, Clause *reason) {
   lit_level = level;
 
   v.level = lit_level;
-  v.trail = trail.size ();
+  v.trail = get_trail_size ();
   v.reason = reason;
   assert ((int) num_assigned < max_var);
   assert (num_assigned == trail.size ());
@@ -64,7 +64,7 @@ void Internal::warmup_propagate_beyond_conflict () {
 
   assert (!unsat);
 
-  START (propagate);
+  PROFILE_SCOPE (propagate);
   assert (!ignore);
 
   int64_t before = propagated;
@@ -116,7 +116,7 @@ void Internal::warmup_propagate_beyond_conflict () {
 
         if (b < 0)
           // ignoring conflict
-          ++stats.warmup.conflicts;
+          ++stats.walk_warmup_conflicts;
         else {
           warmup_assign (w.blit, w.clause);
         }
@@ -153,9 +153,9 @@ void Internal::warmup_propagate_beyond_conflict () {
             while (k != middle && (v = val (r = *k)) < 0)
               k++;
           }
-
+#if 0 // my intuiton: does not make sense to update here
           w.clause->pos = k - lits; // always save position
-
+#endif
           assert (lits + 2 <= k), assert (k <= w.clause->end ());
 
           if (v > 0) {
@@ -192,7 +192,7 @@ void Internal::warmup_propagate_beyond_conflict () {
             assert (v < 0);
 
             // ignoring conflict
-            ++stats.warmup.conflicts;
+            ++stats.walk_warmup_conflicts;
           }
         }
       }
@@ -205,13 +205,12 @@ void Internal::warmup_propagate_beyond_conflict () {
 
   assert (propagated == trail.size ());
 
-  stats.warmup.propagated += (trail.size () - before);
-  STOP (propagate);
+  stats.walk_warmup_propagate += (trail.size () - before);
 }
 
-int Internal::warmup_decide () {
+int Internal::warmup_decide_assumptions () {
   assert (!satisfied ());
-  START (decide);
+  PROFILE_SCOPE (decide);
   int res = 0;
   if ((size_t) level < assumptions.size ()) {
     const int lit = assumptions[level];
@@ -315,19 +314,87 @@ int Internal::warmup_decide () {
 #endif
 
   } else {
-    const bool target = (stable || opts.target == 2);
-    stats.warmup.decision++;
-    int idx = next_decision_variable ();
-    if (flags (idx).eliminated ())
-      ++stats.warmup.dummydecision;
-    int decision = decide_phase (idx, target);
-    new_trail_level (decision);
-    warmup_assign (decision, decision_reason);
-    notify_decision ();
+    assert (false);
   }
   if (res)
     marked_failed = false;
-  STOP (decide);
+  return res;
+}
+
+void Internal::warmup_decide () {
+  assert (!satisfied ());
+  PROFILE_SCOPE (decide);
+  assert ((size_t) level >= assumptions.size ());
+  assert (!constraint.size () || (size_t) level > assumptions.size ());
+  const bool target = (stable || opts.target == 2);
+  stats.walk_warmup_decision++;
+  int idx = next_decision_variable ();
+  if (flags (idx).eliminated ())
+    ++stats.walk_warmup_dummy;
+  int decision = decide_phase (idx, target);
+  new_trail_level (decision);
+  warmup_assign (decision, decision_reason);
+}
+
+int Internal::decide_and_propagate_all_assumptions (
+    std::vector<int> &set_literals) {
+  LOG ("decide and propagate all assumptions to fill the vectors");
+  assert (!private_steps);
+  int res = 0;
+  int last_assumption_level = assumptions.size ();
+  if (constraint.size ())
+    last_assumption_level++;
+  if (!last_assumption_level)
+    return res;
+  while (!res) {
+    if (unsat)
+      res = 20;
+    else if (unsat_constraint)
+      res = 20;
+    else if (!propagate ()) {
+      // let analyze run to get failed assumptions
+      if (!unsat)
+        analyze ();
+      else
+        break;
+    } else if (satisfied ()) {
+      assert (!res);
+      /* TODO: satisfied branch was never tested due to wrong condition
+      if (external_prop) {
+        LOG ("found satisfied assignment ignoring the external propagator, "
+             "so probably not valid");
+      } else {
+        res = 10;
+      }
+      */
+      break;
+    } else {
+      if (level >= last_assumption_level)
+        break;
+      notify_assignments ();
+      res = decide ();
+    }
+  }
+
+  if (unsat || unsat_constraint)
+    res = 20;
+
+  set_literals.reserve (trail.size ());
+  for (auto lit : trail)
+    set_literals.push_back (lit);
+  if (!res) {
+    // we need to repropagate now due to out-of-order units and renotify
+    // them
+    backtrack ();
+    if (propagated < trail.size () && !propagate ()) {
+      LOG ("empty clause after root level propagation");
+      learn_empty_clause ();
+      res = 20;
+    }
+  } else {
+    assert (res == 20);
+    notify_assignments ();
+  }
   return res;
 }
 
@@ -336,16 +403,18 @@ int Internal::warmup () {
   assert (!level);
   if (!opts.warmup)
     return 0;
-  require_mode (WALK);
-  START (warmup);
-  ++stats.warmup.count;
+  MODE_REQUIRE (WALK);
+  PROFILE_SCOPE (warmup);
+  ++stats.walk_warmup;
   int res = 0;
 
-#ifndef QUIET
-  const int64_t warmup_propagated = stats.warmup.propagated;
-  const int64_t decision = stats.warmup.decision;
-  const int64_t dummydecision = stats.warmup.dummydecision;
+#if !defined(QUIET) && !defined(NMETRICS)
+  const int64_t warmup_propagated = (int64_t) stats.walk_warmup_propagate;
+  const int64_t decision = (int64_t) stats.walk_warmup_decision;
+  const int64_t dummydecision = (int64_t) stats.walk_warmup_dummy;
 #endif
+  LOG ("starting warmup");
+
   // first propagate assumptions in case we find a conflict. One subtle
   // thing, if we find a conflict in the assumption, then we actually do
   // need the notifications. Otherwise, we there should be no notification
@@ -354,41 +423,47 @@ int Internal::warmup () {
   // propagation function, even if it could counts ticks.
   const size_t assms_contraint_level =
       assumptions.size () + !constraint.empty ();
-  while (!res && (size_t) level < assms_contraint_level &&
+  while (!res && !conflict && (size_t) level < assms_contraint_level &&
          num_assigned < (size_t) max_var) {
     assert (num_assigned < (size_t) max_var);
-    res = warmup_decide ();
-    if (!propagate ()) {
+    res = warmup_decide_assumptions ();
+    if (!res && !propagate ()) {
       res = 20;
       marked_failed = false;
       break;
     }
   }
-  const bool no_backtrack_notification = (level == 0);
+  if (conflict && !res)
+    marked_failed = false, res = 20;
 
+  const bool no_backtrack_notification =
+      (level ==
+       0); // if no assumptions or only already satisfied ones, don't notify
+  LOG ("no_backtrack_notification = %d, notified_level= %d",
+       no_backtrack_notification, notified_level);
   // now we do not need any notification and can simply propagate
   assert (res || propagated == trail.size ());
   assert (!private_steps);
   private_steps = true;
 
   LOG ("propagating beyond conflicts to warm-up walk");
-  while (!res && num_assigned < (size_t) max_var) {
+  while (!res && num_assigned < (size_t) max_var - stats.vars_unused) {
     assert (propagated == trail.size ());
-    res = warmup_decide ();
+    warmup_decide ();
     warmup_propagate_beyond_conflict ();
     LOG (lrat_chain, "during warmup with lrat chain:");
   }
-  assert (res || num_assigned == (size_t) max_var);
-#ifndef QUIET
+  assert (res || num_assigned + stats.vars_unused == (size_t) max_var);
+#if !defined(QUIET) && !defined(NMETRICS)
   // constrains with empty levels break this
-  // assert (res || stats.warmup.propagated - warmup_propagated ==
+  // assert (res || stats.walk_warmup_propagate - warmup_propagated ==
   // (int64_t)num_assigned);
   VERBOSE (3,
            "warming-up needed %" PRIu64 " propagations including %" PRIu64
            " decisions (with %" PRIu64 " dummy ones)",
-           stats.warmup.propagated - warmup_propagated,
-           stats.warmup.decision - decision,
-           stats.warmup.dummydecision - dummydecision);
+           (int64_t) stats.walk_warmup_propagate - warmup_propagated,
+           (int64_t) stats.walk_warmup_decision - decision,
+           (int64_t) stats.walk_warmup_dummy - dummydecision);
 #endif
 
   // now we backtrack, notifying only if there was something to
@@ -397,8 +472,6 @@ int Internal::warmup () {
   if (!res)
     backtrack_without_updating_phases ();
   private_steps = false;
-  STOP (warmup);
-  require_mode (WALK);
   return res;
 }
 

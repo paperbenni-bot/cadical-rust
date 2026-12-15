@@ -1,62 +1,77 @@
+#include "citten.h"
 #include "internal.hpp"
+#include "util.hpp"
 
 namespace CaDiCaL {
 
 Sweeper::Sweeper (Internal *i)
-    : internal (i), random (internal->opts.seed) {
-  random += internal->stats.sweep; // different seed every time
-  internal->init_sweeper (*this);
+    : internal (i), random (internal->opts.seed), reprs (0) {
+  random += internal->stats.sweepings; // different seed every time
 }
 
-Sweeper::~Sweeper () {
-  // this is already called actively
-  // internal->release_sweeper (this);
-  return;
-}
+Sweeper::~Sweeper () { internal->release_sweeper (*this); }
 
 #define INVALID64 INT64_MAX
 #define INVALID UINT_MAX
 
 int Internal::sweep_solve () {
-  START (sweepsolve);
-  kitten_randomize_phases (citten);
+  PROFILE_SCOPE (sweepsolve);
+  citten_randomize_phases (citten);
   stats.sweep_solved++;
-  int res = kitten_solve (citten);
+  int res = citten_solve (citten);
   if (res == 10)
-    stats.sweep_sat++;
-  if (res == 20)
-    stats.sweep_unsat++;
-  STOP (sweepsolve);
+    stats.sweep_solved_sat++;
+  else if (res == 20)
+    stats.sweep_solved_unsat++;
+  else
+    stats.sweep_solved_to++;
   return res;
 }
 
 bool Internal::sweep_flip (int lit) {
-  START (sweepflip);
-  bool res = kitten_flip_signed_literal (citten, lit);
-  STOP (sweepflip);
+  PROFILE_SCOPE (sweepflip);
+  bool res = citten_flip_signed_literal (citten, lit);
   return res;
 }
 
-int Internal::sweep_flip_and_implicant (int lit) {
-  START (sweepimplicant);
-  int res = kitten_flip_and_implicant_for_signed_literal (citten, lit);
-  STOP (sweepimplicant);
-  return res;
+void Internal::sweep_check_counts (int except) {
+#ifndef NDEBUG
+  for (auto lit : lits) {
+    if (lit == except)
+      continue;
+    if (lit == -except)
+      continue;
+    if (flags (lit).substituted ())
+      continue;
+    if (!active (lit))
+      continue;
+    size_t count = 0;
+    for (auto c : occs (lit)) {
+      if (can_sweep_clause (c))
+        ++count;
+    }
+    assert (count == noccs (lit));
+  }
+#else
+  (void) except;
+#endif
 }
-
-void Internal::sweep_set_kitten_ticks_limit (Sweeper &sweeper) {
+void Internal::sweep_set_citten_ticks_limit (Sweeper &sweeper) {
   uint64_t remaining = 0;
   const uint64_t current = sweeper.current_ticks;
   if (current < sweeper.limit.ticks)
     remaining = sweeper.limit.ticks - current;
-  LOG ("'kitten_ticks' remaining %" PRIu64, remaining);
-  kitten_set_ticks_limit (citten, remaining);
+  LOG ("'citten_ticks' remaining %" PRIu64, remaining);
+  citten_set_ticks_limit (citten, remaining);
 }
 
 void Internal::sweep_update_noccs (Clause *c) {
-  if (c->redundant)
+  LOG (c, "decreasing occ count");
+  if (!can_sweep_clause (c))
     return;
+  LOG (c, "decreasing occ count");
   for (const auto &lit : *c) {
+    assert (noccs (lit));
     noccs (lit)--;
   }
 }
@@ -123,6 +138,7 @@ void Internal::sweep_dense_mode_and_watch_irredundant () {
 void Internal::sweep_sparse_mode () {
   reset_occs ();
   reset_noccs ();
+  reset_watches ();
   init_watches ();
   connect_watches ();
 }
@@ -159,8 +175,8 @@ void Internal::sweep_dense_propagate (Sweeper &sweeper) {
       if (satisfied) {
         LOG (c, "sweeping propagation of %d finds %d satisfied", lit,
              satisfied);
-        mark_garbage (c);
         sweep_update_noccs (c);
+        mark_garbage (c);
       } else if (!unit) {
         LOG ("empty clause during sweeping propagation of %d", lit);
         // need to set conflict = c for lrat
@@ -189,18 +205,18 @@ void Internal::sweep_dense_propagate (Sweeper &sweeper) {
       // if (c->redundant)  // TODO I assume it does not hurt to mark
       // everything here continue;
       LOG (c, "sweeping propagation of %d produces satisfied", lit);
-      mark_garbage (c);
       sweep_update_noccs (c);
+      mark_garbage (c);
     }
   }
   work.clear ();
 }
 
-bool Internal::kitten_ticks_limit_hit (Sweeper &sweeper, const char *when) {
+bool Internal::citten_ticks_limit_hit (Sweeper &sweeper, const char *when) {
   const uint64_t current =
-      kitten_current_ticks (citten) + sweeper.current_ticks;
+      citten_current_ticks (citten) + sweeper.current_ticks;
   if (current >= sweeper.limit.ticks) {
-    LOG ("'kitten_ticks' limit of %" PRIu64 " ticks hit after %" PRIu64
+    LOG ("'citten_ticks' limit of %" PRIu64 " ticks hit after %" PRIu64
          " ticks during %s",
          sweeper.limit.ticks, current, when);
     return true;
@@ -220,15 +236,14 @@ void Internal::init_sweeper (Sweeper &sweeper) {
   enlarge_zero (sweeper.next, max_var + 1);
   for (const auto &lit : lits)
     sweeper.reprs[lit] = lit;
-  sweeper.first = sweeper.last = 0;
-  sweeper.current_ticks =
-      2 *
-      clauses
-          .size (); // initialize with the cost of building full occ list.
+  sweeper.first = sweeper.last = sweeper.save = 0;
+  sweeper.limit.ticks = 0;
+  // initialize with the cost of building full occ list.
+  sweeper.current_ticks = 2 * clauses.size ();
   sweeper.current_ticks +=
       2 + 2 * cache_lines (clauses.size (), sizeof (Clause *));
   assert (!citten);
-  citten = kitten_init ();
+  citten = citten_init ();
   citten_clear_track_log_terminate ();
 
   sweep_dense_mode_and_watch_irredundant (); // full occurence list
@@ -271,9 +286,10 @@ void Internal::init_sweeper (Sweeper &sweeper) {
 }
 
 void Internal::release_sweeper (Sweeper &sweeper) {
-
-  sweeper.reprs -= max_var;
-  delete[] sweeper.reprs;
+  if (sweeper.reprs) {
+    sweeper.reprs -= max_var;
+    delete[] sweeper.reprs;
+  }
 
   erase_vector (sweeper.depths);
   erase_vector (sweeper.prev);
@@ -286,16 +302,17 @@ void Internal::release_sweeper (Sweeper &sweeper) {
   for (unsigned i = 0; i < 2; i++)
     erase_vector (sweeper.core[i]);
 
-  kitten_release (citten);
+  if (citten)
+    citten_release (citten);
   citten = 0;
-  stats.ticks.sweep += sweeper.current_ticks;
-  sweep_sparse_mode ();
+  stats.ticks_sweep += sweeper.current_ticks;
+  stats.ticks += sweeper.current_ticks;
   return;
 }
 
 void Internal::clear_sweeper (Sweeper &sweeper) {
   LOG ("clearing sweeping environment");
-  sweeper.current_ticks += kitten_current_ticks (citten);
+  sweeper.current_ticks += citten_current_ticks (citten);
 
   citten_clear_track_log_terminate ();
   for (auto &idx : sweeper.vars) {
@@ -311,7 +328,7 @@ void Internal::clear_sweeper (Sweeper &sweeper) {
   sweeper.backbone.clear ();
   sweeper.partition.clear ();
   sweeper.encoded = 0;
-  sweep_set_kitten_ticks_limit (sweeper);
+  sweep_set_citten_ticks_limit (sweeper);
 }
 
 int Internal::sweep_repr (Sweeper &sweeper, int lit) {
@@ -374,8 +391,8 @@ void Internal::sweep_clause (Sweeper &sweeper, unsigned depth, Clause *c) {
   for (const auto &lit : *c) {
     const signed char tmp = val (lit);
     if (tmp > 0) {
-      mark_garbage (c);
       sweep_update_noccs (c);
+      mark_garbage (c);
       sweeper.clause.clear ();
       return;
     }
@@ -479,13 +496,13 @@ static int citten_terminate (void *data) {
 
 void Internal::citten_clear_track_log_terminate () {
   assert (citten);
-  kitten_clear (citten);
-  kitten_track_antecedents (citten);
+  citten_clear (citten);
+  citten_track_antecedents (citten);
   if (external->terminator)
-    kitten_set_terminator (citten, internal, citten_terminate);
+    citten_set_terminator (citten, internal, citten_terminate);
 #ifdef LOGGING
   if (opts.log)
-    kitten_set_logging (citten);
+    citten_set_logging (citten);
 #endif
 }
 
@@ -504,12 +521,12 @@ void Internal::add_core (Sweeper &sweeper, unsigned core_idx) {
 
     if (!pc.learned) {
       LOG (pc.literals,
-           "not adding already present core[%u] kitten[%u] clause",
+           "not adding already present core[%u] citten[%u] clause",
            core_idx, pc.kit_id);
       continue;
     }
 
-    LOG (pc.literals, "adding extracted core[%u] kitten[%u] lemma",
+    LOG (pc.literals, "adding extracted core[%u] citten[%u] lemma",
          core_idx, pc.kit_id);
 
     const unsigned new_size = pc.literals.size ();
@@ -599,11 +616,11 @@ void Internal::save_core (Sweeper &sweeper, unsigned core) {
   assert (core == 0 || core == 1);
   assert (sweeper.core[core].empty ());
   sweeper.save = core;
-  kitten_compute_clausal_core (citten, 0);
+  citten_compute_clausal_core (citten, 0);
   if (lrat)
-    kitten_trace_core (citten, &sweeper, save_core_clause_with_lrat);
+    citten_trace_core (citten, &sweeper, save_core_clause_with_lrat);
   else
-    kitten_traverse_core_clauses_with_id (citten, &sweeper,
+    citten_traverse_core_clauses_with_id (citten, &sweeper,
                                           save_core_clause);
 }
 
@@ -623,8 +640,9 @@ void Internal::clear_core (Sweeper &sweeper, unsigned core_idx) {
 
 void Internal::save_add_clear_core (Sweeper &sweeper) {
   save_core (sweeper, 0);
-  // now skip adding the core completely if terminated_asynchronously.
-  // Else need full adding and clearing (including proof deletion steps)
+  // now skip adding the core completely if terminated_asynchronously is
+  // true. Else need full adding and clearing (including proof deletion
+  // steps)
   if (!terminated_asynchronously ()) {
     add_core (sweeper, 0);
     clear_core (sweeper, 0);
@@ -643,7 +661,7 @@ void Internal::init_backbone_and_partition (Sweeper &sweeper) {
     assert (idx > 0);
     const int lit = idx;
     const int not_lit = -lit;
-    const signed char tmp = kitten_signed_value (citten, lit);
+    const signed char tmp = citten_signed_value (citten, lit);
     const int candidate = (tmp < 0) ? not_lit : lit;
     LOG ("sweeping candidate %d", candidate);
     sweeper.backbone.push_back (candidate);
@@ -679,7 +697,7 @@ void Internal::sweep_refine_partition (Sweeper &sweeper) {
         continue;
       if (val (other))
         continue;
-      signed char value = kitten_signed_value (citten, other);
+      signed char value = citten_signed_value (citten, other);
       if (!value)
         LOG ("dropping sub-solver unassigned %d", other);
       else if (value > 0) {
@@ -716,7 +734,7 @@ void Internal::sweep_refine_partition (Sweeper &sweeper) {
         continue;
       if (val (other))
         continue;
-      signed char value = kitten_signed_value (citten, other);
+      signed char value = citten_signed_value (citten, other);
       if (value < 0) {
         new_partition.push_back (other);
         assigned_false++;
@@ -754,7 +772,7 @@ void Internal::sweep_refine_backbone (Sweeper &sweeper) {
     const int lit = *p;
     if (val (lit))
       continue;
-    signed char value = kitten_signed_value (citten, lit);
+    signed char value = citten_signed_value (citten, lit);
     if (!value)
       LOG ("dropping sub-solver unassigned %d", lit);
     else if (value > 0)
@@ -764,7 +782,7 @@ void Internal::sweep_refine_backbone (Sweeper &sweeper) {
 }
 
 void Internal::sweep_refine (Sweeper &sweeper) {
-  assert (kitten_status (citten) == 10);
+  assert (citten_status (citten) == 10);
   if (sweeper.backbone.empty ())
     LOG ("no need to refine empty backbone candidates");
   else
@@ -780,7 +798,7 @@ void Internal::flip_backbone_literals (Sweeper &sweeper) {
   if (!max_rounds)
     return;
   assert (sweeper.backbone.size ());
-  if (kitten_status (citten) != 10)
+  if (citten_status (citten) != 10)
     return;
 #ifdef LOGGING
   unsigned total_flipped = 0;
@@ -795,7 +813,7 @@ void Internal::flip_backbone_literals (Sweeper &sweeper) {
     bool limit_hit = false;
     while (p != end) {
       const int lit = *p++;
-      stats.sweep_flip_backbone++;
+      stats.sweep_bb_flip++;
       if (limit_hit || terminated_asynchronously ()) {
         break;
       } else if (sweep_flip (lit)) {
@@ -803,7 +821,7 @@ void Internal::flip_backbone_literals (Sweeper &sweeper) {
 #ifdef LOGGING
         total_flipped++;
 #endif
-        stats.sweep_flipped_backbone++;
+        stats.sweep_bb_flipped++;
         flipped++;
       } else {
         LOG ("flipping backbone candidate %d failed", lit);
@@ -819,7 +837,7 @@ void Internal::flip_backbone_literals (Sweeper &sweeper) {
       break;
     if (terminated_asynchronously ())
       break;
-    if (kitten_ticks_limit_hit (sweeper, "backbone flipping"))
+    if (citten_ticks_limit_hit (sweeper, "backbone flipping"))
       break;
     if (refine)
       sweep_refine (sweeper);
@@ -830,25 +848,25 @@ void Internal::flip_backbone_literals (Sweeper &sweeper) {
 
 bool Internal::sweep_extract_fixed (Sweeper &sweeper, int lit) {
   const int not_lit = -lit;
-  stats.sweep_solved_backbone++;
-  kitten_assume_signed (citten, not_lit);
+  stats.sweep_bb_solved++;
+  citten_assume_signed (citten, not_lit);
   int res = sweep_solve ();
   if (!res) {
-    stats.sweep_unknown_backbone++;
+    stats.sweep_bb_solved_to++;
     return false;
   }
   assert (res == 20);
   LOG ("sweep unit %d", lit);
   save_add_clear_core (sweeper);
-  stats.sweep_unsat_backbone++;
+  stats.sweep_bb_solved_unsat++;
   return true;
 }
 
-bool Internal::sweep_backbone_candidate (Sweeper &sweeper, int lit) {
+bool Internal::sweep_bb_candidate (Sweeper &sweeper, int lit) {
   LOG ("trying backbone candidate %d", lit);
-  signed char value = kitten_fixed_signed (citten, lit);
+  signed char value = citten_fixed_signed (citten, lit);
   if (value) {
-    stats.sweep_fixed_backbone++;
+    stats.sweep_bb_fixed++;
     assert (value > 0);
     if (val (lit) <= 0) {
       return sweep_extract_fixed (sweeper, lit);
@@ -857,13 +875,13 @@ bool Internal::sweep_backbone_candidate (Sweeper &sweeper, int lit) {
     return false;
   }
 
-  int res = kitten_status (citten);
+  int res = citten_status (citten);
   if (res != 10) {
     LOG ("not flipping due to status %d != 10", res);
   }
-  stats.sweep_flip_backbone++;
+  stats.sweep_bb_flip++;
   if (res == 10 && sweep_flip (lit)) {
-    stats.sweep_flipped_backbone++;
+    stats.sweep_bb_flipped++;
     LOG ("flipping %d succeeded", lit);
     // LOGBACKBONE ("refined backbone candidates");
     return false;
@@ -871,13 +889,13 @@ bool Internal::sweep_backbone_candidate (Sweeper &sweeper, int lit) {
 
   LOG ("flipping %d failed", lit);
   const int not_lit = -lit;
-  stats.sweep_solved_backbone++;
-  kitten_assume_signed (citten, not_lit);
+  stats.sweep_bb_solved++;
+  citten_assume_signed (citten, not_lit);
   res = sweep_solve ();
   if (res == 10) {
     LOG ("sweeping backbone candidate %d failed", lit);
     sweep_refine (sweeper);
-    stats.sweep_sat_backbone++;
+    stats.sweep_bb_solved_sat++;
     return false;
   }
 
@@ -885,11 +903,11 @@ bool Internal::sweep_backbone_candidate (Sweeper &sweeper, int lit) {
     LOG ("sweep unit %d", lit);
     save_add_clear_core (sweeper);
     assert (val (lit) || terminated_asynchronously ());
-    stats.sweep_unsat_backbone++;
+    stats.sweep_bb_solved_unsat++;
     return true;
   }
 
-  stats.sweep_unknown_backbone++;
+  stats.sweep_bb_solved_to++;
 
   LOG ("sweeping backbone candidate %d failed", lit);
   return false;
@@ -926,7 +944,7 @@ int64_t Internal::add_sweep_binary (sweep_proof_clause pc, int lit,
     proof->add_derived_clause (id, false, clause, lrat_chain);
     proof->weaken_minus (id, clause);
   }
-  external->push_binary_clause_on_extension_stack (id, lit, other);
+  external->push_binary_clause_on_extension (id, lit, other);
   for (auto &tracer : tracers) {
     if (externalize (lit) < 0)
       break;
@@ -1076,7 +1094,7 @@ void Internal::substitute_connected_clauses (Sweeper &sweeper, int lit,
   assert (active (repr));
 
   uint64_t &ticks = sweeper.current_ticks;
-
+  LOG ("now decr");
   {
     ticks += 1 + cache_lines (occs (lit).size (), sizeof (Clause *));
     Occs &ns = occs (lit);
@@ -1086,6 +1104,7 @@ void Internal::substitute_connected_clauses (Sweeper &sweeper, int lit,
     auto p = q;
     while (p != end) {
       Clause *c = *q++ = *p++;
+      LOG (c, "substituting");
       ticks++;
       if (c->garbage)
         continue;
@@ -1126,8 +1145,8 @@ void Internal::substitute_connected_clauses (Sweeper &sweeper, int lit,
       }
       if (satisfied) {
         clause.clear ();
-        mark_garbage (c);
         sweep_update_noccs (c);
+        mark_garbage (c);
         continue;
       }
       assert (found);
@@ -1146,8 +1165,8 @@ void Internal::substitute_connected_clauses (Sweeper &sweeper, int lit,
         clause.clear ();
         assign_unit (unit);
         sweeper.propagate.push_back (unit);
-        mark_garbage (c);
         sweep_update_noccs (c);
+        mark_garbage (c);
         stats.sweep_units++;
         break;
       }
@@ -1173,9 +1192,18 @@ void Internal::substitute_connected_clauses (Sweeper &sweeper, int lit,
       } else if (likely_to_be_kept_clause (c))
         mark_added (c);
       LOG (c, "substituted");
-      if (!repr_already_watched) {
+      if (!repr_already_watched)
         occs (repr).push_back (c);
-        noccs (repr)++;
+      if (flushed && c->size == 2 && c->redundant) {
+        LOG (c, "counting new");
+        for (auto l : *c) {
+          noccs (l)++;
+        }
+      } else if (!repr_already_watched) {
+        if (can_sweep_clause (c)) {
+          noccs (repr)++;
+          LOG ("incr noccs of %s", LOGLIT (repr));
+        }
       }
       clause.clear ();
       q--;
@@ -1184,6 +1212,8 @@ void Internal::substitute_connected_clauses (Sweeper &sweeper, int lit,
       *q++ = *p++;
     ns.resize (q - ns.begin ());
   }
+  // holds and useful for debugging, but expansive:
+  // sweep_check_counts(lit);
 }
 
 // In contrast to kissat we substitute the equivalences explicitely after
@@ -1196,7 +1226,9 @@ void Internal::sweep_substitute_new_equivalences (Sweeper &sweeper) {
   unsigned count = 0;
   assert (lrat_chain.empty ());
 
-  for (const auto &sb : sweeper.binaries) {
+  const auto cend = sweeper.binaries.cend ();
+  for (auto it = sweeper.binaries.cbegin (); it != cend; ++it) {
+    auto sb = *it;
     count++;
     const auto lit = sb.lit;
     const auto other = sb.other;
@@ -1235,9 +1267,33 @@ void Internal::sweep_substitute_new_equivalences (Sweeper &sweeper) {
       } else
         assert (val (lit) > 0);
     }
+    // propagating the values is not required here and we could let
+    // the propagator do it later for us, but this makes counting
+    // more precise (and actually makes the checking for the counts
+    // much easier, since we have to deal with leftovers
+    // otherwise...)
+    else if (count == 2 && val (lit) > 0 && !val (other)) {
+      auto sbo = *(it - 1);
+      if (lrat) {
+        const int64_t oid = unit_id (lit);
+        lrat_chain.push_back (oid);
+        lrat_chain.push_back (sbo.id);
+      }
+      assign_unit (-other);
+    } else if (count == 2 && !val (lit) && val (other) > 0) {
+      auto sbo = *(it - 1);
+      if (lrat) {
+        const int64_t oid = unit_id (other);
+        lrat_chain.push_back (oid);
+        lrat_chain.push_back (sbo.id);
+      }
+      assign_unit (-lit);
+    }
     lrat_chain.clear ();
-    delete_sweep_binary (sb);
     if (count == 2) {
+      auto sbo = *(it - 1);
+      delete_sweep_binary (sb);
+      delete_sweep_binary (sbo);
       if (!val (lit) && !val (other)) {
         const auto idx = abs (lit) < abs (other) ? abs (other) : abs (lit);
         if (!flags (idx).fixed ())
@@ -1286,7 +1342,7 @@ void Internal::flip_partition_literals (Sweeper &sweeper) {
   if (!max_rounds)
     return;
   assert (sweeper.partition.size ());
-  if (kitten_status (citten) != 10)
+  if (citten_status (citten) != 10)
     return;
 #ifdef LOGGING
   unsigned total_flipped = 0;
@@ -1311,7 +1367,7 @@ void Internal::flip_partition_literals (Sweeper &sweeper) {
         if (limit_hit) {
           *q++ = lit;
           continue;
-        } else if (kitten_ticks_limit_hit (sweeper, "partition flipping")) {
+        } else if (citten_ticks_limit_hit (sweeper, "partition flipping")) {
           *q++ = lit;
           limit_hit = true;
           continue;
@@ -1327,7 +1383,7 @@ void Internal::flip_partition_literals (Sweeper &sweeper) {
           LOG ("flipping equivalence candidate %d failed", lit);
           *q++ = lit;
         }
-        stats.sweep_flip_equivalences++;
+        stats.sweep_eq_flip++;
       }
       if (size > 1) {
         *q++ = 0;
@@ -1335,12 +1391,12 @@ void Internal::flip_partition_literals (Sweeper &sweeper) {
       }
       src = end_src + 1;
     }
-    stats.sweep_flipped_equivalences += flipped;
+    stats.sweep_eq_flipped += flipped;
     sweeper.partition.resize (dst - sweeper.partition.begin ());
     LOG ("flipped %u equivalence candidates in round %u", flipped, round);
     if (terminated_asynchronously ())
       break;
-    if (kitten_ticks_limit_hit (sweeper, "partition flipping"))
+    if (citten_ticks_limit_hit (sweeper, "partition flipping"))
       break;
     if (refine)
       sweep_refine (sweeper);
@@ -1358,11 +1414,11 @@ bool Internal::sweep_equivalence_candidates (Sweeper &sweeper, int lit,
   assert (end[-3] == lit);
   assert (end[-2] == other);
   const int third = (end - begin == 3) ? 0 : end[-4];
-  int res = kitten_status (citten);
+  int res = citten_status (citten);
   if (res == 10) {
-    stats.sweep_flip_equivalences++;
+    stats.sweep_eq_flip++;
     if (sweep_flip (lit)) {
-      stats.sweep_flipped_equivalences++;
+      stats.sweep_eq_flipped++;
       LOG ("flipping %d succeeded", lit);
       if (third == 0) {
         LOG ("squashing equivalence class of %d", lit);
@@ -1375,9 +1431,9 @@ bool Internal::sweep_equivalence_candidates (Sweeper &sweeper, int lit,
       }
       return false;
     }
-    stats.sweep_flip_equivalences++;
+    stats.sweep_eq_flip++;
     if (sweep_flip (other)) {
-      stats.sweep_flipped_equivalences++;
+      stats.sweep_eq_flipped++;
       LOG ("flipping %d succeeded", other);
       if (third == 0) {
         LOG ("squashing equivalence class of %d", lit);
@@ -1421,37 +1477,37 @@ bool Internal::sweep_equivalence_candidates (Sweeper &sweeper, int lit,
   const int not_other = -other;
   const int not_lit = -lit;
   LOG ("flipping %d and %d both failed", lit, other);
-  kitten_assume_signed (citten, not_lit);
-  kitten_assume_signed (citten, other);
-  stats.sweep_solved_equivalences++;
+  citten_assume_signed (citten, not_lit);
+  citten_assume_signed (citten, other);
+  stats.sweep_eq_solved++;
   res = sweep_solve ();
   if (res == 10) {
-    stats.sweep_sat_equivalences++;
+    stats.sweep_eq_solved_sat++;
     LOG ("first sweeping implication %d -> %d failed", other, lit);
     sweep_refine (sweeper);
   } else if (!res) {
-    stats.sweep_unknown_equivalences++;
+    stats.sweep_eq_solved_to++;
     LOG ("first sweeping implication %d -> %d hit ticks limit", other, lit);
   }
 
   if (res != 20)
     return false;
 
-  stats.sweep_unsat_equivalences++;
+  stats.sweep_eq_solved_unsat++;
   LOG ("first sweeping implication %d -> %d succeeded", other, lit);
 
   save_core (sweeper, 0);
 
-  kitten_assume_signed (citten, lit);
-  kitten_assume_signed (citten, not_other);
+  citten_assume_signed (citten, lit);
+  citten_assume_signed (citten, not_other);
   res = sweep_solve ();
-  stats.sweep_solved_equivalences++;
+  stats.sweep_eq_solved++;
   if (res == 10) {
-    stats.sweep_sat_equivalences++;
+    stats.sweep_eq_solved_sat++;
     LOG ("second sweeping implication %d <- %d failed", other, lit);
     sweep_refine (sweeper);
   } else if (!res) {
-    stats.sweep_unknown_equivalences++;
+    stats.sweep_eq_solved_to++;
     LOG ("second sweeping implication %d <- %d hit ticks limit", other,
          lit);
   }
@@ -1463,10 +1519,11 @@ bool Internal::sweep_equivalence_candidates (Sweeper &sweeper, int lit,
 
   assert (res == 20);
 
-  stats.sweep_unsat_equivalences++;
+  stats.sweep_eq_solved_unsat++;
   LOG ("second sweeping implication %d <- %d succeeded too", other, lit);
 
   save_core (sweeper, 1);
+  // Same argument as for the other call site of save_core...
   if (terminated_asynchronously ()) {
     sweeper.core[0].clear ();
     sweeper.core[1].clear ();
@@ -1474,7 +1531,7 @@ bool Internal::sweep_equivalence_candidates (Sweeper &sweeper, int lit,
   }
   LOG ("sweep equivalence %d = %d", lit, other);
 
-  // If kitten behaves as expected, the two binaries of the equivalence
+  // If citten behaves as expected, the two binaries of the equivalence
   // should be stored at sweeper.core[i].back () for i in {0, 1}.
   // We pick the smaller absolute valued literal as representative and
   // store the equivalence .
@@ -1483,7 +1540,7 @@ bool Internal::sweep_equivalence_candidates (Sweeper &sweeper, int lit,
   if (!val (lit) && !val (other)) {
     assert (sweeper.core[0].size ());
     assert (sweeper.core[1].size ());
-    stats.sweep_equivalences++;
+    stats.sweep_eq++;
     sweep_binary bin1;
     sweep_binary bin2;
     if (abs (lit) > abs (other)) {
@@ -1607,7 +1664,7 @@ const char *Internal::sweep_variable (Sweeper &sweeper, int idx) {
   stats.sweep_depth += depth;
   stats.sweep_clauses += sweeper.encoded;
   stats.sweep_environment += sweeper.vars.size ();
-  VERBOSE (3,
+  VERBOSE (4,
            "sweeping variable %d environment of "
            "%zu variables %u clauses depth %u",
            externalize (idx), sweeper.vars.size (), sweeper.encoded, depth);
@@ -1625,20 +1682,18 @@ const char *Internal::sweep_variable (Sweeper &sweeper, int idx) {
     uint64_t units = stats.sweep_units;
     uint64_t solved = stats.sweep_solved;
 #endif
-    START (sweepbackbone);
+    PROFILE_SCOPE (sweepbackbone);
     while (sweeper.backbone.size ()) {
       if (unsat || terminated_asynchronously () ||
-          kitten_ticks_limit_hit (sweeper, "backbone refinement")) {
+          citten_ticks_limit_hit (sweeper, "backbone refinement")) {
         limit_reached = true;
-      STOP_SWEEP_BACKBONE:
-        STOP (sweepbackbone);
         goto DONE;
       }
       flip_backbone_literals (sweeper);
       if (terminated_asynchronously () ||
-          kitten_ticks_limit_hit (sweeper, "backbone refinement")) {
+          citten_ticks_limit_hit (sweeper, "backbone refinement")) {
         limit_reached = true;
-        goto STOP_SWEEP_BACKBONE;
+        goto DONE;
       }
       if (sweeper.backbone.empty ())
         break;
@@ -1646,10 +1701,10 @@ const char *Internal::sweep_variable (Sweeper &sweeper, int idx) {
       sweeper.backbone.pop_back ();
       if (!active (lit))
         continue;
-      if (sweep_backbone_candidate (sweeper, lit))
+      if (sweep_bb_candidate (sweeper, lit))
         success = true;
     }
-    STOP (sweepbackbone);
+    PROFILE_SCOPE_EARLY_EXIT (sweepbackbone);
 #ifndef QUIET
     units = stats.sweep_units - units;
     solved = stats.sweep_solved - solved;
@@ -1660,23 +1715,21 @@ const char *Internal::sweep_variable (Sweeper &sweeper, int idx) {
              externalize (idx), units, solved);
     assert (sweeper.backbone.empty ());
 #ifndef QUIET
-    uint64_t equivalences = stats.sweep_equivalences;
+    uint64_t equivalences = stats.sweep_eq;
     solved = stats.sweep_solved;
 #endif
-    START (sweepequivalences);
+    PROFILE_SCOPE (sweepequivalences);
     while (sweeper.partition.size ()) {
       if (unsat || terminated_asynchronously () ||
-          kitten_ticks_limit_hit (sweeper, "partition refinement")) {
+          citten_ticks_limit_hit (sweeper, "partition refinement")) {
         limit_reached = true;
-      STOP_SWEEP_EQUIVALENCES:
-        STOP (sweepequivalences);
         goto DONE;
       }
       flip_partition_literals (sweeper);
       if (terminated_asynchronously () ||
-          kitten_ticks_limit_hit (sweeper, "backbone refinement")) {
+          citten_ticks_limit_hit (sweeper, "backbone refinement")) {
         limit_reached = true;
-        goto STOP_SWEEP_EQUIVALENCES;
+        goto DONE;
       }
       if (sweeper.partition.empty ())
         break;
@@ -1690,9 +1743,9 @@ const char *Internal::sweep_variable (Sweeper &sweeper, int idx) {
       } else
         sweeper.partition.clear ();
     }
-    STOP (sweepequivalences);
+    PROFILE_SCOPE_EARLY_EXIT (sweepequivalences);
 #ifndef QUIET
-    equivalences = stats.sweep_equivalences - equivalences;
+    equivalences = stats.sweep_eq - equivalences;
     solved = stats.sweep_solved - solved;
     if (equivalences)
       VERBOSE (3,
@@ -1844,7 +1897,7 @@ unsigned Internal::schedule_sweeping (Sweeper &sweeper) {
   const unsigned scheduled = fresh + rescheduled;
   const unsigned incomplete = incomplete_variables ();
 #ifndef QUIET
-  PHASE ("sweep", stats.sweep,
+  PHASE ("sweep", stats.sweepings,
          "scheduled %u variables %.0f%% "
          "(%u rescheduled %.0f%%, %u incomplete %.0f%%)",
          scheduled, percent (scheduled, active ()), rescheduled,
@@ -1887,7 +1940,7 @@ void Internal::unschedule_sweeping (Sweeper &sweeper, unsigned swept,
     sweep_incomplete = false;
     stats.sweep_completed++;
   }
-  PHASE ("sweep", stats.sweep, "swept %u variables (%u remain %.0f%%)",
+  PHASE ("sweep", stats.sweepings, "swept %u variables (%u remain %.0f%%)",
          swept, incomplete, percent (incomplete, scheduled));
 }
 
@@ -1899,7 +1952,8 @@ bool Internal::sweep () {
   if (terminated_asynchronously ())
     return false;
   if (delaying_sweep.bumpreasons.delay ()) { // TODO need to fix Delay
-    last.sweep.ticks = stats.ticks.search[0] + stats.ticks.search[1];
+    last.sweep.ticks =
+        stats.ticks_search_unstable + stats.ticks_search_stable;
     return false;
   }
   delaying_sweep.bumpreasons.bypass_delay ();
@@ -1907,52 +1961,58 @@ bool Internal::sweep () {
   delaying_sweep.bumpreasons.unbypass_delay ();
 
   assert (!level);
-  START_SIMPLIFIER (sweep, SWEEP);
-  stats.sweep++;
-  uint64_t equivalences = stats.sweep_equivalences;
+  MODE_SCOPE_SIMPLIFY (SWEEP);
+  PROFILE_SCOPE_SIMPLIFY (sweep);
+  stats.sweepings++;
+  uint64_t equivalences = stats.sweep_eq;
   uint64_t units = stats.sweep_units;
-  Sweeper sweeper = Sweeper (this);
+  Sweeper *sweeper = new Sweeper (this);
+  DeferDeletePtr<Sweeper> delete_sweeper (sweeper);
+  init_sweeper (*sweeper);
   if (opts.sweepcomplete)
-    sweeper.limit.ticks = INT64_MAX;
+    sweeper->limit.ticks = INT64_MAX;
   else
-    sweeper.limit.ticks = tickslimit - stats.ticks.sweep;
-  sweep_set_kitten_ticks_limit (sweeper);
-  const unsigned scheduled = schedule_sweeping (sweeper);
+    sweeper->limit.ticks = tickslimit - stats.ticks_sweep;
+  sweep_set_citten_ticks_limit (*sweeper);
+  const unsigned scheduled = schedule_sweeping (*sweeper);
   uint64_t swept = 0, limit = 10;
   for (;;) {
     if (unsat)
       break;
     if (terminated_asynchronously ())
       break;
-    if (kitten_ticks_limit_hit (sweeper, "sweeping loop"))
+    if (citten_ticks_limit_hit (*sweeper, "sweeping loop"))
       break;
-    int idx = next_scheduled (sweeper);
+    int idx = next_scheduled (*sweeper);
     if (idx == 0)
       break;
     flags (idx).sweep = false;
+
 #ifndef QUIET
     const char *res =
 #endif
-        sweep_variable (sweeper, idx);
-    VERBOSE (3, "swept[%" PRIu64 "] external variable %d %s", swept,
+        sweep_variable (*sweeper, idx);
+    sweep_check_counts ();
+    VERBOSE (4, "swept[%" PRIu64 "] external variable %d %s", swept,
              externalize (idx), res);
     if (++swept == limit) {
       VERBOSE (2,
                "found %" PRIu64 " equivalences and %" PRIu64
                " units after sweeping %" PRIu64 " variables ",
-               stats.sweep_equivalences - equivalences,
-               stats.sweep_units - units, swept);
+               stats.sweep_eq - equivalences, stats.sweep_units - units,
+               swept);
       limit *= 10;
     }
   }
   VERBOSE (2, "swept %" PRIu64 " variables", swept);
-  equivalences = stats.sweep_equivalences - equivalences,
+  equivalences = stats.sweep_eq - equivalences,
   units = stats.sweep_units - units;
-  PHASE ("sweep", stats.sweep,
+  PHASE ("sweep", stats.sweepings,
          "found %" PRIu64 " equivalences and %" PRIu64 " units",
          equivalences, units);
-  unschedule_sweeping (sweeper, swept, scheduled);
-  release_sweeper (sweeper);
+  unschedule_sweeping (*sweeper, swept, scheduled);
+  delete_sweeper.free ();
+  sweep_sparse_mode ();
 
   if (!unsat) {
     propagated = 0;
@@ -1963,13 +2023,14 @@ bool Internal::sweep () {
 
   uint64_t eliminated = equivalences + units;
   report ('=', !eliminated);
+  if (eliminated)
+    new_binary_since_dedup = true;
 
   if (relative (eliminated, swept) < 0.001) {
     delaying_sweep.bumpreasons.bump_delay ();
   } else {
     delaying_sweep.bumpreasons.reduce_delay ();
   }
-  STOP_SIMPLIFIER (sweep, SWEEP);
   return eliminated;
 }
 

@@ -105,7 +105,6 @@ const char *Parser::parse_dimacs_non_profiled (int &vars, int strict) {
 #ifndef QUIET
   double start = internal->time ();
 #endif
-
   bool found_inccnf_header = false;
   int ch = 0, declared = 0;
   uint64_t clauses = 0;
@@ -215,6 +214,8 @@ const char *Parser::parse_dimacs_non_profiled (int &vars, int strict) {
     MSG ("found %s'p cnf %d %" PRIu64 "'%s header", tout.green_code (),
          vars, clauses, tout.normal_code ());
 
+    // need to keep this after comment option parsing and before reserve_ids
+    solver->transition_to_steady_state ();
     if (vars) {
       assert (vars > 0);
       solver->resize (vars);
@@ -245,8 +246,12 @@ const char *Parser::parse_dimacs_non_profiled (int &vars, int strict) {
     MSG ("found %s'p inccnf'%s header", tout.green_code (),
          tout.normal_code ());
 
+#if !defined(NOPTIONS)
     // Cube & Conquer 'inccnf' format is not compatible with factor:
     internal->opts.factor = 0;
+#else
+    PER ("icnf not compatible with NOPTIONS");
+#endif
 
     strict = FORCED;
   } else
@@ -421,7 +426,7 @@ const char *Parser::parse_solution_non_profiled () {
     if (ch != 'v')
       PER ("expected 'v' at start-of-line");
     if ((ch = parse_char ()) != ' ')
-      PER ("expected ' ' after 'v'");
+      PER ("expected ' ' after 'v', got '%c' instead", ch);
     int lit = 0;
     ch = parse_char ();
     do {
@@ -461,17 +466,13 @@ const char *Parser::parse_solution_non_profiled () {
 
 const char *Parser::parse_dimacs (int &vars, int strict) {
   assert (strict == FORCED || strict == RELAXED || strict == STRICT);
-  START (parse);
-  const char *err = parse_dimacs_non_profiled (vars, strict);
-  STOP (parse);
-  return err;
+  PROFILE_SCOPE (parse);
+  return parse_dimacs_non_profiled (vars, strict);
 }
 
 const char *Parser::parse_solution () {
-  START (parse);
-  const char *err = parse_solution_non_profiled ();
-  STOP (parse);
-  return err;
+  PROFILE_SCOPE (parse);
+  return parse_solution_non_profiled ();
 }
 
 } // namespace CaDiCaL

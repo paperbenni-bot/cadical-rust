@@ -4,11 +4,21 @@ namespace CaDiCaL {
 
 /*------------------------------------------------------------------------*/
 
-// Code for conflict analysis, i.e., to generate the first UIP clause.  The
-// main function is 'analyze' below.  It further uses 'minimize' to minimize
-// the first UIP clause, which is in 'minimize.cpp'.  An important side
-// effect of conflict analysis is to update the decision queue by bumping
-// variables.  Similarly analyzed clauses are bumped to mark them as active.
+// Code for conflict analysis, i.e., to generate the first UIP clause.
+// The main function is 'analyze' below.  It further uses 'minimize'
+// to minimize the first UIP clause, which is in 'minimize.cpp' or
+// uses 'shrink' to shrink it, which is in 'shrink.cpp' (see [Fleury
+// and Biere, SAT'21]).  An important side effect of conflict analysis
+// is to update the decision queue by bumping variables.  Similarly
+// analyzed clauses are bumped to mark them as active.
+
+// We also implement on-the-fly self-subsumption [Han and Somenzi,
+// SAT'09] and [Hamadi, Jabour, and Sais, ICTAI'09]: a technique to
+// strengthen clauses during the conflict analysis (sometimes the
+// conflict clause can be used to strengthen-resolve the clause to be
+// resolved with during the conflict analysis). It breaks similar
+// invariants to chronological backtracking. It is not very useful,
+// but a nice-to-have technique.
 
 /*------------------------------------------------------------------------*/
 
@@ -56,8 +66,8 @@ void Internal::bump_queue (int lit) {
     return;
   queue.dequeue (links, idx);
   queue.enqueue (links, idx);
-  assert (stats.bumped != INT64_MAX);
-  btab[idx] = ++stats.bumped;
+  assert (stats.vars_bumped != INT64_MAX);
+  btab[idx] = ++stats.vars_bumped;
   LOG ("moved to front variable %d and bumped to %" PRId64 "", idx,
        btab[idx]);
   if (!vals[idx])
@@ -83,21 +93,21 @@ static inline bool evsids_limit_hit (double score) {
 // Classical exponential VSIDS as pioneered by MiniSAT.
 
 void Internal::rescale_variable_scores () {
-  stats.rescored++;
+  stats.scores_rescored++;
   double divider = score_inc;
   for (auto idx : vars) {
     const double tmp = stab[idx];
     if (tmp > divider)
       divider = tmp;
   }
-  PHASE ("rescore", stats.rescored, "rescoring %d variable scores by 1/%g",
-         max_var, divider);
+  PHASE ("rescore", stats.scores_rescored,
+         "rescoring %d variable scores by 1/%g", max_var, divider);
   assert (divider > 0);
   double factor = 1.0 / divider;
   for (auto idx : vars)
     stab[idx] *= factor;
   score_inc *= factor;
-  PHASE ("rescore", stats.rescored,
+  PHASE ("rescore", stats.scores_rescored,
          "new score increment %g after %" PRId64 " conflicts", score_inc,
          stats.conflicts);
 }
@@ -176,7 +186,7 @@ void Internal::bump_variables () {
 
   assert (opts.bump);
 
-  START (bump);
+  PROFILE_SCOPE (bump);
 
   if (!use_scores ()) {
 
@@ -195,17 +205,15 @@ void Internal::bump_variables () {
 
   if (use_scores ())
     bump_variable_score_inc ();
-
-  STOP (bump);
 }
 
 /*------------------------------------------------------------------------*/
 
 // We use the glue time stamp table 'gtab' for fast glue computation.
 
-int Internal::recompute_glue (Clause *c) {
+int Internal::recompute_glue (Clause *const c) {
   int res = 0;
-  const int64_t stamp = ++stats.recomputed;
+  const int64_t stamp = ++stats.clause_recompute_glue;
   for (const auto &lit : *c) {
     assert (val (lit));
     int level = var (lit).level;
@@ -220,8 +228,15 @@ int Internal::recompute_glue (Clause *c) {
 
 // Clauses resolved since the last reduction are marked as 'used', their
 // glue is recomputed and they are promoted if the glue shrinks.  Note that
-// promotion from 'tier3' to 'tier2' will set 'used' to '2'.
-
+// promotion from 'tier3' to 'tier2' will set sets 'used' to 'max_used'.
+//
+// In order to limit the recomputations of the glue, we don't recompute the
+// glue if the clause is already tier1.  However, if we recompute the tier,
+// we still have to do it for the tier limit to be correct.  Since the tier
+// limit is slowly moving down, we actually use the limit
+// `(tier_limit + 1) / 2` (glues are >= 1, so this is the upper-half
+// midpoint) which skips enough recomputation but should allow the solver to
+// get find the proper tier-1 limit.
 inline void Internal::bump_clause (Clause *c) {
   LOG (c, "bumping");
   c->used = max_used;
@@ -229,9 +244,16 @@ inline void Internal::bump_clause (Clause *c) {
     return;
   if (!c->redundant)
     return;
-  int new_glue = recompute_glue (c);
-  if (new_glue < c->glue)
-    promote_clause (c, new_glue);
+  const int tier_limit = min (tier1[true], tier1[false]);
+  const bool recompute =
+      opts.recomputetier > 1 ||
+      (opts.recomputetier == 1 && c->glue > (tier_limit + 1) / 2) ||
+      (!opts.recomputetier && c->glue > tier_limit);
+  if (recompute) {
+    int new_glue = recompute_glue (c);
+    if (new_glue < c->glue)
+      promote_clause (c, new_glue);
+  }
 
   const size_t glue =
       std::min ((size_t) c->glue, stats.used[stable].size () - 1);
@@ -239,7 +261,6 @@ inline void Internal::bump_clause (Clause *c) {
   ++stats.bump_used[stable];
 }
 
-void Internal::bump_clause2 (Clause *c) { bump_clause (c); }
 /*------------------------------------------------------------------------*/
 
 // During conflict analysis literals not seen yet either become part of the
@@ -281,7 +302,7 @@ inline void Internal::analyze_literal (int lit, int &open,
     if (!v.reason) { // actually a unit
       --antecedent_size;
       LOG ("%d unit after explanation", -lit);
-      if (f.seen || !lrat)
+      if (!lrat)
         return;
       f.seen = true;
       unit_analyzed.push_back (lit);
@@ -367,7 +388,8 @@ inline void Internal::bump_also_reason_literals (int lit, int depth_limit,
   Clause *reason = v.reason;
   if (!reason || reason == external_reason)
     return;
-  stats.ticks.search[stable]++;
+  stable ? stats.ticks_search_stable++ : stats.ticks_search_unstable++;
+  stats.ticks++;
   for (const auto &other : *reason) {
     if (other == lit)
       continue;
@@ -592,7 +614,7 @@ inline int Internal::find_conflict_level (int &forced) {
     }
   }
 
-  LOG ("%d literals on actual conflict level %d", count, res);
+  LOG (conflict, "%d literals on actual conflict level %d", count, res);
 
   const int size = conflict->size;
   int *lits = conflict->literals;
@@ -657,7 +679,7 @@ inline int Internal::determine_actual_backtrack_level (int jump) {
     res = jump;
     LOG ("chronological backtracking disabled using jump level %d", res);
   } else if (opts.chronoalways) {
-    stats.chrono++;
+    stats.conflicts_chrono++;
     res = level - 1;
     LOG ("forced chronological backtracking to level %d", res);
   } else if (jump >= level - 1) {
@@ -668,7 +690,7 @@ inline int Internal::determine_actual_backtrack_level (int jump) {
     LOG ("using jump level %d since it is lower than assumption level %zd",
          res, assumptions.size ());
   } else if (level - jump > opts.chronolevelim) {
-    stats.chrono++;
+    stats.conflicts_chrono++;
     res = level - 1;
     LOG ("back-jumping over %d > %d levels prohibited"
          "thus backtracking chronologically to level %d",
@@ -677,7 +699,7 @@ inline int Internal::determine_actual_backtrack_level (int jump) {
     int best_idx = 0, best_pos = 0;
 
     if (use_scores ()) {
-      for (size_t i = control[jump + 1].trail; i < trail.size (); i++) {
+      for (int i = control[jump + 1].trail; i < get_trail_size (); i++) {
         const int idx = abs (trail[i]);
         if (best_idx && !score_smaller (this) (best_idx, idx))
           continue;
@@ -686,7 +708,7 @@ inline int Internal::determine_actual_backtrack_level (int jump) {
       }
       LOG ("best variable score %g", score (best_idx));
     } else {
-      for (size_t i = control[jump + 1].trail; i < trail.size (); i++) {
+      for (int i = control[jump + 1].trail; i < get_trail_size (); i++) {
         const int idx = abs (trail[i]);
         if (best_idx && bumped (best_idx) >= bumped (idx))
           continue;
@@ -712,7 +734,7 @@ inline int Internal::determine_actual_backtrack_level (int jump) {
     if (res == jump)
       LOG ("default non-chronological back-jumping to level %d", res);
     else {
-      stats.chrono++;
+      stats.conflicts_chrono++;
       LOG ("chronological backtracking to level %d to reuse trail", res);
     }
 
@@ -730,13 +752,13 @@ void Internal::eagerly_subsume_recently_learned_clauses (Clause *c) {
   assert (opts.eagersubsume);
   LOG (c, "trying eager subsumption with");
   mark (c);
-  int64_t lim = stats.eagertried + opts.eagersubsumelim;
+  int64_t lim = stats.eager_subsumptions + opts.eagersubsumelim;
   const auto begin = clauses.begin ();
   auto it = clauses.end ();
 #ifdef LOGGING
-  int64_t before = stats.eagersub;
+  int64_t before = stats.eager_subsumed;
 #endif
-  while (it != begin && stats.eagertried++ <= lim) {
+  while (it != begin && stats.eager_subsumptions++ <= lim) {
     Clause *d = *--it;
     if (c == d)
       continue;
@@ -754,13 +776,13 @@ void Internal::eagerly_subsume_recently_learned_clauses (Clause *c) {
     if (needed)
       continue;
     LOG (d, "eager subsumed");
-    stats.eagersub++;
+    stats.eager_subsumed++;
     stats.subsumed++;
     mark_garbage (d);
   }
   unmark (c);
 #ifdef LOGGING
-  uint64_t subsumed = stats.eagersub - before;
+  uint64_t subsumed = stats.eager_subsumed - before;
   if (subsumed)
     LOG ("eagerly subsumed %" PRIu64 " clauses", subsumed);
 #endif
@@ -775,7 +797,7 @@ Clause *Internal::on_the_fly_strengthen (Clause *new_conflict, int uip) {
   auto sorted = std::vector<int> ();
   sorted.reserve (new_conflict->size);
   assert (sorted.empty ());
-  ++stats.otfs.strengthened;
+  ++stats.otfs_strengthened;
 
   int *lits = new_conflict->literals;
 
@@ -805,6 +827,7 @@ Clause *Internal::on_the_fly_strengthen (Clause *new_conflict, int uip) {
   LOG (new_conflict, "removing all units in");
 
   assert (lits[0] == uip || lits[1] == uip);
+  assert (new_size >= 2);
   int other = lits[0] ^ lits[1] ^ uip;
   lits[0] = other;
   lits[1] = lits[--new_size];
@@ -903,26 +926,14 @@ inline void Internal::otfs_subsume_clause (Clause *subsuming,
   assert (subsuming->size <= subsumed->size);
   LOG (subsumed, "subsumed");
   if (subsumed->redundant)
-    stats.subred++;
+    stats.subsumed_redundant++;
   else
-    stats.subirr++;
+    stats.subsumed_irredundant++;
   if (subsumed->redundant || !subsuming->redundant) {
     mark_garbage (subsumed);
     return;
   }
-  LOG ("turning redundant subsuming clause into irredundant clause");
-  subsuming->redundant = false;
-  if (proof)
-    proof->strengthen (subsuming->id);
-  mark_garbage (subsumed);
-  stats.current.irredundant++;
-  stats.added.irredundant++;
-  stats.irrlits += subsuming->size;
-  assert (stats.current.redundant > 0);
-  stats.current.redundant--;
-  assert (stats.added.redundant > 0);
-  stats.added.redundant--;
-  // ... and keep 'stats.added.total'.
+  make_irredundant (subsuming);
 }
 
 /*------------------------------------------------------------------------*/
@@ -944,6 +955,9 @@ void Internal::otfs_strengthen_clause (Clause *c, int lit, int new_size,
   c->used = max_used;
   LOG (c, "strengthened");
   external->check_shrunken_clause (c);
+
+  if (c->size == 2)
+    new_binary_since_dedup = true;
 }
 
 /*------------------------------------------------------------------------*/
@@ -991,16 +1005,16 @@ void Internal::fix_trail_levels () {
            var (lit).level, res);
 
     var (lit).level = res;
-    if (lrat && !res) {
-      auto tmp = std::move (lrat_chain);
-      lrat_chain.clear ();
-      build_chain_for_units (lit, reason, false);
-      mark_garbage (reason);
-      var (lit).reason = nullptr;
-      learn_unit_clause (lit);
-      lrat_chain = std::move (tmp);
-    } else if (!res) {
-      mark_fixed (lit);
+    if (!res) {
+      if (lrat) {
+        auto tmp = std::move (lrat_chain);
+        lrat_chain.clear ();
+        build_chain_for_units (lit, reason, false);
+        learn_unit_clause (lit);
+        lrat_chain = std::move (tmp);
+      } else {
+        learn_unit_clause (lit);
+      }
       mark_garbage (reason);
       var (lit).reason = nullptr;
     }
@@ -1020,7 +1034,7 @@ void Internal::fix_trail_levels () {
 
 void Internal::analyze () {
 
-  START (analyze);
+  PROFILE_SCOPE (analyze);
 
   assert (conflict);
   assert (lrat_chain.empty ());
@@ -1084,7 +1098,6 @@ void Internal::analyze () {
     conflict = 0;
     if (!opts.chrono)
       did_external_prop = true;
-    STOP (analyze);
     return;
   }
 
@@ -1106,7 +1119,6 @@ void Internal::analyze () {
     learn_empty_clause ();
     if (external->learner)
       external->export_learned_empty_clause ();
-    STOP (analyze);
     return;
   }
 
@@ -1176,7 +1188,6 @@ void Internal::analyze () {
         clause.clear ();
         break;
       }
-      assert (conflict_size >= 2);
 
       if (resolved == 1 && resolvent_size < conflict_size) {
         // here both clauses are part of the CNF, so one subsumes the other
@@ -1184,7 +1195,7 @@ void Internal::analyze () {
         LOG (reason, "changing conflict to");
         --conflict_size;
         assert (conflict_size == reason->size);
-        ++stats.otfs.subsumed;
+        ++stats.otfs_subsumed;
         ++stats.subsumed;
       }
 
@@ -1206,7 +1217,6 @@ void Internal::analyze () {
         clear_analyzed_literals ();
         clear_analyzed_levels ();
         clause.clear ();
-        STOP (analyze);
         return;
       }
 
@@ -1229,17 +1239,17 @@ void Internal::analyze () {
     uip = 0;
     while (!uip) {
       if (!i) {
-        if (lazy_external_propagator_out_of_order_clause (uip))
+        if (lazy_external_up_out_of_order_clause (uip))
           return;
-        if (unsat)
+        else if (unsat)
           return;
         else if (uip) {
           open = 1;
           break;
         } else {
-          LOG (reason, "restarting the analysis on the new conflict");
           ++stats.conflicts;
           reason = conflict;
+          LOG (reason, "restarting the analysis on the new conflict");
           resolvent_size = 0;
           antecedent_size = 1;
           resolved = 0;
@@ -1276,12 +1286,34 @@ void Internal::analyze () {
   // Update glue and learned (1st UIP literals) statistics.
   //
   int size = (int) clause.size ();
-  const int glue = (int) levels.size () - 1;
+  int glue = (int) levels.size () - 1;
+
+  size_t last_assumption_level = assumptions.size () + !!constraint.size ();
+  if (last_assumption_level > 0 && opts.glueassumptions < 2 && size > 1) {
+    assert (glue > 0);
+
+    int old_glue = glue;
+
+    for (auto &l : levels) {
+      if (l > 0 && (size_t) l <= last_assumption_level)
+        glue--;
+    }
+
+    if (old_glue >
+        glue) { // if had assumption levels counted in original glue
+      if (opts.glueassumptions) // add back one for all assumptions if
+                                // needed
+        glue++;
+
+      if (glue < 1) // ensure positive glue
+        glue = 1;
+    }
+  }
   LOG (clause, "1st UIP size %d and glue %d clause", size, glue);
   UPDATE_AVERAGE (averages.current.glue.fast, glue);
   UPDATE_AVERAGE (averages.current.glue.slow, glue);
-  stats.learned.literals += size;
-  stats.learned.clauses++;
+  stats.learned_literals += size;
+  stats.learned_clauses++;
   assert (glue < size);
 
   // up to this point lrat_chain contains the proof for current clause in
@@ -1316,8 +1348,8 @@ void Internal::analyze () {
 
   // Update actual size statistics.
   //
-  stats.units += (size == 1);
-  stats.binaries += (size == 2);
+  stats.learned_units += (size == 1);
+  stats.learned_binaries += (size == 2);
   UPDATE_AVERAGE (averages.current.size, size);
 
   // reverse lrat_chain. We could probably work with reversed iterators
@@ -1367,8 +1399,7 @@ void Internal::analyze () {
   conflict = 0;
 
   lrat_chain.clear ();
-  STOP (analyze);
-
+  PROFILE_SCOPE_EARLY_EXIT (analyze);
   if (driving_clause && opts.eagersubsume)
     eagerly_subsume_recently_learned_clauses (driving_clause);
 
@@ -1387,7 +1418,7 @@ void Internal::analyze () {
 //
 // TODO: we do not really need to keep the clause longer than the conflict
 // analysis.
-bool Internal::lazy_external_propagator_out_of_order_clause (int &uip) {
+bool Internal::lazy_external_up_out_of_order_clause (int &uip) {
   assert (!opts.exteagerreasons);
   assert (external_prop);
   LOG (clause, "out-of-order conflict");
@@ -1458,7 +1489,6 @@ bool Internal::lazy_external_propagator_out_of_order_clause (int &uip) {
     conflict = 0;
     clear_unit_analyzed_literals ();
     lrat_chain.clear ();
-    STOP (analyze);
   }
   return exiting;
 }
