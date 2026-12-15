@@ -109,6 +109,246 @@ fn vivify_schedule_index(tier: VivifyMode) -> usize {
     }
 }
 
+/// Faithful reimplementation of libstdc++ `std::sort` (introsort,
+/// `_S_threshold = 16`, depth limit `2 * lg(n)`, heapsort fallback via
+/// `__partial_sort(first, last, last)` on depth exhaustion), as used by
+/// upstream `MSORT` for ranges of at most `opts.radixsortlim` elements
+/// (legacy/src/radix.hpp: `if (N <= LIMIT) sort(FIRST, LAST, LESS)`).
+/// The unstable permutation of equal elements produced here is
+/// observable in vivification: the order in which equal-rank candidate
+/// clauses are popped from the schedule (and decision reuse between
+/// consecutive candidates) depends on it, so a stable sort diverges.
+fn vivify_cpp_std_sort<T, F>(data: &mut [T], less: &F)
+where
+    T: Clone,
+    F: Fn(&T, &T) -> bool,
+{
+    fn comp<T: Clone, F: Fn(&T, &T) -> bool>(data: &[T], less: &F, a: isize, b: isize) -> bool {
+        less(&data[a as usize], &data[b as usize])
+    }
+    fn swap<T>(data: &mut [T], a: isize, b: isize) {
+        data.swap(a as usize, b as usize);
+    }
+    fn move_median_to_first<T: Clone, F: Fn(&T, &T) -> bool>(
+        data: &mut [T],
+        less: &F,
+        result: isize,
+        a: isize,
+        b: isize,
+        c: isize,
+    ) {
+        if comp(data, less, a, b) {
+            if comp(data, less, b, c) {
+                swap(data, result, b);
+            } else if comp(data, less, a, c) {
+                swap(data, result, c);
+            } else {
+                swap(data, result, a);
+            }
+        } else if comp(data, less, a, c) {
+            swap(data, result, a);
+        } else if comp(data, less, b, c) {
+            swap(data, result, c);
+        } else {
+            swap(data, result, b);
+        }
+    }
+    fn unguarded_partition<T: Clone, F: Fn(&T, &T) -> bool>(
+        data: &mut [T],
+        less: &F,
+        mut first: isize,
+        mut last: isize,
+        pivot: isize,
+    ) -> isize {
+        loop {
+            while comp(data, less, first, pivot) {
+                first += 1;
+            }
+            last -= 1;
+            while comp(data, less, pivot, last) {
+                last -= 1;
+            }
+            if !(first < last) {
+                return first;
+            }
+            swap(data, first, last);
+            first += 1;
+        }
+    }
+    fn unguarded_partition_pivot<T: Clone, F: Fn(&T, &T) -> bool>(
+        data: &mut [T],
+        less: &F,
+        first: isize,
+        last: isize,
+    ) -> isize {
+        let mid = first + (last - first) / 2;
+        move_median_to_first(data, less, first, first + 1, mid, last - 1);
+        unguarded_partition(data, less, first + 1, last, first)
+    }
+    fn unguarded_linear_insert<T: Clone, F: Fn(&T, &T) -> bool>(data: &mut [T], less: &F, mut last: isize) {
+        let val = data[last as usize].clone();
+        let mut next = last - 1;
+        while next >= 0 && less(&val, &data[next as usize]) {
+            data[last as usize] = data[next as usize].clone();
+            last = next;
+            next -= 1;
+        }
+        data[last as usize] = val;
+    }
+    fn insertion_sort<T: Clone, F: Fn(&T, &T) -> bool>(data: &mut [T], less: &F, first: isize, last: isize) {
+        if first == last {
+            return;
+        }
+        for i in first + 1..last {
+            if comp(data, less, i, first) {
+                let val = data[i as usize].clone();
+                let mut j = i;
+                while j > first {
+                    data[j as usize] = data[(j - 1) as usize].clone();
+                    j -= 1;
+                }
+                data[first as usize] = val;
+            } else {
+                unguarded_linear_insert(data, less, i);
+            }
+        }
+    }
+    fn unguarded_insertion_sort<T: Clone, F: Fn(&T, &T) -> bool>(
+        data: &mut [T],
+        less: &F,
+        first: isize,
+        last: isize,
+    ) {
+        for i in first..last {
+            unguarded_linear_insert(data, less, i);
+        }
+    }
+    fn final_insertion_sort<T: Clone, F: Fn(&T, &T) -> bool>(
+        data: &mut [T],
+        less: &F,
+        first: isize,
+        last: isize,
+    ) {
+        if last - first > 16 {
+            insertion_sort(data, less, first, first + 16);
+            unguarded_insertion_sort(data, less, first + 16, last);
+        } else {
+            insertion_sort(data, less, first, last);
+        }
+    }
+    fn push_heap<T: Clone, F: Fn(&T, &T) -> bool>(
+        data: &mut [T],
+        less: &F,
+        first: isize,
+        mut hole_index: isize,
+        top_index: isize,
+        value: T,
+    ) {
+        let mut parent = (hole_index - 1) / 2;
+        while hole_index > top_index && less(&data[(first + parent) as usize], &value) {
+            data[(first + hole_index) as usize] = data[(first + parent) as usize].clone();
+            hole_index = parent;
+            parent = (hole_index - 1) / 2;
+        }
+        data[(first + hole_index) as usize] = value;
+    }
+    fn adjust_heap<T: Clone, F: Fn(&T, &T) -> bool>(
+        data: &mut [T],
+        less: &F,
+        first: isize,
+        mut hole_index: isize,
+        len: isize,
+        value: T,
+    ) {
+        let top_index = hole_index;
+        let mut second_child = hole_index;
+        while second_child < (len - 1) / 2 {
+            second_child = 2 * (second_child + 1);
+            if comp(data, less, first + second_child, first + second_child - 1) {
+                second_child -= 1;
+            }
+            data[(first + hole_index) as usize] = data[(first + second_child) as usize].clone();
+            hole_index = second_child;
+        }
+        if len % 2 == 0 && second_child == (len - 2) / 2 {
+            second_child = 2 * (second_child + 1);
+            data[(first + hole_index) as usize] =
+                data[(first + second_child - 1) as usize].clone();
+            hole_index = second_child - 1;
+        }
+        push_heap(data, less, first, hole_index, top_index, value);
+    }
+    fn pop_heap<T: Clone, F: Fn(&T, &T) -> bool>(data: &mut [T], less: &F, first: isize, last: isize, result: isize) {
+        let value = data[result as usize].clone();
+        data[result as usize] = data[first as usize].clone();
+        adjust_heap(data, less, first, 0, last - first, value);
+    }
+    fn make_heap<T: Clone, F: Fn(&T, &T) -> bool>(data: &mut [T], less: &F, first: isize, last: isize) {
+        if last - first < 2 {
+            return;
+        }
+        let len = last - first;
+        let mut parent = (len - 2) / 2;
+        loop {
+            let value = data[(first + parent) as usize].clone();
+            adjust_heap(data, less, first, parent, len, value);
+            if parent == 0 {
+                return;
+            }
+            parent -= 1;
+        }
+    }
+    fn sort_heap<T: Clone, F: Fn(&T, &T) -> bool>(data: &mut [T], less: &F, first: isize, mut last: isize) {
+        while last - first > 1 {
+            last -= 1;
+            pop_heap(data, less, first, last, last);
+        }
+    }
+    fn introsort_loop<T: Clone, F: Fn(&T, &T) -> bool>(
+        data: &mut [T],
+        less: &F,
+        mut first: isize,
+        mut last: isize,
+        mut depth_limit: i64,
+    ) {
+        while last - first > 16 {
+            if depth_limit == 0 {
+                // `__partial_sort(first, last, last)`: heap-select with
+                // an empty tail is just make-heap, then sort-heap.
+                make_heap(data, less, first, last);
+                sort_heap(data, less, first, last);
+                return;
+            }
+            depth_limit -= 1;
+            let cut = unguarded_partition_pivot(data, less, first, last);
+            introsort_loop(data, less, cut, last, depth_limit);
+            last = cut;
+        }
+    }
+
+    let n = data.len() as isize;
+    if n == 0 {
+        return;
+    }
+    let depth = 2 * (63 - (n as u64).leading_zeros() as i64);
+    introsort_loop(data, less, 0, n, depth);
+    final_insertion_sort(data, less, 0, n);
+}
+
+/// Upstream `MSORT` for a vivify refs schedule: `std::sort` (unstable,
+/// replicated above) up to `radixlim`, radix sort above it.
+fn vivify_msort_refs<F, G>(radixlim: usize, refs: &mut [VivifyRef], rank: F, less: G)
+where
+    F: Fn(&VivifyRef) -> u64,
+    G: Fn(&VivifyRef, &VivifyRef) -> bool,
+{
+    if refs.len() <= radixlim {
+        vivify_cpp_std_sort(refs, &less);
+    } else {
+        crate::radix::msort(radixlim, refs, rank, less);
+    }
+}
+
 fn set_vivifier_mode(vivifier: &mut Vivifier, tier: VivifyMode) {
     vivifier.tier = tier;
     vivifier.tag = match tier {
@@ -1682,7 +1922,7 @@ impl Internal {
                 refs.push(vivify_create_ref(self, c));
             }
             let radixlim = self.opts.radixsortlim.max(0) as usize;
-            crate::radix::msort(
+            vivify_msort_refs(
                 radixlim,
                 &mut refs,
                 |r| !(r.size as u64),
@@ -1690,7 +1930,7 @@ impl Internal {
             );
             for offset in (0..2usize).rev() {
                 let off = offset;
-                crate::radix::msort(
+                vivify_msort_refs(
                     radixlim,
                     &mut refs,
                     move |r| r.count[off],
@@ -2004,7 +2244,6 @@ impl Internal {
             crate::LOG!("vivification tier1 matches tier2 thus using tier2 budget for tier1");
         }
         let mut init_ticks: i64 = 0;
-
         self.vivify_initialize(&mut vivifier, &mut init_ticks);
         self.stats.ticks_vivify += init_ticks;
         self.stats.ticks += init_ticks;
@@ -2283,6 +2522,146 @@ mod tests {
         assert!(internal.ignore.is_null());
         assert!(!internal.in_mode(Mode::Simplify));
         assert!(internal.ntab.is_empty());
+        drop_clauses(&mut internal);
+    }
+
+    #[test]
+    fn test_cpp_std_sort_matches_libstdcxx_vivify_refs() {
+        // The 18 tier-3 candidate refs of the second vivification round
+        // on `r4n250_s615` (8,957 conflicts), in schedule order:
+        // (clause id, size, count[0], count[1]).  Upstream `MSORT`
+        // sorts these with `std::sort` (18 <= radixsortlim=32), whose
+        // unstable permutation of the two clauses tied on both counts
+        // (11180 and 11187) puts 11180 last.  A stable sort instead
+        // pops 11187 first, which changes decision reuse, the round's
+        // tick consumption (13021 vs upstream 12838) and, downstream,
+        // the whole search trajectory (91,026 vs upstream 28,010
+        // conflicts).  The expected order below is the one produced
+        // by libstdc++ `std::sort` on this exact input.
+        #[derive(Clone)]
+        struct Ref {
+            cid: i64,
+            size: u64,
+            count: [u64; 2],
+        }
+        let data: [(i64, u64, u64, u64); 18] = [
+            (11182, 46, 37688338022403, 36764920054225),
+            (11176, 46, 37688338022403, 36764920054225),
+            (11183, 43, 37688338022403, 36764920054225),
+            (11172, 39, 37688338022403, 36726265348201),
+            (11169, 41, 37688338022403, 36726265348201),
+            (11163, 37, 37688338022403, 36726265348201),
+            (11173, 43, 37688338022403, 36726265348201),
+            (11154, 42, 37688338022403, 36399847833720),
+            (11151, 32, 37688338022403, 36399847833720),
+            (11153, 39, 37688338022403, 36399847833720),
+            (11144, 37, 37688338022403, 36399847833720),
+            (11149, 36, 37688338022403, 36399847833720),
+            (11147, 37, 37688338022403, 36399847833720),
+            (11135, 38, 37688338022403, 36399847833720),
+            (11109, 31, 37688338022403, 36399847833720),
+            (11187, 37, 39904541147158, 37688338022403),
+            (11180, 44, 39904541147158, 37688338022403),
+            (11158, 35, 36399847833720, 36223754174559),
+        ];
+        let mut refs: Vec<Ref> = data
+            .iter()
+            .map(|&(cid, size, c0, c1)| Ref {
+                cid,
+                size,
+                count: [c0, c1],
+            })
+            .collect();
+        vivify_cpp_std_sort(&mut refs, &|a: &Ref, b: &Ref| !(a.size) < !(b.size));
+        for offset in (0..2usize).rev() {
+            vivify_cpp_std_sort(&mut refs, &|a: &Ref, b: &Ref| a.count[offset] < b.count[offset]);
+        }
+        let order: Vec<i64> = refs.iter().map(|r| r.cid).collect();
+        assert_eq!(
+            order,
+            vec![
+                11158, 11135, 11182, 11183, 11176, 11173, 11169, 11163, 11172, 11154, 11153,
+                11144, 11147, 11149, 11151, 11109, 11187, 11180
+            ]
+        );
+        // Popped from the back: 11180 first, then 11187.
+        assert_eq!(refs[refs.len() - 1].cid, 11180);
+        assert_eq!(refs[refs.len() - 2].cid, 11187);
+    }
+
+    #[test]
+    fn test_cpp_std_sort_sorts_various_patterns() {
+        // Sortedness (by key) for deterministic pseudo-random inputs
+        // with heavy key ties, plus degenerate patterns.  (Exact tie
+        // order is pinned by the libstdc++ permutation test above.)
+        let mut state: u64 = 0x853c_49e6_748f_ea9b;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for &n in &[0usize, 1, 2, 3, 15, 16, 17, 31, 32, 33, 64, 100, 257] {
+            for trial in 0..6 {
+                let modulus: u64 = [1, 2, 3, 7, 1000, u64::MAX][trial];
+                let mut v: Vec<(u64, u64)> = (0..n as u64)
+                    .map(|i| (next() % modulus.max(1), i))
+                    .collect();
+                vivify_cpp_std_sort(&mut v, &|a: &(u64, u64), b: &(u64, u64)| a.0 < b.0);
+                assert!(
+                    v.windows(2).all(|w| w[0].0 <= w[1].0),
+                    "not sorted: n={n} trial={trial}"
+                );
+            }
+        }
+        // Reverse-sorted and all-equal inputs.
+        let mut v: Vec<(u64, u64)> = (0..100u64).map(|i| (100 - i, i)).collect();
+        vivify_cpp_std_sort(&mut v, &|a: &(u64, u64), b: &(u64, u64)| a.0 < b.0);
+        assert!(v.windows(2).all(|w| w[0].0 <= w[1].0) && v[0].0 == 1 && v[99].0 == 100);
+        let mut v: Vec<(u64, u64)> = (0..100u64).map(|i| (42, i)).collect();
+        vivify_cpp_std_sort(&mut v, &|a: &(u64, u64), b: &(u64, u64)| a.0 < b.0);
+        assert!(v.iter().all(|p| p.0 == 42) && v.len() == 100);
+    }
+
+    /*--------------------------------------------------------------------*/
+    // Regression test for the ternary effort-limit fix in
+    // `ternary.rs` (`steps_limit = limit - ticks_ternary`, as in
+    // legacy/src/ternary.cpp:395-398).  With the inverted subtraction
+    // `steps_limit` was negative and `ternary()` never entered a
+    // round, so no ternary resolvents were ever derived; on
+    // `rand3_n250_s9` upstream derives 55 ternary resolvents in its
+    // first successful ternary round (6,020 conflicts), and without
+    // them the Rust search trajectory diverged from that point on
+    // (22,709 vs upstream 12,910 conflicts), taking the later vivify
+    // rounds with it.  A direct unit test is used (rather than a
+    // whole-instance conflict count) because upstream's dedup guard
+    // is itself `#ifndef NDEBUG` (legacy/src/deduplicate.cpp:29-31),
+    // so debug and release solver trajectories legitimately differ.
+
+    #[test]
+    fn test_ternary_derives_binary_resolvent() {
+        let mut internal = new_internal(3);
+        let c = add_clause(&mut internal, false, 0, vec![1, 2, 3]);
+        let d = add_clause(&mut internal, false, 0, vec![1, 2, -3]);
+        for idx in [1, 2, 3] {
+            internal.flags_mut(idx).ternary = true;
+        }
+        internal.stats.mark_ternary = 1;
+        internal.stats.ticks_search_unstable = 10_000_000;
+        assert!(internal.ternary());
+        assert_eq!(internal.stats.ternary_htrs, 1);
+        assert_eq!(internal.stats.ternary_htrs_binary, 1);
+        assert_eq!(internal.stats.ternary_htrs_ternary, 0);
+        assert!(unsafe { (*c).garbage() });
+        assert!(unsafe { (*d).garbage() });
+        let resolvents: Vec<&Clause> = internal
+            .clauses
+            .iter()
+            .filter(|&&p| !unsafe { (*p).garbage() } && unsafe { (*p).size } == 2)
+            .map(|&p| unsafe { &*p })
+            .collect();
+        assert_eq!(resolvents.len(), 1);
+        assert_eq!(resolvents[0].lits(), &[1, 2]);
         drop_clauses(&mut internal);
     }
 

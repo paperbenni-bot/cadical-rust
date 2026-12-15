@@ -583,9 +583,15 @@ impl Internal {
 
         // approximation of ternary ticks.
         // TODO: count with ternary.ticks directly.
-        let mut steps_limit = self.stats.ticks_ternary - limit;
+        // Upstream (legacy/src/ternary.cpp:395-398): 'steps_limit =
+        // limit - stats.ticks_ternary' (non-negative), then
+        // 'stats.ticks_ternary = limit; stats.ticks += steps_limit;'.
+        // (The inverted subtraction previously made steps_limit
+        // negative, so ternary_round was never entered.)
+        let mut steps_limit = limit - self.stats.ticks_ternary;
+        debug_assert!(steps_limit >= 0);
         self.stats.ticks_ternary = limit;
-        self.stats.ticks += -steps_limit;
+        self.stats.ticks += steps_limit;
 
         // With 'stats.ternary' we actually count the number of calls to
         // 'ternary_round' and not the number of calls to 'ternary'. But before
