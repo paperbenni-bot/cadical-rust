@@ -1,8 +1,45 @@
 // Ported from legacy/src/vivify.cpp and legacy/src/vivify.hpp
+//
+// Deviations / private copies (helpers not yet in other modules):
+//  * `vivify_make_irredundant` is a private copy of
+//    `make_irredundant` (legacy/src/clause.cpp); `clause.rs` has no
+//    such helper yet (see the TODO in `analyze.rs`).
+//  * `vivify_strengthen_clause_and_remove_units` is a private copy of
+//    `strengthen_clause_and_remove_units` (legacy/src/subsume.cpp);
+//    `subsume.rs` only has `strengthen_clause`.
+//  * `vivify_unwatch_clause` copies `unwatch_clause`
+//    (legacy/src/internal.hpp); the copy in `instantiate.rs` is private
+//    to that module.
+//  * `vivify_mark2_*`/`vivify_marked2_lit`/`vivify_unmark_clause`
+//    copy the signed/`mark2` marking helpers from
+//    legacy/src/internal.hpp and clause.cpp; `block.rs` has private
+//    `block_*` copies only.
+//  * `vivify_recompute_glue` is used only by the demote branch; it is
+//    the `recompute_glue` logic of `analyze.rs` without the
+//    `val(lit) != 0` assertion (a vivify candidate may still contain
+//    an unassigned literal there, whose stale level C++ uses in
+//    release builds).  Other call sites use `recompute_glue`.
+//  * Rust `Stats` has no total `vivified` / total `ticks` field, so
+//    only the per-tier counters and `stats.ticks.vivify` are updated
+//    (as in `propagate.rs`/`backbone.rs`).
+//  * The `vivifyirredbumpdel` option is not ported in
+//    `options.rs`; its upstream default (1) is used in `vivify()`.
+//  * `MODE_SCOPE_SIMPLIFY (VIVIFY)`/profiling are not macros here:
+//    `vivify()` saves the mode bits it replaces and restores them
+//    afterwards, like the C++ RAII mode contexts (see `backbone.rs`).
+//  * `vivify_subsume_clause` is faithful to upstream: in the branch
+//    where the subsuming clause is made irredundant it does *not*
+//    mark the subsumed clause garbage (unlike `subsume_clause` in
+//    `subsume.rs`).
+//  * `vivify_analyze_redundant` is declared in legacy internal.hpp
+//    but has no definition in vivify.cpp; it is omitted.
 
 use crate::clause::Clause;
-use crate::internal::Internal;
+use crate::internal::{Internal, Mode};
+use crate::level::Level;
+use std::cmp::Ordering;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VivifyMode {
     Tier1,
     Tier2,
@@ -10,6 +47,7 @@ pub enum VivifyMode {
     Irredundant,
 }
 
+#[derive(Clone, Copy)]
 pub struct VivifyRef {
     pub vivify: bool,
     pub size: usize,
@@ -47,10 +85,2206 @@ impl Vivifier {
     pub fn erase(&mut self) {
         self.sorted.clear();
     }
+
+    pub fn schedule_tier1(&mut self) -> &mut Vec<*mut Clause> {
+        &mut self.schedules[0]
+    }
+
+    pub fn schedule_tier2(&mut self) -> &mut Vec<*mut Clause> {
+        &mut self.schedules[1]
+    }
+
+    pub fn schedule_tier3(&mut self) -> &mut Vec<*mut Clause> {
+        &mut self.schedules[2]
+    }
+
+    pub fn schedule_irred(&mut self) -> &mut Vec<*mut Clause> {
+        &mut self.schedules[3]
+    }
+}
+
+fn vivify_schedule_index(tier: VivifyMode) -> usize {
+    match tier {
+        VivifyMode::Tier1 => 0,
+        VivifyMode::Tier2 => 1,
+        VivifyMode::Tier3 => 2,
+        VivifyMode::Irredundant => 3,
+    }
+}
+
+fn set_vivifier_mode(vivifier: &mut Vivifier, tier: VivifyMode) {
+    vivifier.tier = tier;
+    vivifier.tag = match tier {
+        VivifyMode::Tier1 => 'u',
+        VivifyMode::Tier2 => 'v',
+        VivifyMode::Tier3 => 'w',
+        VivifyMode::Irredundant => 'x',
+    };
+}
+
+/// Literals of a clause, bounded by its `size` field (private helper).
+fn clause_lits(c: *mut Clause) -> Vec<i32> {
+    unsafe { (&(*c).literals)[..(*c).size as usize].to_vec() }
+}
+
+/// Lexicographic comparison of two clauses ('vivify_flush_smaller').
+fn vivify_flush_smaller_cmp(a: *mut Clause, b: *mut Clause) -> Ordering {
+    let alits = unsafe { &(&(*a).literals)[..(*a).size as usize] };
+    let blits = unsafe { &(&(*b).literals)[..(*b).size as usize] };
+    for i in 0..std::cmp::min(alits.len(), blits.len()) {
+        if alits[i] != blits[i] {
+            return alits[i].cmp(&blits[i]);
+        }
+    }
+    // One is a prefix of the other: the longer clause sorts first.
+    blits.len().cmp(&alits.len())
+}
+
+/// Build a 'vivify_ref' for a clause ('create_ref' in C++).
+fn vivify_create_ref(internal: &Internal, c: *mut Clause) -> VivifyRef {
+    crate::LOG!(c, "creating vivify_refs of clause");
+    let mut r = VivifyRef {
+        vivify: unsafe { (*c).vivify },
+        size: unsafe { (*c).size } as usize,
+        count: [0; 2],
+        clause: c,
+    };
+    let lits = clause_lits(c);
+    let mut best_lits: [i32; 2] = [0, 0];
+    for i in 0..std::cmp::min(2, lits.len()) {
+        let mut best: i32 = 0;
+        let mut best_count: u64 = 0;
+        for &lit in &lits {
+            if best_lits[..i].contains(&lit) {
+                continue;
+            }
+            let lit_count = internal.noccs_of(lit) as u64;
+            assert!(lit_count != 0);
+            if lit_count <= best_count {
+                continue;
+            }
+            best_count = lit_count;
+            best = lit;
+        }
+        assert!(best != 0);
+        assert!(best_count != 0);
+        assert!(best_count < u32::MAX as u64);
+        r.count[i] = (best_count << 32) + internal.vlit(best) as u64;
+        crate::LOG!("final count at position {} is {} - {}: {}", i, crate::LOGLIT!(best), best_count, r.count[i]);
+        best_lits[i] = best;
+    }
+    r
 }
 
 impl Internal {
+    /*--------------------------------------------------------------------*/
+    // Private copies of helpers that are not (yet) available elsewhere
+    // in the Rust port; see the header comment.
+
+    /// ('marked2 (int)' in legacy/src/internal.hpp)
+    fn vivify_marked2_lit(&self, lit: i32) -> bool {
+        let res = self.marks[self.vidx(lit) as usize] as u8;
+        (res as u32 & crate::util::bign(lit)) != 0
+    }
+
+    /// ('mark2 (int)' in legacy/src/internal.hpp)
+    fn vivify_mark2_lit(&mut self, lit: i32) {
+        let idx = self.vidx(lit) as usize;
+        self.marks[idx] |= crate::util::bign(lit) as i8;
+        assert!(self.vivify_marked2_lit(lit));
+    }
+
+    /// ('mark2 (Clause *)' in legacy/src/clause.cpp)
+    fn vivify_mark2_clause(&mut self, c: *mut Clause) {
+        for lit in clause_lits(c) {
+            self.vivify_mark2_lit(lit);
+        }
+    }
+
+    /// ('unmark (Clause *)' in legacy/src/clause.cpp): signed unmarking,
+    /// which also clears the 'mark2' bits.
+    fn vivify_unmark_clause(&mut self, c: *mut Clause) {
+        for lit in clause_lits(c) {
+            self.unmark_lit(lit);
+        }
+    }
+
+    /// ('unwatch_clause' in legacy/src/internal.hpp)
+    fn vivify_unwatch_clause(&mut self, c: *mut Clause) {
+        let (l0, l1) = unsafe { ((&(*c).literals)[0], (&(*c).literals)[1]) };
+        crate::watch::remove_watch(self.watches(l0), c);
+        crate::watch::remove_watch(self.watches(l1), c);
+    }
+
+    /// ('make_irredundant' in legacy/src/clause.cpp)
+    fn vivify_make_irredundant(&mut self, subsuming: *mut Clause) {
+        assert!(unsafe { (*subsuming).redundant });
+        assert!(!unsafe { (*subsuming).garbage });
+        crate::LOG!("turning redundant subsuming clause into irredundant clause");
+        unsafe { (*subsuming).redundant = false };
+        if self.proof != 0 {
+            let id = unsafe { (*subsuming).id };
+            let proof = self.proof as *mut crate::proof::Proof;
+            unsafe { (*proof).strengthen(id) };
+        }
+        self.stats.current.irredundant += 1;
+        self.stats.added.irredundant += 1;
+        self.stats.irrlits += unsafe { (*subsuming).size } as i64;
+        assert!(self.stats.current.redundant > 0);
+        self.stats.current.redundant -= 1;
+        assert!(self.stats.added.redundant > 0);
+        self.stats.added.redundant -= 1;
+        // ... and keep 'stats.added.total'.
+    }
+
+    /// ('strengthen_clause_and_remove_units' in legacy/src/subsume.cpp)
+    fn vivify_strengthen_clause_and_remove_units(&mut self, c: *mut Clause, lit: i32) {
+        let id = unsafe { (*c).id };
+        if self.opts.check != 0 && self.is_external_forgettable(id) {
+            self.mark_garbage_external_forgettable(id);
+        }
+        self.stats.strengthened += 1;
+        assert!(unsafe { (*c).size } > 2);
+        crate::LOG!(c, "removing {} and units in", lit);
+        let old_lits = clause_lits(c);
+        let mut clause: Vec<i32> = Vec::with_capacity(old_lits.len());
+        let mut kept: Vec<i32> = Vec::with_capacity(old_lits.len());
+        for &other in &old_lits {
+            clause.push(other);
+            if other == lit {
+                continue;
+            }
+            if self.fixed(other) != 0 {
+                continue;
+            }
+            kept.push(other);
+        }
+        let new_size = kept.len() as i32;
+        unsafe {
+            (*c).literals = kept;
+        }
+        self.shrink_clause(c, new_size);
+        if self.proof != 0 {
+            crate::LOG!("strengthening clause with chain");
+            let proof = self.proof as *mut crate::proof::Proof;
+            let chain = self.lrat_chain.clone();
+            unsafe { (*proof).otfs_strengthen_clause(c, &clause, &chain) };
+        }
+        if !unsafe { (*c).redundant } {
+            self.mark_removed(lit);
+        }
+        crate::LOG!(c, "strengthened");
+        // TODO: external->check_shrunken_clause (c);
+        // if (c->size == 2) new_binary_since_dedup = true; (no field yet)
+    }
+
+    /// Glue recomputation for the demote branch (see header comment):
+    /// like 'recompute_glue' in analyze.rs, but without requiring all
+    /// literals to be assigned.
+    fn vivify_recompute_glue(&mut self, c: *mut Clause) -> i32 {
+        let mut res = 0;
+        self.stats.recomputed += 1;
+        let stamp = self.stats.recomputed;
+        for lit in clause_lits(c) {
+            let level = self.var(lit).level;
+            if self.gtab[level as usize] == stamp {
+                continue;
+            }
+            self.gtab[level as usize] = stamp;
+            res += 1;
+        }
+        res
+    }
+
+    /*--------------------------------------------------------------------*/
+
+    // Candidate clause 'subsumed' is subsumed by 'subsuming'.
+
+    pub fn vivify_subsume_clause(&mut self, subsuming: *mut Clause, subsumed: *mut Clause) {
+        assert!(subsumed != subsuming);
+        self.stats.vivifysubs += 1;
+        crate::LOG!(subsumed, "subsumed to be deleted");
+        crate::LOG!(subsuming, "subsuming to be (un)deleted");
+        if unsafe { (*subsumed).redundant }
+            && unsafe { (*subsuming).redundant }
+            && unsafe { (*subsumed).glue } < unsafe { (*subsuming).glue }
+        {
+            let glue = unsafe { (*subsumed).glue };
+            self.promote_clause(subsuming, glue);
+        }
+        if unsafe { (*subsumed).redundant } {
+            self.stats.subred += 1;
+            self.stats.vivifysubred += 1;
+        } else {
+            self.stats.subirr += 1;
+            self.stats.vivifysubirr += 1;
+        }
+        if unsafe { (*subsuming).garbage } {
+            assert!(unsafe { (*subsuming).size } == 2);
+            crate::LOG!(subsuming, "binary subsuming clause was already deleted, so undeleting");
+            self.undelete_clause(subsuming);
+        }
+        if unsafe { (*subsumed).redundant } || !unsafe { (*subsuming).redundant } {
+            self.mark_garbage(subsumed);
+            return;
+        }
+        self.vivify_make_irredundant(subsuming);
+    }
+
+    // demoting a clause (opposite is promote from subsume.cpp)
+
+    pub fn demote_clause(&mut self, c: *mut Clause) {
+        self.stats.subsumed += 1;
+        self.stats.vivifydemote += 1;
+        crate::LOG!(c, "demoting");
+        assert!(!unsafe { (*c).redundant });
+        self.mark_removed_clause(c, 0);
+        unsafe { (*c).redundant = true };
+        assert!(self.stats.current.irredundant > 0);
+        self.stats.current.irredundant -= 1;
+        assert!(self.stats.added.irredundant > 0);
+        self.stats.added.irredundant -= 1;
+        self.stats.irrlits -= unsafe { (*c).size } as i64;
+        self.stats.current.redundant += 1;
+        self.stats.added.redundant += 1;
+        let size = unsafe { (*c).size };
+        unsafe { (*c).glue = size - 1 };
+        // ... and keep 'stats.added.total'.
+    }
+
+    pub fn undelete_clause(&mut self, c: *mut Clause) {
+        unsafe {
+            (*c).garbage = false;
+            (*c).glue = 1;
+        }
+        self.stats.current.total += 1;
+        let (redundant, size) = unsafe { ((*c).redundant, (*c).size) };
+        if redundant {
+            self.stats.current.redundant += 1;
+        } else {
+            self.stats.current.irredundant += 1;
+            self.stats.irrlits += size as i64;
+        }
+        self.stats.garbage.literals -= size as i64;
+        self.stats.garbage.clauses -= 1;
+    }
+
+    /*--------------------------------------------------------------------*/
+    // For vivification we have a separate dedicated propagation routine,
+    // which prefers to propagate binary clauses first.  It also uses its
+    // own assignment procedure 'vivify_assign', which does not mess with
+    // phase saving during search nor the conflict and other statistics
+    // and further can be inlined separately here.  The propagation
+    // routine needs to ignore (large) clauses which are currently
+    // vivified.
+
+    pub fn vivify_assign(&mut self, lit: i32, reason: *mut Clause) {
+        self.require_mode(Mode::Vivify);
+        let idx = self.vidx(lit);
+        assert!(self.val(lit) == 0);
+        assert!(!self.flags(idx).eliminated() || reason.is_null());
+        let level = self.level;
+        let trail_size = self.trail.len() as i32;
+        {
+            let v = self.var_mut(idx);
+            v.level = level;
+            v.trail = trail_size;
+            v.reason = if level != 0 { reason as usize } else { 0 };
+        }
+        assert!((self.num_assigned as i64) < self.max_var as i64);
+        self.num_assigned += 1;
+        if level == 0 {
+            self.learn_unit_clause(lit);
+        }
+        let tmp = crate::util::sign(lit) as i8;
+        self.set_val(idx, tmp);
+        debug_assert!(self.val(lit) > 0);
+        debug_assert!(self.val(-lit) < 0);
+        self.trail.push(lit);
+        crate::LOG!(reason, "vivify assign {}", lit);
+    }
+
+    // Assume negated literals in candidate clause.
+
+    pub fn vivify_assume(&mut self, lit: i32) {
+        self.require_mode(Mode::Vivify);
+        self.level += 1;
+        let trail_size = self.trail.len() as i32;
+        self.control.push(Level::new(lit, trail_size));
+        crate::LOG!("vivify decide {}", lit);
+        assert!(self.level > 0);
+        assert!(self.propagated == self.trail.len());
+        self.vivify_assign(lit, std::ptr::null_mut());
+    }
+
+    // calculate lrat_chain (for units at decision level 0)
+
+    pub fn vivify_chain_for_units(&mut self, lit: i32, reason: *mut Clause) {
+        if !self.lrat {
+            return;
+        }
+        if self.level != 0 {
+            return; // not decision level 0
+        }
+        assert!(self.lrat_chain.is_empty());
+        for reason_lit in clause_lits(reason) {
+            if lit == reason_lit {
+                continue;
+            }
+            assert!(self.val(reason_lit) != 0);
+            let signed_reason_lit = self.val(reason_lit) as i32 * reason_lit;
+            let id = self.unit_id(signed_reason_lit);
+            self.lrat_chain.push(id);
+        }
+        let id = unsafe { (*reason).id };
+        self.lrat_chain.push(id);
+    }
+
+    // Dedicated routine similar to 'propagate' (see propagate.rs and
+    // backbone_propagate in backbone.rs).  Please refer to that code for
+    // more explanation on how propagation is implemented.
+
+    pub fn vivify_propagate(&mut self, ticks: &mut i64) -> bool {
+        self.require_mode(Mode::Vivify);
+        assert!(!self.unsat);
+        // START (propagate): time profiling is not ported yet.
+        let before = self.propagated;
+        self.propagated2 = self.propagated;
+        loop {
+            if self.propagated2 != self.trail.len() {
+                let lit = -self.trail[self.propagated2];
+                self.propagated2 += 1;
+                crate::LOG!("vivify propagating {} over binary clauses", -lit);
+                let widx = self.vlit(lit);
+                *ticks += 1
+                    + self.cache_lines_of(self.wtab[widx].len(), std::mem::size_of::<*const crate::watch::Watch>());
+                let ws = std::mem::take(&mut self.wtab[widx]);
+                for &w in ws.iter() {
+                    if !w.binary() {
+                        continue;
+                    }
+                    let b = self.val(w.blit);
+                    if b > 0 {
+                        continue;
+                    }
+                    if b < 0 {
+                        self.conflict = w.clause; // but continue
+                    } else {
+                        *ticks += 1;
+                        self.build_chain_for_units(w.blit, w.clause, false);
+                        self.vivify_assign(w.blit, w.clause);
+                        self.lrat_chain.clear();
+                    }
+                }
+                self.wtab[widx] = ws;
+            } else if self.conflict.is_null() && self.propagated != self.trail.len() {
+                let lit = -self.trail[self.propagated];
+                self.propagated += 1;
+                crate::LOG!("vivify propagating {} over large clauses", -lit);
+                let widx = self.vlit(lit);
+                *ticks += 1 + self.cache_lines_of(self.wtab[widx].len(), std::mem::size_of::<crate::watch::Watch>());
+                let mut ws = std::mem::take(&mut self.wtab[widx]);
+                let eow = ws.len();
+                let mut j: usize = 0;
+                let mut i: usize = j;
+                while i != eow {
+                    let w = ws[i];
+                    i += 1;
+                    ws[j] = w;
+                    j += 1;
+                    if w.binary() {
+                        continue;
+                    }
+                    if self.val(w.blit) > 0 {
+                        continue;
+                    }
+                    *ticks += 1;
+                    let clause = w.clause;
+                    if unsafe { (*clause).garbage } {
+                        j -= 1;
+                        continue;
+                    }
+                    let lits: *mut i32 = unsafe { (*clause).literals.as_mut_ptr() };
+                    let other = unsafe { *lits } ^ unsafe { *lits.add(1) } ^ lit;
+                    let u = self.val(other);
+                    if u > 0 {
+                        ws[j - 1].blit = other;
+                    } else {
+                        let size = unsafe { (*clause).size } as usize;
+                        let middle = unsafe { (*clause).pos } as usize;
+                        let mut k = middle;
+                        let mut r: i32 = 0;
+                        let mut v: i8 = -1;
+                        while k < size {
+                            r = unsafe { *lits.add(k) };
+                            v = self.val(r);
+                            if v < 0 {
+                                k += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if v < 0 {
+                            k = 2;
+                            debug_assert!((unsafe { (*clause).pos } as usize) <= size);
+                            while k < middle {
+                                r = unsafe { *lits.add(k) };
+                                v = self.val(r);
+                                if v < 0 {
+                                    k += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        unsafe { (*clause).pos = k as i32 };
+                        debug_assert!(2 <= k);
+                        debug_assert!(k <= size);
+                        if v > 0 {
+                            ws[j - 1].blit = r;
+                        } else if v == 0 {
+                            crate::LOG!(clause, "unwatch {} in", r);
+                            unsafe {
+                                *lits.add(0) = other;
+                                *lits.add(1) = r;
+                                *lits.add(k) = lit;
+                            }
+                            *ticks += 1;
+                            self.watch_literal(r, lit, clause);
+                            j -= 1;
+                        } else if u == 0 {
+                            if clause == self.ignore {
+                                crate::LOG!("ignoring propagation due to clause to vivify");
+                                continue;
+                            }
+                            *ticks += 1;
+                            debug_assert!(v < 0);
+                            self.vivify_chain_for_units(other, clause);
+                            self.vivify_assign(other, clause);
+                            self.lrat_chain.clear();
+                        } else {
+                            if clause == self.ignore {
+                                crate::LOG!("ignoring conflict due to clause to vivify");
+                                continue;
+                            }
+                            debug_assert!(u < 0);
+                            debug_assert!(v < 0);
+                            self.conflict = clause;
+                            break;
+                        }
+                    }
+                }
+                if j != i {
+                    while i != eow {
+                        ws[j] = ws[i];
+                        j += 1;
+                        i += 1;
+                    }
+                }
+                ws.truncate(j);
+                self.wtab[widx] = ws;
+            } else {
+                break;
+            }
+        }
+        let delta = (self.propagated2 - before) as i64;
+        self.stats.propagations.vivify += delta;
+        // 'stats.propagations +=' of the total has no field in Rust Stats.
+        if !self.conflict.is_null() {
+            let _conflict = self.conflict;
+            crate::LOG!(_conflict, "conflict");
+        }
+        self.conflict.is_null()
+    }
+
+    /*--------------------------------------------------------------------*/
+
+    // Check whether a literal occurs less often ('vivify_more_noccs'):
+    // larger occurrence count first, then positive literal first, then
+    // smaller index first.
+
+    fn vivify_more_noccs(&self, a: i32, b: i32) -> bool {
+        let n = self.noccs_of(a);
+        let m = self.noccs_of(b);
+        if n > m {
+            return true;
+        }
+        if n < m {
+            return false;
+        }
+        if a == -b {
+            return a > 0;
+        }
+        a.unsigned_abs() < b.unsigned_abs()
+    }
+
+    // Kissat-style bit-trick variant ('vivify_more_noccs_kissat'):
+    // assumes 'noccs' fits in 32 bit.
+
+    fn vivify_more_noccs_kissat(&self, a: i32, b: i32) -> bool {
+        let s = self.noccs_of(a) as u32;
+        let t = self.noccs_of(b) as u32;
+        let vlit_diff = (self.vlit(a) as u32).wrapping_sub(self.vlit(b) as u32);
+        let expr = (t.wrapping_sub(s)) | (vlit_diff & !(s.wrapping_sub(t)));
+        (expr >> 31) != 0
+    }
+
+    fn vivify_cmp_more_noccs(&self, a: i32, b: i32) -> Ordering {
+        if self.vivify_more_noccs(a, b) {
+            Ordering::Less
+        } else if self.vivify_more_noccs(b, a) {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
+
+    fn vivify_cmp_more_noccs_kissat(&self, a: i32, b: i32) -> Ordering {
+        if self.vivify_more_noccs_kissat(a, b) {
+            Ordering::Less
+        } else if self.vivify_more_noccs_kissat(b, a) {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
+
+    /*--------------------------------------------------------------------*/
+
+    pub fn flush_vivification_schedule(&mut self, schedule: &mut Vec<*mut Clause>, ticks: &mut i64) {
+        *ticks += 1 + 3 * self.cache_lines_of(schedule.len(), std::mem::size_of::<*mut Clause>());
+        schedule.sort_by(|&a, &b| vivify_flush_smaller_cmp(a, b));
+        let mut prev: *mut Clause = std::ptr::null_mut();
+        let mut subsumed: i64 = 0;
+        let mut j: usize = 0;
+        let mut i: usize = 0;
+        while i < schedule.len() {
+            *ticks += 1;
+            let c = schedule[i];
+            schedule[j] = c;
+            j += 1;
+            i += 1;
+            if prev.is_null() || unsafe { (*c).size } < unsafe { (*prev).size } {
+                prev = c;
+                continue;
+            }
+            let prev_lits = clause_lits(prev);
+            let c_lits = clause_lits(c);
+            let mut k: usize = 0;
+            while k < prev_lits.len() {
+                if prev_lits[k] != c_lits[k] {
+                    break;
+                }
+                k += 1;
+            }
+            if k == prev_lits.len() {
+                crate::LOG!(c, "found subsumed");
+                crate::LOG!(prev, "subsuming");
+                assert!(!unsafe { (*c).garbage });
+                assert!(!unsafe { (*prev).garbage });
+                assert!(unsafe { (*c).redundant } || !unsafe { (*prev).redundant });
+                self.mark_garbage(c);
+                subsumed += 1;
+                j -= 1;
+            } else {
+                prev = c;
+            }
+        }
+        if subsumed != 0 {
+            crate::PHASE!(
+                "vivify",
+                self.stats.vivifications,
+                "flushed {} subsumed scheduled clauses",
+                subsumed
+            );
+        }
+        self.stats.vivifysubs += subsumed;
+        self.stats.vivifyflushed += subsumed;
+        if subsumed != 0 {
+            schedule.truncate(j);
+            crate::util::shrink_vector(schedule);
+        } else {
+            assert!(j == schedule.len());
+        }
+    }
+
+    /*--------------------------------------------------------------------*/
+
+    // Depending on whether we try to vivify redundant or irredundant
+    // clauses, we schedule a clause to be vivified.
+
+    pub fn consider_to_vivify_clause(&self, c: *mut Clause) -> bool {
+        if unsafe { (*c).garbage } {
+            return false;
+        }
+        if self.opts.vivifyonce >= 1 && unsafe { (*c).redundant } && unsafe { (*c).vivified } {
+            return false;
+        }
+        if self.opts.vivifyonce >= 2 && !unsafe { (*c).redundant } && unsafe { (*c).vivified } {
+            return false;
+        }
+        if !unsafe { (*c).redundant } {
+            return true;
+        }
+        // likely_to_be_kept_clause is too aggressive at removing tier-3
+        // clauses
+        true
+    }
+
+    /*--------------------------------------------------------------------*/
+
+    // In a strengthened clause the idea is to move non-false literals to
+    // the front, followed by false literals.  Literals are further
+    // sorted by reverse assignment order ('vivify_better_watch').
+
+    fn vivify_better_watch(&self, a: i32, b: i32) -> bool {
+        let av = self.val(a);
+        let bv = self.val(b);
+        if av >= 0 && bv < 0 {
+            return true;
+        }
+        if av < 0 && bv >= 0 {
+            return false;
+        }
+        self.var(a).trail > self.var(b).trail
+    }
+
+    fn vivify_cmp_better_watch(&self, a: i32, b: i32) -> Ordering {
+        if self.vivify_better_watch(a, b) {
+            Ordering::Less
+        } else if self.vivify_better_watch(b, a) {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
+
+    // Common code to actually strengthen a candidate clause.  The
+    // resulting strengthened clause is communicated through the global
+    // 'clause'.
+
+    pub fn vivify_strengthen(&mut self, c: *mut Clause, ticks: &mut i64) {
+        assert!(!self.clause.is_empty());
+        if self.clause.len() == 1 {
+            self.backtrack_without_updating_phases(0);
+            let unit = self.clause[0];
+            crate::LOG!(c, "vivification shrunken to unit {}", unit);
+            assert!(self.val(unit) == 0);
+            self.assign_unit(unit);
+            // lrat_chain.clear ();   done in search_assign
+            self.stats.vivifyunits += 1;
+            let ok = self.vivify_propagate(ticks);
+            if !ok {
+                self.learn_empty_clause();
+            }
+        } else {
+            let mut clause = std::mem::take(&mut self.clause);
+            clause.sort_by(|&a, &b| self.vivify_cmp_better_watch(a, b));
+            self.clause = clause;
+
+            let mut new_level = self.level;
+
+            let lit0 = self.clause[0];
+            let val0 = self.val(lit0);
+            if val0 < 0 {
+                let level0 = self.var(lit0).level;
+                crate::LOG!("1st watch {} negative at level {}", lit0, level0);
+                new_level = level0 - 1;
+            }
+
+            let lit1 = self.clause[1];
+            let val1 = self.val(lit1);
+            if val1 < 0 && !(val0 > 0 && self.var(lit0).level <= self.var(lit1).level) {
+                let level1 = self.var(lit1).level;
+                crate::LOG!("2nd watch {} negative at level {}", lit1, level1);
+                new_level = level1 - 1;
+            }
+
+            assert!(new_level >= 0);
+            if new_level < self.level {
+                self.backtrack(new_level);
+            }
+
+            assert!(self.val(lit0) >= 0);
+            assert!(self.val(lit1) >= 0
+                || (self.val(lit0) > 0
+                    && self.val(lit1) < 0
+                    && self.var(lit0).level <= self.var(lit1).level));
+
+            let d = self.new_clause_as(c);
+            crate::LOG!(c, "before vivification");
+            crate::LOG!(d, "after vivification");
+            let _ = d;
+        }
+        self.clause.clear();
+        self.mark_garbage(c);
+        self.lrat_chain.clear();
+        self.stats.vivifystrs += 1;
+    }
+
+    // When shortening clauses, we have to update the watched literals.
+    // Actually we don't do it, and instead simply backtrack back enough.
+
+    pub fn vivify_sort_watched(&mut self, c: *mut Clause) {
+        unsafe {
+            (*c).literals.sort_by(|&a, &b| self.vivify_cmp_better_watch(a, b));
+        }
+
+        let mut new_level = self.level;
+
+        let lit0 = unsafe { (&(*c).literals)[0] };
+        let val0 = self.val(lit0);
+        if val0 < 0 {
+            let level0 = self.var(lit0).level;
+            crate::LOG!("1st watch {} negative at level {}", lit0, level0);
+            new_level = level0 - 1;
+        }
+
+        let lit1 = unsafe { (&(*c).literals)[1] };
+        let val1 = self.val(lit1);
+        if val1 < 0 && !(val0 > 0 && self.var(lit0).level <= self.var(lit1).level) {
+            let level1 = self.var(lit1).level;
+            crate::LOG!("2nd watch {} negative at level {}", lit1, level1);
+            new_level = level1 - 1;
+        }
+
+        assert!(new_level >= 0);
+        if new_level < self.level {
+            self.backtrack_without_updating_phases(new_level);
+        }
+
+        assert!(self.val(lit0) >= 0);
+        assert!(self.val(lit1) >= 0
+            || (self.val(lit0) > 0
+                && self.val(lit1) < 0
+                && self.var(lit0).level <= self.var(lit1).level));
+    }
+
+    /*--------------------------------------------------------------------*/
+
+    // Conflict analysis from 'start' which learns a decision only clause.
+
+    pub fn vivify_analyze(
+        &mut self,
+        start: *mut Clause,
+        subsumes: &mut bool,
+        subsuming: &mut *mut Clause,
+        candidate: *mut Clause,
+        implied: i32,
+        redundant: &mut bool,
+    ) {
+        let mut i: i32 = self.trail.len() as i32; // Start at end-of-trail.
+        let mut reason: *mut Clause = start;
+        assert!(!reason.is_null());
+        assert!(!self.trail.is_empty());
+        let mut uip: i32 = *self.trail.last().unwrap();
+        let mut mark_implied: bool = implied != 0;
+
+        while i >= 0 {
+            if !reason.is_null() {
+                *redundant = *redundant || unsafe { (*reason).redundant };
+                *subsumes = start != reason
+                    && unsafe { (*reason).size } <= unsafe { (*start).size };
+                crate::LOG!(reason, "resolving on {} with", uip);
+                for other in clause_lits(reason) {
+                    let v_level = self.var(other).level;
+                    if !self.vivify_marked2_lit(other) && v_level != 0 {
+                        crate::LOG!("not subsuming due to lit {}", other);
+                        *subsumes = false;
+                    }
+                    if self.val(other) == 0 {
+                        crate::LOG!("skipping unset lit {}", other);
+                        continue;
+                    }
+                    if other == uip {
+                        continue;
+                    }
+                    if v_level == 0 {
+                        if self.flags(other).seen || !self.lrat || reason == start {
+                            continue;
+                        }
+                        crate::LOG!("unit reason for {}", other);
+                        let id = self.unit_id(-other);
+                        crate::LOG!("adding unit reason {} for {}", id, crate::LOGLIT!(-other));
+                        self.unit_chain.push(id);
+                        self.flags_mut(other).seen = true;
+                        self.analyzed.push(other);
+                        continue;
+                    }
+                    if mark_implied && other != implied {
+                        crate::LOG!("skipping non-implied literal {} on current level", other);
+                        continue;
+                    }
+                    assert!(self.val(other) != 0);
+                    if self.flags(other).seen {
+                        continue;
+                    }
+                    crate::LOG!("pushing lit {}", other);
+                    self.analyzed.push(other);
+                    self.flags_mut(other).seen = true;
+                }
+                if reason != start && unsafe { (*reason).redundant } {
+                    let new_glue = self.recompute_glue(reason);
+                    self.promote_clause(reason, new_glue);
+                } else if reason != start && unsafe { (*reason).garbage } {
+                    self.undelete_clause(reason);
+                }
+                if *subsumes {
+                    assert!(!reason.is_null());
+                    crate::LOG!(reason, "clause found subsuming");
+                    crate::LOG!(candidate, "clause found subsumed");
+                    *subsuming = reason;
+                    return;
+                }
+            } else {
+                crate::LOG!("vivify analyzed decision {}", uip);
+                self.clause.push(-uip);
+            }
+            mark_implied = false;
+
+            uip = 0;
+            while uip == 0 && i > 0 {
+                i -= 1;
+                let lit = self.trail[i as usize];
+                if self.var(lit).level == 0 {
+                    continue;
+                }
+                if self.flags(lit).seen {
+                    uip = lit;
+                }
+            }
+            if uip == 0 {
+                break;
+            }
+            crate::LOG!("uip is {}", uip);
+            let w_reason = self.var(uip).reason as *mut Clause;
+            reason = w_reason;
+            if self.lrat && !reason.is_null() {
+                let id = unsafe { (*reason).id };
+                self.lrat_chain.push(id);
+            }
+        }
+        let _ = candidate;
+    }
+
+    /*--------------------------------------------------------------------*/
+    // First decide which clause (candidate or conflict) to analyze and
+    // how to do it. We also prepare the clause by removing units.
+
+    pub fn vivify_deduce(
+        &mut self,
+        candidate: *mut Clause,
+        conflict: *mut Clause,
+        implied: i32,
+        subsuming: &mut *mut Clause,
+        redundant: &mut bool,
+    ) {
+        assert!(self.lrat_chain.is_empty());
+        let mut subsumes: bool = false;
+        let reason: *mut Clause;
+
+        assert!(self.clause.is_empty());
+        if implied != 0 {
+            reason = candidate;
+            self.vivify_mark2_clause(candidate);
+            let not_implied = -implied;
+            assert!(self.var(not_implied).level != 0);
+            self.flags_mut(not_implied).seen = true;
+            crate::LOG!("pushing implied lit {}", not_implied);
+            self.analyzed.push(not_implied);
+            self.clause.push(implied);
+        } else {
+            reason = if !conflict.is_null() { conflict } else { candidate };
+            assert!(!reason.is_null());
+            assert!(!unsafe { (*reason).garbage } || unsafe { (*reason).size } == 2);
+            self.vivify_mark2_clause(candidate);
+            subsumes = candidate != reason;
+            *redundant = unsafe { (*reason).redundant };
+            crate::LOG!(reason, "resolving with");
+            if self.lrat {
+                let id = unsafe { (*reason).id };
+                self.lrat_chain.push(id);
+            }
+            for lit in clause_lits(reason) {
+                let v_level = self.var(lit).level;
+                assert!(self.val(lit) < 0);
+                if v_level == 0 {
+                    if !self.lrat {
+                        continue;
+                    }
+                    crate::LOG!("adding unit {}", lit);
+                    if !self.flags(lit).seen {
+                        let id = self.unit_id(-lit);
+                        crate::LOG!("adding unit reason {} for {}", id, crate::LOGLIT!(-lit));
+                        self.unit_chain.push(id);
+                    }
+                    self.flags_mut(lit).seen = true;
+                    self.analyzed.push(lit);
+                    continue;
+                }
+                assert!(v_level != 0);
+                if !self.vivify_marked2_lit(lit) {
+                    crate::LOG!("lit {} is not marked", lit);
+                    subsumes = false;
+                }
+                crate::LOG!("analyzing lit {}", lit);
+                crate::LOG!("pushing lit {}", lit);
+                self.analyzed.push(lit);
+                self.flags_mut(lit).seen = true;
+            }
+            if reason != candidate && unsafe { (*reason).redundant } {
+                let new_glue = self.recompute_glue(reason);
+                self.promote_clause(reason, new_glue);
+            } else if reason != candidate && unsafe { (*reason).garbage } {
+                self.undelete_clause(reason);
+            }
+            if subsumes {
+                assert!(candidate != reason);
+                crate::LOG!(candidate, "vivify subsumed 0");
+                crate::LOG!(reason, "vivify subsuming 0");
+                *subsuming = reason;
+                self.vivify_unmark_clause(candidate);
+                if self.lrat {
+                    self.lrat_chain.clear();
+                }
+                return;
+            }
+        }
+
+        self.vivify_analyze(reason, &mut subsumes, subsuming, candidate, implied, redundant);
+        self.vivify_unmark_clause(candidate);
+        if subsumes {
+            assert!(!subsuming.is_null());
+            crate::LOG!(candidate, "vivify subsumed");
+            crate::LOG!(*subsuming, "vivify subsuming");
+            if self.lrat {
+                self.lrat_chain.clear();
+            }
+        }
+    }
+
+    /*--------------------------------------------------------------------*/
+
+    // checks whether the clause can be strengthen or not.
+
+    pub fn vivify_shrinkable(&self, sorted: &[i32], conflict: *mut Clause) -> bool {
+        crate::LOG!(conflict, "checking shrinkable");
+        let mut count_implied: u32 = 0;
+        for &lit in sorted {
+            let value = self.val(lit);
+            if value == 0 {
+                crate::LOG!("vivification unassigned {}", lit);
+                return true;
+            }
+            if value > 0 {
+                crate::LOG!("vivification implied satisfied {}", lit);
+                if !conflict.is_null() {
+                    return true;
+                }
+                let old = count_implied;
+                count_implied += 1;
+                if old != 0 {
+                    crate::LOG!("at least one implied literal with conflict thus shrinking");
+                    return true;
+                }
+            } else {
+                debug_assert!(value < 0);
+                let v = self.var(lit);
+                if v.level == 0 {
+                    continue;
+                }
+                if !self.flags(lit).seen {
+                    crate::LOG!("vivification non-analyzed {}", lit);
+                    return true;
+                }
+                if v.reason != 0 {
+                    crate::LOG!("vivification implied falsified {}", lit);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /*--------------------------------------------------------------------*/
+
+    pub fn vivify_increment_stats(&mut self, vivifier: &Vivifier) {
+        match vivifier.tier {
+            VivifyMode::Tier1 => self.stats.vivifystred1 += 1,
+            VivifyMode::Tier2 => self.stats.vivifystred2 += 1,
+            VivifyMode::Tier3 => self.stats.vivifystred3 += 1,
+            VivifyMode::Irredundant => self.stats.vivifystrirr += 1,
+        }
+    }
+
+    /*--------------------------------------------------------------------*/
+
+    // instantiate last literal (see the description of the hack track
+    // 2023), fix the watches and backtrack two level back to make sure
+    // the watches are correct.
+
+    pub fn vivify_instantiate(
+        &mut self,
+        sorted: &[i32],
+        c: *mut Clause,
+        lrat_stack: &mut Vec<(i32, *mut Clause, bool)>,
+        ticks: &mut i64,
+        removed_units: bool,
+    ) -> bool {
+        crate::LOG!("now trying instantiation");
+        self.conflict = std::ptr::null_mut();
+        let lit = *sorted.last().unwrap();
+        crate::LOG!("vivify instantiation");
+        assert!(self.var(lit).reason == 0);
+        assert!(self.var(lit).level != 0);
+        assert!(self.val(lit) != 0);
+        self.backtrack_without_updating_phases(self.level - 1);
+        assert!(self.val(lit) == 0);
+        self.stats.vivifydecs += 1;
+        self.vivify_assume(lit);
+        let ok = self.vivify_propagate(ticks);
+        if !ok {
+            crate::LOG!(c, "instantiate success with literal {} in", lit);
+            self.stats.vivifyinst += 1;
+            // strengthen clause
+            if self.lrat {
+                self.clear_analyzed_literals();
+                assert!(self.lrat_chain.is_empty());
+                let conflict = self.conflict;
+                self.vivify_build_lrat(0, c, lrat_stack);
+                self.vivify_build_lrat(0, conflict, lrat_stack);
+                self.clear_analyzed_literals();
+            }
+            let remove = lit;
+            self.conflict = std::ptr::null_mut();
+            self.vivify_unwatch_clause(c);
+            self.backtrack_without_updating_phases(self.level - 2);
+            if removed_units {
+                self.vivify_strengthen_clause_and_remove_units(c, remove);
+            } else {
+                self.strengthen_clause(c, remove);
+            }
+            self.vivify_sort_watched(c);
+            self.watch_clause(c);
+            assert!(self.conflict.is_null());
+            true
+        } else {
+            crate::LOG!("vivify instantiation failed");
+            false
+        }
+    }
+
+    /*--------------------------------------------------------------------*/
+
+    // when we can strengthen clause c we have to build lrat.
+    // uses f.seen so do not forget to clear flags afterwards.
+
+    pub fn vivify_build_lrat(
+        &mut self,
+        lit: i32,
+        reason: *mut Clause,
+        stack: &mut Vec<(i32, *mut Clause, bool)>,
+    ) {
+        assert!(stack.is_empty());
+        stack.push((lit, reason, false));
+        while let Some((lit, reason, finished)) = stack.pop() {
+            crate::LOG!("VIVIFY LRAT justifying {}", lit);
+            if lit != 0 && self.flags(lit).seen {
+                crate::LOG!("skipping already justified");
+                continue;
+            }
+            if finished {
+                let id = unsafe { (*reason).id };
+                self.lrat_chain.push(id);
+                if lit != 0 && !reason.is_null() {
+                    self.flags_mut(lit).seen = true;
+                    self.analyzed.push(lit);
+                    assert!(self.flags(lit).seen);
+                }
+                continue;
+            } else {
+                stack.push((lit, reason, true));
+            }
+            for other in clause_lits(reason) {
+                if other == lit {
+                    continue;
+                }
+                let v_level = self.var(other).level;
+                if self.flags(other).seen {
+                    continue;
+                }
+                if v_level == 0 {
+                    let id = self.unit_id(-other);
+                    self.lrat_chain.push(id);
+                    self.flags_mut(other).seen = true;
+                    self.analyzed.push(other);
+                    continue;
+                }
+                let v_reason = self.var(other).reason as *mut Clause;
+                if v_reason != std::ptr::null_mut() {
+                    crate::LOG!("VIVIFY LRAT pushing {}", other);
+                    stack.push((other, v_reason, false));
+                }
+            }
+        }
+        stack.clear();
+    }
+
+    /*--------------------------------------------------------------------*/
+
+    // Main function: try to vivify this candidate clause in the given mode.
+
+    pub fn vivify_clause(&mut self, vivifier: &mut Vivifier, c: *mut Clause) -> bool {
+        assert!(unsafe { (*c).size } > 2);
+        assert!(self.analyzed.is_empty());
+        assert!(self.ignore.is_null());
+
+        unsafe {
+            (*c).vivify = false;
+            (*c).vivified = true;
+        }
+        assert!(!unsafe { (*c).garbage });
+
+        vivifier.ticks += 1;
+
+        let mut sorted: Vec<i32> = std::mem::take(&mut vivifier.sorted);
+        sorted.clear();
+        let mut found_units = false;
+
+        for lit in clause_lits(c) {
+            let tmp = self.fixed(lit);
+            if tmp > 0 {
+                crate::LOG!(c, "satisfied by propagated unit {}", lit);
+                self.mark_garbage(c);
+                vivifier.sorted = sorted;
+                return false;
+            } else if tmp < 0 {
+                found_units = true;
+            } else if tmp == 0 {
+                sorted.push(lit);
+            }
+        }
+
+        assert!(sorted.len() > 1);
+        if sorted.len() == 2 {
+            crate::LOG!("skipping actual binary");
+            vivifier.sorted = sorted;
+            return false;
+        }
+
+        sorted.sort_by(|&a, &b| self.vivify_cmp_more_noccs_kissat(a, b));
+        debug_assert!(sorted.windows(2).all(|w| self.vivify_more_noccs(w[0], w[1]) || !self.vivify_more_noccs(w[1], w[0])));
+
+        crate::LOG!(c, "vivification checking");
+        self.stats.vivifychecks += 1;
+
+        if self.level != 0 {
+            let mut forced: i32 = 0;
+            for lit in clause_lits(c) {
+                let tmp = self.val(lit);
+                if tmp < 0 {
+                    continue;
+                }
+                if tmp > 0 && self.var(lit).reason == c as usize {
+                    forced = lit;
+                }
+                break;
+            }
+            if forced != 0 {
+                crate::LOG!("clause is reason forcing {}", forced);
+                assert!(self.var(forced).level != 0);
+                let forced_level = self.var(forced).level;
+                self.backtrack_without_updating_phases(forced_level - 1);
+            }
+
+            if self.level != 0 {
+                let mut l: i32 = 1;
+                let sorted_snapshot = sorted.clone();
+                for lit in sorted_snapshot {
+                    assert!(self.fixed(lit) == 0);
+                    let decision = self.control[l as usize].decision;
+                    if -lit == decision {
+                        crate::LOG!("reusing decision {} at decision level {}", decision, l);
+                        self.stats.vivifyreused += 1;
+                        l += 1;
+                        if l > self.level {
+                            break;
+                        }
+                    } else {
+                        crate::LOG!(
+                            "literal {} does not match decision {} at decision level {}",
+                            lit,
+                            decision,
+                            l
+                        );
+                        self.backtrack_without_updating_phases(l - 1);
+                        break;
+                    }
+                }
+            }
+            crate::LOG!("reused {} decision levels", self.level);
+        }
+
+        crate::LOG!(c, "vivification probing schedule");
+
+        self.ignore = c;
+
+        let mut subsume: i32 = 0;
+
+        let sorted_snapshot = sorted.clone();
+        for lit in sorted_snapshot {
+            if subsume != 0 {
+                break;
+            }
+            let tmp = self.val(lit);
+            if tmp != 0 {
+                assert!(self.var(lit).level != 0);
+                if self.var(lit).reason == 0 {
+                    crate::LOG!("skipping decision {}", lit);
+                    continue;
+                }
+                if tmp < 0 {
+                    crate::LOG!("literal {} is already false and can be removed", lit);
+                    continue;
+                }
+                assert!(tmp > 0);
+                crate::LOG!("subsumed since literal {} already true", lit);
+                subsume = lit;
+                break;
+            }
+            assert!(tmp == 0);
+            self.stats.vivifydecs += 1;
+            self.vivify_assume(-lit);
+            crate::LOG!("negated decision {} score {}", lit, self.noccs_of(lit));
+            if !self.vivify_propagate(&mut vivifier.ticks) {
+                break;
+            }
+        }
+
+        if subsume != 0 {
+            let mut better_subsume_trail = self.var(subsume).trail;
+            for &lit in sorted.iter() {
+                if self.val(lit) <= 0 {
+                    continue;
+                }
+                let v_trail = self.var(lit).trail;
+                if v_trail < better_subsume_trail {
+                    crate::LOG!(
+                        "improving subsume from {} at {} to {} at {}",
+                        subsume,
+                        better_subsume_trail,
+                        lit,
+                        v_trail
+                    );
+                    better_subsume_trail = v_trail;
+                    subsume = lit;
+                }
+            }
+        }
+
+        let mut subsuming: *mut Clause = std::ptr::null_mut();
+        let mut redundant = false;
+        let level_after_assumptions = self.level;
+        assert!(level_after_assumptions != 0);
+        let conflict = self.conflict;
+        self.vivify_deduce(c, conflict, subsume, &mut subsuming, &mut redundant);
+
+        let res: bool;
+
+        if self.lrat {
+            let unit_chain = std::mem::take(&mut self.unit_chain);
+            for id in unit_chain {
+                self.lrat_chain.push(id);
+            }
+            self.lrat_chain.reverse();
+        }
+
+        if !subsuming.is_null() {
+            assert!(c != subsuming);
+            self.vivify_subsume_clause(subsuming, c);
+            res = false;
+        } else if self.vivify_shrinkable(&sorted, self.conflict) {
+            self.vivify_increment_stats(vivifier);
+            crate::LOG!("vivify succeeded, learning new clause");
+            self.clear_analyzed_literals();
+            crate::LOG!("learning clause");
+            self.conflict = std::ptr::null_mut();
+            self.vivify_strengthen(c, &mut vivifier.ticks);
+            found_units = false;
+            res = true;
+        } else if subsume != 0 && unsafe { (*c).redundant } {
+            crate::LOG!(c, "vivification implied");
+            self.mark_garbage(c);
+            self.stats.vivifyimplied += 1;
+            res = true;
+        } else if (!self.conflict.is_null() || subsume != 0)
+            && !unsafe { (*c).redundant }
+            && !redundant
+        {
+            if self.opts.vivifydemote != 0 {
+                crate::LOG!("demote clause from irredundant to redundant");
+                self.demote_clause(c);
+                let new_glue = self.vivify_recompute_glue(c);
+                self.promote_clause(c, new_glue);
+                res = false;
+            } else {
+                crate::LOG!(c, "vivify implied by irredundant clauses");
+                self.mark_garbage(c);
+                self.stats.vivifyimplied += 1;
+                res = true;
+            }
+        } else if subsume != 0 {
+            crate::LOG!(c, "no vivification instantiation with implied literal {}", subsume);
+            assert!(!unsafe { (*c).redundant });
+            assert!(redundant);
+            res = false;
+            self.stats.vivifyimplied += 1;
+        } else {
+            assert!(self.level > 2);
+            assert!(self.level as usize == sorted.len());
+            crate::LOG!(c, "vivification failed on");
+            self.lrat_chain.clear();
+            assert!(subsume == 0);
+            if subsume == 0 && self.opts.vivifyinst != 0 {
+                res = self.vivify_instantiate(
+                    &sorted,
+                    c,
+                    &mut vivifier.lrat_stack,
+                    &mut vivifier.ticks,
+                    found_units,
+                );
+                assert!(self.conflict.is_null());
+            } else {
+                crate::LOG!("cannot apply instantiation");
+                res = false;
+            }
+        }
+
+        if !self.conflict.is_null() && self.level == level_after_assumptions {
+            crate::LOG!("forcing backtracking at least one level after conflict");
+            self.backtrack_without_updating_phases(self.level - 1);
+        }
+
+        self.clause.clear();
+        self.clear_analyzed_literals();
+        self.lrat_chain.clear();
+        self.conflict = std::ptr::null_mut();
+        self.ignore = std::ptr::null_mut();
+
+        if res {
+            // 'stats.vivified++' (total) has no field in Rust Stats.
+            match vivifier.tier {
+                VivifyMode::Irredundant => self.stats.vivifiedirred += 1,
+                VivifyMode::Tier1 => self.stats.vivifiedtier1 += 1,
+                VivifyMode::Tier2 => self.stats.vivifiedtier2 += 1,
+                VivifyMode::Tier3 => self.stats.vivifiedtier3 += 1,
+            }
+        }
+
+        vivifier.sorted = sorted;
+        res
+    }
+
+    /*--------------------------------------------------------------------*/
+
+    pub fn vivify_prioritize_leftovers(&mut self, tag: char, prioritized: usize, schedule: &mut Vec<*mut Clause>) {
+        let _ = tag; // only used by the (no-op here) PHASE! macro
+        if prioritized != 0 {
+            crate::PHASE!(
+                "vivify",
+                self.stats.vivifications,
+                "[phase {}] leftovers of {} clause",
+                tag,
+                prioritized
+            );
+        } else {
+            crate::PHASE!(
+                "vivify",
+                self.stats.vivifications,
+                "[phase {}] prioritizing all clause",
+                tag
+            );
+            for &c in schedule.iter() {
+                unsafe { (*c).vivify = true };
+            }
+        }
+        let max = self.opts.vivifyschedmax.max(0) as usize;
+        if schedule.len() > max {
+            if prioritized != 0 {
+                let mut partitioned: Vec<*mut Clause> = Vec::with_capacity(schedule.len());
+                for &c in schedule.iter() {
+                    if unsafe { (*c).vivify } {
+                        partitioned.push(c);
+                    }
+                }
+                for &c in schedule.iter() {
+                    if !unsafe { (*c).vivify } {
+                        partitioned.push(c);
+                    }
+                }
+                *schedule = partitioned;
+            }
+            schedule.resize(max, std::ptr::null_mut());
+        }
+        crate::util::shrink_vector(schedule);
+    }
+
+    pub fn vivify_initialize(&mut self, vivifier: &mut Vivifier, ticks: &mut i64) {
+        let tier1 = vivifier.tier1_limit;
+        let tier2 = vivifier.tier2_limit;
+
+        self.init_noccs();
+
+        // Disconnect all watches since we sort literals within clauses.
+        assert!(self.watching());
+
+        let mut prioritized_irred: usize = 0;
+        let mut prioritized_tier1: usize = 0;
+        let mut prioritized_tier2: usize = 0;
+        let mut prioritized_tier3: usize = 0;
+        let clauses = self.clauses.clone();
+        for &c in clauses.iter() {
+            *ticks += 1;
+            if unsafe { (*c).size } == 2 {
+                continue;
+            }
+            if !self.consider_to_vivify_clause(c) {
+                continue;
+            }
+            let size = unsafe { (*c).size };
+            let shift = 12 - size;
+            let score: i64 = if shift < 1 { 1 } else { 1i64 << shift };
+            for lit in clause_lits(c) {
+                *self.noccs(lit) += score;
+            }
+            crate::LOG!(c, "putting clause in candidates");
+            if !unsafe { (*c).redundant } {
+                vivifier.schedule_irred().push(c);
+                if unsafe { (*c).vivify } {
+                    prioritized_irred += 1;
+                }
+            } else if unsafe { (*c).glue } <= tier1 {
+                vivifier.schedule_tier1().push(c);
+                if unsafe { (*c).vivify } {
+                    prioritized_tier1 += 1;
+                }
+            } else if unsafe { (*c).glue } <= tier2 {
+                vivifier.schedule_tier2().push(c);
+                if unsafe { (*c).vivify } {
+                    prioritized_tier2 += 1;
+                }
+            } else {
+                vivifier.schedule_tier3().push(c);
+                if unsafe { (*c).vivify } {
+                    prioritized_tier3 += 1;
+                }
+            }
+            *ticks += 1;
+        }
+
+        {
+            let sched = std::mem::take(&mut vivifier.schedules[3]);
+            let mut sched = sched;
+            self.vivify_prioritize_leftovers('x', prioritized_irred, &mut sched);
+            vivifier.schedules[3] = sched;
+        }
+        {
+            let sched = std::mem::take(&mut vivifier.schedules[0]);
+            let mut sched = sched;
+            self.vivify_prioritize_leftovers('u', prioritized_tier1, &mut sched);
+            vivifier.schedules[0] = sched;
+        }
+        {
+            let sched = std::mem::take(&mut vivifier.schedules[1]);
+            let mut sched = sched;
+            self.vivify_prioritize_leftovers('v', prioritized_tier2, &mut sched);
+            vivifier.schedules[1] = sched;
+        }
+        {
+            let sched = std::mem::take(&mut vivifier.schedules[2]);
+            let mut sched = sched;
+            self.vivify_prioritize_leftovers('w', prioritized_tier3, &mut sched);
+            vivifier.schedules[2] = sched;
+        }
+
+        if self.opts.vivifyflush != 0 {
+            self.clear_watches();
+            for sched in vivifier.schedules.iter_mut() {
+                *ticks += 1 + self.cache_lines_of(sched.len(), std::mem::size_of::<*mut Clause>());
+                let sched_snapshot = sched.clone();
+                for &c in sched_snapshot.iter() {
+                    unsafe {
+                        (*c).literals.sort_by(|&a, &b| self.vivify_cmp_more_noccs(a, b));
+                    }
+                }
+                self.flush_vivification_schedule(sched, ticks);
+            }
+            self.connect_watches(false);
+        }
+        let _ = self.vivify_propagate(ticks);
+
+        crate::PHASE!(
+            "vivify",
+            self.stats.vivifications,
+            "[phase {}] leftovers out of {} clauses",
+            'u',
+            vivifier.schedules[0].len()
+        );
+    }
+
+    /*--------------------------------------------------------------------*/
+
+    pub fn vivify_round(&mut self, vivifier: &mut Vivifier, ticks_limit: i64) {
+        if self.unsat {
+            return;
+        }
+        if self.terminated_asynchronously() {
+            return;
+        }
+
+        let sched_idx = vivify_schedule_index(vivifier.tier);
+        let tag = vivifier.tag;
+
+        crate::PHASE!(
+            "vivify",
+            self.stats.vivifications,
+            "starting {} vivification round ticks limit {} with {} clauses",
+            tag,
+            ticks_limit,
+            vivifier.schedules[sched_idx].len()
+        );
+
+        assert!(self.watching());
+
+        let ticks = 1 + vivifier.schedules[sched_idx].len() as i64;
+
+        if vivifier.tier != VivifyMode::Irredundant
+            || self.stats.current.irredundant / 10 < self.stats.current.redundant
+        {
+            let schedule_snapshot = vivifier.schedules[sched_idx].clone();
+            let mut refs: Vec<VivifyRef> = Vec::with_capacity(schedule_snapshot.len());
+            for &c in schedule_snapshot.iter() {
+                refs.push(vivify_create_ref(self, c));
+            }
+            let radixlim = self.opts.radixsortlim.max(0) as usize;
+            crate::radix::msort(
+                radixlim,
+                &mut refs,
+                |r| !(r.size as u64),
+                |a, b| !(a.size as u64) < !(b.size as u64),
+            );
+            for offset in (0..2usize).rev() {
+                let off = offset;
+                crate::radix::msort(
+                    radixlim,
+                    &mut refs,
+                    move |r| r.count[off],
+                    move |a, b| a.count[off] < b.count[off],
+                );
+            }
+            // force left-overs at the end (stable partition by '!vivify')
+            let mut partitioned: Vec<VivifyRef> = Vec::with_capacity(refs.len());
+            for &r in refs.iter() {
+                if !r.vivify {
+                    partitioned.push(r);
+                }
+            }
+            for &r in refs.iter() {
+                if r.vivify {
+                    partitioned.push(r);
+                }
+            }
+            vivifier.schedules[sched_idx] = partitioned.iter().map(|r| r.clause).collect();
+            vivifier.refs_schedule.clear();
+        } else {
+            let sched = std::mem::take(&mut vivifier.schedules[sched_idx]);
+            let mut partitioned: Vec<*mut Clause> = Vec::with_capacity(sched.len());
+            for &c in sched.iter() {
+                if !unsafe { (*c).vivify } {
+                    partitioned.push(c);
+                }
+            }
+            for &c in sched.iter() {
+                if unsafe { (*c).vivify } {
+                    partitioned.push(c);
+                }
+            }
+            vivifier.schedules[sched_idx] = partitioned;
+        }
+
+        let mut checked = self.stats.vivifychecks;
+        let mut subsumed = self.stats.vivifysubs;
+        let mut strengthened = self.stats.vivifystrs;
+        let mut units = self.stats.vivifyunits;
+
+        let scheduled = vivifier.schedules[sched_idx].len() as i64;
+        self.stats.vivifysched += scheduled;
+
+        crate::PHASE!(
+            "vivify",
+            self.stats.vivifications,
+            "scheduled {} clauses to be vivified {:.0}%",
+            scheduled,
+            crate::util::percent(scheduled as f64, self.stats.current.irredundant as f64)
+        );
+
+        let limit = ticks_limit - self.stats.ticks.vivify;
+        assert!(limit >= 0);
+
+        self.propagated2 = 0;
+        self.propagated = 0;
+
+        if !self.unsat && !self.propagate() {
+            crate::LOG!("propagation after connecting watches in inconsistency");
+            self.learn_empty_clause();
+        }
+
+        vivifier.ticks = ticks;
+        let mut retry: i32 = 0;
+        while !self.unsat
+            && !self.terminated_asynchronously()
+            && !vivifier.schedules[sched_idx].is_empty()
+            && vivifier.ticks < limit
+        {
+            let c = vivifier.schedules[sched_idx].pop().unwrap();
+            let res = self.vivify_clause(vivifier, c);
+            if res
+                && !unsafe { (*c).garbage }
+                && unsafe { (*c).size } > 2
+                && retry < self.opts.vivifyretry
+            {
+                retry += 1;
+                vivifier.schedules[sched_idx].push(c);
+            } else {
+                retry = 0;
+            }
+        }
+
+        if self.level != 0 {
+            self.backtrack_without_updating_phases(0);
+        }
+
+        if !self.unsat {
+            let still_need = vivifier.schedules[sched_idx].len() as i64;
+            if !vivifier.schedules[sched_idx].is_empty()
+                && !unsafe { (*(*vivifier.schedules[sched_idx].last().unwrap())).vivify }
+            {
+                let sched = std::mem::take(&mut vivifier.schedules[sched_idx]);
+                for &c in sched.iter() {
+                    unsafe { (*c).vivify = true };
+                }
+                vivifier.schedules[sched_idx] = sched;
+            }
+            if still_need != 0 {
+                crate::PHASE!(
+                    "vivify",
+                    self.stats.vivifications,
+                    "still need to vivify {} clauses {:.02}% of {} scheduled",
+                    still_need,
+                    crate::util::percent(still_need as f64, scheduled as f64),
+                    scheduled
+                );
+            } else {
+                crate::PHASE!(
+                    "vivify",
+                    self.stats.vivifications,
+                    "no previously not yet vivified clause left"
+                );
+            }
+            crate::util::erase_vector(&mut vivifier.schedules[sched_idx]);
+        }
+
+        if !self.unsat {
+            self.propagated2 = 0;
+            self.propagated = 0;
+            if !self.propagate() {
+                crate::LOG!("propagating vivified units leads to conflict");
+                self.learn_empty_clause();
+            }
+        }
+
+        checked = self.stats.vivifychecks - checked;
+        crate::PHASE!(
+            "vivify",
+            self.stats.vivifications,
+            "checked {} clauses {:.02}% of {} scheduled using {} ticks",
+            checked,
+            crate::util::percent(checked as f64, scheduled as f64),
+            scheduled,
+            vivifier.ticks
+        );
+
+        subsumed = self.stats.vivifysubs - subsumed;
+        strengthened = self.stats.vivifystrs - strengthened;
+        units = self.stats.vivifyunits - units;
+
+        if units != 0 {
+            crate::PHASE!(
+                "vivify",
+                self.stats.vivifications,
+                "found {} units {:.02}% of {} checked",
+                units,
+                crate::util::percent(units as f64, checked as f64),
+                checked
+            );
+        }
+        if subsumed != 0 {
+            crate::PHASE!(
+                "vivify",
+                self.stats.vivifications,
+                "subsumed {} clauses {:.02}% of {} checked",
+                subsumed,
+                crate::util::percent(subsumed as f64, checked as f64),
+                checked
+            );
+        }
+        if strengthened != 0 {
+            crate::PHASE!(
+                "vivify",
+                self.stats.vivifications,
+                "strengthened {} clauses {:.02}% of {} checked",
+                strengthened,
+                crate::util::percent(strengthened as f64, checked as f64),
+                checked
+            );
+        }
+
+        self.stats.subsumed += subsumed;
+        self.stats.strengthened += strengthened;
+        self.stats.ticks.vivify += vivifier.ticks;
+        // 'stats.ticks +=' of the total has no field in Rust Stats.
+
+        let unsuccessful = (subsumed + strengthened + units) == 0;
+        self.report(tag, if unsuccessful { 1 } else { 0 });
+    }
+
+    /*--------------------------------------------------------------------*/
+
+    pub fn compute_tier_limits(&mut self, vivifier: &mut Vivifier) {
+        if self.opts.vivifycalctier == 0 {
+            vivifier.tier1_limit = 2;
+            vivifier.tier2_limit = 6;
+            return;
+        }
+        vivifier.tier1_limit = self.tier1[0];
+        vivifier.tier2_limit = self.tier2[0];
+    }
+
+    /*--------------------------------------------------------------------*/
+
+    // Compute the effort limit of the vivify phase.  This is the Rust
+    // counterpart of the 'SET_EFFORT_LIMIT (totallimit, vivify, true)'
+    // macro in legacy/src/limit.hpp.  It returns 'None' if the phase has
+    // to be delayed, which corresponds to the 'return false' inside the
+    // macro.
+    fn vivify_effort_limit(&mut self) -> Option<i64> {
+        let old_limit = self.stats.ticks.vivify;
+        let ticks = self.stats.ticks.search[0] + self.stats.ticks.search[1];
+        let last = self.last.vivify.ticks;
+        let mut reference = ticks - last;
+        if reference == 0 || self.stats.conflicts == 0 {
+            reference = self.opts.preprocessinit as i64;
+        }
+        let effort = (self.opts.vivifyeffort as f64) * 1e-3;
+        let mut delta = (effort * reference as f64) as i64;
+        if delta == 0 {
+            delta = 1;
+        }
+        let thresh = (self.opts.vivifythresh as i64) * (self.clauses.len() as i64);
+        if delta < thresh {
+            crate::VERBOSE!(
+                2,
+                "delaying vivify with ticklimit {} and threshold {}",
+                delta,
+                thresh
+            );
+            return None;
+        }
+        self.last.vivify.ticks = ticks;
+        Some(old_limit + delta)
+    }
+
     pub fn vivify(&mut self) -> bool {
-        unimplemented!()
+        if self.unsat {
+            return false;
+        }
+        if self.terminated_asynchronously() {
+            return false;
+        }
+        if self.opts.vivify == 0 {
+            return false;
+        }
+        if self.stats.current.irredundant == 0 {
+            return false;
+        }
+        if self.level != 0 {
+            self.backtrack(0);
+        }
+        assert!(self.opts.vivify != 0);
+        assert!(self.level == 0);
+
+        // SET_EFFORT_LIMIT (totallimit, vivify, true);
+        let totallimit = match self.vivify_effort_limit() {
+            Some(limit) => limit,
+            None => return false,
+        };
+
+        self.private_steps = true;
+
+        // MODE_SCOPE_SIMPLIFY (VIVIFY): pause Search, enter Vivify and
+        // Simplify; restore saved bits afterwards.
+        let saved_mode = self.mode;
+        self.reset_mode(Mode::Search);
+        self.set_mode(Mode::Vivify);
+        self.set_mode(Mode::Simplify);
+        // PROFILE_SCOPE_SIMPLIFY (vivify): profiling is not ported yet.
+        self.stats.vivifications += 1;
+
+        let mut tier1effort = if self.opts.vivifytier1 == 0 {
+            0.0
+        } else {
+            self.opts.vivifytier1eff as f64
+        };
+        let mut tier2effort = if self.opts.vivifytier2 == 0 {
+            0.0
+        } else {
+            self.opts.vivifytier2eff as f64
+        };
+        let mut tier3effort = if self.opts.vivifytier3 == 0 {
+            0.0
+        } else {
+            self.opts.vivifytier3eff as f64
+        };
+        let mut irreffort = if self.delaying_vivify_irredundant.bumpreasons.delay()
+            || self.opts.vivifyirred == 0
+        {
+            0.0
+        } else {
+            self.opts.vivifyirredeff as f64
+        };
+        let mut sumeffort = tier1effort + tier2effort + tier3effort + irreffort;
+        if self.stats.current.redundant == 0 {
+            tier1effort = 0.0;
+            tier2effort = 0.0;
+            tier3effort = 0.0;
+        }
+        if sumeffort == 0.0 {
+            sumeffort = 1.0;
+            irreffort = 1.0;
+        }
+        let total = totallimit - self.stats.ticks.vivify;
+
+        crate::PHASE!(
+            "vivify",
+            self.stats.vivifications,
+            "vivification limit of {} ticks",
+            total
+        );
+        let mut vivifier = Vivifier::new(VivifyMode::Tier1);
+        self.compute_tier_limits(&mut vivifier);
+
+        if vivifier.tier1_limit == vivifier.tier2_limit {
+            tier1effort += tier2effort;
+            tier2effort = 0.0;
+            crate::LOG!("vivification tier1 matches tier2 thus using tier2 budget for tier1");
+        }
+        let mut init_ticks: i64 = 0;
+
+        self.vivify_initialize(&mut vivifier, &mut init_ticks);
+        self.stats.ticks.vivify += init_ticks;
+        let mut limit = self.stats.ticks.vivify;
+        let shared_effort = (init_ticks as f64 / 4.0) as i64;
+        if self.opts.vivifytier1 != 0 {
+            set_vivifier_mode(&mut vivifier, VivifyMode::Tier1);
+            if limit < self.stats.ticks.vivify {
+                limit = self.stats.ticks.vivify;
+            }
+            let effort = ((total as f64 * tier1effort) / sumeffort) as i64;
+            limit += effort;
+            if limit - shared_effort > self.stats.ticks.vivify {
+                limit -= shared_effort;
+                assert!(limit >= 0);
+                self.vivify_round(&mut vivifier, limit);
+            } else {
+                crate::LOG!("building the schedule already used our entire ticks budget for tier1");
+            }
+        }
+
+        if !self.unsat && tier2effort != 0.0 {
+            crate::util::erase_vector(&mut vivifier.schedules[0]);
+            if limit < self.stats.ticks.vivify {
+                limit = self.stats.ticks.vivify;
+            }
+            let effort = ((total as f64 * tier2effort) / sumeffort) as i64;
+            limit += effort;
+            if limit - shared_effort > self.stats.ticks.vivify {
+                limit -= shared_effort;
+                assert!(limit >= 0);
+                set_vivifier_mode(&mut vivifier, VivifyMode::Tier2);
+                self.vivify_round(&mut vivifier, limit);
+            } else {
+                crate::LOG!("building the schedule already used our entire ticks budget for tier2");
+            }
+        }
+
+        if !self.unsat && tier3effort != 0.0 {
+            crate::util::erase_vector(&mut vivifier.schedules[1]);
+            if limit < self.stats.ticks.vivify {
+                limit = self.stats.ticks.vivify;
+            }
+            let effort = ((total as f64 * tier3effort) / sumeffort) as i64;
+            limit += effort;
+            if limit - shared_effort > self.stats.ticks.vivify {
+                limit -= shared_effort;
+                assert!(limit >= 0);
+                set_vivifier_mode(&mut vivifier, VivifyMode::Tier3);
+                self.vivify_round(&mut vivifier, limit);
+            } else {
+                crate::LOG!("building the schedule already used our entire ticks budget for tier3");
+            }
+        }
+
+        if !self.unsat && irreffort != 0.0 {
+            crate::util::erase_vector(&mut vivifier.schedules[2]);
+            if limit < self.stats.ticks.vivify {
+                limit = self.stats.ticks.vivify;
+            }
+            let effort = ((total as f64 * irreffort) / sumeffort) as i64;
+            limit += effort;
+            if limit - shared_effort > self.stats.ticks.vivify {
+                limit -= shared_effort;
+                assert!(limit >= 0);
+                set_vivifier_mode(&mut vivifier, VivifyMode::Irredundant);
+                let old = self.stats.vivifystrirr;
+                let old_tried = self.stats.vivifychecks;
+                self.vivify_round(&mut vivifier, limit);
+                let vivify_tried = self.stats.vivifychecks - old_tried;
+                let vivified = self.stats.vivifystrirr - old;
+                // 'opts.vivifyirredbumpdel' is not ported in Rust
+                // Options; upstream default is 1.
+                let mut vivifyirredbumpdel: u32 = 1;
+                if vivifyirredbumpdel == 1
+                    && crate::util::relative(vivified as f64, vivify_tried as f64) < 0.01
+                {
+                    vivifyirredbumpdel = 0;
+                }
+                if vivifyirredbumpdel != 0 {
+                    self.delaying_vivify_irredundant.bumpreasons.bump_delay();
+                } else {
+                    self.delaying_vivify_irredundant.bumpreasons.reduce_delay();
+                }
+            } else {
+                self.delaying_vivify_irredundant.bumpreasons.bump_delay();
+                crate::LOG!("building the schedule already used our entire ticks budget for irredundant");
+            }
+        }
+
+        self.reset_noccs();
+
+        self.private_steps = false;
+        assert!(self.ignore.is_null());
+
+        self.mode = saved_mode;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flags::Flags;
+    use crate::var::Var;
+
+    fn new_internal(max_var: i32) -> Internal {
+        let mut internal = Internal::default();
+        let nvars = (max_var + 1) as usize;
+        internal.max_var = max_var;
+        internal.vsize = nvars;
+        let vals = vec![0i8; 2 * nvars].into_boxed_slice();
+        internal.vals = unsafe { (Box::into_raw(vals) as *mut i8).offset(nvars as isize) };
+        internal.marks = vec![0i8; nvars];
+        internal.ftab = vec![Flags::default(); nvars];
+        internal.vtab = vec![Var::default(); nvars];
+        internal.btab = vec![0; nvars];
+        internal.stab = vec![0.0; nvars];
+        internal.gtab = vec![0; nvars + 2];
+        internal.phases.saved = vec![-1i8; nvars];
+        internal.phases.forced = vec![0i8; nvars];
+        internal.phases.target = vec![0i8; nvars];
+        internal.phases.best = vec![0i8; nvars];
+        internal.phases.prev = vec![0i8; nvars];
+        for f in internal.ftab.iter_mut() {
+            f.status = Flags::ACTIVE;
+        }
+        internal.stats.active = max_var as i64;
+        internal.init_watches();
+        internal.opts.quiet = 1;
+        internal.set_mode(Mode::Vivify);
+        internal
+    }
+
+    fn add_clause(
+        internal: &mut Internal,
+        redundant: bool,
+        glue: i32,
+        literals: Vec<i32>,
+    ) -> *mut Clause {
+        internal.clause_id += 1;
+        let id = internal.clause_id;
+        let c = Box::into_raw(Box::new(Clause::new(id, redundant, glue, literals)));
+        let size = unsafe { (*c).size };
+        internal.clauses.push(c);
+        internal.stats.current.total += 1;
+        internal.stats.added.total += 1;
+        if redundant {
+            internal.stats.current.redundant += 1;
+            internal.stats.added.redundant += 1;
+        } else {
+            internal.stats.irrlits += size as i64;
+            internal.stats.current.irredundant += 1;
+            internal.stats.added.irredundant += 1;
+        }
+        internal.watch_clause(c);
+        c
+    }
+
+    fn drop_clauses(internal: &mut Internal) {
+        let clauses = internal.clauses.clone();
+        for c in clauses {
+            unsafe { drop(Box::from_raw(c)) };
+        }
+        internal.clauses.clear();
+    }
+
+    fn literals_of(c: *mut Clause) -> Vec<i32> {
+        unsafe { (*c).literals.clone() }
+    }
+
+    #[test]
+    fn test_flush_vivification_schedule_removes_identical() {
+        let mut internal = new_internal(3);
+        let a = add_clause(&mut internal, false, 0, vec![1, 2, 3]);
+        let b = add_clause(&mut internal, false, 0, vec![1, 2, 3]);
+        let mut schedule = vec![a, b];
+        let mut ticks: i64 = 0;
+        internal.flush_vivification_schedule(&mut schedule, &mut ticks);
+        assert_eq!(schedule.len(), 1);
+        assert_eq!(schedule[0], a);
+        assert!(!unsafe { (*a).garbage });
+        assert!(unsafe { (*b).garbage });
+        assert_eq!(internal.stats.vivifysubs, 1);
+        assert_eq!(internal.stats.vivifyflushed, 1);
+        assert!(ticks > 0);
+        drop_clauses(&mut internal);
+    }
+
+    #[test]
+    fn test_vivify_clause_strengthens_via_conflict() {
+        // Candidate (1 2 3) with binaries (1 4) and (2 -4):
+        // assuming -1 implies 4 and then 2, which leads to the
+        // learned clause (2 1) replacing the candidate.
+        let mut internal = new_internal(4);
+        let c = add_clause(&mut internal, false, 0, vec![1, 2, 3]);
+        add_clause(&mut internal, false, 0, vec![1, 4]);
+        add_clause(&mut internal, false, 0, vec![2, -4]);
+        internal.init_noccs();
+        let mut vivifier = Vivifier::new(VivifyMode::Tier1);
+        assert!(internal.vivify_clause(&mut vivifier, c));
+        assert!(unsafe { (*c).garbage });
+        assert!(unsafe { (*c).vivified });
+        assert!(!unsafe { (*c).vivify });
+        assert_eq!(internal.stats.vivifychecks, 1);
+        assert_eq!(internal.stats.vivifystrs, 1);
+        assert_eq!(internal.stats.vivifystred1, 1);
+        assert_eq!(internal.stats.vivifiedtier1, 1);
+        // The strengthened clause (2 1) has its first watch (2)
+        // satisfied, so vivify_strengthen does not backtrack at all.
+        assert_eq!(internal.level, 1);
+        assert!(internal.ignore.is_null());
+        assert!(internal.conflict.is_null());
+        assert!(internal.analyzed.is_empty());
+        // A new (strengthened) clause was learned.
+        let last = *internal.clauses.last().unwrap();
+        assert_ne!(last, c);
+        assert_eq!(literals_of(last), vec![2, 1]);
+        assert_eq!(unsafe { (*last).size }, 2);
+        drop_clauses(&mut internal);
+    }
+
+    #[test]
+    fn test_vivify_clause_subsumes_via_binary() {
+        // Candidate (1 2 3) with binary (1 2): assuming -1 implies 2,
+        // so the binary clause subsumes the candidate.
+        let mut internal = new_internal(3);
+        let c = add_clause(&mut internal, false, 0, vec![1, 2, 3]);
+        let bin = add_clause(&mut internal, false, 0, vec![1, 2]);
+        internal.init_noccs();
+        let mut vivifier = Vivifier::new(VivifyMode::Irredundant);
+        assert!(!internal.vivify_clause(&mut vivifier, c));
+        assert!(unsafe { (*c).garbage });
+        assert!(!unsafe { (*bin).garbage });
+        assert_eq!(internal.stats.vivifysubs, 1);
+        assert_eq!(internal.stats.vivifysubirr, 1);
+        assert_eq!(internal.stats.subirr, 1);
+        assert_eq!(internal.stats.vivifystrs, 0);
+        // vivify_clause leaves the assumption levels in place for
+        // reuse by the next candidate (vivify_round backtracks).
+        assert_eq!(internal.level, 1);
+        assert!(internal.ignore.is_null());
+        assert!(internal.analyzed.is_empty());
+        drop_clauses(&mut internal);
+    }
+
+    #[test]
+    fn test_vivify_clause_skips_binary_candidate() {
+        let mut internal = new_internal(3);
+        let c = add_clause(&mut internal, false, 0, vec![1, 2, 3]);
+        internal.init_noccs();
+        // Fix literal 3 to false at root level: the remaining sorted
+        // literals are [1, 2], so vivify_clause returns false without
+        // strengthening (and without counting a check).
+        internal.set_val(3, -1);
+        internal.var_mut(3).level = 0;
+        let mut vivifier = Vivifier::new(VivifyMode::Tier1);
+        assert!(!internal.vivify_clause(&mut vivifier, c));
+        assert!(!unsafe { (*c).garbage });
+        assert_eq!(internal.stats.vivifychecks, 0);
+        drop_clauses(&mut internal);
+    }
+
+    #[test]
+    fn test_vivify_end_to_end_strengthens_irredundant() {
+        let mut internal = new_internal(4);
+        let c = add_clause(&mut internal, false, 0, vec![1, 2, 3]);
+        add_clause(&mut internal, false, 0, vec![1, 4]);
+        add_clause(&mut internal, false, 0, vec![2, -4]);
+        assert!(internal.vivify());
+        assert!(unsafe { (*c).garbage });
+        assert_eq!(internal.stats.vivifications, 1);
+        assert_eq!(internal.stats.vivifychecks, 1);
+        assert_eq!(internal.stats.vivifystrirr, 1);
+        assert_eq!(internal.stats.vivifiedirred, 1);
+        assert_eq!(internal.level, 0);
+        assert!(!internal.unsat);
+        assert!(internal.ignore.is_null());
+        assert!(!internal.in_mode(Mode::Simplify));
+        assert!(internal.ntab.is_empty());
+        drop_clauses(&mut internal);
+    }
+
+    #[test]
+    fn test_consider_to_vivify_clause_once() {
+        let mut internal = new_internal(3);
+        let c = add_clause(&mut internal, false, 0, vec![1, 2, 3]);
+        assert!(internal.consider_to_vivify_clause(c));
+        unsafe { (*c).vivified = true };
+        internal.opts.vivifyonce = 1;
+        // vivifyonce=1 only skips redundant clauses.
+        assert!(internal.consider_to_vivify_clause(c));
+        internal.opts.vivifyonce = 2;
+        assert!(!internal.consider_to_vivify_clause(c));
+        unsafe { (*c).garbage = true };
+        assert!(!internal.consider_to_vivify_clause(c));
+        drop_clauses(&mut internal);
     }
 }
