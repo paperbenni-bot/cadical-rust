@@ -37,26 +37,46 @@
 //    every added binary clause is a logical consequence of the
 //    clauses defining the extracted gates.
 //
-//  * ITE extraction: upstream searches for conditional equivalences
-//    ('find_conditional_equivalences' and friends).  Here the same
-//    four-clause ITE definition is searched by a pairwise ternary
-//    scan (as in 'gates.rs::find_if_then_else'), which finds one ITE
-//    gate per literal instead of all of them.  The conditional
-//    equivalence helpers are retained as documented stubs.
+//  * ITE extraction: ported from upstream — conditional
+//    equivalences are searched ('find_conditional_equivalences',
+//    'search_condeq'/'extract_condeq_pairs') and merged into ITE
+//    gates ('merge_condeq'), finding all ITE gates for a literal.
+//    (An earlier pairwise ternary scan is retained as
+//    'extract_ite_gates_of_literal_scan', unused.)
 //
-//  * Stubbed with TODOs (function granularity, never called on the
-//    reachable paths below): all LRAT/proof-chain production
-//    (temporary clauses, representative LRAT ids, XOR/AND/ITE merge
-//    proof chains, clause rewriting for proofs), the debug-only
-//    'check_*_implied' verifiers, and 'forward_subsume_matching_clauses'
-//    (clauses that upstream subsumes here are left to the caller's
-//    'decompose'/'subsume' phases instead).
+//  * LRAT proof production (ported, adapted to the semantic
+//    evaluator above): when LRAT (or FRAT) is enabled,
+//    'Internal::extract_gates' runs and every learned unit/binary
+//    equivalence is accompanied by a correct LRAT chain built and
+//    *verified by simulation* from the extracted gates' defining
+//    clauses, the union-find representative hop clauses
+//    ('representant_id'/'eager_representative_id', including the
+//    temporary compressed-hop clauses of
+//    'find_representative_and_compress'), and root-level unit
+//    clauses.  Multi-step derivations (duplicate XOR/ITE gate
+//    merges, clashing merges, ITE units) go through intermediate
+//    temporary clauses derived by binary resolution
+//    ('prove_from_pool', a bounded saturation prover) or through
+//    single regular resolution chains ('ResSim'); if a derivation
+//    cannot be produced within the bounds the merge/unit is
+//    skipped in LRAT mode instead of being learned without a
+//    proof (sound, only weaker).  This differs from upstream's
+//    mechanism (which rewrites gates eagerly in place and builds
+//    the chains from the eagerly rewritten reason clauses) but
+//    produces chains in the same format: the stored chain is the
+//    reverse of the resolution sequence (main clause last).
+//    Pure DRAT mode ('proof' without LRAT/FRAT) still skips the
+//    technique, as upstream's DRAT proof-chain production
+//    ('check_and_add_to_proof_chain' intermediates) is only
+//    partially ported.  Still stubbed: the eager-rewriting merge
+//    chain producers tied to upstream's in-place rewriting
+//    ('produce_lrat_for_and_merge', 'produce_lrat_chain_for_xor_
+//    merge', the ITE merge/unit chain producers and friends;
+//    superseded here by the simulation-verified derivations) and
+//    the debug-only 'check_*_implied' verifiers.
 //
-//  * LRAT/proof mode: 'Internal::extract_gates' returns 'false'
-//    (no changes) when LRAT or proof tracing is enabled, because the
-//    proof-producing parts above are not ported.  Skipping the
-//    technique is sound; it only loses the preprocessing strength
-//    in that mode.  (With the default options both are off.)
+//  * 'forward_subsume_matching_clauses' is ported faithfully
+//    (with garbage guards where upstream relies on assertions).
 //
 //  * 'propagate_binary_clauses_in_and_gates' is gated by
 //    'congruenceanddummy' (and 'congruenceand') as upstream.
@@ -506,6 +526,101 @@ pub fn update_ite_flags(g: &mut Gate) {
 
 /*------------------------------------------------------------------------*/
 
+// Regular-resolution simulator (private LRAT helper of this port).
+// Builds a resolution sequence starting from a main clause and
+// resolving one clause at a time; each resolution must have
+// exactly one complementary pivot, no pivot variable may be
+// resolved twice, and no intermediate resolvent may be
+// tautological.  'stored_chain' yields the LRAT chain format
+// (reverse resolution order, main clause last).
+pub struct ResSim {
+    resolvent: Vec<i32>,
+    resolved_vars: Vec<i32>,
+    seq: Vec<i64>,
+    valid: bool,
+}
+
+impl ResSim {
+    pub fn start(id: i64, lits: &[i32]) -> Self {
+        let mut resolvent: Vec<i32> = Vec::new();
+        let mut valid = id != 0;
+        for &l in lits.iter() {
+            if resolvent.contains(&-l) {
+                valid = false;
+            }
+            if !resolvent.contains(&l) {
+                resolvent.push(l);
+            }
+        }
+        ResSim {
+            resolvent,
+            resolved_vars: Vec::new(),
+            seq: if valid { vec![id] } else { Vec::new() },
+            valid,
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.valid
+    }
+
+    pub fn resolvent(&self) -> &[i32] {
+        &self.resolvent
+    }
+
+    pub fn set_eq(&self, target: &[i32]) -> bool {
+        if self.resolvent.len() != target.len() {
+            return false;
+        }
+        self.resolvent.iter().all(|l| target.contains(l))
+    }
+
+    pub fn resolve(&mut self, id: i64, lits: &[i32]) -> bool {
+        if !self.valid || id == 0 {
+            return false;
+        }
+        // Exactly one complementary pivot literal.
+        let mut pivot_lit = 0i32;
+        let mut found = 0usize;
+        for &l in self.resolvent.iter() {
+            if lits.contains(&-l) {
+                pivot_lit = l;
+                found += 1;
+            }
+        }
+        if found != 1 {
+            return false;
+        }
+        let var = pivot_lit.abs();
+        if self.resolved_vars.contains(&var) {
+            return false;
+        }
+        let mut next: Vec<i32> = Vec::new();
+        for &l in self.resolvent.iter().chain(lits.iter()) {
+            if l.abs() == var || next.contains(&l) {
+                continue;
+            }
+            next.push(l);
+        }
+        // Tautology check.
+        for &l in next.iter() {
+            if next.contains(&-l) {
+                return false;
+            }
+        }
+        self.resolvent = next;
+        self.resolved_vars.push(var);
+        self.seq.push(id);
+        true
+    }
+
+    pub fn stored_chain(&self) -> Vec<i64> {
+        self.seq.iter().rev().copied().collect()
+    }
+}
+
+/*------------------------------------------------------------------------*/
+
 // The congruence closure state ('Closure' in 'congruence.hpp').
 // Gates are referenced by their index in `gates`; `table` maps
 // (gate type, rhs) to that index and `gatetab` (the 'goccs' of the
@@ -543,11 +658,20 @@ pub struct Closure {
     pub representant: Vec<i32>,
     pub eager_representant: Vec<i32>,
     // LRAT ids of the representative clauses.  Only allocated in
-    // LRAT mode in the C++ code; since this port returns early in
-    // LRAT mode (see the file header) they stay empty here.
-    // TODO(lrat): populate and use these in LRAT mode.
+    // LRAT mode in the C++ code (and here).
     pub representant_id: Vec<i64>,
     pub eager_representative_id: Vec<i64>,
+    // Private LRAT helpers (this port, not in upstream): the gate
+    // currently being evaluated under representatives (set by
+    // 'evaluate_gate'/'propagate_binary_clauses_in_and_gates' in
+    // LRAT mode so that 'learn_unit_if_new'/'merge_literals' can
+    // build their chains from that gate's defining clauses), and
+    // an opt-in recording of emitted (target clause, stored chain,
+    // antecedent clauses) triples used by the unit tests to verify
+    // the chains by re-simulating the resolutions.
+    pub lrat_ctx_gate: Option<usize>,
+    pub record_lrat: bool,
+    pub lrat_log: Vec<(Vec<i32>, Vec<i64>, Vec<(i64, Vec<i32>)>)>,
     pub lazy_propagated_idx: Vec<i8>,
     pub units: usize,
     // Set of binary clauses (normalized by 'vlit' order) present in
@@ -599,6 +723,9 @@ impl Closure {
             eager_representant: Vec::new(),
             representant_id: Vec::new(),
             eager_representative_id: Vec::new(),
+            lrat_ctx_gate: None,
+            record_lrat: false,
+            lrat_log: Vec::new(),
             lazy_propagated_idx: Vec::new(),
             units: 0,
             binary_set: HashSet::new(),
@@ -607,6 +734,391 @@ impl Closure {
 
     fn vlit(&self, lit: i32) -> usize {
         unsafe { (*self.internal).vlit(lit) }
+    }
+
+    /*--------------------------------------------------------------------*/
+    // LRAT helpers (this port; see the file header for the design).
+    // Chains are built by simulating regular resolutions and stored
+    // in reverse resolution order (main clause last), matching the
+    // convention used by 'analyze.rs'/'decompose.rs'.
+
+    pub fn lrat_mode(&self) -> bool {
+        let internal_ptr = self.internal;
+        unsafe { (*internal_ptr).lrat || (*internal_ptr).frat }
+    }
+
+    pub fn representative_id_val(&self, lit: i32) -> i64 {
+        let idx = self.vlit(lit);
+        if idx < self.representant_id.len() {
+            self.representant_id[idx]
+        } else {
+            0
+        }
+    }
+
+    pub fn eager_representative_id_val(&self, lit: i32) -> i64 {
+        let idx = self.vlit(lit);
+        if idx < self.eager_representative_id.len() {
+            self.eager_representative_id[idx]
+        } else {
+            0
+        }
+    }
+
+    // Literals of the clause with the given id (temporary clauses
+    // first, then the clause database), or of the root-level unit
+    // clause with that id.
+    pub fn antecedent_lits(&self, id: i64) -> Vec<i32> {
+        if id == 0 {
+            return Vec::new();
+        }
+        for &c in self.extra_clauses.iter() {
+            if !c.is_null() && unsafe { (*c).id } == id {
+                return unsafe { (*c).literals.clone() };
+            }
+        }
+        let internal_ptr = self.internal;
+        let internal = unsafe { &*internal_ptr };
+        for &c in internal.clauses.iter() {
+            if unsafe { (*c).id } == id {
+                return unsafe { (*c).literals.clone() };
+            }
+        }
+        // Root-level unit clause?
+        for (uidx, &uid) in internal.unit_clauses_idx.iter().enumerate() {
+            if uid == id && uidx >= 2 {
+                let var = (uidx / 2) as i32;
+                return vec![if uidx % 2 == 1 { -var } else { var }];
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn record_lrat(&mut self, target: &[i32], chain: &[i64]) {
+        if !self.record_lrat {
+            return;
+        }
+        let antecedents = chain
+            .iter()
+            .map(|&id| (id, self.antecedent_lits(id)))
+            .collect();
+        self.lrat_log.push((target.to_vec(), chain.to_vec(), antecedents));
+    }
+
+    // Id of the root-level unit clause for a true literal (0 if
+    // there is none, e.g. in tests that assign without tracking).
+    pub fn unit_clause_id(&self, lit: i32) -> i64 {
+        if !self.lrat_mode() {
+            return 0;
+        }
+        let internal_ptr = self.internal;
+        let internal = unsafe { &*internal_ptr };
+        if internal.val(lit) <= 0 {
+            return 0;
+        }
+        let idx = internal.vlit(lit);
+        if idx < internal.unit_clauses_idx.len() {
+            internal.unit_clauses_idx[idx]
+        } else {
+            0
+        }
+    }
+
+    // Representative hop clauses on the path from 'lit' to its
+    // root: clause '(-cur, next)' with id 'representative_id(cur)'
+    // for each step.  Returns None if some hop has no id.
+    pub fn rep_hops(&self, lit: i32) -> Option<Vec<(i64, Vec<i32>)>> {
+        let mut res = Vec::new();
+        let mut cur = lit;
+        // Bound the walk by the number of variables.
+        let max_var = unsafe { (*self.internal).max_var };
+        for _ in 0..(max_var + 2) {
+            let nxt = self.representative_val(cur);
+            if nxt == cur {
+                return Some(res);
+            }
+            let id = self.representative_id_val(cur);
+            if id == 0 {
+                return None;
+            }
+            res.push((id, vec![-cur, nxt]));
+            cur = nxt;
+        }
+        None
+    }
+
+    // Resolve the representative hops for 'lit' into 'sim' (in
+    // path order), rewriting 'lit' to its representative.
+    pub fn sim_rewrite_lit(&self, sim: &mut ResSim, lit: i32) -> bool {
+        match self.rep_hops(lit) {
+            Some(hops) => {
+                for (id, lits) in hops.iter() {
+                    if !sim.resolve(*id, lits) {
+                        return false;
+                    }
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    // Allocate a temporary clause owned by this closure (not added
+    // to the clause database, not watched, no stats), derived by
+    // the stored LRAT 'chain' (reverse resolution order).
+    pub fn new_tmp_clause_lits(&mut self, lits: &[i32], chain: &[i64]) -> *mut Clause {
+        let internal_ptr = self.internal;
+        let internal = unsafe { &mut *internal_ptr };
+        internal.clause_id += 1;
+        let id = internal.clause_id;
+        let c = Box::into_raw(Box::new(Clause::new(
+            id,
+            false,
+            lits.len() as i32,
+            lits.to_vec(),
+        )));
+        self.extra_clauses.push(c);
+        if internal.proof != 0 {
+            let proof = internal.proof as *mut crate::proof::Proof;
+            unsafe { (*proof).add_derived_clause_literals(id, false, lits, chain) };
+        }
+        self.record_lrat(lits, chain);
+        c
+    }
+
+    // Defining clauses (id, literals) of a gate.
+    pub fn gate_pool(&self, gate_idx: usize) -> Vec<(i64, Vec<i32>)> {
+        let mut pool: Vec<(i64, Vec<i32>)> = Vec::new();
+        let mut seen: HashSet<i64> = HashSet::new();
+        let g = &self.gates[gate_idx];
+        if g.neg_lhs_id.is_present() && !g.neg_lhs_id.content.clause.is_null() {
+            let c = g.neg_lhs_id.content.clause;
+            let id = unsafe { (*c).id };
+            if id != 0 && seen.insert(id) {
+                pool.push((id, unsafe { (*c).literals.clone() }));
+            }
+        }
+        for p in g.pos_lhs_ids.iter() {
+            if p.clause.is_null() {
+                continue;
+            }
+            let id = unsafe { (*p.clause).id };
+            if id != 0 && seen.insert(id) {
+                pool.push((id, unsafe { (*p.clause).literals.clone() }));
+            }
+        }
+        pool
+    }
+
+    // Extend a pool with representative hop clauses for the given
+    // literals (and their negations) and with unit clauses for
+    // the variables occurring in the pool or the given literals.
+    pub fn augment_pool(
+        &self,
+        pool: &mut Vec<(i64, Vec<i32>)>,
+        lits: &[i32],
+    ) {
+        let mut seen_ids: HashSet<i64> = pool.iter().map(|&(id, _)| id).collect();
+        let mut vars: HashSet<i32> = HashSet::new();
+        for &lit in lits.iter() {
+            vars.insert(lit.abs());
+        }
+        for (_, clits) in pool.iter() {
+            for &lit in clits.iter() {
+                vars.insert(lit.abs());
+            }
+        }
+        for &lit in lits.iter() {
+            for l in [lit, -lit] {
+                if let Some(hops) = self.rep_hops(l) {
+                    for (id, hop_lits) in hops {
+                        if seen_ids.insert(id) {
+                            pool.push((id, hop_lits));
+                        }
+                    }
+                }
+            }
+        }
+        for v in vars {
+            for l in [v, -v] {
+                let id = self.unit_clause_id(l);
+                if id != 0 && seen_ids.insert(id) {
+                    pool.push((id, vec![l]));
+                }
+            }
+        }
+    }
+
+    // Bounded saturation prover: derive 'target' (as a set of
+    // literals) by binary resolutions from 'pool', materialising
+    // every intermediate resolvent as a temporary clause in the
+    // proof.  On success returns the stored LRAT chain (reverse
+    // resolution order) deriving the target directly from pool
+    // clauses and intermediates.  Returns None when the target is
+    // not derived within the bounds (callers then skip the
+    // derivation in LRAT mode).
+    pub fn prove_from_pool(
+        &mut self,
+        pool: &[(i64, Vec<i32>)],
+        target: &[i32],
+        max_size: usize,
+    ) -> Option<Vec<i64>> {
+        fn norm(lits: &[i32]) -> Vec<i32> {
+            let mut v: Vec<i32> = Vec::new();
+            for &l in lits.iter() {
+                if !v.contains(&l) {
+                    v.push(l);
+                }
+            }
+            v.sort_by_key(|&l| (l.abs(), l < 0));
+            v
+        }
+        let target_set = norm(target);
+        let mut known: Vec<(i64, Vec<i32>)> = Vec::new();
+        for (id, lits) in pool.iter() {
+            if *id == 0 {
+                continue;
+            }
+            let s = norm(lits);
+            if s == target_set {
+                return Some(vec![*id]);
+            }
+            if !known.iter().any(|(_, k)| *k == s) {
+                known.push((*id, s));
+            }
+        }
+        let mut derived = 0usize;
+        let mut processed = 0usize;
+        while processed < known.len() {
+            let (id_a, clause_a) = known[processed].clone();
+            let mut j = processed + 1;
+            while j < known.len() {
+                let (id_b, clause_b) = known[j].clone();
+                j += 1;
+                // Find complementary pivots between the clauses.
+                let mut pivot: Option<i32> = None;
+                let mut tautological = false;
+                for &l in clause_a.iter() {
+                    if clause_b.contains(&-l) {
+                        if pivot.is_some() {
+                            tautological = true;
+                            break;
+                        }
+                        pivot = Some(l.abs());
+                    }
+                }
+                if tautological {
+                    continue;
+                }
+                let pv = match pivot {
+                    Some(v) => v,
+                    None => continue,
+                };
+                let mut resolvent: Vec<i32> = Vec::new();
+                for &l in clause_a.iter().chain(clause_b.iter()) {
+                    if l.abs() == pv || resolvent.contains(&l) {
+                        continue;
+                    }
+                    resolvent.push(l);
+                }
+                resolvent.sort_by_key(|&l| (l.abs(), l < 0));
+                if resolvent.len() > max_size {
+                    continue;
+                }
+                if resolvent == target_set {
+                    // Verify the final resolution by simulation.
+                    let mut sim = ResSim::start(id_a, &clause_a);
+                    if sim.resolve(id_b, &clause_b) && sim.set_eq(&target_set) {
+                        return Some(sim.stored_chain());
+                    }
+                    continue;
+                }
+                if known.iter().any(|(_, k)| *k == resolvent) {
+                    continue;
+                }
+                derived += 1;
+                if derived > 4096 {
+                    return None;
+                }
+                let chain = vec![id_b, id_a];
+                let c = self.new_tmp_clause_lits(&resolvent, &chain);
+                if c.is_null() {
+                    return None;
+                }
+                let tmp_id = unsafe { (*c).id };
+                known.push((tmp_id, resolvent));
+            }
+            processed += 1;
+        }
+        None
+    }
+
+    // Try to prove the unit 'target' from 'pool': first a cheap
+    // single-clause derivation (one pool clause, representative
+    // rewriting, unit resolutions), then the saturation prover.
+    pub fn prove_unit_from_pool(
+        &mut self,
+        pool: &[(i64, Vec<i32>)],
+        target: i32,
+    ) -> Option<Vec<i64>> {
+        // Single-clause attempts.
+        for (id, lits) in pool.iter() {
+            let mut sim = ResSim::start(*id, lits);
+            let mut ok = sim.is_valid();
+            if ok {
+                for &lit in lits.iter() {
+                    let v = unsafe { (*self.internal).val(lit) };
+                    if v < 0 {
+                        let uid = self.unit_clause_id(-lit);
+                        if uid == 0 || !sim.resolve(uid, &[-lit]) {
+                            ok = false;
+                            break;
+                        }
+                    } else if !self.sim_rewrite_lit(&mut sim, lit) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                // Remove falsified literals appearing after rewriting.
+                let current = sim.resolvent().to_vec();
+                for lit in current.iter() {
+                    if unsafe { (*self.internal).val(*lit) } < 0 {
+                        let uid = self.unit_clause_id(-*lit);
+                        if uid == 0 || !sim.resolve(uid, &[-*lit]) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if ok && sim.set_eq(&[target]) {
+                return Some(sim.stored_chain());
+            }
+        }
+        let max_size = pool
+            .iter()
+            .map(|(_, lits)| lits.len())
+            .max()
+            .unwrap_or(2)
+            .max(2);
+        self.prove_from_pool(pool, &[target], max_size)
+    }
+
+    // Prove a unit forced by a binary clause seen as a dummy AND
+    // gate (private LRAT helper for
+    // 'propagate_binary_clauses_in_and_gates').
+    pub fn prove_dummy_and_unit(
+        &mut self,
+        c: *mut Clause,
+        gate_idx: usize,
+        unit: i32,
+    ) -> Option<Vec<i64>> {
+        let mut pool = self.gate_pool(gate_idx);
+        pool.push((unsafe { (*c).id }, unsafe { (*c).literals.clone() }));
+        self.augment_pool(&mut pool, &[unit]);
+        self.prove_unit_from_pool(&pool, unit)
     }
 
     /*--------------------------------------------------------------------*/
@@ -763,9 +1275,11 @@ impl Closure {
         res
     }
 
-    // Non-LRAT version of 'find_representative_and_compress': the
-    // C++ code additionally creates temporary equivalence clauses
-    // for path compression in LRAT mode (see the LRAT stubs below).
+    // 'find_representative_and_compress' of the C++ code: in LRAT
+    // mode a path of length > 2 is compressed with a new temporary
+    // clause '(-lit, res)' derived from the hop clauses along the
+    // path, and its id becomes 'representative_id(lit)' (and the
+    // eager id when 'update_eager').
     pub fn find_representative_and_compress(&mut self, lit: i32, update_eager: bool) -> i32 {
         let mut res = lit;
         let mut nxt = lit;
@@ -782,11 +1296,34 @@ impl Closure {
             if update_eager {
                 *self.eager_representative(lit) = res;
             }
-            // TODO(lrat): produce the compressed representative
-            // clause '(-lit, res)' as a temporary clause here.
+            if self.lrat_mode() {
+                debug_assert!(self.lrat_chain.is_empty());
+                self.produce_representative_lrat(lit);
+                if let Some(equiv) = self.add_tmp_binary_clause(-lit, res) {
+                    let eid = unsafe { (*equiv).id };
+                    let idx = self.vlit(lit);
+                    if idx < self.representant_id.len() {
+                        self.representant_id[idx] = eid;
+                    }
+                    if update_eager {
+                        let idx2 = self.vlit(lit);
+                        if idx2 < self.eager_representative_id.len() {
+                            self.eager_representative_id[idx2] = eid;
+                        }
+                    }
+                }
+                self.lrat_chain.clear();
+            }
         } else if path_length == 2 {
             if update_eager {
                 *self.eager_representative(lit) = res;
+                if self.lrat_mode() {
+                    let idx = self.vlit(lit);
+                    if idx < self.eager_representative_id.len() {
+                        self.eager_representative_id[idx] = self.representative_id_val(lit);
+                    }
+                    debug_assert!(self.eager_representative_id_val(lit) != 0);
+                }
             }
         }
         if lit != res {
@@ -812,11 +1349,50 @@ impl Closure {
     }
 
     pub fn find_eager_representative_and_compress(&mut self, lit: i32) -> i32 {
-        // Without LRAT the C++ code delegates to the lazy
-        // representative; LRAT is excluded at 'extract_gates' entry.
-        // TODO(lrat): eager path compression with temporary clauses.
-        let _ = self.find_eager_representative(lit);
-        self.find_representative(lit)
+        if !self.lrat_mode() {
+            // Without LRAT the C++ code delegates to the lazy
+            // representative.
+            return self.find_representative(lit);
+        }
+        // LRAT version of the C++ code: compress paths of length
+        // > 2 in the eager union-find with a temporary clause,
+        // saving/restoring the caller's 'lrat_chain'.  (Deviation:
+        // if some eager hop has no id yet, no temporary clause is
+        // created; the semantic evaluator only relies on the lazy
+        // representative ids.)
+        let mut res = lit;
+        let mut nxt = lit;
+        let mut path_length = 0usize;
+        loop {
+            res = nxt;
+            nxt = self.eager_representative_val(nxt);
+            path_length += 1;
+            if nxt == res {
+                break;
+            }
+        }
+        if path_length > 2 {
+            let saved = std::mem::take(&mut self.lrat_chain);
+            self.produce_eager_representative_lrat(lit);
+            let hops_ok = !self.lrat_chain.is_empty()
+                && self.lrat_chain.iter().all(|&id| id != 0);
+            *self.eager_representative(lit) = res;
+            if hops_ok {
+                if let Some(equiv) = self.add_tmp_binary_clause(-lit, res) {
+                    unsafe {
+                        (*equiv).hyper = true;
+                    }
+                    let eid = unsafe { (*equiv).id };
+                    let idx = self.vlit(lit);
+                    if idx < self.eager_representative_id.len() {
+                        self.eager_representative_id[idx] = eid;
+                    }
+                }
+            }
+            self.lrat_chain.clear();
+            self.lrat_chain = saved;
+        }
+        res
     }
 
     pub fn find_representative_and_compress_both(&mut self, lit: i32) {
@@ -829,6 +1405,17 @@ impl Closure {
         self.find_eager_representative_and_compress(lit);
         self.find_representative_and_compress(-lit, true);
         self.find_eager_representative_and_compress(-lit);
+    }
+
+    // Map a literal to its representative: proof-producing
+    // compression in LRAT mode, the original no-proofs compression
+    // otherwise (private helper of this port).
+    pub fn map_rep(&mut self, lit: i32) -> i32 {
+        if self.lrat_mode() {
+            self.find_representative_and_compress(lit, false)
+        } else {
+            self.find_representative_and_compress_no_proofs(lit)
+        }
     }
 
     /*--------------------------------------------------------------------*/
@@ -1162,8 +1749,34 @@ impl Closure {
                 continue;
             }
             if !self.find_binary(l, k) {
-                self.add_binary_clause(l, k);
-                extracted += 1;
+                if self.lrat_mode() {
+                    // Resolve the ternary clause with the binary
+                    // clause that triggered the strengthening.
+                    let mut done = false;
+                    for (x, y) in [(a, b), (a, c), (b, a), (b, c), (c, a), (c, b)] {
+                        if let Some(bid) = self.real_binary_id(-x, y) {
+                            let blits = self.antecedent_lits(bid);
+                            let mut sim = ResSim::start(
+                                unsafe { (*d).id },
+                                &unsafe { (*d).literals.clone() },
+                            );
+                            if sim.resolve(bid, &blits) && sim.set_eq(&[l, k]) {
+                                let internal_ptr = self.internal;
+                                unsafe {
+                                    (*internal_ptr).lrat_chain = sim.stored_chain();
+                                }
+                                self.add_binary_clause(l, k);
+                                extracted += 1;
+                                done = true;
+                                break;
+                            }
+                        }
+                    }
+                    let _ = done;
+                } else {
+                    self.add_binary_clause(l, k);
+                    extracted += 1;
+                }
             } else {
                 already_present += 1;
             }
@@ -1228,17 +1841,36 @@ impl Closure {
         }
         let key = binary_key(internal, a, b);
         if self.binary_set.contains(&key) {
+            if self.lrat_mode() {
+                internal.lrat_chain.clear();
+            }
             return None;
         }
         debug_assert!(internal.clause.is_empty());
+        // In LRAT mode the caller must have placed the derivation
+        // chain in 'internal.lrat_chain' (as upstream); take it so
+        // it cannot leak into a later clause.
+        let lrat_chain_local: Vec<i64> = if self.lrat_mode() {
+            debug_assert!(!internal.lrat_chain.is_empty());
+            std::mem::take(&mut internal.lrat_chain)
+        } else {
+            Vec::new()
+        };
         internal.clause.push(a);
         internal.clause.push(b);
         crate::LOG!("learning binary clause {} {}", a, b);
         let res = internal.new_clause(false, 2);
         if internal.proof != 0 {
             let proof = internal.proof as *mut crate::proof::Proof;
-            let chain = internal.lrat_chain.clone();
+            let chain = if self.lrat_mode() {
+                lrat_chain_local.clone()
+            } else {
+                internal.lrat_chain.clone()
+            };
             unsafe { (*proof).add_derived_clause_clause(res, &chain) };
+        }
+        if self.lrat_mode() {
+            self.record_lrat(&[a, b], &lrat_chain_local);
         }
         internal.clause.clear();
         self.binary_set.insert(key);
@@ -1394,7 +2026,24 @@ impl Closure {
         let _ = rhs_vec;
         if let Some(h) = self.find_and_lits(&rhs_sorted, None) {
             let h_lhs = self.gates[h].lhs;
-            if self.merge_literals(lhs, h_lhs) {
+            let merged = if self.lrat_mode() {
+                let mut pool = self.gate_pool(h);
+                if !base_clause.is_null() {
+                    pool.push((
+                        unsafe { (*base_clause).id },
+                        unsafe { (*base_clause).literals.clone() },
+                    ));
+                }
+                for p in self.lrat_chain_and_gate.iter() {
+                    if !p.clause.is_null() {
+                        pool.push((unsafe { (*p.clause).id }, unsafe { (*p.clause).literals.clone() }));
+                    }
+                }
+                self.merge_from_pool(lhs, h_lhs, &pool)
+            } else {
+                self.merge_literals(lhs, h_lhs)
+            };
+            if merged {
                 crate::LOG!("found merged literals");
                 let internal_ptr = self.internal;
                 unsafe { (*internal_ptr).stats.congruence_ands += 1 };
@@ -1953,7 +2602,18 @@ impl Closure {
         let _ = rhs_snapshot;
         if let Some(h) = self.find_xor_lits(&rhs_sorted, None) {
             let h_lhs = self.gates[h].lhs;
-            if self.merge_literals(h_lhs, lhs) {
+            let merged = if self.lrat_mode() {
+                let mut pool = self.gate_pool(h);
+                for p in glauses.iter() {
+                    if !p.clause.is_null() {
+                        pool.push((unsafe { (*p.clause).id }, unsafe { (*p.clause).literals.clone() }));
+                    }
+                }
+                self.merge_from_pool(h_lhs, lhs, &pool)
+            } else {
+                self.merge_literals(h_lhs, lhs)
+            };
+            if merged {
                 let internal_ptr = self.internal;
                 unsafe { (*internal_ptr).stats.congruence_xors += 1 };
             }
@@ -2291,7 +2951,17 @@ impl Closure {
         }
         if else_lit == then_lit {
             crate::LOG!("found trivial ITE gate");
-            if self.merge_literals(lhs_in, then_lit) {
+            let merged = if self.lrat_mode() {
+                let pool: Vec<(i64, Vec<i32>)> = clauses
+                    .iter()
+                    .filter(|p| !p.clause.is_null())
+                    .map(|p| (unsafe { (*p.clause).id }, unsafe { (*p.clause).literals.clone() }))
+                    .collect();
+                self.merge_from_pool(lhs_in, then_lit, &pool)
+            } else {
+                self.merge_literals(lhs_in, then_lit)
+            };
+            if merged {
                 let internal_ptr = self.internal;
                 unsafe { (*internal_ptr).stats.congruence_trite += 1 };
             }
@@ -2318,7 +2988,18 @@ impl Closure {
         self.check_ite_gate_implied_gate(&g.rhs.clone(), lhs);
         if let Some(h_idx) = h {
             let h_lhs = self.gates[h_idx].lhs;
-            if self.merge_literals(h_lhs, lhs) {
+            let merged = if self.lrat_mode() {
+                let mut pool = self.gate_pool(h_idx);
+                for p in g.pos_lhs_ids.iter() {
+                    if !p.clause.is_null() {
+                        pool.push((unsafe { (*p.clause).id }, unsafe { (*p.clause).literals.clone() }));
+                    }
+                }
+                self.merge_from_pool(h_lhs, lhs, &pool)
+            } else {
+                self.merge_literals(h_lhs, lhs)
+            };
+            if merged {
                 let internal_ptr = self.internal;
                 unsafe { (*internal_ptr).stats.congruence_ites += 1 };
                 crate::LOG!("found merged ITE literals");
@@ -2454,10 +3135,11 @@ impl Closure {
     }
 
     // Pairwise scan for an ITE gate with LHS 'pivot' over the
-    // ternary clauses connected in 'init_ite_gate_extraction'
-    // (replaces 'extract_ite_gates_of_literal' +
-    // 'find_conditional_equivalences' + 'merge_condeq').
-    pub fn extract_ite_gates_of_literal(&mut self, pivot: i32) {
+    // ternary clauses connected in 'init_ite_gate_extraction'.
+    // Retained as a helper; the driver below
+    // ('extract_ite_gates_of_literal') uses the ported
+    // conditional-equivalence search instead.
+    pub fn extract_ite_gates_of_literal_scan(&mut self, pivot: i32) {
         crate::LOG!("search for ITE for literal {}", pivot);
         {
             let internal_ptr = self.internal;
@@ -2537,6 +3219,37 @@ impl Closure {
         }
     }
 
+    // 'extract_ite_gates_of_literal' of the C++ code: conditional
+    // equivalences for 'lit' and '-lit', merged into ITE gates.
+    pub fn extract_ite_gates_of_literal(&mut self, lit: i32) {
+        crate::LOG!("search for ITE for literal {}", lit);
+        // Take the scratch arrays out (borrowck: the search takes
+        // '&mut self' plus the arrays).
+        let mut condbin0 = std::mem::take(&mut self.condbin[0]);
+        let mut condeq0 = std::mem::take(&mut self.condeq[0]);
+        let mut condbin1 = std::mem::take(&mut self.condbin[1]);
+        let mut condeq1 = std::mem::take(&mut self.condeq[1]);
+        self.find_conditional_equivalences(lit, &mut condbin0, &mut condeq0);
+        if !condeq0.is_empty() {
+            self.find_conditional_equivalences(-lit, &mut condbin1, &mut condeq1);
+            if !condeq1.is_empty() {
+                if lit < 0 {
+                    self.merge_condeq(-lit, &condeq0, &condeq1);
+                } else {
+                    self.merge_condeq(lit, &condeq1, &condeq0);
+                }
+            }
+        }
+        condbin0.clear();
+        condbin1.clear();
+        condeq0.clear();
+        condeq1.clear();
+        self.condbin[0] = condbin0;
+        self.condbin[1] = condbin1;
+        self.condeq[0] = condeq0;
+        self.condeq[1] = condeq1;
+    }
+
     pub fn extract_ite_gates_of_variable(&mut self, idx: i32) {
         let lit = idx;
         let not_lit = -idx;
@@ -2589,8 +3302,8 @@ impl Closure {
     /*--------------------------------------------------------------------*/
     // Conditional-equivalence helpers retained from the C++ code.
     // 'copy_conditional_equivalences' is ported faithfully; the
-    // search/merge drivers are replaced by the pairwise scan above
-    // (see the stubs at the end of this file).
+    // search/merge drivers are ported at the end of this file and
+    // used by 'extract_ite_gates_of_literal' below.
 
     pub fn copy_conditional_equivalences(&mut self, lit: i32, condbin: &mut LitImplications) {
         debug_assert!(condbin.is_empty());
@@ -2700,12 +3413,39 @@ impl Closure {
         crate::LOG!("adding unit {}", lit);
         internal.stats.congruence_units += 1;
         if v < 0 {
+            if self.lrat_mode() {
+                // Upstream: empty-clause chain is the unit clause
+                // for '-lit' followed by the chain deriving 'lit'.
+                let uid = self.unit_clause_id(-lit);
+                if uid != 0 {
+                    let mut chain = vec![uid];
+                    chain.extend_from_slice(&self.lrat_chain);
+                    internal.lrat_chain = chain;
+                }
+                self.lrat_chain.clear();
+            }
             internal.learn_empty_clause();
             return false;
         }
-        debug_assert!(internal.lrat_chain.is_empty());
-        internal.assign_unit(lit);
-        debug_assert!(self.lrat_chain.is_empty());
+        if self.lrat_mode() {
+            if self.lrat_chain.is_empty() {
+                // No derivation available: do not learn the unit
+                // without a proof (sound skip; undo the count).
+                internal.stats.congruence_units -= 1;
+                return false;
+            }
+            debug_assert!(internal.lrat_chain.is_empty());
+            std::mem::swap(&mut self.lrat_chain, &mut internal.lrat_chain);
+            let chain_snapshot = internal.lrat_chain.clone();
+            self.record_lrat(&[lit], &chain_snapshot);
+            internal.assign_unit(lit);
+            debug_assert!(self.lrat_chain.is_empty());
+            debug_assert!(internal.lrat_chain.is_empty());
+        } else {
+            debug_assert!(internal.lrat_chain.is_empty());
+            internal.assign_unit(lit);
+            debug_assert!(self.lrat_chain.is_empty());
+        }
         if !self.full_watching {
             // Defer: make sure the new trail literal is (re)processed
             // by the next full propagation.
@@ -2726,7 +3466,413 @@ impl Closure {
         if v > 0 {
             return false;
         }
-        self.learn_congruence_unit(lit);
+        if self.lrat_mode() {
+            // Build (and simulate) the derivation from the gate
+            // currently being evaluated; skip if none is found.
+            let gate_idx = match self.lrat_ctx_gate {
+                Some(g) => g,
+                None => return false,
+            };
+            let mut pool = self.gate_pool(gate_idx);
+            self.augment_pool(&mut pool, &[lit]);
+            match self.prove_unit_from_pool(&pool, lit) {
+                Some(chain) => {
+                    self.lrat_chain = chain;
+                    self.learn_congruence_unit(lit);
+                    true
+                }
+                None => false,
+            }
+        } else {
+            self.learn_congruence_unit(lit);
+            true
+        }
+    }
+
+    // Id of an existing non-garbage binary clause (a, b) in the
+    // clause database, if any (private LRAT helper).
+    pub fn real_binary_id(&self, a: i32, b: i32) -> Option<i64> {
+        let internal_ptr = self.internal;
+        let internal = unsafe { &*internal_ptr };
+        for &c in internal.clauses.iter() {
+            if unsafe { (*c).garbage } || unsafe { (*c).size } != 2 {
+                continue;
+            }
+            let lits = unsafe { (*c).literals.clone() };
+            if lits.len() >= 2 && lits[0] != lits[1]
+                && ((lits[0] == a && lits[1] == b) || (lits[0] == b && lits[1] == a))
+            {
+                return Some(unsafe { (*c).id });
+            }
+        }
+        None
+    }
+
+    // Derive 'target' from a single clause by representative
+    // rewriting and unit resolutions (private LRAT helper).
+    pub fn sim_derive(&self, start_id: i64, start_lits: &[i32], target: &[i32]) -> Option<Vec<i64>> {
+        let mut sim = ResSim::start(start_id, start_lits);
+        if !sim.is_valid() {
+            return None;
+        }
+        for &lit in start_lits.iter() {
+            let v = unsafe { (*self.internal).val(lit) };
+            if v < 0 {
+                let uid = self.unit_clause_id(-lit);
+                if uid == 0 || !sim.resolve(uid, &[-lit]) {
+                    return None;
+                }
+            } else if !self.sim_rewrite_lit(&mut sim, lit) {
+                return None;
+            }
+        }
+        let current = sim.resolvent().to_vec();
+        for lit in current.iter() {
+            if unsafe { (*self.internal).val(*lit) } < 0 {
+                let uid = self.unit_clause_id(-*lit);
+                if uid == 0 || !sim.resolve(uid, &[-*lit]) {
+                    return None;
+                }
+            }
+        }
+        if sim.set_eq(target) {
+            Some(sim.stored_chain())
+        } else {
+            None
+        }
+    }
+
+    // LRAT merge core: 'tmp_a' is '(-other, lit)' and 'tmp_b' is
+    // '(other, -lit)' (as sets of literals, with proof ids).  This
+    // is the analogue of upstream's 'really_merge_literals' with
+    // its two temporary equivalence clauses, but the equivalence
+    // of the representatives is derived by simulation/saturation
+    // instead of 'produce_lrat_chain_for_rewriting'.  Returns true
+    // iff a new representative equivalence was established.
+    pub fn really_merge_with_tmps(
+        &mut self,
+        lit: i32,
+        other: i32,
+        tmp_a: (i64, Vec<i32>),
+        tmp_b: (i64, Vec<i32>),
+    ) -> bool {
+        let repr_lit = self.find_representative_and_compress(lit, false);
+        let repr_other = self.find_representative_and_compress(other, false);
+        self.find_representative_and_compress(-lit, false);
+        self.find_representative_and_compress(-other, false);
+        if repr_lit == repr_other {
+            return false;
+        }
+        let internal_ptr = self.internal;
+        let (val_lit, val_other) = {
+            let internal = unsafe { &*internal_ptr };
+            (internal.val(lit), internal.val(other))
+        };
+        if val_lit != 0 && val_lit == val_other {
+            return false;
+        }
+        let mut pool: Vec<(i64, Vec<i32>)> = vec![tmp_a.clone(), tmp_b.clone()];
+        self.augment_pool(&mut pool, &[lit, other]);
+        // Clashing cases: derive the empty clause.
+        if lit == -other
+            || repr_lit == -repr_other
+            || (val_lit != 0 && val_other != 0)
+        {
+            if let Some(chain) = self.prove_from_pool(&pool, &[], 4) {
+                self.record_lrat(&[], &chain);
+                let internal = unsafe { &mut *internal_ptr };
+                internal.lrat_chain = chain;
+                internal.learn_empty_clause();
+            }
+            return false;
+        }
+        // One side assigned: derive the forced unit.
+        if val_lit != 0 || val_other != 0 {
+            let unit = if val_lit != 0 {
+                if val_lit < 0 { -other } else { other }
+            } else if val_other < 0 {
+                -lit
+            } else {
+                lit
+            };
+            if let Some(chain) = self.prove_unit_from_pool(&pool, unit) {
+                self.lrat_chain = chain;
+                self.learn_congruence_unit(unit);
+            }
+            return false;
+        }
+        // Both unassigned: derive the equivalence of the
+        // representatives.
+        let (smaller_repr, larger_repr) = if repr_lit.abs() > repr_other.abs() {
+            (repr_other, repr_lit)
+        } else {
+            (repr_lit, repr_other)
+        };
+        let r1 = vec![-larger_repr, smaller_repr];
+        let r2 = vec![larger_repr, -smaller_repr];
+        let chain1 = self
+            .sim_derive(tmp_a.0, &tmp_a.1, &r1)
+            .or_else(|| self.sim_derive(tmp_b.0, &tmp_b.1, &r1))
+            .or_else(|| self.prove_from_pool(&pool, &r1, 4));
+        let chain2 = self
+            .sim_derive(tmp_b.0, &tmp_b.1, &r2)
+            .or_else(|| self.sim_derive(tmp_a.0, &tmp_a.1, &r2))
+            .or_else(|| self.prove_from_pool(&pool, &r2, 4));
+        let (chain1, chain2) = match (chain1, chain2) {
+            (Some(c1), Some(c2)) => (c1, c2),
+            _ => return false,
+        };
+        let id1 = match self.real_binary_id(r1[0], r1[1]) {
+            Some(id) => id,
+            None => {
+                let internal = unsafe { &mut *internal_ptr };
+                internal.lrat_chain = chain1;
+                match self.add_binary_clause(r1[0], r1[1]) {
+                    Some(c) => unsafe { (*c).id },
+                    None => match self.real_binary_id(r1[0], r1[1]) {
+                        Some(id) => id,
+                        None => return false,
+                    },
+                }
+            }
+        };
+        let id2 = match self.real_binary_id(r2[0], r2[1]) {
+            Some(id) => id,
+            None => {
+                let internal = unsafe { &mut *internal_ptr };
+                internal.lrat_chain = chain2;
+                match self.add_binary_clause(r2[0], r2[1]) {
+                    Some(c) => unsafe { (*c).id },
+                    None => match self.real_binary_id(r2[0], r2[1]) {
+                        Some(id) => id,
+                        None => return false,
+                    },
+                }
+            }
+        };
+        {
+            let idx = self.vlit(larger_repr);
+            if idx < self.representant_id.len() {
+                self.representant_id[idx] = id1;
+            }
+            let idx = self.vlit(-larger_repr);
+            if idx < self.representant_id.len() {
+                self.representant_id[idx] = id2;
+            }
+        }
+        *self.representative(larger_repr) = smaller_repr;
+        *self.representative(-larger_repr) = -smaller_repr;
+        self.schedule_literal(larger_repr);
+        unsafe {
+            (*internal_ptr).stats.congruent += 1;
+        }
+        crate::LOG!("merge {} -> {} (lrat)", larger_repr, smaller_repr);
+        true
+    }
+
+    // Prove the two equivalence binaries for 'lit == other' from
+    // 'pool_in' (plus representative hops and units) by saturation,
+    // materialise them as temporary clauses, and merge the
+    // representatives (private LRAT helper).
+    pub fn merge_from_pool(
+        &mut self,
+        lit: i32,
+        other: i32,
+        pool_in: &[(i64, Vec<i32>)],
+    ) -> bool {
+        let repr_lit = self.find_representative_and_compress(lit, false);
+        let repr_other = self.find_representative_and_compress(other, false);
+        self.find_representative_and_compress(-lit, false);
+        self.find_representative_and_compress(-other, false);
+        if repr_lit == repr_other {
+            return false;
+        }
+        let mut pool: Vec<(i64, Vec<i32>)> = pool_in.to_vec();
+        self.augment_pool(&mut pool, &[lit, other]);
+        let max_size = pool
+            .iter()
+            .map(|(_, lits)| lits.len())
+            .max()
+            .unwrap_or(2)
+            .max(2);
+        let target_a = vec![-other, lit];
+        let target_b = vec![other, -lit];
+        let chain_a = match self.prove_from_pool(&pool, &target_a, max_size) {
+            Some(c) => c,
+            None => return false,
+        };
+        let chain_b = match self.prove_from_pool(&pool, &target_b, max_size) {
+            Some(c) => c,
+            None => return false,
+        };
+        // Materialise (or reuse) the temporary equivalence clauses.
+        let tmp_a: (i64, Vec<i32>) = if chain_a.len() == 1 {
+            let lits = self.antecedent_lits(chain_a[0]);
+            let mut s = lits.clone();
+            s.sort_by_key(|&l| (l.abs(), l < 0));
+            let mut t = target_a.clone();
+            t.sort_by_key(|&l| (l.abs(), l < 0));
+            if s == t {
+                (chain_a[0], target_a.clone())
+            } else {
+                let c = self.new_tmp_clause_lits(&target_a, &chain_a);
+                (unsafe { (*c).id }, target_a.clone())
+            }
+        } else {
+            let c = self.new_tmp_clause_lits(&target_a, &chain_a);
+            (unsafe { (*c).id }, target_a.clone())
+        };
+        let tmp_b: (i64, Vec<i32>) = if chain_b.len() == 1 {
+            let lits = self.antecedent_lits(chain_b[0]);
+            let mut s = lits.clone();
+            s.sort_by_key(|&l| (l.abs(), l < 0));
+            let mut t = target_b.clone();
+            t.sort_by_key(|&l| (l.abs(), l < 0));
+            if s == t {
+                (chain_b[0], target_b.clone())
+            } else {
+                let c = self.new_tmp_clause_lits(&target_b, &chain_b);
+                (unsafe { (*c).id }, target_b.clone())
+            }
+        } else {
+            let c = self.new_tmp_clause_lits(&target_b, &chain_b);
+            (unsafe { (*c).id }, target_b.clone())
+        };
+        self.really_merge_with_tmps(lit, other, tmp_a, tmp_b)
+    }
+
+    // LRAT version of 'merge_literals_from_clauses' (private
+    // helper): derive the representative equivalence binaries
+    // from the two given binary equivalence clauses.
+    pub fn merge_from_clauses_lrat(
+        &mut self,
+        lit: i32,
+        other: i32,
+        c1: *mut Clause,
+        c2: *mut Clause,
+        repr_lit: i32,
+        repr_other: i32,
+    ) -> bool {
+        let internal_ptr = self.internal;
+        let (val_lit, val_other) = {
+            let internal = unsafe { &*internal_ptr };
+            (internal.val(lit), internal.val(other))
+        };
+        let mut pool: Vec<(i64, Vec<i32>)> = vec![
+            (unsafe { (*c1).id }, unsafe { (*c1).literals.clone() }),
+            (unsafe { (*c2).id }, unsafe { (*c2).literals.clone() }),
+        ];
+        self.augment_pool(&mut pool, &[lit, other]);
+        if repr_lit == -repr_other || (val_lit != 0 && val_other != 0 && val_lit == -val_other) {
+            if let Some(chain) = self.prove_from_pool(&pool, &[], 4) {
+                self.record_lrat(&[], &chain);
+                let internal = unsafe { &mut *internal_ptr };
+                internal.lrat_chain = chain;
+                internal.learn_empty_clause();
+            }
+            return false;
+        }
+        if val_lit != 0 || val_other != 0 {
+            if val_lit != 0 && val_lit == val_other {
+                return false;
+            }
+            let unit = if val_lit != 0 {
+                if val_lit < 0 { -other } else { other }
+            } else if val_other < 0 {
+                -lit
+            } else {
+                lit
+            };
+            if let Some(chain) = self.prove_unit_from_pool(&pool, unit) {
+                self.lrat_chain = chain;
+                self.learn_congruence_unit(unit);
+            }
+            return false;
+        }
+        self.promote_clause(c1);
+        self.promote_clause(c2);
+        let (smaller_repr, larger_repr) = if repr_lit.abs() > repr_other.abs() {
+            (repr_other, repr_lit)
+        } else {
+            (repr_lit, repr_other)
+        };
+        // Resulting binaries and their representative ids (by
+        // containment: 'representative_id(larger)' is the clause
+        // '(-larger, smaller)').
+        let (id_a, id_b) = if lit == repr_lit && other == repr_other {
+            (unsafe { (*c1).id }, unsafe { (*c2).id })
+        } else {
+            let target_a = vec![repr_lit, -repr_other];
+            let target_b = vec![-repr_lit, repr_other];
+            let chain_a = self
+                .sim_derive(unsafe { (*c1).id }, &unsafe { (*c1).literals.clone() }, &target_a)
+                .or_else(|| self.sim_derive(unsafe { (*c2).id }, &unsafe { (*c2).literals.clone() }, &target_a))
+                .or_else(|| self.prove_from_pool(&pool, &target_a, 4));
+            let chain_b = self
+                .sim_derive(unsafe { (*c2).id }, &unsafe { (*c2).literals.clone() }, &target_b)
+                .or_else(|| self.sim_derive(unsafe { (*c1).id }, &unsafe { (*c1).literals.clone() }, &target_b))
+                .or_else(|| self.prove_from_pool(&pool, &target_b, 4));
+            let (chain_a, chain_b) = match (chain_a, chain_b) {
+                (Some(a), Some(b)) => (a, b),
+                _ => return false,
+            };
+            let ida = match self.real_binary_id(target_a[0], target_a[1]) {
+                Some(id) => id,
+                None => {
+                    let internal = unsafe { &mut *internal_ptr };
+                    internal.lrat_chain = chain_a;
+                    match self.add_binary_clause(target_a[0], target_a[1]) {
+                        Some(c) => unsafe { (*c).id },
+                        None => match self.real_binary_id(target_a[0], target_a[1]) {
+                            Some(id) => id,
+                            None => return false,
+                        },
+                    }
+                }
+            };
+            let idb = match self.real_binary_id(target_b[0], target_b[1]) {
+                Some(id) => id,
+                None => {
+                    let internal = unsafe { &mut *internal_ptr };
+                    internal.lrat_chain = chain_b;
+                    match self.add_binary_clause(target_b[0], target_b[1]) {
+                        Some(c) => unsafe { (*c).id },
+                        None => match self.real_binary_id(target_b[0], target_b[1]) {
+                            Some(id) => id,
+                            None => return false,
+                        },
+                    }
+                }
+            };
+            (ida, idb)
+        };
+        // 'id_a' is '(repr_lit, -repr_other)', 'id_b' is
+        // '(-repr_lit, repr_other)' (or c1/c2 in the unchanged
+        // case, with the same shapes).  Assign by containment.
+        let (rep_id_larger, rep_id_neg_larger) = if repr_lit == larger_repr {
+            // id_b contains '-larger' (= -repr_lit), id_a contains
+            // 'larger'... 'representative_id(larger)' needs the
+            // clause with '-larger': that is id_b.
+            (id_b, id_a)
+        } else {
+            (id_a, id_b)
+        };
+        {
+            let idx = self.vlit(larger_repr);
+            if idx < self.representant_id.len() {
+                self.representant_id[idx] = rep_id_larger;
+            }
+            let idx = self.vlit(-larger_repr);
+            if idx < self.representant_id.len() {
+                self.representant_id[idx] = rep_id_neg_larger;
+            }
+        }
+        *self.representative(larger_repr) = smaller_repr;
+        *self.representative(-larger_repr) = -smaller_repr;
+        self.schedule_literal(larger_repr);
+        unsafe {
+            (*internal_ptr).stats.congruent += 1;
+        }
         true
     }
 
@@ -2812,6 +3958,18 @@ impl Closure {
         let internal_ptr = self.internal;
         debug_assert!(!unsafe { (*internal_ptr).unsat });
         crate::LOG!("merging literals {} and {}", lit, other);
+        if self.lrat_mode() {
+            // Derive the equivalence from the gate currently being
+            // evaluated (set by 'evaluate_gate'); without such a
+            // gate there is no proof available here.
+            return match self.lrat_ctx_gate {
+                Some(g) => {
+                    let pool = self.gate_pool(g);
+                    self.merge_from_pool(lit, other, &pool)
+                }
+                None => false,
+            };
+        }
         let repr_lit = self.find_representative_and_compress(lit, false);
         let repr_other = self.find_representative_and_compress(other, false);
         self.find_representative_and_compress(-lit, false);
@@ -2848,6 +4006,12 @@ impl Closure {
             // literal merge.
             crate::LOG!("merging special AND case with both side < 0 (fallback)");
         }
+        if self.lrat_mode() {
+            let mut pool = self.gate_pool(g_idx);
+            let pool_h = self.gate_pool(h_idx);
+            pool.extend(pool_h);
+            return self.merge_from_pool(lit, other, &pool);
+        }
         // The C++ code first checks 'val(lit) == val(other)' and
         // representative equality; both are handled in
         // 'merge_literals'/'really_merge_literals'.
@@ -2880,6 +4044,9 @@ impl Closure {
         if repr_lit == repr_other {
             crate::LOG!("already merged {} and {}", lit, other);
             return false;
+        }
+        if self.lrat_mode() {
+            return self.merge_from_clauses_lrat(lit, other, c1, c2, repr_lit, repr_other);
         }
         if unsafe { (*internal_ptr).val(lit) } != 0 || unsafe { (*internal_ptr).val(other) } != 0 {
             // The C++ code asserts both literals are unassigned
@@ -2956,6 +4123,46 @@ impl Closure {
                         let other = w.blit;
                         if self.marked_val(-other) != 0 {
                             crate::LOG!(w.clause, "binary clauses give unit {}", lit);
+                            if self.lrat_mode() {
+                                // Resolve the two binary clauses
+                                // '(lit other)' and '(lit -other)'.
+                                let c_other = self.marked_mu1(-other).clause;
+                                let chain =
+                                    if c_other.is_null() || w.clause.is_null() {
+                                        None
+                                    } else {
+                                        let mut sim = ResSim::start(
+                                            unsafe { (*c_other).id },
+                                            &unsafe { (*c_other).literals.clone() },
+                                        );
+                                        if sim.resolve(
+                                            unsafe { (*w.clause).id },
+                                            &unsafe { (*w.clause).literals.clone() },
+                                        ) && sim.set_eq(&[lit])
+                                        {
+                                            Some(sim.stored_chain())
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                match chain {
+                                    Some(chain) => {
+                                        units_found += 1;
+                                        self.lrat_chain = chain;
+                                        self.learn_congruence_unit(lit);
+                                        let failed =
+                                            unsafe { (*self.internal).unsat };
+                                        self.unmark_all();
+                                        if failed {
+                                            return;
+                                        }
+                                        learned = true;
+                                        restart = true;
+                                        break;
+                                    }
+                                    None => continue,
+                                }
+                            }
                             units_found += 1;
                             self.learn_congruence_unit(lit);
                             let failed = unsafe { (*self.internal).unsat };
@@ -3228,6 +4435,27 @@ impl Closure {
         if vars.contains(&eff.abs()) {
             if vars.len() == 1 && eff < 0 {
                 // '-x = x' is unsatisfiable.
+                if self.lrat_mode() {
+                    let gate_idx = match self.lrat_ctx_gate {
+                        Some(g) => g,
+                        None => return false,
+                    };
+                    let mut pool = self.gate_pool(gate_idx);
+                    self.augment_pool(&mut pool, &[eff]);
+                    return match self.prove_from_pool(&pool, &[], 6) {
+                        Some(chain) => {
+                            self.record_lrat(&[], &chain);
+                            let internal_ptr = self.internal;
+                            let internal = unsafe { &mut *internal_ptr };
+                            internal.lrat_chain = chain;
+                            if !internal.unsat {
+                                internal.learn_empty_clause();
+                            }
+                            true
+                        }
+                        None => false,
+                    };
+                }
                 let internal_ptr = self.internal;
                 let internal = unsafe { &mut *internal_ptr };
                 if !internal.unsat {
@@ -3303,16 +4531,20 @@ impl Closure {
             let g = &self.gates[gate_idx];
             (g.lhs, g.tag, g.rhs.clone())
         };
-        let mapped_lhs = self.find_representative_and_compress_no_proofs(lhs);
+        let mapped_lhs = self.map_rep(lhs);
         let mut mapped_rhs: Vec<i32> = Vec::with_capacity(rhs_stored.len());
         for lit in rhs_stored.iter() {
-            mapped_rhs.push(self.find_representative_and_compress_no_proofs(*lit));
+            mapped_rhs.push(self.map_rep(*lit));
         }
         let counters_before = {
             let internal_ptr = self.internal;
             let internal = unsafe { &*internal_ptr };
             internal.stats.congruence_units + internal.stats.congruent
         };
+        let saved_ctx = self.lrat_ctx_gate;
+        if self.lrat_mode() {
+            self.lrat_ctx_gate = Some(gate_idx);
+        }
         let changed_by_kind = match tag {
             CongruenceGateType::AndGate => {
                 if self.skip_and_gate(gate_idx) {
@@ -3330,6 +4562,7 @@ impl Closure {
             }
             CongruenceGateType::IteGate => self.evaluate_ite_gate(mapped_lhs, &mapped_rhs),
         };
+        self.lrat_ctx_gate = saved_ctx;
         let counters_after = {
             let internal_ptr = self.internal;
             let internal = unsafe { &*internal_ptr };
@@ -3381,7 +4614,7 @@ impl Closure {
     // the C++ code, applied here after representative mapping).
     pub fn merge_duplicate_gates(&mut self) -> bool {
         let mut changed = false;
-        let mut seen: HashMap<(i32, Vec<i32>), i32> = HashMap::new();
+        let mut seen: HashMap<(i32, Vec<i32>), (i32, usize)> = HashMap::new();
         let ngates = self.gates.len();
         for gate_idx in 0..ngates {
             if unsafe { (*self.internal).unsat } {
@@ -3394,10 +4627,10 @@ impl Closure {
                 let g = &self.gates[gate_idx];
                 (g.lhs, g.tag, g.rhs.clone())
             };
-            let mapped_lhs = self.find_representative_and_compress_no_proofs(lhs);
+            let mapped_lhs = self.map_rep(lhs);
             let mut mapped_rhs: Vec<i32> = Vec::with_capacity(rhs_stored.len());
             for lit in rhs_stored.iter() {
-                mapped_rhs.push(self.find_representative_and_compress_no_proofs(*lit));
+                mapped_rhs.push(self.map_rep(*lit));
             }
             let (key_lhs, key_rhs): (i32, Vec<i32>) = match tag {
                 CongruenceGateType::AndGate => {
@@ -3421,16 +4654,24 @@ impl Closure {
                 }
             };
             let key = (tag as i32, key_rhs);
-            match seen.get(&key) {
-                Some(&existing_lhs) => {
+            match seen.get(&key).copied() {
+                Some((existing_lhs, existing_idx)) => {
                     if existing_lhs != key_lhs {
-                        if self.merge_literals(key_lhs, existing_lhs) {
+                        let merged = if self.lrat_mode() {
+                            let mut pool = self.gate_pool(gate_idx);
+                            let pool_h = self.gate_pool(existing_idx);
+                            pool.extend(pool_h);
+                            self.merge_from_pool(key_lhs, existing_lhs, &pool)
+                        } else {
+                            self.merge_literals(key_lhs, existing_lhs)
+                        };
+                        if merged {
                             changed = true;
                         }
                     }
                 }
                 None => {
-                    seen.insert(key, key_lhs);
+                    seen.insert(key, (key_lhs, gate_idx));
                 }
             }
         }
@@ -3546,7 +4787,7 @@ impl Closure {
         }
         let mut found_new_unit = false;
         // Map normalized AND right-hand sides to their LHS.
-        let mut and_map: HashMap<Vec<i32>, i32> = HashMap::new();
+        let mut and_map: HashMap<Vec<i32>, (i32, usize)> = HashMap::new();
         let ngates = self.gates.len();
         for gate_idx in 0..ngates {
             if self.gates[gate_idx].garbage
@@ -3558,13 +4799,13 @@ impl Closure {
                 let g = &self.gates[gate_idx];
                 (g.lhs, g.rhs.clone())
             };
-            let mapped_lhs = self.find_representative_and_compress_no_proofs(lhs);
+            let mapped_lhs = self.map_rep(lhs);
             let mut mapped_rhs: Vec<i32> = Vec::with_capacity(rhs_stored.len());
             for lit in rhs_stored.iter() {
-                mapped_rhs.push(self.find_representative_and_compress_no_proofs(*lit));
+                mapped_rhs.push(self.map_rep(*lit));
             }
             if let Some(kept) = self.normalized_and_lits(mapped_lhs, &mapped_rhs) {
-                and_map.entry(kept).or_insert(mapped_lhs);
+                and_map.entry(kept).or_insert((mapped_lhs, gate_idx));
             }
         }
         if and_map.is_empty() {
@@ -3587,8 +4828,8 @@ impl Closure {
                 continue;
             }
             let mut rhs_pair = [
-                self.find_representative_and_compress_no_proofs(-lits[0]),
-                self.find_representative_and_compress_no_proofs(-lits[1]),
+                self.map_rep(-lits[0]),
+                self.map_rep(-lits[1]),
             ];
             if rhs_pair[0] == -rhs_pair[1] {
                 continue; // tautological after rewriting
@@ -3603,12 +4844,32 @@ impl Closure {
                 continue;
             }
             self.sort_literals_by_var(&mut rhs_pair);
-            if let Some(&glhs) = and_map.get(&rhs_pair.to_vec()) {
+            if let Some(&(glhs, gate_idx)) = and_map.get(&rhs_pair.to_vec()) {
                 let glhs_val = unsafe { (*self.internal).val(glhs) };
                 if glhs_val < 0 {
                     continue;
                 }
                 crate::LOG!(c, "binary clause as dummy AND gate forces {}", -glhs);
+                // In LRAT mode also include the binary clause in
+                // the proof pool by way of the gate context: the
+                // unit derivation is over the AND gate enlarged
+                // with this clause, handled by temporarily
+                // extending the ctx gate pool in
+                // 'learn_unit_if_new' via a synthetic context.
+                let saved_ctx = self.lrat_ctx_gate;
+                if self.lrat_mode() {
+                    self.lrat_ctx_gate = Some(gate_idx);
+                    if let Some(chain) = self.prove_dummy_and_unit(c, gate_idx, -glhs) {
+                        self.lrat_chain = chain;
+                        self.lrat_ctx_gate = saved_ctx;
+                        self.learn_congruence_unit(-glhs);
+                        unsafe { (*self.internal).stats.congruence_dummy_ands += 1 };
+                        found_new_unit = true;
+                        continue;
+                    }
+                    self.lrat_ctx_gate = saved_ctx;
+                    continue;
+                }
                 if self.learn_unit_if_new(-glhs) {
                     let internal_ptr = self.internal;
                     unsafe { (*internal_ptr).stats.congruence_dummy_ands += 1 };
@@ -3823,10 +5084,28 @@ impl Closure {
         self.glargecounts.clear();
         self.gnew_largecounts.clear();
         self.schedule.clear();
-        // Temporary LRAT clauses ('extra_clauses') are only created
-        // in LRAT mode, which is excluded at 'extract_gates' entry.
-        // TODO(lrat): delete them through the proof there.
-        debug_assert!(self.extra_clauses.is_empty());
+        self.lrat_ctx_gate = None;
+        // Temporary LRAT clauses are deleted through the proof
+        // and freed here (they were only created in LRAT mode).
+        if self.lrat_mode() || !self.extra_clauses.is_empty() {
+            let internal_ptr = self.internal;
+            let proof_nonzero = unsafe { (*internal_ptr).proof != 0 };
+            let extras = std::mem::take(&mut self.extra_clauses);
+            for c in extras.iter() {
+                let c = *c;
+                if c.is_null() {
+                    continue;
+                }
+                if proof_nonzero {
+                    let proof = unsafe { (*internal_ptr).proof }
+                        as *mut crate::proof::Proof;
+                    let id = unsafe { (*c).id };
+                    let lits = unsafe { (*c).literals.clone() };
+                    unsafe { (*proof).delete_clause(id, false, &lits) };
+                }
+                unsafe { drop(Box::from_raw(c)) };
+            }
+        }
         self.extra_clauses.clear();
     }
 
@@ -3881,13 +5160,14 @@ impl Internal {
             );
             return false;
         }
-        // This port does not yet produce LRAT (or DRAT) proofs for
-        // congruence derivations: skip the technique soundly in
-        // proof-producing mode instead of learning clauses without
-        // a proof.  TODO(lrat): port the proof production in
-        // 'congruence.cpp' and remove this bail-out.
-        if self.lrat || self.proof != 0 {
-            crate::LOG!("skipping congruence in LRAT/proof mode (not ported yet)");
+        // LRAT (and FRAT) proof production is ported (see the file
+        // header): congruence runs and every learned unit/binary
+        // is accompanied by a simulation-verified LRAT chain.
+        // Pure DRAT mode (proof tracing without LRAT/FRAT) still
+        // skips the technique, as upstream's DRAT-only proof-chain
+        // production is only partially ported.
+        if self.proof != 0 && !self.lrat && !self.frat {
+            crate::LOG!("skipping congruence in DRAT-only proof mode (not ported yet)");
             return false;
         }
         // 'congruencebinary' is already doing it (and more actually).
@@ -3944,10 +5224,6 @@ impl Internal {
                     let propagated = closure.propagate_units_and_equivalences();
                     debug_assert!(self.unsat || closure.chain.is_empty());
                     if !self.unsat && propagated > 0 && !self.terminated_asynchronously() {
-                        // TODO(congruence): 'forward_subsume_matching_clauses'
-                        // is stubbed below; the clauses it would
-                        // subsume are left to the caller's
-                        // 'decompose'/'subsume' phases.
                         closure.forward_subsume_matching_clauses();
                     }
                 }
@@ -4003,35 +5279,86 @@ impl Internal {
 // LRAT proof production, proof-chain handling, debug checks and the
 // conditional-equivalence ITE search drivers.
 //
-// Everything in this section is stubbed with TODOs: 'extract_gates'
-// returns early in LRAT/proof mode (see 'Internal::extract_gates'),
-// so none of these functions is reachable there, and the non-LRAT
-// paths above do not call them.  They are retained at function
-// granularity so that the remaining C++ machinery is visible and
-// can be ported incrementally.  No stub silently changes the
-// clause database: they either do nothing or return the neutral
-// value documented at each function.
+// Representative-id chains, temporary clauses, clause rewriting
+// for proofs and the proof-chain helpers are ported below (the
+// semantic evaluator's derivations mostly use the simulation
+// helpers near the top of this file instead).  The remaining
+// eager-rewriting merge producers are retained as documented
+// stubs (see the file header).
 
 impl Closure {
     /*--------------------------------------------------------------------*/
     // Representative LRAT ids ('find_representative_lrat' and friends)
 
-    pub fn produce_representative_lrat(&mut self, _lit: i32) {
-        // TODO(lrat): collect the representative-id chain for 'lit'.
+    // 'produce_representative_lrat' of the C++ code: collect the
+    // representative hop ids along the path from 'lit' to its root
+    // into 'self.lrat_chain' (in path order).
+    pub fn produce_representative_lrat(&mut self, lit: i32) {
+        if !self.lrat_mode() {
+            return;
+        }
+        debug_assert!(self.lrat_chain.is_empty());
+        let mut res = lit;
+        let mut nxt = lit;
+        debug_assert!(nxt != self.representative_val(nxt));
+        loop {
+            res = nxt;
+            nxt = self.representative_val(nxt);
+            if nxt != res {
+                let id = self.representative_id_val(res);
+                self.lrat_chain.push(id);
+            }
+            if nxt == res {
+                break;
+            }
+        }
     }
 
-    pub fn produce_eager_representative_lrat(&mut self, _lit: i32) {
-        // TODO(lrat): collect the eager representative-id chain.
+    pub fn produce_eager_representative_lrat(&mut self, lit: i32) {
+        if !self.lrat_mode() {
+            return;
+        }
+        debug_assert!(self.lrat_chain.is_empty());
+        let mut res = lit;
+        let mut nxt = lit;
+        debug_assert!(nxt != self.eager_representative_val(nxt));
+        loop {
+            res = nxt;
+            nxt = self.eager_representative_val(nxt);
+            if nxt != res {
+                let id = self.eager_representative_id_val(res);
+                self.lrat_chain.push(id);
+            }
+            if nxt == res {
+                break;
+            }
+        }
     }
 
-    pub fn find_representative_lrat(&mut self, _lit: i32) -> i64 {
-        // TODO(lrat): return the compressed representative clause id.
-        0
+    // Id of the (compressed) representative clause '(-lit, rep)'.
+    // Compresses first (as upstream callers guarantee); 0 if there
+    // is no such clause (in particular when 'lit' is a root).
+    pub fn find_representative_lrat(&mut self, lit: i32) -> i64 {
+        if !self.lrat_mode() {
+            return 0;
+        }
+        self.find_representative_and_compress(lit, false);
+        if self.representative_val(lit) == lit {
+            0
+        } else {
+            self.representative_id_val(lit)
+        }
     }
 
-    pub fn find_eager_representative_lrat(&mut self, _lit: i32) -> i64 {
-        // TODO(lrat): return the eager representative clause id.
-        0
+    pub fn find_eager_representative_lrat(&mut self, lit: i32) -> i64 {
+        if !self.lrat_mode() {
+            return 0;
+        }
+        if self.eager_representative_val(lit) == lit {
+            0
+        } else {
+            self.eager_representative_id_val(lit)
+        }
     }
 
     pub fn push_lrat_unit(&mut self, lit: i32) {
@@ -4065,81 +5392,398 @@ impl Closure {
         }
     }
 
-    pub fn push_id_on_chain_rewrite(_chain: &mut Vec<i64>, _rewrite: &Rewrite, _lit: i32) {
-        // TODO(lrat): push the rewrite reason ids for 'lit'.
+    pub fn push_id_on_chain_rewrite(chain: &mut Vec<i64>, rewrite: &Rewrite, lit: i32) {
+        debug_assert_eq!(lit.abs(), rewrite.src.abs());
+        chain.push(if lit == rewrite.src { rewrite.id1 } else { rewrite.id2 });
     }
 
+    // 'produce_lrat_chain_for_rewriting' of the C++ code (ported;
+    // note the semantic evaluator above does not rely on it, it
+    // builds its chains by simulation instead): extend 'chain'
+    // with unit ids, then the clause id (before or after the
+    // rewriting ids depending on 'flag'), then the rewriting ids.
     pub fn produce_lrat_chain_for_rewriting(
         &mut self,
-        _c: *mut Clause,
-        _rewrite1: Rewrite,
-        _chain: &mut Vec<i64>,
-        _flag: bool,
-        _rewrite2: Rewrite,
-        _except_lhs: i32,
-        _except_lhs2: i32,
+        c: *mut Clause,
+        rewrite1: Rewrite,
+        chain: &mut Vec<i64>,
+        flag: bool,
+        rewrite2: Rewrite,
+        except_lhs: i32,
+        except_lhs2: i32,
     ) {
-        // TODO(lrat): extend 'chain' with the rewriting reasons.
+        if c.is_null() {
+            return;
+        }
+        let mut units: Vec<i64> = Vec::new();
+        let mut rewriting: Vec<i64> = Vec::new();
+        let clits = unsafe { (*c).literals.clone() };
+        for other in clits.iter() {
+            let other = *other;
+            if other == except_lhs || other == -except_lhs {
+                continue;
+            }
+            if other == except_lhs2 || other == -except_lhs2 {
+                continue;
+            }
+            let v = unsafe { (*self.internal).val(other) };
+            if v < 0 {
+                let id = self.unit_clause_id(-other);
+                if id != 0 {
+                    units.push(id);
+                }
+            } else if other == rewrite1.src && rewrite1.id1 != 0 {
+                Self::push_id_on_chain_rewrite(&mut rewriting, &rewrite1, other);
+            } else if other == -rewrite1.src && rewrite1.id2 != 0 {
+                Self::push_id_on_chain_rewrite(&mut rewriting, &rewrite1, other);
+            } else if other == rewrite2.src && rewrite2.id1 != 0 {
+                Self::push_id_on_chain_rewrite(&mut rewriting, &rewrite2, other);
+            } else if other == -rewrite2.src && rewrite2.id2 != 0 {
+                Self::push_id_on_chain_rewrite(&mut rewriting, &rewrite2, other);
+            } else if other != self.find_eager_representative_and_compress(other) {
+                let id = self.find_eager_representative_lrat(other);
+                if id != 0 {
+                    rewriting.push(id);
+                }
+            }
+        }
+        for id in units.iter() {
+            chain.push(*id);
+        }
+        if !flag {
+            chain.push(unsafe { (*c).id });
+        }
+        for id in rewriting.iter() {
+            if !chain.contains(id) {
+                chain.push(*id);
+            }
+        }
+        if flag {
+            chain.push(unsafe { (*c).id });
+        }
     }
 
     /*--------------------------------------------------------------------*/
     // Clause rewriting for proofs (unused by evaluation above)
 
-    pub fn rewrite_clause(&mut self, _c: *mut Clause, _except_lhs: i32, _remove_units: bool) -> Option<*mut Clause> {
-        // TODO(lrat): rewrite the clause by eager representatives.
-        None
+    // Rewrite a clause by the (lazy) representatives, removing
+    // falsified literals through their unit clauses unless
+    // 'remove_units' is false, excepting 'except_lhs' (and its
+    // negation).  Adaptation of upstream 'rewrite_clause' (which
+    // uses the eager representatives): on a change a temporary
+    // clause with the rewritten literals is created and returned;
+    // the original clause is returned when unchanged or when the
+    // result is a unit (upstream leaves the chain in
+    // 'lrat_chain' then; here the caller's 'lrat_chain' is always
+    // restored and the derivation is in the returned temporary /
+    // proof).  Returns None for tautologies/satisfied clauses.
+    pub fn rewrite_clause(&mut self, c: *mut Clause, except_lhs: i32, remove_units: bool) -> Option<*mut Clause> {
+        if c.is_null() {
+            return None;
+        }
+        let saved_chain = std::mem::take(&mut self.lrat_chain);
+        let clits = unsafe { (*c).literals.clone() };
+        let cid = unsafe { (*c).id };
+        let mut sim = ResSim::start(cid, &clits);
+        let mut ok = sim.is_valid();
+        if ok && remove_units {
+            for &lit in clits.iter() {
+                if lit == except_lhs || lit == -except_lhs {
+                    continue;
+                }
+                if unsafe { (*self.internal).val(lit) } > 0 {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            for &lit in clits.iter() {
+                if lit == except_lhs || lit == -except_lhs {
+                    continue;
+                }
+                let v = unsafe { (*self.internal).val(lit) };
+                if v < 0 && remove_units {
+                    let uid = self.unit_clause_id(-lit);
+                    if uid == 0 || !sim.resolve(uid, &[-lit]) {
+                        ok = false;
+                        break;
+                    }
+                } else if !self.sim_rewrite_lit(&mut sim, lit) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && remove_units {
+            let current = sim.resolvent().to_vec();
+            for lit in current.iter() {
+                if *lit == except_lhs || *lit == -except_lhs {
+                    continue;
+                }
+                if unsafe { (*self.internal).val(*lit) } < 0 {
+                    let uid = self.unit_clause_id(-*lit);
+                    if uid == 0 || !sim.resolve(uid, &[-*lit]) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        self.lrat_chain = saved_chain;
+        if !ok {
+            return None;
+        }
+        let final_lits = sim.resolvent().to_vec();
+        if final_lits.is_empty() {
+            return None;
+        }
+        let unchanged = final_lits.len() == clits.len()
+            && final_lits.iter().all(|l| clits.contains(l));
+        if unchanged || final_lits.len() == 1 {
+            return Some(c);
+        }
+        let chain = sim.stored_chain();
+        let tmp = self.new_tmp_clause_lits(&final_lits, &chain);
+        Some(tmp)
     }
 
-    pub fn rewrite_clauses(&mut self, _lits: &mut Vec<LitClausePair>, _except_lhs: i32) {
-        // TODO(lrat): rewrite each clause in place.
+    pub fn rewrite_clauses(&mut self, lits: &mut Vec<LitClausePair>, except_lhs: i32) {
+        for pair in lits.iter_mut() {
+            if pair.clause.is_null() {
+                continue;
+            }
+            match self.rewrite_clause(pair.clause, except_lhs, true) {
+                Some(nc) => pair.clause = nc,
+                None => pair.clause = std::ptr::null_mut(),
+            }
+            if pair.current_lit != 0 {
+                pair.current_lit = self.find_eager_representative(pair.current_lit);
+            }
+        }
     }
 
-    pub fn rewrite_clause_to_clause_vector(&mut self, _c: *mut Clause, _except: i32) {
-        // TODO(lrat): write the rewritten clause into 'self.clause'.
+    // Write the rewritten clause into 'self.clause' and its
+    // derivation chain into 'self.lrat_chain' (upstream
+    // 'rewrite_clause_to_clause_vector', lazy-representative
+    // adaptation).
+    pub fn rewrite_clause_to_clause_vector(&mut self, c: *mut Clause, except: i32) {
+        self.clause.clear();
+        self.lrat_chain.clear();
+        if c.is_null() {
+            return;
+        }
+        let clits = unsafe { (*c).literals.clone() };
+        let cid = unsafe { (*c).id };
+        let mut sim = ResSim::start(cid, &clits);
+        let mut ok = sim.is_valid();
+        if ok {
+            for &lit in clits.iter() {
+                if lit == except || lit == -except {
+                    continue;
+                }
+                let v = unsafe { (*self.internal).val(lit) };
+                if v > 0 {
+                    ok = false;
+                    break;
+                }
+                if v < 0 {
+                    let uid = self.unit_clause_id(-lit);
+                    if uid == 0 || !sim.resolve(uid, &[-lit]) {
+                        ok = false;
+                        break;
+                    }
+                } else if !self.sim_rewrite_lit(&mut sim, lit) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            let current = sim.resolvent().to_vec();
+            for lit in current.iter() {
+                if *lit == except || *lit == -except {
+                    continue;
+                }
+                if unsafe { (*self.internal).val(*lit) } < 0 {
+                    let uid = self.unit_clause_id(-*lit);
+                    if uid == 0 || !sim.resolve(uid, &[-*lit]) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if ok {
+            self.clause = sim.resolvent().to_vec();
+            self.lrat_chain = sim.stored_chain();
+        }
     }
 
-    pub fn rewrite_clauses_and_clean(&mut self, _lits: &mut Vec<LitClausePair>, _except_lhs: i32) {
-        // TODO(lrat): rewrite and drop tautological clauses.
+    pub fn rewrite_clauses_and_clean(&mut self, lits: &mut Vec<LitClausePair>, except_lhs: i32) {
+        let mut kept: Vec<LitClausePair> = Vec::new();
+        for mut pair in lits.drain(..) {
+            if pair.clause.is_null() {
+                continue;
+            }
+            match self.rewrite_clause(pair.clause, except_lhs, true) {
+                Some(nc) => {
+                    pair.clause = nc;
+                    kept.push(pair);
+                }
+                None => continue,
+            }
+        }
+        *lits = kept;
     }
 
-    pub fn rewrite_clauses_and_clean_optional(&mut self, _opt: &mut MyDummyOptional, _except_lhs: i32) {
-        // TODO(lrat): rewrite the optional clause and clean it.
+    pub fn rewrite_clauses_and_clean_optional(&mut self, opt: &mut MyDummyOptional, except_lhs: i32) {
+        if !opt.is_present() || opt.content.clause.is_null() {
+            return;
+        }
+        match self.rewrite_clause(opt.content.clause, except_lhs, true) {
+            Some(nc) => opt.content.clause = nc,
+            None => opt.reset(),
+        }
     }
 
-    pub fn new_tmp_clause(&mut self, _clause: &mut Vec<i32>) -> *mut Clause {
-        // TODO(lrat): allocate a temporary clause owned by the closure.
-        std::ptr::null_mut()
+    // Upstream 'new_tmp_clause': allocate a temporary clause with
+    // the literals in 'clause', deriving it from 'self.lrat_chain'.
+    pub fn new_tmp_clause(&mut self, clause: &mut Vec<i32>) -> *mut Clause {
+        let chain = std::mem::take(&mut self.lrat_chain);
+        self.new_tmp_clause_lits(clause, &chain)
     }
 
     pub fn maybe_promote_tmp_binary_clause(&mut self, c: *mut Clause) -> Option<*mut Clause> {
-        // Without LRAT there are no temporary clauses; identity.
+        if c.is_null() {
+            return Some(c);
+        }
+        let lits = unsafe { (*c).literals.clone() };
+        if lits.len() != 2 {
+            return Some(c);
+        }
+        let internal_ptr = self.internal;
+        let (v0, v1) = {
+            let internal = unsafe { &*internal_ptr };
+            (internal.val(lits[0]), internal.val(lits[1]))
+        };
+        if v0 != 0 || v1 != 0 {
+            return Some(c);
+        }
+        // Already a real clause?
+        if let Some(id) = self.real_binary_id(lits[0], lits[1]) {
+            let internal = unsafe { &*internal_ptr };
+            for &dc in internal.clauses.iter() {
+                if unsafe { (*dc).id } == id {
+                    return Some(dc);
+                }
+            }
+            return Some(c);
+        }
+        let chain = vec![unsafe { (*c).id }];
+        {
+            let internal = unsafe { &mut *internal_ptr };
+            internal.lrat_chain = chain;
+        }
+        match self.add_binary_clause(lits[0], lits[1]) {
+            Some(rc) => Some(rc),
+            None => match self.real_binary_id(lits[0], lits[1]) {
+                Some(id) => {
+                    let internal = unsafe { &*internal_ptr };
+                    for &dc in internal.clauses.iter() {
+                        if unsafe { (*dc).id } == id {
+                            return Some(dc);
+                        }
+                    }
+                    Some(c)
+                }
+                None => Some(c),
+            },
+        }
+    }
+
+    pub fn check_not_tmp_binary_clause(&mut self, c: *mut Clause) {
+        debug_assert!(!c.is_null());
+        debug_assert_eq!(unsafe { (*c).size }, 2);
+        debug_assert!(!self.extra_clauses.contains(&c));
+    }
+
+    // Learn a temporary binary clause for proofs, deriving it
+    // from 'self.lrat_chain' (upstream 'add_tmp_binary_clause').
+    pub fn add_tmp_binary_clause(&mut self, a: i32, b: i32) -> Option<*mut Clause> {
+        if a == -b || a == 0 || b == 0 {
+            return None;
+        }
+        if unsafe { (*self.internal).unsat } {
+            return None;
+        }
+        let chain = std::mem::take(&mut self.lrat_chain);
+        debug_assert!(!chain.is_empty() || !self.lrat_mode());
+        let c = self.new_tmp_clause_lits(&[a, b], &chain);
         Some(c)
-    }
-
-    pub fn check_not_tmp_binary_clause(&mut self, _c: *mut Clause) {
-        // TODO(lrat): debug check that 'c' is not a temporary clause.
-    }
-
-    pub fn add_tmp_binary_clause(&mut self, _a: i32, _b: i32) -> Option<*mut Clause> {
-        // TODO(lrat): learn a temporary binary clause for proofs.
-        None
     }
 
     /*--------------------------------------------------------------------*/
     // Proof chains (DRAT/LRAT production for merges)
 
-    pub fn check_and_add_to_proof_chain(&mut self, _clause: &mut Vec<i32>) -> i64 {
-        // TODO(lrat): add a derived clause to the proof.
-        0
+    // Ported from upstream: allocate a fresh proof id for
+    // 'clause' (deduped by the caller), derived from
+    // 'self.lrat_chain', which is consumed.  No clause object is
+    // created (upstream proof-chain clauses are id-only).
+    pub fn check_and_add_to_proof_chain(&mut self, clause: &mut Vec<i32>) -> i64 {
+        let internal_ptr = self.internal;
+        let internal = unsafe { &mut *internal_ptr };
+        internal.clause_id += 1;
+        let id = internal.clause_id;
+        if internal.proof != 0 {
+            let chain = std::mem::take(&mut self.lrat_chain);
+            self.record_lrat(clause, &chain);
+            let proof = internal.proof as *mut crate::proof::Proof;
+            unsafe { (*proof).add_derived_clause_literals(id, true, clause, &chain) };
+        }
+        id
     }
 
+    // Ported from upstream: dedupe 'unsimplified' (tautologies
+    // yield 0), then either delete 'delete_id' through the proof
+    // or add the clause to the proof chain and record it in
+    // 'self.chain' for 'delete_proof_chain'.
     pub fn simplify_and_add_to_proof_chain(
         &mut self,
-        _unsimplified: &mut Vec<i32>,
-        _delete_id: i64,
+        unsimplified: &mut Vec<i32>,
+        delete_id: i64,
     ) -> i64 {
-        // TODO(lrat): simplify markers, then add to the proof chain.
-        0
+        let mut clause: Vec<i32> = Vec::new();
+        let mut trivial = false;
+        for &lit in unsimplified.iter() {
+            if clause.contains(&-lit) {
+                trivial = true;
+                break;
+            }
+            if !clause.contains(&lit) {
+                clause.push(lit);
+            }
+        }
+        let mut id = 0i64;
+        if !trivial {
+            if delete_id != 0 {
+                let internal_ptr = self.internal;
+                let internal = unsafe { &*internal_ptr };
+                if internal.proof != 0 {
+                    let proof = internal.proof as *mut crate::proof::Proof;
+                    unsafe { (*proof).delete_clause(delete_id, true, &clause) };
+                }
+                self.lrat_chain.clear();
+            } else {
+                let mut cl = clause.clone();
+                id = self.check_and_add_to_proof_chain(&mut cl);
+                debug_assert!(id > 0);
+                self.add_clause_to_chain(clause, id);
+            }
+        } else {
+            self.lrat_chain.clear();
+        }
+        id
     }
 
     pub fn add_clause_to_chain(&mut self, unsimplified: Vec<i32>, id: i64) {
@@ -4152,10 +5796,31 @@ impl Closure {
         self.chain.push(0);
     }
 
+    // Emit deletions (through the proof) for the proof-chain
+    // clauses recorded by 'add_clause_to_chain' and clear the
+    // chain.  Temporary clauses created by 'new_tmp_clause_lits'
+    // are deleted centrally in 'reset_closure' instead, as they
+    // may still be referenced by later derivations of this run.
     pub fn delete_proof_chain(&mut self) {
-        // TODO(lrat): emit deletions for the clauses in 'self.chain'
-        // through the proof.  Proof mode is excluded at
-        // 'extract_gates' entry, so only the in-memory chain exists.
+        let internal_ptr = self.internal;
+        let proof_nonzero = unsafe { (*internal_ptr).proof != 0 };
+        let mut i = 0usize;
+        while i + 1 < self.chain.len() {
+            let hi = self.chain[i] as i64;
+            let lo = self.chain[i + 1] as u32 as i64;
+            let id = (hi << 32) | lo;
+            i += 2;
+            let mut lits: Vec<i32> = Vec::new();
+            while i < self.chain.len() && self.chain[i] != 0 {
+                lits.push(self.chain[i]);
+                i += 1;
+            }
+            i += 1; // skip terminator
+            if proof_nonzero && id != 0 {
+                let proof = unsafe { (*internal_ptr).proof } as *mut crate::proof::Proof;
+                unsafe { (*proof).delete_clause(id, true, &lits) };
+            }
+        }
         self.chain.clear();
     }
 
@@ -4342,18 +6007,217 @@ impl Closure {
     /*--------------------------------------------------------------------*/
     // Forward subsumption after merging
 
+    // 'forward_subsume_matching_clauses' of the C++ code: after
+    // merging, clauses containing merged variables may become
+    // subsumed by other clauses under the representatives; find
+    // and subsume them (smallest first).  Ported faithfully, with
+    // two defensive guards where upstream relies on assertions
+    // (skipping garbage candidates/subsumers).
     pub fn forward_subsume_matching_clauses(&mut self) {
-        // TODO(congruence): subsume clauses that become subsumed
-        // after rewriting by the merged representatives
-        // ('forward_subsume_matching_clauses' in the C++ code).
-        // Skipping this is sound: the clauses remain in the
-        // database and are handled by the caller's
-        // 'decompose'/'subsume' phases.
+        self.reset_closure();
+        let max_var = unsafe { (*self.internal).max_var };
+        let mut matchable = vec![0i8; max_var as usize + 1];
+        for idx in 1..=max_var {
+            let active = unsafe { (*self.internal).active(idx) };
+            if !active {
+                self.find_representative_and_compress_no_proofs(idx);
+                continue;
+            }
+            let lit = idx;
+            let repr = self.find_representative_and_compress_no_proofs(lit);
+            if lit == repr {
+                continue;
+            }
+            matchable[idx as usize] = 1;
+            matchable[repr.abs() as usize] = 1;
+        }
+        let mut candidates: Vec<*mut Clause> = Vec::new();
+        let clauses = unsafe { (*self.internal).clauses.clone() };
+        for &c in clauses.iter() {
+            if unsafe { (*c).garbage } {
+                continue;
+            }
+            if unsafe { (*c).redundant } {
+                continue;
+            }
+            if unsafe { (*c).size } == 2 {
+                continue;
+            }
+            debug_assert!(unsafe { (*self.internal).analyzed.is_empty() });
+            let mut contains_matchable = false;
+            let clits = unsafe { (*c).literals.clone() };
+            for lit in clits.iter() {
+                let lit = *lit;
+                let v = unsafe { (*self.internal).val(lit) };
+                if v < 0 {
+                    continue;
+                }
+                if v > 0 {
+                    crate::LOG!(c, "mark satisfied (forward subsume)");
+                    unsafe { (*self.internal).mark_garbage(c) };
+                    break;
+                }
+                if !contains_matchable && matchable[lit.abs() as usize] != 0 {
+                    contains_matchable = true;
+                }
+                let repr = self.find_representative_and_compress_no_proofs(lit);
+                debug_assert_eq!(unsafe { (*self.internal).val(repr) }, 0);
+                if self.marked_val(repr) != 0 {
+                    continue;
+                }
+                if self.marked_val(-repr) != 0 {
+                    crate::LOG!(c, "matches both in forward subsume");
+                    unsafe { (*self.internal).mark_garbage(c) };
+                    break;
+                }
+                *self.marked(repr) = 1;
+                unsafe { (*self.internal).analyzed.push(repr) };
+            }
+            let analyzed_snapshot = unsafe { (*self.internal).analyzed.clone() };
+            for lit in analyzed_snapshot.iter() {
+                *self.marked(*lit) = 0;
+            }
+            unsafe { (*self.internal).analyzed.clear() };
+            if unsafe { (*c).garbage } {
+                continue;
+            }
+            if !contains_matchable {
+                continue;
+            }
+            candidates.push(c);
+        }
+        candidates.sort_by_key(|&c| unsafe { (*c).size });
+        unsafe { (*self.internal).init_occs() };
+        for &c in candidates.iter() {
+            if unsafe { (*self.internal).terminated_asynchronously() } {
+                break;
+            }
+            if unsafe { (*c).garbage } {
+                continue;
+            }
+            self.find_subsuming_clause(c);
+        }
     }
 
-    pub fn find_subsuming_clause(&mut self, _subsumed: *mut Clause) -> *mut Clause {
-        // TODO(congruence): see 'forward_subsume_matching_clauses'.
-        std::ptr::null_mut()
+    // Upstream 'Closure::subsume_clause' used by forward
+    // subsumption (stats-faithful; the pre-existing copy above is
+    // kept for the binary deduplication path).
+    pub fn subsume_clause_forward(&mut self, subsuming: *mut Clause, subsumed: *mut Clause) {
+        let internal_ptr = self.internal;
+        let internal = unsafe { &mut *internal_ptr };
+        internal.stats.subsumed += 1;
+        if unsafe { (*subsumed).redundant } {
+            internal.stats.subsumed_redundant += 1;
+        } else {
+            internal.stats.subsumed_irredundant += 1;
+        }
+        crate::LOG!(subsumed, "subsumed (forward)");
+        debug_assert!(unsafe { (*subsuming).size } <= unsafe { (*subsumed).size });
+        if unsafe { (*subsumed).redundant } || !unsafe { (*subsuming).redundant } {
+            internal.mark_garbage(subsumed);
+            return;
+        }
+        crate::LOG!("turning redundant subsuming clause into irredundant clause (forward)");
+        unsafe {
+            (*subsuming).redundant = false;
+        }
+        if internal.proof != 0 {
+            let proof = internal.proof as *mut crate::proof::Proof;
+            let id = unsafe { (*subsuming).id };
+            unsafe { (*proof).strengthen(id) };
+        }
+        internal.mark_garbage(subsumed);
+        internal.stats.clauses_now_irr += 1;
+        internal.stats.clauses_irredundant += 1;
+        internal.stats.irredundant_literals += unsafe { (*subsuming).size } as i64;
+        debug_assert!(internal.stats.clauses_now_red > 0);
+        internal.stats.clauses_now_red -= 1;
+        debug_assert!(internal.stats.clauses_redundant > 0);
+        internal.stats.clauses_redundant -= 1;
+    }
+
+    // 'find_subsuming_clause' of the C++ code.  Occurrence lists
+    // start empty here; clauses that are not subsumed are added
+    // to the occurrence list of their least occurring literal.
+    pub fn find_subsuming_clause(&mut self, subsumed: *mut Clause) -> bool {
+        debug_assert!(!unsafe { (*subsumed).garbage });
+        let internal_ptr = self.internal;
+        let subsumed_lits = unsafe { (*subsumed).literals.clone() };
+        for lit in subsumed_lits.iter() {
+            let repr_lit = self.find_representative_already_compressed(*lit);
+            let repr_val = unsafe { (*internal_ptr).val(repr_lit) };
+            debug_assert!(repr_val <= 0);
+            if repr_val < 0 {
+                continue;
+            }
+            if self.marked_val(repr_lit) != 0 {
+                continue;
+            }
+            debug_assert_eq!(self.marked_val(-repr_lit), 0);
+            *self.marked(repr_lit) = 1;
+        }
+        let mut least_occurring_lit = 0i32;
+        let mut count_least = usize::MAX;
+        let mut subsuming: *mut Clause = std::ptr::null_mut();
+        'outer: for lit in subsumed_lits.iter() {
+            let repr_lit = self.find_representative_already_compressed(*lit);
+            let occs_snapshot = {
+                let internal = unsafe { &mut *internal_ptr };
+                internal.occs(repr_lit).clone()
+            };
+            let count = occs_snapshot.len();
+            if count < count_least {
+                count_least = count;
+                least_occurring_lit = repr_lit;
+            }
+            for &d in occs_snapshot.iter() {
+                if d == subsumed || unsafe { (*d).garbage } {
+                    continue;
+                }
+                if !unsafe { (*subsumed).redundant } && unsafe { (*d).redundant } {
+                    continue;
+                }
+                let dlits = unsafe { (*d).literals.clone() };
+                let mut all_marked = true;
+                for other in dlits.iter() {
+                    let v = unsafe { (*internal_ptr).val(*other) };
+                    if v < 0 {
+                        continue;
+                    }
+                    debug_assert_eq!(v, 0);
+                    let repr_other =
+                        self.find_representative_already_compressed(*other);
+                    if self.marked_val(repr_other) == 0 {
+                        all_marked = false;
+                        break;
+                    }
+                }
+                if all_marked {
+                    subsuming = d;
+                    break 'outer;
+                }
+            }
+        }
+        debug_assert_ne!(least_occurring_lit, 0);
+        for lit in subsumed_lits.iter() {
+            let repr_lit = self.find_representative_already_compressed(*lit);
+            let v = unsafe { (*internal_ptr).val(*lit) };
+            if v == 0 {
+                *self.marked(repr_lit) = 0;
+            }
+        }
+        if !subsuming.is_null() {
+            crate::LOG!(subsumed, "subsumed by forward matching");
+            self.subsume_clause_forward(subsuming, subsumed);
+            unsafe {
+                (*internal_ptr).stats.congruence_subsumed += 1;
+            }
+            true
+        } else {
+            let internal = unsafe { &mut *internal_ptr };
+            internal.occs(least_occurring_lit).push(subsumed);
+            false
+        }
     }
 
     /*--------------------------------------------------------------------*/
@@ -4394,48 +6258,238 @@ impl Closure {
     }
 
     /*--------------------------------------------------------------------*/
-    // Conditional-equivalence ITE search drivers, replaced by the
-    // pairwise scan in 'extract_ite_gates_of_literal'.  The types
-    // ('LitImplication'/'LitEquivalence') and the copy helper above
-    // are ported; the search/merge drivers are stubbed.
+    // Conditional-equivalence ITE search drivers (ported from
+    // 'congruence.cpp'; iterator ranges become index ranges).
 
+    // 'search_condeq': for each implication in the 'pos' group
+    // looking for the complementary implication in the 'neg'
+    // group (both groups sorted by 'vlit(second)'), emit the
+    // conditional equivalence (and its inverse).
     pub fn search_condeq(
         &mut self,
-        _lit: i32,
-        _pos: &[LitImplication],
-        _neg: &[LitImplication],
-        _condeq: &mut LitEquivalences,
+        lit: i32,
+        pos_lit: i32,
+        pos: &[LitImplication],
+        neg_lit: i32,
+        neg: &[LitImplication],
+        condeq: &mut LitEquivalences,
     ) {
-        // TODO(congruence): conditional-equivalence search
-        // (replaced by the pairwise ternary scan).
+        debug_assert_eq!(neg_lit, -pos_lit);
+        debug_assert!(!pos.is_empty());
+        debug_assert!(!neg.is_empty());
+        debug_assert_eq!(pos[0].first, pos_lit);
+        debug_assert_eq!(neg[0].first, neg_lit);
+        for p in pos.iter() {
+            let other = p.second;
+            let not_other = -other;
+            let posidx = neg.partition_point(|q| self.vlit(q.second) < self.vlit(not_other));
+            if posidx < neg.len() && neg[posidx].second == not_other {
+                let other_clause = &neg[posidx];
+                debug_assert!(clause_contains_lit(p.clause, lit));
+                debug_assert!(clause_contains_lit(other_clause.clause, neg_lit));
+                debug_assert!(clause_contains_lit(p.clause, other));
+                let mut equivalence = LitEquivalence::new_with_clauses(
+                    neg_lit,
+                    other_clause.clause,
+                    other,
+                    p.clause,
+                );
+                if pos_lit > 0 {
+                    equivalence.negate_both();
+                }
+                if self.lrat_mode() {
+                    equivalence.check_invariant();
+                }
+                crate::LOG!("found conditional {} equivalence {} = {}", lit, equivalence.first, equivalence.second);
+                debug_assert!(equivalence.first > 0);
+                debug_assert!(self.vlit(equivalence.first) < self.vlit(equivalence.second));
+                self.check_ternary(lit, neg_lit, -other);
+                self.check_ternary(lit, -neg_lit, other);
+                condeq.push(equivalence);
+                if equivalence.second < 0 {
+                    let inverse = equivalence.swap().negate_both();
+                    condeq.push(inverse);
+                    if self.lrat_mode() {
+                        inverse.check_invariant();
+                    }
+                } else {
+                    let inverse = equivalence.swap();
+                    condeq.push(inverse);
+                    if self.lrat_mode() {
+                        inverse.check_invariant();
+                    }
+                }
+            }
+        }
     }
 
+    // 'extract_condeq_pairs': scan the sorted implications for
+    // adjacent groups with first literals 'pos_lit' and '-pos_lit'
+    // and search the smaller group in the larger one.
     pub fn extract_condeq_pairs(
         &mut self,
-        _lit: i32,
-        _condbin: &[LitImplication],
-        _condeq: &mut LitEquivalences,
+        lit: i32,
+        condbin: &[LitImplication],
+        condeq: &mut LitEquivalences,
     ) {
-        // TODO(congruence): see 'search_condeq'.
+        let end = condbin.len();
+        let mut pos_begin = 0usize;
+        let mut next_lit = 0i32;
+        // Search for the first positive literal.
+        loop {
+            if pos_begin >= end {
+                return;
+            }
+            next_lit = condbin[pos_begin].first;
+            if next_lit > 0 {
+                break;
+            }
+            pos_begin += 1;
+        }
+        loop {
+            debug_assert!(pos_begin < end);
+            debug_assert_eq!(next_lit, condbin[pos_begin].first);
+            debug_assert!(next_lit > 0);
+            let pos_lit = next_lit;
+            let mut pos_end = pos_begin + 1;
+            loop {
+                if pos_end >= end {
+                    return;
+                }
+                next_lit = condbin[pos_end].first;
+                if next_lit != pos_lit {
+                    break;
+                }
+                pos_end += 1;
+            }
+            debug_assert!(pos_end < end);
+            debug_assert_eq!(next_lit, condbin[pos_end].first);
+            let neg_lit = -pos_lit;
+            if next_lit != neg_lit {
+                if next_lit < 0 {
+                    pos_begin = pos_end + 1;
+                    loop {
+                        if pos_begin >= end {
+                            return;
+                        }
+                        next_lit = condbin[pos_begin].first;
+                        if next_lit > 0 {
+                            break;
+                        }
+                        pos_begin += 1;
+                    }
+                } else {
+                    pos_begin = pos_end;
+                }
+                continue;
+            }
+            let neg_begin = pos_end;
+            let mut neg_end = neg_begin + 1;
+            while neg_end < end {
+                next_lit = condbin[neg_end].first;
+                if next_lit != neg_lit {
+                    break;
+                }
+                neg_end += 1;
+            }
+            let pos_size = pos_end - pos_begin;
+            let neg_size = neg_end - neg_begin;
+            if pos_size <= neg_size {
+                self.search_condeq(
+                    lit,
+                    pos_lit,
+                    &condbin[pos_begin..pos_end],
+                    neg_lit,
+                    &condbin[neg_begin..neg_end],
+                    condeq,
+                );
+            } else {
+                self.search_condeq(
+                    lit,
+                    neg_lit,
+                    &condbin[neg_begin..neg_end],
+                    pos_lit,
+                    &condbin[pos_begin..pos_end],
+                    condeq,
+                );
+            }
+            if neg_end >= end {
+                return;
+            }
+            debug_assert_eq!(next_lit, condbin[neg_end].first);
+            if next_lit < 0 {
+                pos_begin = neg_end + 1;
+                loop {
+                    if pos_begin >= end {
+                        return;
+                    }
+                    next_lit = condbin[pos_begin].first;
+                    if next_lit > 0 {
+                        break;
+                    }
+                    pos_begin += 1;
+                }
+            } else {
+                pos_begin = neg_end;
+            }
+        }
     }
 
     pub fn find_conditional_equivalences(
         &mut self,
-        _lit: i32,
-        _condbin: &mut LitImplications,
-        _condeq: &mut LitEquivalences,
+        lit: i32,
+        condbin: &mut LitImplications,
+        condeq: &mut LitEquivalences,
     ) {
-        // TODO(congruence): see 'search_condeq'.
+        debug_assert!(condbin.is_empty());
+        debug_assert!(condeq.is_empty());
+        self.copy_conditional_equivalences(lit, condbin);
+        condbin.sort_by_key(|p| self.litpair_rank(p));
+        self.extract_condeq_pairs(lit, condbin, condeq);
+        condeq.sort_by_key(|p| self.litequivalence_rank(p));
+        crate::LOG!("found {} conditional {} equivalences", condeq.len(), lit);
     }
 
+    // 'merge_condeq': merge matching conditional equivalences
+    // under 'cond' and '-cond' into ITE gates.
     pub fn merge_condeq(
         &mut self,
-        _cond: i32,
-        _condeq: &[LitEquivalence],
-        _not_condeq: &[LitEquivalence],
+        cond: i32,
+        condeq: &[LitEquivalence],
+        not_condeq: &[LitEquivalence],
     ) {
-        // TODO(congruence): see 'search_condeq'; matching pairs are
-        // found by the pairwise scan instead.
+        crate::LOG!("merging cond for literal {}", cond);
+        let mut q = 0usize;
+        let end_not = not_condeq.len();
+        for p in condeq.iter() {
+            let lhs = p.first;
+            let then_lit = p.second;
+            debug_assert!(lhs > 0);
+            while q < end_not && not_condeq[q].first < lhs {
+                q += 1;
+            }
+            let mut q2 = q;
+            while q2 < end_not && not_condeq[q2].first == lhs {
+                let not_cond_pair = not_condeq[q2];
+                q2 += 1;
+                let else_lit = not_cond_pair.second;
+                let mut clauses: Vec<LitClausePair> = Vec::new();
+                if self.lrat_mode() {
+                    debug_assert!(!p.first_clause.is_null() && !p.second_clause.is_null());
+                    debug_assert!(!not_cond_pair.first_clause.is_null()
+                        && !not_cond_pair.second_clause.is_null());
+                    clauses.push(LitClausePair::new(then_lit, p.second_clause));
+                    clauses.push(LitClausePair::new(-then_lit, p.first_clause));
+                    clauses.push(LitClausePair::new(else_lit, not_cond_pair.second_clause));
+                    clauses.push(LitClausePair::new(-else_lit, not_cond_pair.first_clause));
+                    not_cond_pair.check_invariant();
+                }
+                self.new_ite_gate(lhs, cond, then_lit, else_lit, clauses);
+                if unsafe { (*self.internal).unsat } {
+                    return;
+                }
+            }
+        }
     }
 
     pub fn litpair_rank(&self, p: &LitImplication) -> u64 {
@@ -4515,6 +6569,95 @@ mod tests {
         let clauses = internal.clauses.clone();
         for c in clauses {
             unsafe { drop(Box::from_raw(c)) };
+        }
+    }
+
+    // 'Internal' with LRAT enabled (as in the
+    // 'probe.rs'/'decompose.rs' LRAT test setups); call
+    // 'attach_proof' once the 'Internal' is in its final location
+    // (the 'Proof' stores a back-pointer to it).
+    fn new_internal_lrat(max_var: i32) -> Internal {
+        let mut internal = new_internal(max_var);
+        internal.lrat = true;
+        internal.frat = false;
+        internal.unit_clauses_idx = vec![0; 2 * (max_var as usize + 1)];
+        internal.i2e = (0..=max_var).collect();
+        internal
+    }
+
+    fn attach_proof(internal: &mut Internal) {
+        let proof =
+            Box::into_raw(Box::new(crate::proof::Proof::new(
+                internal as *mut Internal,
+            )));
+        internal.proof = proof as usize;
+    }
+
+    fn drop_proof(internal: &mut Internal) {
+        if internal.proof != 0 {
+            let proof = internal.proof as *mut crate::proof::Proof;
+            internal.proof = 0;
+            unsafe { drop(Box::from_raw(proof)) };
+        }
+    }
+
+    // Drive a 'Closure' directly (mirroring 'Internal::extract_gates')
+    // with proof recording enabled, and return the recorded
+    // (target, chain, antecedent clauses) triples.
+    fn run_closure_recorded(
+        internal: &mut Internal,
+    ) -> Vec<(Vec<i32>, Vec<i64>, Vec<(i64, Vec<i32>)>)> {
+        // Mirror the prelude of 'Internal::extract_gates': watches
+        // are cleared before the closure connects binary watches
+        // for AND extraction.
+        assert!(internal.propagate());
+        internal.clear_watches();
+        let mut closure = Closure::new(internal as *mut Internal);
+        closure.record_lrat = true;
+        closure.init_closure();
+        closure.extract_binaries();
+        closure.extract_gates();
+        closure.reset_extraction();
+        closure.find_units();
+        closure.find_equivalences();
+        closure.propagate_units_and_equivalences();
+        closure.reset_closure();
+        let log = closure.lrat_log.clone();
+        drop(closure);
+        log
+    }
+
+    // Verify every recorded chain by re-simulating the regular
+    // resolutions (stored chains are in reverse resolution order).
+    fn verify_lrat_log(log: &[(Vec<i32>, Vec<i64>, Vec<(i64, Vec<i32>)>)]) {
+        assert!(!log.is_empty(), "expected recorded LRAT chains");
+        for (target, chain, antecedents) in log.iter() {
+            assert_eq!(chain.len(), antecedents.len());
+            assert!(chain.iter().all(|&id| id != 0), "zero id in {:?}", chain);
+            assert!(
+                antecedents.iter().all(|(_, lits)| !lits.is_empty()),
+                "empty antecedent for target {:?}",
+                target
+            );
+            let mut rev = antecedents.iter().rev();
+            let (first_id, first_lits) = rev.next().unwrap();
+            let mut sim = ResSim::start(*first_id, first_lits);
+            assert!(sim.is_valid(), "invalid start for target {:?}", target);
+            for (id, lits) in rev {
+                assert!(
+                    sim.resolve(*id, lits),
+                    "resolution failed in chain {:?} for target {:?}",
+                    chain,
+                    target
+                );
+            }
+            assert!(
+                sim.set_eq(target),
+                "chain {:?} derived {:?}, target {:?}",
+                chain,
+                sim.resolvent(),
+                target
+            );
         }
     }
 
@@ -4610,6 +6753,190 @@ mod tests {
         internal.opts.congruence = 0;
         assert!(!internal.extract_gates(true));
         assert_eq!(internal.stats.congruence_rounds, 1);
+
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_extract_gates_lrat_and_gate_merges() {
+        let mut internal = new_internal_lrat(4);
+        attach_proof(&mut internal);
+        // Same AND-gate formula as the non-LRAT test, but with
+        // LRAT + proof tracing enabled: 'extract_gates' must run
+        // (not no-op) and produce the same merges.
+        add_clause(&mut internal, vec![1, 2]);
+        add_clause(&mut internal, vec![1, 3]);
+        add_clause(&mut internal, vec![-1, -2, -3]);
+        add_clause(&mut internal, vec![4, 2]);
+        add_clause(&mut internal, vec![4, 3]);
+        add_clause(&mut internal, vec![-4, -2, -3]);
+        let max_id_before = internal.clause_id;
+
+        assert!(internal.extract_gates(true));
+        assert_eq!(internal.stats.congruence_rounds, 1);
+        assert_eq!(internal.stats.congruence_gates_and, 2);
+        assert_eq!(internal.stats.congruence_gates, 1);
+        assert_eq!(internal.stats.congruence_ands, 1);
+        assert_eq!(internal.stats.congruent, 1);
+        assert!(!internal.unsat);
+        // New clause ids were issued for the learned equivalence
+        // binaries (and any temporary proof clauses).
+        assert!(internal.clause_id > max_id_before);
+
+        drop_proof(&mut internal);
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_extract_gates_lrat_chains_verify() {
+        let mut internal = new_internal_lrat(4);
+        attach_proof(&mut internal);
+        add_clause(&mut internal, vec![1, 2]);
+        add_clause(&mut internal, vec![1, 3]);
+        add_clause(&mut internal, vec![-1, -2, -3]);
+        add_clause(&mut internal, vec![4, 2]);
+        add_clause(&mut internal, vec![4, 3]);
+        add_clause(&mut internal, vec![-4, -2, -3]);
+
+        let log = run_closure_recorded(&mut internal);
+        assert_eq!(internal.stats.congruent, 1);
+        assert!(!internal.unsat);
+        verify_lrat_log(&log);
+        // At least one learned binary equivalence was recorded.
+        assert!(log.iter().any(|(target, _, _)| target.len() == 2));
+
+        drop_proof(&mut internal);
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_extract_gates_lrat_xor_and_ite_run() {
+        // XOR formula in LRAT mode: gates are found as without LRAT.
+        let mut internal = new_internal_lrat(3);
+        attach_proof(&mut internal);
+        add_clause(&mut internal, vec![1, 2, 3]);
+        add_clause(&mut internal, vec![-1, -2, 3]);
+        add_clause(&mut internal, vec![-1, 2, -3]);
+        add_clause(&mut internal, vec![1, -2, -3]);
+        assert!(!internal.extract_gates(true));
+        assert_eq!(internal.stats.congruence_rounds, 1);
+        assert_eq!(internal.stats.congruence_gates_xor, 3);
+        assert_eq!(internal.stats.congruent, 0);
+        assert!(!internal.unsat);
+        drop_proof(&mut internal);
+        drop_clauses(&internal);
+
+        // ITE formula in LRAT mode.
+        let mut internal = new_internal_lrat(4);
+        attach_proof(&mut internal);
+        add_clause(&mut internal, vec![1, 2, 3]);
+        add_clause(&mut internal, vec![1, -2, 4]);
+        add_clause(&mut internal, vec![-1, 2, -3]);
+        add_clause(&mut internal, vec![-1, -2, -4]);
+        assert!(!internal.extract_gates(true));
+        assert_eq!(internal.stats.congruence_rounds, 1);
+        assert_eq!(internal.stats.congruence_gates_ite, 1);
+        assert_eq!(internal.stats.congruent, 0);
+        assert!(!internal.unsat);
+        drop_proof(&mut internal);
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_extract_gates_lrat_unit_from_binaries() {
+        // '(1 2)' and '(1 -2)' force the unit '1' in 'find_units';
+        // in LRAT mode it must come with a verified chain.
+        let mut internal = new_internal_lrat(2);
+        attach_proof(&mut internal);
+        add_clause(&mut internal, vec![1, 2]);
+        add_clause(&mut internal, vec![1, -2]);
+
+        let log = run_closure_recorded(&mut internal);
+        assert!(internal.stats.congruence_units >= 1);
+        assert_eq!(internal.val(1), 1);
+        assert!(!internal.unsat);
+        verify_lrat_log(&log);
+        assert!(log.iter().any(|(target, _, _)| *target == vec![1]));
+
+        drop_proof(&mut internal);
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_extract_gates_lrat_xor_shrink_unit() {
+        // XOR gate over (1,2,3) plus binaries forcing '1' and '-2'
+        // (found by 'find_units'); evaluating the XOR gate then
+        // forces '-3'.  All derived units must carry verified
+        // LRAT chains.
+        let mut internal = new_internal_lrat(3);
+        attach_proof(&mut internal);
+        add_clause(&mut internal, vec![1, 2, 3]);
+        add_clause(&mut internal, vec![-1, -2, 3]);
+        add_clause(&mut internal, vec![-1, 2, -3]);
+        add_clause(&mut internal, vec![1, -2, -3]);
+        add_clause(&mut internal, vec![1, 2]);
+        add_clause(&mut internal, vec![1, -2]);
+        add_clause(&mut internal, vec![-2, 3]);
+        add_clause(&mut internal, vec![-2, -3]);
+
+        let log = run_closure_recorded(&mut internal);
+        assert_eq!(internal.val(1), 1);
+        assert_eq!(internal.val(-2), 1);
+        // '-3' is then forced (by congruence evaluation and/or
+        // propagation of the learned units over the XOR clauses).
+        assert_eq!(internal.val(3), -1);
+        assert!(!internal.unsat);
+        verify_lrat_log(&log);
+        // The two units found by 'find_units' carry recorded chains.
+        assert!(log.iter().any(|(target, _, _)| *target == vec![1]));
+        assert!(log.iter().any(|(target, _, _)| *target == vec![-2]));
+
+        drop_proof(&mut internal);
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_extract_gates_finds_multiple_ite_gates() {
+        // Two ITE gates with the same LHS:
+        //   1 = (2 ? 3 : 4)   and   1 = (2 ? 3 : 5)
+        // The conditional-equivalence search (ported from
+        // upstream) finds both gates for literal '1'; the earlier
+        // pairwise scan found only one.
+        let mut internal = new_internal(5);
+        add_clause(&mut internal, vec![1, 2, 3]);
+        add_clause(&mut internal, vec![1, -2, 4]);
+        add_clause(&mut internal, vec![1, -2, 5]);
+        add_clause(&mut internal, vec![-1, 2, -3]);
+        add_clause(&mut internal, vec![-1, -2, -4]);
+        add_clause(&mut internal, vec![-1, -2, -5]);
+
+        assert!(!internal.extract_gates(true));
+        assert_eq!(internal.stats.congruence_rounds, 1);
+        assert!(internal.stats.congruence_gates_ite >= 2);
+        assert!(!internal.unsat);
+
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_extract_gates_forward_subsume() {
+        // After merging '-4' with '-1', the clause '(-4 -2 -3)'
+        // becomes subsumed by '(-1 -2 -3)' under the
+        // representatives and is removed by
+        // 'forward_subsume_matching_clauses'.
+        let mut internal = new_internal(4);
+        add_clause(&mut internal, vec![1, 2]);
+        add_clause(&mut internal, vec![1, 3]);
+        add_clause(&mut internal, vec![-1, -2, -3]);
+        add_clause(&mut internal, vec![4, 2]);
+        add_clause(&mut internal, vec![4, 3]);
+        let subsumed = add_clause(&mut internal, vec![-4, -2, -3]);
+
+        assert!(internal.extract_gates(true));
+        assert_eq!(internal.stats.congruent, 1);
+        assert_eq!(internal.stats.congruence_subsumed, 1);
+        assert!(unsafe { (*subsumed).garbage });
+        assert!(!internal.unsat);
 
         drop_clauses(&internal);
     }
