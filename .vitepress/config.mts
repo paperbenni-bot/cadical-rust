@@ -24,6 +24,7 @@ export default defineConfig({
       { text: 'Architecture', link: '/architecture' },
       { text: 'Porting insights', link: '/insights' },
       { text: 'Building & usage', link: '/building' },
+      { text: 'Benchmarks', link: '/benchmarks' },
       { text: 'GitHub', link: 'https://github.com/paperbenni-bot/cadical-rust' },
       { text: 'Upstream CaDiCaL', link: 'https://github.com/arminbiere/cadical' },
     ],
