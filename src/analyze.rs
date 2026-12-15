@@ -1095,8 +1095,9 @@ impl Internal {
         if self.external != 0 {
             // TODO: external->check_shrunken_clause (c);
         }
-        // TODO(post-3.1.0): upstream sets 'new_binary_since_dedup = true'
-        // when 'c->size == 2' here.  Blocked on that field in 'internal.rs'.
+        if unsafe { (*c).size } == 2 {
+            self.new_binary_since_dedup = true;
+        }
     }
 
     /*------------------------------------------------------------------*/
@@ -1694,5 +1695,56 @@ impl Internal {
     pub fn iterate(&mut self) {
         self.iterating = false;
         self.report('i', 2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flags::Flags;
+    use crate::var::Var;
+
+    /// Minimal 'Internal' setup sufficient for 'otfs_strengthen_clause'
+    /// (no assignments; flag tables sized for the literals used).
+    fn new_internal(max_var: i32) -> Internal {
+        let mut internal = Internal::default();
+        let nvars = (max_var + 1) as usize;
+        internal.max_var = max_var;
+        let vals = vec![0i8; 2 * nvars].into_boxed_slice();
+        internal.vals = unsafe { (Box::into_raw(vals) as *mut i8).offset(nvars as isize) };
+        internal.marks = vec![0i8; nvars];
+        internal.ftab = vec![Flags::default(); nvars];
+        internal.vtab = vec![Var::default(); nvars];
+        internal.stats.vars_active = max_var as i64;
+        internal.opts.quiet = 1;
+        internal
+    }
+
+    fn redundant_clause(id: i64, glue: i32, literals: Vec<i32>) -> *mut Clause {
+        Box::into_raw(Box::new(Clause::new(id, true, glue, literals)))
+    }
+
+    #[test]
+    fn test_otfs_strengthen_to_binary_sets_new_binary_since_dedup() {
+        let mut internal = new_internal(3);
+        // Default is 'true' (see 'Internal::default'); clear it so the
+        // strengthening below is observably what sets it again.
+        internal.new_binary_since_dedup = false;
+        let c = redundant_clause(1, 2, vec![1, 2, 3]);
+        internal.otfs_strengthen_clause(c, 3, 2, &vec![1, 2, 3]);
+        assert_eq!(unsafe { (*c).size }, 2);
+        assert!(internal.new_binary_since_dedup);
+        unsafe { drop(Box::from_raw(c)) };
+    }
+
+    #[test]
+    fn test_otfs_strengthen_above_binary_leaves_flag_clear() {
+        let mut internal = new_internal(4);
+        internal.new_binary_since_dedup = false;
+        let c = redundant_clause(1, 3, vec![1, 2, 3, 4]);
+        internal.otfs_strengthen_clause(c, 4, 3, &vec![1, 2, 3, 4]);
+        assert_eq!(unsafe { (*c).size }, 3);
+        assert!(!internal.new_binary_since_dedup);
+        unsafe { drop(Box::from_raw(c)) };
     }
 }

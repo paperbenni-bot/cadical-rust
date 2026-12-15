@@ -7186,10 +7186,9 @@ impl Internal {
         } else {
             self.congruence_delay.bumpreasons.reduce_delay();
         }
-        // TODO(post-3.1.0): upstream sets 'new_binary_since_dedup'
-        // here when 'initial_old_merged != new_merged'; that field
-        // is not ported yet (see 'analyze.rs').
-        let _ = initial_old_merged;
+        if initial_old_merged != new_merged {
+            self.new_binary_since_dedup = true;
+        }
         new_merged != old_merged
     }
 }

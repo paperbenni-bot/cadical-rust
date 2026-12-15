@@ -2450,9 +2450,9 @@ impl Internal {
 
         let eliminated = equivalences + units;
         self.report('=', if eliminated == 0 { 1 } else { 0 });
-        // Upstream post-3.1.0 additionally sets 'new_binary_since_dedup'
-        // here when something was eliminated; the Rust 'Internal' struct
-        // does not have that field yet.
+        if eliminated != 0 {
+            self.new_binary_since_dedup = true;
+        }
 
         if crate::util::relative(eliminated as f64, swept as f64) < 0.001 {
             self.delaying_sweep.bumpreasons.bump_delay();

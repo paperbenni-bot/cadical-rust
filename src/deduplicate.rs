@@ -88,6 +88,10 @@ impl Internal {
         if self.terminated_asynchronously() {
             return;
         }
+        #[cfg(debug_assertions)]
+        if !self.new_binary_since_dedup {
+            return;
+        }
 
         // START (deduplicate): time profiling is not ported yet.
         self.stats.deduplications += 1;
@@ -262,6 +266,8 @@ impl Internal {
         }
         // STOP (deduplicate): time profiling is not ported yet.
 
+        debug_assert!(self.new_binary_since_dedup || subsumed + units == 0);
+        self.new_binary_since_dedup = false;
         let verbose = (self.opts.reportall == 0 && subsumed + units == 0) as i32;
         self.report('2', verbose);
     }
@@ -397,5 +403,100 @@ impl Internal {
         self.connect_watches(false);
         let verbose = (self.opts.reportall == 0 && subsumed == 0) as i32;
         self.report('d', verbose);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flags::Flags;
+    use crate::var::Var;
+
+    /// Minimal 'Internal' setup sufficient for binary deduplication
+    /// (no assignments, all variables active), following the helpers
+    /// in the 'sweep' tests.
+    fn new_internal(max_var: i32) -> Internal {
+        let mut internal = Internal::default();
+        let nvars = (max_var + 1) as usize;
+        internal.max_var = max_var;
+        let vals = vec![0i8; 2 * nvars].into_boxed_slice();
+        internal.vals = unsafe { (Box::into_raw(vals) as *mut i8).offset(nvars as isize) };
+        internal.marks = vec![0i8; nvars];
+        internal.ftab = vec![Flags::default(); nvars];
+        internal.vtab = vec![Var::default(); nvars];
+        internal.phases.saved = vec![-1i8; nvars];
+        internal.phases.forced = vec![0i8; nvars];
+        internal.phases.target = vec![0i8; nvars];
+        internal.phases.best = vec![0i8; nvars];
+        internal.phases.prev = vec![0i8; nvars];
+        for f in internal.ftab.iter_mut() {
+            f.status = Flags::ACTIVE;
+        }
+        internal.stats.vars_active = max_var as i64;
+        internal.init_watches();
+        internal.opts.quiet = 1;
+        internal
+    }
+
+    fn add_clause(internal: &mut Internal, redundant: bool, literals: Vec<i32>) -> *mut Clause {
+        internal.clause_id += 1;
+        let id = internal.clause_id;
+        let c = Box::into_raw(Box::new(Clause::new(id, redundant, 0, literals)));
+        let size = unsafe { (*c).size };
+        internal.clauses.push(c);
+        internal.stats.clauses_now_total += 1;
+        internal.stats.clauses += 1;
+        if redundant {
+            internal.stats.clauses_now_red += 1;
+            internal.stats.clauses_redundant += 1;
+        } else {
+            internal.stats.irredundant_literals += size as i64;
+            internal.stats.clauses_now_irr += 1;
+            internal.stats.clauses_irredundant += 1;
+        }
+        internal.watch_clause(c);
+        c
+    }
+
+    #[test]
+    fn test_mark_duplicated_binary_clauses_consumes_flag() {
+        let mut internal = new_internal(2);
+        let a = add_clause(&mut internal, true, vec![1, 2]);
+        let b = add_clause(&mut internal, true, vec![1, 2]);
+        assert!(internal.new_binary_since_dedup);
+        internal.mark_duplicated_binary_clauses_as_garbage();
+        // Exactly one of the duplicated binary clauses is garbage and
+        // the flag is consumed for the next round.
+        assert_eq!(
+            (unsafe { (*a).garbage } as i32) + (unsafe { (*b).garbage } as i32),
+            1
+        );
+        assert_eq!(internal.stats.deduplicated, 1);
+        assert_eq!(internal.stats.deduplications, 1);
+        assert!(!internal.new_binary_since_dedup);
+        unsafe {
+            drop(Box::from_raw(a));
+            drop(Box::from_raw(b));
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn test_mark_duplicated_binary_clauses_skips_without_new_binary() {
+        let mut internal = new_internal(2);
+        let a = add_clause(&mut internal, true, vec![1, 2]);
+        let b = add_clause(&mut internal, true, vec![1, 2]);
+        internal.new_binary_since_dedup = false;
+        internal.mark_duplicated_binary_clauses_as_garbage();
+        // Upstream ('#ifndef NDEBUG' in 'deduplicate.cpp') returns
+        // early without counting a deduplication round.
+        assert_eq!(internal.stats.deduplications, 0);
+        assert!(!unsafe { (*a).garbage });
+        assert!(!unsafe { (*b).garbage });
+        assert!(!internal.new_binary_since_dedup);
+        unsafe {
+            drop(Box::from_raw(a));
+            drop(Box::from_raw(b));
+        }
     }
 }
