@@ -44,12 +44,55 @@
 //    disable, reduce-values and variable mapping).
 //
 // Documented deviations / not ported (no silent faking):
-//  * No forked child execution, shared-memory statistics or resource
-//    limits: '--time'/'--space' are parsed and recorded but not enforced
-//    (execution is in-process, i.e. effectively '--do-not-fork'), and
-//    failures are reported as exit code 1 instead of the C++ signal
-//    codes 1..6.  The C++ summary is reproduced in simplified plain
-//    form from in-process counters.
+//  * Forked child execution with shared-memory statistics and enforced
+//    resource limits IS implemented (Linux; see the fork section below
+//    'Trace::fork_and_execute'): unless '--do-not-fork' is given (or a
+//    trace is executed directly, as upstream does for a single trace
+//    without output and for '--trace'), 'fork_and_execute' forks a
+//    child that runs the trace with 'RLIMIT_CPU' (seconds) and
+//    'RLIMIT_AS' (MB) applied, rusage-checking signal handlers and
+//    stdout/stderr redirected to '/dev/null', while the parent polls
+//    'wait4' and maps the outcome to the C++ codes (0 ok, 1 SIGABRT /
+//    caught panic or model-check failure, 2 resource limit when
+//    '--do-not-ignore-resource-limits' is given else 0, 3/4 bad/leak
+//    allocation signals, 5 SIGTSTP termination, 6 other signals).
+//    Statistics counters live in an anonymous 'MAP_SHARED' mapping
+//    mirroring upstream 'struct Shared' (call-type executed/caught,
+//    executed/solved/incremental/unsat/sat/memout/timeout/oom and the
+//    solver statistics sums/counts); the child increments them in
+//    place and the parent merges the delta of each fork into its own
+//    counters (which 'print_statistics' prints, in simplified plain
+//    form) after reaping the child.  Deviations from upstream:
+//    (a) the parent additionally enforces a wall-clock deadline of
+//    '--time' seconds (polling 'wait4(WNOHANG)', then SIGTERM, a 1s
+//    grace period, then SIGKILL) on top of upstream's 'RLIMIT_CPU' +
+//    child-handler mechanism (upstream's parent simply 'wait's);
+//    (b) the child also handles SIGXCPU (upstream relies on its
+//    default action plus rusage checks in handlers for other
+//    signals) so the timeout/memout counter is recorded on a pure
+//    CPU-limit kill, and the rusage classification is only applied
+//    when the corresponding limit is non-zero (upstream compares
+//    against a zero limit literally, which would always classify
+//    as memout); (c) 'RLIMIT_CORE=0' is set in the child only
+//    (upstream sets it in the parent; core dumps in the child are
+//    suppressed either way); (d) the 'RLIMIT_AS' cap is floored at
+//    the child's inherited virtual-memory size, because this Rust
+//    process may be multi-threaded (test harness) whose pre-existing
+//    mappings would otherwise instantly exhaust any small cap --
+//    allocations beyond the inherited size are still capped;
+//    (e) 'wait4' rusage is used to classify a SIGXCPU death with no
+//    shared counter increment as memout (rss >= space limit) vs
+//    timeout, and the shared struct carries two small extensions:
+//    'executed_resets' (the Rust 'executed_calls' counter) and a
+//    failure-message buffer plus result code (upstream's parent only
+//    receives the exit status/signal).  The full
+//    'CADICAL_STATISTICS' table is not ported: only the statistics
+//    the Rust 'Solver' exposes through 'get_statistic_value' (the
+//    ten names in 'STAT_NAMES') are summed.  Forking is unavailable
+//    off Linux or if the mapping fails, falling back to in-process
+//    execution (no limits).  Forked executions are serialized with a
+//    process-wide lock, as forking a multi-threaded process is only
+//    safe if no other mobical fork is in flight.
 //  * The external propagator machinery ('MockPropagator' and
 //    'ReplayPropagator', 'connect'/'observe'/'lemma'/'force'/'decide',
 //    the 'cb_*'/'notify_*' callbacks, 'force_backtrack', ...) is NOT
@@ -2250,8 +2293,11 @@ impl Trace {
         }
     }
 
-    /// Execute a fresh copy (the in-process analogue of
-    /// 'Trace::fork_and_execute', which runs the trace in a child).
+    /// 'Trace::fork_and_execute' in C++: execute a fresh copy of this
+    /// trace, in a forked child unless '--do-not-fork' (see the fork
+    /// section below, 'fork_and_execute_impl').  Returns the C++
+    /// result codes 0..6; with '--do-not-fork' (or where forking is
+    /// unavailable) it executes in-process and returns 0/1.
     pub fn fork_and_execute(&self, mob: &mut Mobical) -> i32 {
         mob.executed_traces += 1;
         let mut tmp = Trace {
@@ -2262,11 +2308,18 @@ impl Trace {
             in_connection: false,
             observed_vars: Vec::new(),
         };
+        #[cfg(target_os = "linux")]
+        {
+            if !mob.donot.fork && mob.shared_addr != 0 {
+                return fork_and_execute_impl(&mut tmp, mob);
+            }
+        }
         tmp.execute(mob)
     }
 
     fn execute_inner(&mut self, mob: &mut Mobical) -> i32 {
         mob.failure_message = None;
+        mob.note_shared_executed();
         let mut solver: Option<Solver> = None;
         let mut extendmap: Option<ExtendMap> = None;
         let mut tracked_clauses: Vec<Vec<i32>> = Vec::new();
@@ -2307,21 +2360,12 @@ impl Trace {
             if mob.summary != 0 && call.typ == CallType::Reset {
                 // Statistics of the finished solver were already
                 // collected inside execute_one before dropping it.
-                mob.executed_calls += 1;
+                mob.note_executed_reset();
             }
             if call.process_type() {
-                mob.solved_count += 1;
-                if first_process {
-                    first_process = false;
-                } else {
-                    mob.incremental_count += 1;
-                }
-                if call.res == 10 {
-                    mob.sat_count += 1;
-                }
-                if call.res == 20 {
-                    mob.unsat_count += 1;
-                }
+                let incremental = !first_process;
+                first_process = false;
+                mob.note_solved(call.res, incremental);
             }
             if mob.verbose {
                 eprintln!("c [mobical] executing call '{}'", call.to_line(mob.donot.mock_propagator));
@@ -3136,7 +3180,7 @@ fn map_arg(mob: &Mobical, call: &Call, solver: &mut Solver, map: &mut ExtendMap,
 }
 
 fn caught(mob: &mut Mobical, call: &Call) {
-    mob.call_caught[call.typ.index()] += 1;
+    mob.note_call_caught(call.typ);
 }
 
 fn check_model_after_solve(
@@ -3163,7 +3207,7 @@ fn execute_one(
     tracked: &mut Vec<Vec<i32>>,
     current: &mut Vec<i32>,
 ) -> Result<(), String> {
-    mob.call_executed[call.typ.index()] += 1;
+    mob.note_call_executed(call.typ);
     call.executed = true;
     let catching = !mob.donot.catching;
 
@@ -4446,6 +4490,758 @@ pub fn parse_trace_str(text: &str, mob: &mut Mobical) -> Result<Trace, String> {
 }
 
 /*------------------------------------------------------------------------*/
+// Forked child execution with shared-memory statistics and resource
+// limits (upstream 'struct Shared', 'Trace::fork_and_execute',
+// 'Trace::child_signal_handler' and the 'Mobical' constructor's
+// 'mmap').  Linux only; elsewhere 'fork_and_execute' falls back to
+// in-process execution.  See the header comment for the deviations.
+
+/// Solver statistic names summed into the summary / shared struct
+/// (the only ones the Rust 'Solver' exposes here).
+pub const STAT_NAMES: [&str; 10] = [
+    "conflicts",
+    "decisions",
+    "ticks",
+    "propagations",
+    "clauses",
+    "redundant",
+    "irredundant",
+    "fixed",
+    "eliminated",
+    "substituted",
+];
+
+/// Shared statistics layout, mirroring upstream 'struct Shared'
+/// (without the MOBICAL_MEMORY / MOBICAL_TERMINATE arrays and with
+/// the ten Rust-exposed statistics instead of 'CADICAL_STATISTICS').
+/// Two extension fields at the end ('executed_resets', 'result' and
+/// the failure-message buffer) are documented in the header.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SharedStats {
+    pub call_type_executed: [i64; CallType::COUNT],
+    pub call_type_caught: [i64; CallType::COUNT],
+    pub executed: i64,
+    pub solved: i64,
+    pub incremental: i64,
+    pub unsat: i64,
+    pub sat: i64,
+    pub memout: i64,
+    pub timeout: i64,
+    pub oom: i64,
+    pub stats_sum: [i64; STAT_NAMES.len()],
+    pub stats_count: [i64; STAT_NAMES.len()],
+    /// Extension: Rust 'executed_calls' counter mirror.
+    pub executed_resets: i64,
+    /// Extension: child 'execute' result code (0/1), 0 while running.
+    pub result: i64,
+    /// Extension: NUL-terminated child failure message (<=255 bytes).
+    pub failure_message: [u8; 256],
+}
+
+impl SharedStats {
+    fn zeroed() -> SharedStats {
+        SharedStats {
+            call_type_executed: [0; CallType::COUNT],
+            call_type_caught: [0; CallType::COUNT],
+            executed: 0,
+            solved: 0,
+            incremental: 0,
+            unsat: 0,
+            sat: 0,
+            memout: 0,
+            timeout: 0,
+            oom: 0,
+            stats_sum: [0; STAT_NAMES.len()],
+            stats_count: [0; STAT_NAMES.len()],
+            executed_resets: 0,
+            result: 0,
+            failure_message: [0; 256],
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod fork_ffi {
+    use std::os::raw::{c_char, c_int, c_ulonglong, c_void};
+
+    pub const PROT_READ: c_int = 1;
+    pub const PROT_WRITE: c_int = 2;
+    pub const MAP_SHARED: c_int = 1;
+    pub const MAP_ANONYMOUS: c_int = 0x20;
+    pub const RLIMIT_CPU: c_int = 0;
+    pub const RLIMIT_CORE: c_int = 4;
+    pub const RLIMIT_AS: c_int = 9;
+    pub const RUSAGE_SELF: c_int = 0;
+    pub const WNOHANG: c_int = 1;
+    pub const WUNTRACED: c_int = 2;
+    pub const O_RDONLY: c_int = 0;
+    pub const O_WRONLY: c_int = 1;
+    pub const SIGINT: c_int = 2;
+    pub const SIGABRT: c_int = 6;
+    pub const SIGBUS: c_int = 7;
+    pub const SIGKILL: c_int = 9;
+    pub const SIGUSR1: c_int = 10;
+    pub const SIGSEGV: c_int = 11;
+    pub const SIGUSR2: c_int = 12;
+    pub const SIGTERM: c_int = 15;
+    pub const SIGTSTP: c_int = 20;
+    pub const SIGXCPU: c_int = 24;
+    pub const SIG_DFL: usize = 0;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct RLimit {
+        pub rlim_cur: c_ulonglong,
+        pub rlim_max: c_ulonglong,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Timeval {
+        pub tv_sec: i64,
+        pub tv_usec: i64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Rusage {
+        pub ru_utime: Timeval,
+        pub ru_stime: Timeval,
+        pub ru_maxrss: i64,
+        pub ru_ixrss: i64,
+        pub ru_idrss: i64,
+        pub ru_isrss: i64,
+        pub ru_minflt: i64,
+        pub ru_majflt: i64,
+        pub ru_nswap: i64,
+        pub ru_inblock: i64,
+        pub ru_oublock: i64,
+        pub ru_msgsnd: i64,
+        pub ru_msgrcv: i64,
+        pub ru_nsignals: i64,
+        pub ru_nvcsw: i64,
+        pub ru_nivcsw: i64,
+    }
+
+    impl Rusage {
+        pub fn zeroed() -> Rusage {
+            Rusage {
+                ru_utime: Timeval { tv_sec: 0, tv_usec: 0 },
+                ru_stime: Timeval { tv_sec: 0, tv_usec: 0 },
+                ru_maxrss: 0,
+                ru_ixrss: 0,
+                ru_idrss: 0,
+                ru_isrss: 0,
+                ru_minflt: 0,
+                ru_majflt: 0,
+                ru_nswap: 0,
+                ru_inblock: 0,
+                ru_oublock: 0,
+                ru_msgsnd: 0,
+                ru_msgrcv: 0,
+                ru_nsignals: 0,
+                ru_nvcsw: 0,
+                ru_nivcsw: 0,
+            }
+        }
+        pub fn cpu_seconds(&self) -> f64 {
+            self.ru_utime.tv_sec as f64 + 1e-6 * self.ru_utime.tv_usec as f64
+                + self.ru_stime.tv_sec as f64
+                + 1e-6 * self.ru_stime.tv_usec as f64
+        }
+    }
+
+    extern "C" {
+        pub fn fork() -> c_int;
+        pub fn wait4(
+            pid: c_int,
+            status: *mut c_int,
+            options: c_int,
+            rusage: *mut Rusage,
+        ) -> c_int;
+        pub fn kill(pid: c_int, sig: c_int) -> c_int;
+        pub fn _exit(status: c_int) -> !;
+        pub fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: i64,
+        ) -> *mut c_void;
+        pub fn munmap(addr: *mut c_void, length: usize) -> c_int;
+        pub fn getrlimit(resource: c_int, rlim: *mut RLimit) -> c_int;
+        pub fn setrlimit(resource: c_int, rlim: *const RLimit) -> c_int;
+        // '*mut u8' to match the existing declaration in
+        // 'resources.rs' (avoids a clashing-extern warning); callers
+        // cast their 'Rusage' pointer.
+        pub fn getrusage(who: c_int, usage: *mut u8) -> c_int;
+        pub fn signal(sig: c_int, handler: usize) -> usize;
+        pub fn raise(sig: c_int) -> c_int;
+        pub fn dup(oldfd: c_int) -> c_int;
+        pub fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+        pub fn close(fd: c_int) -> c_int;
+        // 'open' is variadic in C and its symbol is used by std with
+        // a different signature; on 64-bit Linux 'open64' is the same.
+        #[link_name = "open64"]
+        pub fn open(path: *const c_char, flags: c_int) -> c_int;
+        pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+    }
+}
+
+/// Create the zeroed anonymous shared mapping (upstream 'Mobical'
+/// constructor); 0 if unavailable.
+fn create_shared_mapping() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        use fork_ffi::*;
+        let size = std::mem::size_of::<SharedStats>();
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                size,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr as isize == -1 {
+            0
+        } else {
+            unsafe {
+                std::ptr::write_bytes(ptr as *mut u8, 0, size);
+            }
+            ptr as usize
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+fn destroy_shared_mapping(addr: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        if addr != 0 {
+            unsafe {
+                fork_ffi::munmap(
+                    addr as *mut std::os::raw::c_void,
+                    std::mem::size_of::<SharedStats>(),
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = addr;
+    }
+}
+
+impl Drop for Mobical {
+    fn drop(&mut self) {
+        destroy_shared_mapping(self.shared_addr);
+        self.shared_addr = 0;
+    }
+}
+
+/// Serialize forked executions process-wide (a forked child of a
+/// multi-threaded process must not race other mobical forks).
+#[cfg(target_os = "linux")]
+static FORK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Child-handler state (set before fork / in the child; inherited).
+#[cfg(target_os = "linux")]
+static CHILD_SHARED_ADDR: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_os = "linux")]
+static CHILD_TIME_LIMIT: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
+#[cfg(target_os = "linux")]
+static CHILD_SPACE_LIMIT: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
+
+/// Child signal handler, mirroring upstream 'child_signal_handler':
+/// classify by rusage (memout takes precedence, as upstream), bump
+/// the shared counter, reset the handler and re-raise as SIGXCPU, or
+/// re-raise the original signal.  The MOBICAL_MEMORY /
+/// MOBICAL_TERMINATE branches are not ported (see header).  Only
+/// async-signal-safe calls are used (getrusage, signal, raise).
+#[cfg(target_os = "linux")]
+extern "C" fn child_signal_handler(sig: std::os::raw::c_int) {
+    use fork_ffi::*;
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut out_sig = sig;
+    let shared_addr = CHILD_SHARED_ADDR.load(Relaxed);
+    let space_limit = CHILD_SPACE_LIMIT.load(Relaxed);
+    let time_limit = CHILD_TIME_LIMIT.load(Relaxed);
+    unsafe {
+        let mut u = Rusage::zeroed();
+        if getrusage(RUSAGE_SELF, &mut u as *mut Rusage as *mut u8) == 0 {
+            if space_limit > 0 && (u.ru_maxrss >> 10) >= space_limit {
+                // ru_maxrss is in KiB on Linux (upstream non-Apple).
+                if shared_addr != 0 {
+                    let p = shared_addr as *mut SharedStats;
+                    let f = std::ptr::addr_of_mut!((*p).memout);
+                    std::ptr::write_volatile(f, std::ptr::read_volatile(f) + 1);
+                }
+                out_sig = SIGXCPU;
+            } else if time_limit > 0 && u.cpu_seconds() >= time_limit as f64 {
+                if shared_addr != 0 {
+                    let p = shared_addr as *mut SharedStats;
+                    let f = std::ptr::addr_of_mut!((*p).timeout);
+                    std::ptr::write_volatile(f, std::ptr::read_volatile(f) + 1);
+                }
+                out_sig = SIGXCPU;
+            }
+        }
+        signal(out_sig, SIG_DFL);
+        raise(out_sig);
+    }
+}
+
+/// Install the child handlers for upstream's SIGNALS list plus
+/// SIGXCPU (documented deviation).
+#[cfg(target_os = "linux")]
+fn install_child_signal_handlers() {
+    use fork_ffi::*;
+    let handler = child_signal_handler as *const () as usize;
+    for sig in [
+        SIGINT, SIGSEGV, SIGABRT, SIGBUS, SIGTERM, SIGUSR1, SIGUSR2, SIGTSTP,
+        SIGXCPU,
+    ] {
+        unsafe {
+            signal(sig, handler);
+        }
+    }
+}
+
+/// Current virtual-memory size from '/proc/self/status' (stack
+/// buffer only, no allocation); 0 if unavailable.
+#[cfg(target_os = "linux")]
+fn current_vm_size_bytes() -> u64 {
+    use fork_ffi::*;
+    unsafe {
+        let path = b"/proc/self/status\0".as_ptr() as *const std::os::raw::c_char;
+        let fd = open(path, O_RDONLY);
+        if fd < 0 {
+            return 0;
+        }
+        let mut buf = [0u8; 4096];
+        let n = read(fd, buf.as_mut_ptr() as *mut std::os::raw::c_void, buf.len());
+        close(fd);
+        if n <= 0 {
+            return 0;
+        }
+        let text = &buf[..n as usize];
+        let needle: &[u8] = b"VmSize:";
+        if let Some(pos) = text.windows(needle.len()).position(|w| w == needle) {
+            let mut rest = &text[pos + needle.len()..];
+            while !rest.is_empty() && (rest[0] == b' ' || rest[0] == b'\t') {
+                rest = &rest[1..];
+            }
+            let mut kb: u64 = 0;
+            let mut any = false;
+            for &b in rest.iter() {
+                if b.is_ascii_digit() {
+                    kb = kb.saturating_mul(10).saturating_add((b - b'0') as u64);
+                    any = true;
+                } else {
+                    break;
+                }
+            }
+            if any {
+                return kb.saturating_mul(1024);
+            }
+        }
+        0
+    }
+}
+
+/// Apply upstream child resource limits: RLIMIT_CPU (time_limit
+/// seconds, soft only), RLIMIT_AS (space_limit MiB, floored at the
+/// inherited VmSize -- see header) and RLIMIT_CORE=0.
+#[cfg(target_os = "linux")]
+fn apply_child_rlimits(time_limit: i64, space_limit: i64) {
+    use fork_ffi::*;
+    unsafe {
+        let core = RLimit { rlim_cur: 0, rlim_max: 0 };
+        setrlimit(RLIMIT_CORE, &core);
+        if time_limit > 0 {
+            let mut rl = RLimit { rlim_cur: 0, rlim_max: 0 };
+            if getrlimit(RLIMIT_CPU, &mut rl) == 0 {
+                rl.rlim_cur = time_limit as u64;
+                setrlimit(RLIMIT_CPU, &rl);
+            }
+        }
+        if space_limit > 0 {
+            let mut rl = RLimit { rlim_cur: 0, rlim_max: 0 };
+            if getrlimit(RLIMIT_AS, &mut rl) == 0 {
+                let mut bytes = (space_limit as u64) << 20;
+                let cur = current_vm_size_bytes();
+                if bytes < cur {
+                    bytes = cur;
+                }
+                rl.rlim_cur = bytes;
+                setrlimit(RLIMIT_AS, &rl);
+            }
+        }
+    }
+}
+
+/// Write the child's failure message into the shared buffer.
+fn shared_write_failure_message(p: *mut SharedStats, msg: &str) {
+    let bytes = msg.as_bytes();
+    let mut n = bytes.len().min(255);
+    while n > 0 && std::str::from_utf8(&bytes[..n]).is_err() {
+        n -= 1;
+    }
+    unsafe {
+        std::ptr::write_bytes(
+            std::ptr::addr_of_mut!((*p).failure_message).cast::<u8>(),
+            0,
+            256,
+        );
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            std::ptr::addr_of_mut!((*p).failure_message).cast::<u8>(),
+            n,
+        );
+    }
+}
+
+/// Read a NUL-terminated string from a fixed shared buffer.
+fn shared_read_failure_message(buf: &[u8; 256]) -> String {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+/// Merge the shared-counter delta since `before` into `mob`'s local
+/// counters.  Returns (memout_delta, timeout_delta).
+fn merge_shared_delta(mob: &mut Mobical, before: &SharedStats) -> (i64, i64) {
+    let p = match mob.shared_ptr() {
+        Some(p) => p,
+        None => return (0, 0),
+    };
+    let after = unsafe { *p };
+    for t in 0..CallType::COUNT {
+        mob.call_executed[t] += after.call_type_executed[t] - before.call_type_executed[t];
+        mob.call_caught[t] += after.call_type_caught[t] - before.call_type_caught[t];
+    }
+    mob.solved_count += after.solved - before.solved;
+    mob.incremental_count += after.incremental - before.incremental;
+    mob.unsat_count += after.unsat - before.unsat;
+    mob.sat_count += after.sat - before.sat;
+    let memout_delta = after.memout - before.memout;
+    let timeout_delta = after.timeout - before.timeout;
+    mob.memout_count += memout_delta;
+    mob.timeout_count += timeout_delta;
+    mob.oom_count += after.oom - before.oom;
+    mob.executed_calls += after.executed_resets - before.executed_resets;
+    for (idx, name) in STAT_NAMES.iter().enumerate() {
+        *mob.stats_sum.entry(name.to_string()).or_insert(0) +=
+            after.stats_sum[idx] - before.stats_sum[idx];
+        let dc = after.stats_count[idx] - before.stats_count[idx];
+        if dc != 0 {
+            *mob.stats_count.entry(name.to_string()).or_insert(0) += dc;
+        }
+    }
+    if after.result != 0 {
+        let msg = shared_read_failure_message(&after.failure_message);
+        if !msg.is_empty() {
+            mob.failure_message = Some(msg);
+        }
+    }
+    (memout_delta, timeout_delta)
+}
+
+/// Increment a shared memout/timeout counter and the local mirror
+/// (used by the parent when it classifies a resource death itself).
+fn bump_resource_counter(mob: &mut Mobical, memout: bool) {
+    if memout {
+        mob.memout_count += 1;
+    } else {
+        mob.timeout_count += 1;
+    }
+    if let Some(p) = mob.shared_ptr() {
+        unsafe {
+            if memout {
+                (*p).memout += 1;
+            } else {
+                (*p).timeout += 1;
+            }
+        }
+    }
+}
+
+/// Fork, run `tmp` in the child, wait with timeout enforcement and
+/// return the upstream result code (see header).  Falls back to
+/// in-process execution only if 'fork' itself fails.
+#[cfg(target_os = "linux")]
+fn fork_and_execute_impl(tmp: &mut Trace, mob: &mut Mobical) -> i32 {
+    use fork_ffi::*;
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::{Duration, Instant};
+
+    let shared_ptr = match mob.shared_ptr() {
+        Some(p) => p,
+        None => return tmp.execute(mob),
+    };
+    let _lock_guard = match FORK_LOCK.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+
+    // Snapshot (and clear per-run extension fields) before the fork.
+    unsafe {
+        (*shared_ptr).result = 0;
+        std::ptr::write_bytes(
+            std::ptr::addr_of_mut!((*shared_ptr).failure_message).cast::<u8>(),
+            0,
+            256,
+        );
+    }
+    let before: SharedStats = unsafe { *shared_ptr };
+
+    CHILD_SHARED_ADDR.store(mob.shared_addr, Relaxed);
+    CHILD_TIME_LIMIT.store(mob.time_limit, Relaxed);
+    CHILD_SPACE_LIMIT.store(mob.space_limit, Relaxed);
+
+    // Flush Rust stdio in the parent so the child inherits empty
+    // buffers (upstream 'cerr << flush' before fork).
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+
+    let child = unsafe { fork() };
+    if child < 0 {
+        // Fork failed: fall back to in-process execution.
+        return tmp.execute(mob);
+    }
+
+    if child == 0 {
+        // ---- child: never returns to Rust test/app code ----
+        CHILD_SHARED_ADDR.store(mob.shared_addr, Relaxed);
+        CHILD_TIME_LIMIT.store(mob.time_limit, Relaxed);
+        CHILD_SPACE_LIMIT.store(mob.space_limit, Relaxed);
+        apply_child_rlimits(mob.time_limit, mob.space_limit);
+        install_child_signal_handlers();
+        let (saved_out, saved_err, null_fd) = unsafe {
+            let so = dup(1);
+            let se = dup(2);
+            let path = b"/dev/null\0".as_ptr() as *const std::os::raw::c_char;
+            let nf = open(path, O_WRONLY);
+            if nf >= 0 {
+                dup2(nf, 1);
+                dup2(nf, 2);
+            }
+            (so, se, nf)
+        };
+        let code = tmp.execute(mob);
+        unsafe {
+            let p = mob.shared_addr as *mut SharedStats;
+            if mob.shared_addr != 0 {
+                (*p).result = code as i64;
+                if code != 0 {
+                    if let Some(msg) = mob.failure_message.clone() {
+                        shared_write_failure_message(p, &msg);
+                    }
+                }
+            }
+            if saved_out >= 0 {
+                dup2(saved_out, 1);
+                close(saved_out);
+            }
+            if saved_err >= 0 {
+                dup2(saved_err, 2);
+                close(saved_err);
+            }
+            if null_fd >= 0 {
+                close(null_fd);
+            }
+            // _exit (not exit): no destructors / Rust buffer flush in
+            // the duplicated child image.
+            _exit(code);
+        }
+    }
+
+    // ---- parent ----
+    let start = Instant::now();
+    let deadline: Option<Instant> = if mob.time_limit > 0 {
+        Some(start + Duration::from_secs(mob.time_limit as u64))
+    } else {
+        None
+    };
+    let mut timed_out = false;
+    let mut term_sent_at: Option<Instant> = None;
+    let mut kill_sent = false;
+    let mut status: i32 = 0;
+    let mut rusage = Rusage::zeroed();
+    let mut reaped = false;
+    let mut stopped_code: Option<i32> = None; // upstream SIGTSTP -> 5
+
+    loop {
+        let mut st: i32 = 0;
+        let mut ru = Rusage::zeroed();
+        let other = unsafe { wait4(child, &mut st, WNOHANG | WUNTRACED, &mut ru) };
+        if other == child {
+            if (st & 0xff) == 0x7f {
+                // Stopped.  Upstream handles SIGTSTP (terminate):
+                // SIGKILL it, reap it, result 5.
+                let stopsig = (st >> 8) & 0xff;
+                if stopsig == SIGTSTP {
+                    unsafe {
+                        kill(child, SIGKILL);
+                        let mut st2: i32 = 0;
+                        wait4(child, &mut st2, 0, std::ptr::null_mut());
+                    }
+                    stopped_code = Some(5);
+                    reaped = true;
+                    status = st;
+                    rusage = ru;
+                    break;
+                }
+                // Any other stop: kill and reap too, classify below
+                // as an other-signal death (6 via the stop signal).
+                unsafe {
+                    kill(child, SIGKILL);
+                    let mut st2: i32 = 0;
+                    wait4(child, &mut st2, 0, std::ptr::null_mut());
+                }
+                stopped_code = Some(6);
+                reaped = true;
+                status = st;
+                rusage = ru;
+                break;
+            }
+            status = st;
+            rusage = ru;
+            reaped = true;
+            break;
+        } else if other == 0 {
+            let now = Instant::now();
+            if !timed_out {
+                if let Some(dl) = deadline {
+                    if now >= dl {
+                        timed_out = true;
+                        unsafe {
+                            kill(child, SIGTERM);
+                        }
+                        term_sent_at = Some(now);
+                    }
+                }
+            } else if !kill_sent {
+                if let Some(t0) = term_sent_at {
+                    if now.duration_since(t0) >= Duration::from_secs(1) {
+                        kill_sent = true;
+                        unsafe {
+                            kill(child, SIGKILL);
+                        }
+                    }
+                }
+            }
+            if kill_sent && term_sent_at.map_or(false, |t0| {
+                now.duration_since(t0) >= Duration::from_secs(6)
+            }) {
+                // SIGKILL could not be reaped within grace: give up
+                // waiting (should not happen) and classify as failed.
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        } else {
+            // wait4 error: EINTR -> retry, ECHILD -> child gone.
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(10) {
+                // ECHILD
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let (memout_delta, timeout_delta) = merge_shared_delta(mob, &before);
+
+    // Upstream parent mapping of the wait status to a result code.
+    let code: i32;
+    let mut resource_memout: Option<bool> = None; // Some(true)=memout
+    if let Some(sc) = stopped_code {
+        code = sc;
+        if sc == 5 {
+            mob.failure_message = Some(
+                "child stopped by SIGTSTP (termination request)".to_string(),
+            );
+        }
+    } else if (status & 0x7f) == 0 {
+        // Exited (or never reaped: upstream res=0 for other!=child).
+        code = if reaped { (status >> 8) & 0xff } else { 0 };
+    } else if (status & 0x7f) != 0x7f {
+        // Signaled.
+        let termsig = status & 0x7f;
+        if timed_out && (termsig == SIGTERM || termsig == SIGKILL) {
+            code = if mob.donot.ignore_resource_limits { 2 } else { 0 };
+            resource_memout = Some(false);
+        } else if termsig == SIGABRT {
+            code = 1;
+        } else if termsig == SIGXCPU {
+            code = if mob.donot.ignore_resource_limits { 2 } else { 0 };
+            resource_memout = Some(
+                mob.space_limit > 0 && (rusage.ru_maxrss >> 10) >= mob.space_limit,
+            );
+        } else if termsig == SIGUSR1 {
+            code = 3;
+        } else if termsig == SIGUSR2 {
+            code = 4;
+        } else {
+            code = 6;
+        }
+    } else {
+        code = 0;
+    }
+
+    if code == 2 || resource_memout.is_some() {
+        // Resource termination (code 0 when limits are ignored).
+        let is_memout = match resource_memout {
+            Some(m) => m,
+            None => false,
+        };
+        if memout_delta == 0 && timeout_delta == 0 {
+            // The child handler did not record the counter (pure
+            // SIGXCPU / SIGTERM / SIGKILL death): classify here.
+            bump_resource_counter(mob, is_memout);
+        }
+        if code != 0 {
+            mob.failure_message = Some(if is_memout || memout_delta > 0 {
+                format!(
+                    "out of memory in forked child (space limit {} MB)",
+                    mob.space_limit
+                )
+            } else {
+                format!(
+                    "out of time in forked child (time limit {} seconds)",
+                    mob.time_limit
+                )
+            });
+        }
+    } else if code == 1 {
+        if mob.failure_message.is_none() {
+            if (status & 0x7f) == SIGABRT {
+                mob.failure_message =
+                    Some("assertion/panic (SIGABRT) in forked child".to_string());
+            } else {
+                mob.failure_message =
+                    Some("assertion/panic during trace execution in forked child".to_string());
+            }
+        }
+    } else if code != 0 {
+        mob.failure_message = Some(format!(
+            "forked child terminated abnormally (status {}, code {})",
+            status, code
+        ));
+    }
+    code
+}
+
+/*------------------------------------------------------------------------*/
 // The mobical application ('class Mobical').
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4501,6 +5297,10 @@ pub struct Mobical {
     pub interrupted: bool,
     pub failure_message: Option<String>,
     pub warnings: Vec<String>,
+    /// Address of the anonymous 'MAP_SHARED' statistics mapping
+    /// (upstream 'Shared *shared'), 0 if unavailable.  Owned by this
+    /// 'Mobical' and unmapped on drop.
+    pub shared_addr: usize,
 }
 
 impl Mobical {
@@ -4548,6 +5348,7 @@ impl Mobical {
             interrupted: false,
             failure_message: None,
             warnings: Vec::new(),
+            shared_addr: create_shared_mapping(),
         }
     }
 
@@ -4614,12 +5415,98 @@ impl Mobical {
         Some(res)
     }
 
+    /// Pointer to the shared statistics mapping, if any.
+    fn shared_ptr(&self) -> Option<*mut SharedStats> {
+        if self.shared_addr == 0 {
+            None
+        } else {
+            Some(self.shared_addr as *mut SharedStats)
+        }
+    }
+
+    /// Increment the executed-call counter (locally and in shared
+    /// memory, so a forked child reports it to the parent).
+    fn note_call_executed(&mut self, typ: CallType) {
+        let idx = typ.index();
+        if idx < self.call_executed.len() {
+            self.call_executed[idx] += 1;
+        }
+        if let Some(p) = self.shared_ptr() {
+            // SAFETY: mapping owned by this Mobical, valid for its life.
+            unsafe { (*p).call_type_executed[idx] += 1 };
+        }
+    }
+
+    /// Increment the caught-call counter (locally and shared).
+    fn note_call_caught(&mut self, typ: CallType) {
+        let idx = typ.index();
+        if idx < self.call_caught.len() {
+            self.call_caught[idx] += 1;
+        }
+        if let Some(p) = self.shared_ptr() {
+            unsafe { (*p).call_type_caught[idx] += 1 };
+        }
+    }
+
+    /// Record a 'solve'-like call outcome (locally and shared).
+    fn note_solved(&mut self, res: i64, incremental: bool) {
+        self.solved_count += 1;
+        if incremental {
+            self.incremental_count += 1;
+        }
+        if res == 10 {
+            self.sat_count += 1;
+        }
+        if res == 20 {
+            self.unsat_count += 1;
+        }
+        if let Some(p) = self.shared_ptr() {
+            unsafe {
+                (*p).solved += 1;
+                if incremental {
+                    (*p).incremental += 1;
+                }
+                if res == 10 {
+                    (*p).sat += 1;
+                }
+                if res == 20 {
+                    (*p).unsat += 1;
+                }
+            }
+        }
+    }
+
+    /// Upstream 'shared->executed++' at the start of 'Trace::execute'
+    /// (shared only; 'executed_traces' is incremented by the caller).
+    fn note_shared_executed(&mut self) {
+        if let Some(p) = self.shared_ptr() {
+            unsafe { (*p).executed += 1 };
+        }
+    }
+
+    /// The Rust-only 'executed_calls' counter (reset calls), mirrored
+    /// into the shared 'executed_resets' extension field.
+    fn note_executed_reset(&mut self) {
+        self.executed_calls += 1;
+        if let Some(p) = self.shared_ptr() {
+            unsafe { (*p).executed_resets += 1 };
+        }
+    }
+
     pub fn add_statistics(&mut self, solver: &Solver) {
-        for name in ["conflicts", "decisions", "ticks", "propagations", "clauses", "redundant", "irredundant", "fixed", "eliminated", "substituted"] {
+        for (idx, name) in STAT_NAMES.iter().enumerate() {
             let v = solver.get_statistic_value(name);
             *self.stats_sum.entry(name.to_string()).or_insert(0) += v;
             if v != 0 {
                 *self.stats_count.entry(name.to_string()).or_insert(0) += 1;
+            }
+            if let Some(p) = self.shared_ptr() {
+                unsafe {
+                    (*p).stats_sum[idx] += v;
+                    if v != 0 {
+                        (*p).stats_count[idx] += 1;
+                    }
+                }
             }
         }
     }
@@ -5835,6 +6722,161 @@ mod tests {
         );
         // invalid option
         assert_eq!(mobical_main(vec!["--nosuchoption".to_string()]), 1);
+    }
+
+    #[test]
+    fn test_fork_execute_replay_and_shared_stats() {
+        // Normal trace replay under fork mode ('--do-not-fork' is
+        // off, default limits): child runs it, parent merges the
+        // shared-memory counters (including solver statistics).
+        let text = "\
+0 init
+1 set check 1
+2 add 1
+3 add 2
+4 add 0
+5 add -1
+6 add 2
+7 add 0
+8 add -1
+9 add -2
+10 add 0
+11 solve 10
+12 val 2 0
+13 reset
+";
+        let mut mob = quiet_mobical();
+        mob.summary = 1; // enable solver-statistics collection
+        let mut trace = parse_trace_str(text, &mut mob).unwrap();
+        let code = trace.fork_and_execute(&mut mob);
+        assert_eq!(code, 0, "fork replay failed: {:?}", mob.failure_message);
+        assert_eq!(mob.executed_traces, 1);
+        assert_eq!(mob.solved_count, 1, "shared solved counter not merged");
+        assert_eq!(mob.sat_count, 1);
+        assert!(
+            mob.call_executed[CallType::Solve.index()] >= 1,
+            "shared call counters not merged"
+        );
+        assert!(
+            mob.stats_sum.values().any(|&v| v > 0),
+            "no solver statistics merged from child: {:?}",
+            mob.stats_sum
+        );
+        assert_eq!(mob.timeout_count, 0);
+        assert_eq!(mob.memout_count, 0);
+    }
+
+    #[test]
+    fn test_fork_time_limit_kills_hanging_trace() {
+        // Pigeonhole PHP(40 holes, 41 pigeons) is far beyond a 1s
+        // budget for CDCL search; the forked child must be killed by
+        // the --time limit (parent wall clock and/or RLIMIT_CPU),
+        // reported as code 2 with '--do-not-ignore-resource-limits'
+        // and as code 0 (timeout counter still bumped) without it.
+        fn pigeonhole(holes: i32, pigeons: i32) -> Trace {
+            let var = |p: i32, h: i32| p * holes + h + 1;
+            let mut trace = Trace::new(0, 0);
+            trace.calls.push(Call::init());
+            for p in 0..pigeons {
+                for h in 0..holes {
+                    trace.calls.push(Call::add_lit(var(p, h)));
+                }
+                trace.calls.push(Call::add_lit(0));
+            }
+            for h in 0..holes {
+                for p1 in 0..pigeons {
+                    for p2 in (p1 + 1)..pigeons {
+                        trace.calls.push(Call::add_lit(-var(p1, h)));
+                        trace.calls.push(Call::add_lit(-var(p2, h)));
+                        trace.calls.push(Call::add_lit(0));
+                    }
+                }
+            }
+            trace.calls.push(Call::solve_res(20));
+            trace.calls.push(Call::reset());
+            trace
+        }
+
+        let trace = pigeonhole(40, 41);
+        for (ignore_limits, expected_code) in [(true, 2), (false, 0)] {
+            let mut mob = quiet_mobical();
+            mob.time_limit = 1;
+            mob.space_limit = 0;
+            mob.donot.ignore_resource_limits = ignore_limits;
+            let t0 = std::time::Instant::now();
+            let code = trace.fork_and_execute(&mut mob);
+            let elapsed = t0.elapsed();
+            assert_eq!(
+                code, expected_code,
+                "time-limited forked trace: code {} != {} (failure: {:?})",
+                code, expected_code, mob.failure_message
+            );
+            assert!(
+                mob.timeout_count >= 1,
+                "timeout counter not recorded (memout={}): {:?}",
+                mob.memout_count, mob.failure_message
+            );
+            assert!(
+                elapsed < std::time::Duration::from_secs(9),
+                "time limit did not bound execution: {:?}",
+                elapsed
+            );
+        }
+    }
+
+    #[test]
+    fn test_fork_space_limit_reports_memout() {
+        // 'resize 4000000' forces large per-variable allocations in
+        // the child; with a 1 MiB space limit they must fail and be
+        // reported as memout (code 2 when resource limits are not
+        // ignored).
+        let mut trace = Trace::new(0, 0);
+        trace.calls.push(Call::init());
+        trace.calls.push(Call::with_arg(CallType::Resize, 4_000_000));
+        trace.calls.push(Call::reset());
+        let mut mob = quiet_mobical();
+        mob.time_limit = 0;
+        mob.space_limit = 1;
+        mob.donot.ignore_resource_limits = true;
+        let t0 = std::time::Instant::now();
+        let code = trace.fork_and_execute(&mut mob);
+        assert_eq!(
+            code, 2,
+            "space-limited forked trace: expected memout code 2, got {} ({:?}, timeout={})",
+            code, mob.failure_message, mob.timeout_count
+        );
+        assert!(
+            mob.memout_count >= 1,
+            "memout counter not recorded: {:?}",
+            mob.failure_message
+        );
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(9),
+            "space-limited trace was not bounded"
+        );
+    }
+
+    #[test]
+    fn test_do_not_fork_stays_in_process() {
+        // '--do-not-fork': no child, no limits -- a fast trace runs
+        // in-process even with a (would-be-too-small) time limit.
+        let text = "\
+0 init
+1 add 1
+2 add 0
+3 add -1
+4 add 0
+5 solve 20
+6 reset
+";
+        let mut mob = quiet_mobical();
+        mob.donot.fork = true;
+        mob.time_limit = 1;
+        mob.space_limit = 1;
+        let mut trace = parse_trace_str(text, &mut mob).unwrap();
+        assert_eq!(trace.fork_and_execute(&mut mob), 0);
+        assert_eq!(mob.timeout_count, 0);
+        assert_eq!(mob.memout_count, 0);
     }
 
     #[test]
