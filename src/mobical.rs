@@ -4945,111 +4945,23 @@ fn execute_one(
     call.executed = true;
     let catching = !mob.donot.catching;
 
-    // Calls that do not need a live solver.
+    // Calls that do not need a live solver (bodies in the
+    // `exec_*` handlers below).
     match call.typ {
         CallType::Init => {
-            if solver_opt.is_some() {
-                if catching {
-                    caught(mob, call);
-                    return Ok(());
-                }
-                return Err("second 'init' call".to_string());
-            }
-            *solver_opt = Some(Solver::new());
-            *map_opt = Some(ExtendMap::new());
-            tracked.clear();
-            current.clear();
-            prop.fuzz.borrow_mut().leak_allocs.clear();
-            if mob.add_set_log_to_true {
-                if let Some(s) = solver_opt.as_mut() {
-                    let _ = s.set("log", 1);
-                }
-            }
-            // Upstream enables tracing right after 'init' executes
-            // ('Trace::execute(FILE *)': 'trace_api_calls' writes
-            // the 'init' line), before the fixed options are
-            // forced; the preceding 'set log 1' is not traced.
-            // A cloned descriptor keeps the mobical file open
-            // across later 'init'/'reset' cycles.
-            if mob.trace_file.is_some() {
-                if let Ok(file) = mob.trace_file.as_ref().unwrap().try_clone() {
-                    solver_opt.as_mut().unwrap().trace_api_calls_file(file);
-                }
-            }
-            // MOBICAL_TERMINATE: connect the terminator (never
-            // disconnected, as upstream).
-            if mob.terminator {
-                let cell = prop.fuzz.borrow().terminator.clone();
-                solver_opt.as_mut().unwrap().connect_terminator(Box::new(MobicalTerminator {
-                    cell,
-                    shared_addr: mob.shared_addr,
-                }));
-            }
-            apply_fixed_options(
-                mob,
-                solver_opt.as_mut().unwrap(),
-                map_opt.as_mut().unwrap(),
-            );
-            return Ok(());
+            return exec_init(call, solver_opt, map_opt, mob, tracked, current, prop, catching);
         }
         CallType::Reset => {
-            if mob.summary != 0 {
-                if let Some(s) = solver_opt.as_ref() {
-                    mob.add_statistics(s);
-                }
-            }
-            // The solver destructor traces 'reset' (upstream
-            // 'Solver::~Solver') while the trace file is open.
-            if solver_opt.is_some() {
-                mob.trace_api("reset");
-            }
-            *solver_opt = None;
-            *map_opt = None;
-            // A propagator still connected at 'reset' is dropped
-            // with the solver; clear the per-execution handles
-            // (deviation (c) in the header comment).
-            prop.mock = None;
-            prop.replay = None;
-            tracked.clear();
-            current.clear();
-            // MOBICAL_MEMORY subset: the executor allocations freed
-            // here are exactly the tracked ones, so no leak remains.
-            prop.fuzz.borrow_mut().leak_allocs.clear();
-            return Ok(());
+            return exec_reset(solver_opt, map_opt, mob, tracked, current, prop);
         }
         CallType::MaxAlloc => {
-            if catching && !mob.bad_alloc {
-                caught(mob, call);
-                return Ok(());
-            }
-            let mut f = prop.fuzz.borrow_mut();
-            f.bad_alloc_limit = call.val as i64;
-            f.bad_alloc_size = 0;
-            f.bad_failed = false;
-            return Ok(());
+            return exec_max_alloc(call, mob, prop, catching);
         }
         CallType::LeakAlloc => {
-            if catching && !mob.leak_alloc {
-                caught(mob, call);
-                return Ok(());
-            }
-            let mut f = prop.fuzz.borrow_mut();
-            f.leak_tracking = true;
-            f.leak_allocs.clear();
-            return Ok(());
+            return exec_leak_alloc(call, mob, prop, catching);
         }
         CallType::Terminate => {
-            if catching && !mob.terminator {
-                caught(mob, call);
-                return Ok(());
-            }
-            let f = prop.fuzz.borrow();
-            let mut cell = f.terminator.borrow_mut();
-            cell.enabled = true;
-            cell.remaining = call.val as i64;
-            cell.call_index = f.current_call_index;
-            cell.fired = false;
-            return Ok(());
+            return exec_terminate(call, mob, prop, catching);
         }
         _ => {}
     }
@@ -5065,797 +4977,1148 @@ fn execute_one(
     // before the mutable borrows below are taken).
     let solver_opt_ptr = solver_opt as *mut Option<Solver>;
     let map_opt_ptr = map_opt as *mut Option<ExtendMap>;
-    let solver = solver_opt.as_mut().unwrap();
-    let map = map_opt.as_mut().unwrap();
-    let state = solver.state();
+    let state = solver_opt.as_mut().unwrap().state();
     let ready = matches!(state, State::Configuring | State::Steady | State::Satisfied | State::Unsatisfied | State::Inconclusive);
     let valid_or_solving = ready
         || matches!(state, State::Adding | State::AddingConstraint | State::Solving);
-    let valid_lit = |lit: i32| lit != 0 && lit != i32::MIN;
+    let mut ctx = ExecCtx {
+        call,
+        solver: solver_opt.as_mut().unwrap(),
+        map: map_opt.as_mut().unwrap(),
+        mob,
+        tracked,
+        current,
+        prop,
+        catching,
+        ready,
+        valid_or_solving,
+        state,
+        solver_opt_ptr,
+        map_opt_ptr,
+    };
 
-    match call.typ {
-        CallType::Set => {
-            if catching && state != State::Configuring && !matches!(call.name.as_str(), "log" | "quiet" | "report" | "verbose") {
-                caught(mob, call);
-                return Ok(());
-            }
-            mob.trace_api(&format!("set {} {}", call.name, call.val));
-            if !solver.set(&call.name.clone(), call.val) {
-                caught(mob, call);
-            }
-            if call.name == "factorcheck" {
-                map.factor_check = call.val != 0;
-            }
+    // Slim dispatch to the per-`CallType` `exec_*` handlers below
+    // (bodies extracted verbatim, in the original order and with
+    // the original guards/trace calls).  Trivial one-line arms
+    // (options/optimize/getters, stats, dump, traverse sinks)
+    // stay inline.
+    match ctx.call.typ {
+        CallType::Set => exec_set(&mut ctx),
+        CallType::Configure => exec_configure(&mut ctx),
+        CallType::PrintOptions => {
+            ctx.solver.options();
+            Ok(())
         }
-        CallType::Configure => {
-            if catching && state != State::Configuring {
-                caught(mob, call);
-                return Ok(());
-            }
-            mob.trace_api(&format!("configure {}", call.name));
-            if !solver.configure(&call.name.clone()) {
-                caught(mob, call);
-            }
-            apply_fixed_options(mob, solver, map);
-        }
-        CallType::PrintOptions => solver.options(),
-        CallType::Limit => {
-            let ok = Solver::is_valid_limit(&call.name)
-                && call.large_val >= i32::MIN as i64
-                && call.large_val <= i32::MAX as i64;
-            if catching && !ok {
-                caught(mob, call);
-                return Ok(());
-            }
-            if ok {
-                mob.trace_api(&format!("limit {} {}", call.name, call.large_val));
-                solver.limit(&call.name.clone(), call.large_val as i32);
-            }
-        }
+        CallType::Limit => exec_limit(&mut ctx),
         CallType::Optimize => {
-            mob.trace_api(&format!("optimize {}", call.val));
-            solver.optimize(call.val);
+            ctx.mob.trace_api(&format!("optimize {}", ctx.call.val));
+            ctx.solver.optimize(ctx.call.val);
+            Ok(())
         }
         CallType::Vars => {
-            mob.trace_api("vars");
-            call.res = solver.vars() as i64;
+            ctx.mob.trace_api("vars");
+            ctx.call.res = ctx.solver.vars() as i64;
+            Ok(())
         }
         CallType::Active => {
-            mob.trace_api("active");
-            call.res = solver.active() as i64;
+            ctx.mob.trace_api("active");
+            ctx.call.res = ctx.solver.active() as i64;
+            Ok(())
         }
         CallType::Redundant => {
-            mob.trace_api("redundant");
-            call.res = solver.redundant();
+            ctx.mob.trace_api("redundant");
+            ctx.call.res = ctx.solver.redundant();
+            Ok(())
         }
         CallType::Irredundant => {
-            mob.trace_api("irredundant");
-            call.res = solver.irredundant();
+            ctx.mob.trace_api("irredundant");
+            ctx.call.res = ctx.solver.irredundant();
+            Ok(())
         }
-        CallType::Resize => {
-            if call.arg >= 0 {
-                map.extend_map_to(call.arg);
-                mob.trace_api(&format!("resize {}", call.arg));
-                solver.resize(call.arg);
-            } else if catching {
-                caught(mob, call);
-            }
-        }
-        CallType::DeclareVars => {
-            if call.arg >= 0 {
-                if !mob.donot.extend_map {
-                    map.extend_map_by(solver, call.arg);
-                }
-                mob.trace_api(&format!("declare_vars {}", call.arg));
-                solver.declare_more_variables(call.arg);
-            } else if catching {
-                caught(mob, call);
-            }
-        }
-        CallType::Declare => {
-            if !mob.donot.extend_map {
-                map.extend_map_by(solver, 1);
-            }
-            mob.trace_api("declare_var");
-            solver.declare_one_more_variable();
-        }
-        CallType::Phase => {
-            let lit = map_arg(mob, call, solver, map, true);
-            if valid_lit(lit) || catching {
-                if valid_lit(lit) {
-                    mob.trace_api(&format!("phase {}", lit));
-                    solver.phase(lit);
-                }
-            }
-        }
-        CallType::UnPhase => {
-            let lit = map_arg(mob, call, solver, map, false);
-            if valid_lit(lit) {
-                mob.trace_api(&format!("unphase {}", lit));
-                solver.unphase(lit);
-            }
-        }
-        CallType::Add => {
-            let lit = map_arg(mob, call, solver, map, true);
-            if lit != 0 {
-                current.push(lit);
-            } else {
-                tracked.push(std::mem::take(current));
-            }
-            if lit == i32::MIN && catching {
-                caught(mob, call);
-                return Ok(());
-            }
-            mob.trace_api(&format!("add {}", lit));
-            let bytes = if lit != 0 {
-                4
-            } else {
-                tracked.last().map(|c| 4 * c.len() as i64 + 8).unwrap_or(8)
-            };
-            solver.add(lit);
-            fuzz_account(mob, &prop.fuzz, bytes);
-        }
-        CallType::Constrain => {
-            let lit = map_arg(mob, call, solver, map, true);
-            if lit == i32::MIN && catching {
-                caught(mob, call);
-                return Ok(());
-            }
-            mob.trace_api(&format!("constrain {}", lit));
-            solver.constrain(lit);
-            if lit != 0 {
-                fuzz_account(mob, &prop.fuzz, 4);
-            }
-        }
-        CallType::Assume => {
-            let lit = map_arg(mob, call, solver, map, true);
-            if !valid_lit(lit) {
-                if catching {
-                    caught(mob, call);
-                    return Ok(());
-                }
-                return Err("invalid assumption literal".to_string());
-            }
-            if catching && !ready {
-                caught(mob, call);
-                return Ok(());
-            }
-            mob.trace_api(&format!("assume {}", lit));
-            solver.assume(lit);
-        }
-        CallType::ResetAssumptions => {
-            if catching && !ready {
-                caught(mob, call);
-                return Ok(());
-            }
-            mob.trace_api("reset_assumptions");
-            solver.reset_assumptions();
-        }
-        CallType::Solve => {
-            if catching && !ready {
-                caught(mob, call);
-                return Ok(());
-            }
-            mob.trace_api("solve");
-            call.res = solver.solve() as i64;
-            check_model_after_solve(solver, tracked)?;
-        }
-        CallType::Simplify => {
-            if catching && !ready {
-                caught(mob, call);
-                return Ok(());
-            }
-            mob.trace_api(&format!("simplify {}", call.arg));
-            call.res = solver.simplify(call.arg) as i64;
-            check_model_after_solve(solver, tracked)?;
-        }
-        CallType::Propagate => {
-            if catching && !ready {
-                caught(mob, call);
-                return Ok(());
-            }
-            mob.trace_api("propagate_assumptions");
-            // C++ discards the result of 'propagate'.
-            let _ = solver.propagate();
-            check_model_after_solve(solver, tracked)?;
-        }
-        CallType::Implied => {
-            if catching && !matches!(state, State::Satisfied | State::Inconclusive) {
-                caught(mob, call);
-                return Ok(());
-            }
-            let mut entrailed: Vec<i32> = Vec::new();
-            mob.trace_api("implied");
-            solver.implied(&mut entrailed);
-        }
-        CallType::Lookahead => {
-            if catching && matches!(state, State::Satisfied | State::Unsatisfied) {
-                caught(mob, call);
-                return Ok(());
-            }
-            mob.trace_api("lookahead");
-            call.res = solver.lookahead() as i64;
-            check_model_after_solve(solver, tracked)?;
-        }
-        CallType::Cubing => {
-            if catching && matches!(state, State::Satisfied | State::Unsatisfied) {
-                caught(mob, call);
-                return Ok(());
-            }
-            // 'res' holds the min depth (C++ bug-compatible).
-            mob.trace_api(&format!("generate_cubes {} {}", call.arg, call.res as i32));
-            let _ = solver.generate_cubes(call.arg, call.res as i32);
-            check_model_after_solve(solver, tracked)?;
-        }
-        CallType::Val => {
-            let lit = map_arg(mob, call, solver, map, false);
-            if catching && (state != State::Satisfied || !valid_lit(lit)) {
-                caught(mob, call);
-                return Ok(());
-            }
-            mob.trace_api(&format!("val {} 1", lit));
-            call.res = solver.val(lit, true) as i64;
-        }
-        CallType::Flip => {
-            let lit = map_arg(mob, call, solver, map, false);
-            if catching && (state != State::Satisfied || !valid_lit(lit)) {
-                caught(mob, call);
-                return Ok(());
-            }
-            mob.trace_api(&format!("flip {}", lit));
-            call.res = solver.flip(lit) as i64;
-        }
-        CallType::Flippable => {
-            let lit = map_arg(mob, call, solver, map, false);
-            if catching && (state != State::Satisfied || !valid_lit(lit)) {
-                caught(mob, call);
-                return Ok(());
-            }
-            mob.trace_api(&format!("flippable {}", lit));
-            call.res = solver.flippable(lit) as i64;
-        }
-        CallType::Failed => {
-            let lit = map_arg(mob, call, solver, map, false);
-            if catching && (state != State::Unsatisfied || !valid_lit(lit)) {
-                caught(mob, call);
-                return Ok(());
-            }
-            mob.trace_api(&format!("failed {}", lit));
-            call.res = solver.failed(lit) as i64;
-        }
-        CallType::Fixed => {
-            let lit = map_arg(mob, call, solver, map, false);
-            if !valid_lit(lit) {
-                if catching {
-                    caught(mob, call);
-                    return Ok(());
-                }
-                return Err("invalid literal for 'fixed'".to_string());
-            }
-            mob.trace_api(&format!("fixed {}", lit));
-            call.res = solver.fixed(lit) as i64;
-        }
-        CallType::Conclude => {
-            if catching && !matches!(state, State::Satisfied | State::Unsatisfied | State::Inconclusive) {
-                caught(mob, call);
-                return Ok(());
-            }
-            mob.trace_api("conclude");
-            solver.conclude();
-        }
-        CallType::Freeze => {
-            let lit = map_arg(mob, call, solver, map, true);
-            if catching && (!ready || !valid_lit(lit)) {
-                caught(mob, call);
-                return Ok(());
-            }
-            mob.trace_api(&format!("freeze {}", lit));
-            solver.freeze(lit);
-        }
-        CallType::Melt => {
-            let lit = map_arg(mob, call, solver, map, true);
-            if !valid_lit(lit) || (catching && !solver.frozen(lit)) {
-                caught(mob, call);
-                return Ok(());
-            }
-            mob.trace_api(&format!("melt {}", lit));
-            solver.melt(lit);
-        }
-        CallType::Frozen => {
-            let lit = map_arg(mob, call, solver, map, false);
-            if !valid_lit(lit) {
-                if catching {
-                    caught(mob, call);
-                    return Ok(());
-                }
-                return Err("invalid literal for 'frozen'".to_string());
-            }
-            mob.trace_api(&format!("frozen {}", lit));
-            call.res = solver.frozen(lit) as i64;
-        }
+        CallType::Resize => exec_resize(&mut ctx),
+        CallType::DeclareVars => exec_declare_vars(&mut ctx),
+        CallType::Declare => exec_declare(&mut ctx),
+        CallType::Phase => exec_phase(&mut ctx),
+        CallType::UnPhase => exec_unphase(&mut ctx),
+        CallType::Add => exec_add(&mut ctx),
+        CallType::Constrain => exec_constrain(&mut ctx),
+        CallType::Assume => exec_assume(&mut ctx),
+        CallType::ResetAssumptions => exec_reset_assumptions(&mut ctx),
+        CallType::Solve => exec_solve(&mut ctx),
+        CallType::Simplify => exec_simplify(&mut ctx),
+        CallType::Propagate => exec_propagate(&mut ctx),
+        CallType::Implied => exec_implied(&mut ctx),
+        CallType::Lookahead => exec_lookahead(&mut ctx),
+        CallType::Cubing => exec_cubing(&mut ctx),
+        CallType::Val => exec_val(&mut ctx),
+        CallType::Flip => exec_flip(&mut ctx),
+        CallType::Flippable => exec_flippable(&mut ctx),
+        CallType::Failed => exec_failed(&mut ctx),
+        CallType::Fixed => exec_fixed(&mut ctx),
+        CallType::Conclude => exec_conclude(&mut ctx),
+        CallType::Freeze => exec_freeze(&mut ctx),
+        CallType::Melt => exec_melt(&mut ctx),
+        CallType::Frozen => exec_frozen(&mut ctx),
         CallType::Stats => {
-            mob.trace_api("stats");
-            solver.statistics();
+            ctx.mob.trace_api("stats");
+            ctx.solver.statistics();
+            Ok(())
         }
-        CallType::ReadDimacs => {
-            let path = call.name.clone();
-            let text = match read_text_file(&path) {
-                Ok(t) => t,
-                Err(e) => {
-                    if catching {
-                        caught(mob, call);
-                        return Ok(());
-                    }
-                    return Err(format!("'read_dimacs {}': {}", path, e));
-                }
-            };
-            let formula = match parse_dimacs(&text) {
-                Ok(f) => f,
-                Err(e) => {
-                    if catching {
-                        caught(mob, call);
-                        return Ok(());
-                    }
-                    return Err(format!("'read_dimacs {}': {}", path, e));
-                }
-            };
-            for clause in &formula.clauses {
-                for &lit in clause {
-                    if !mob.donot.extend_map {
-                        map.extend_map_to(lit);
-                    }
-                    let m = if mob.donot.extend_map { lit } else { map.map_arg(solver, lit, true) };
-                    current.push(m);
-                    solver.add(m);
-                    fuzz_account(mob, &prop.fuzz, 4);
-                }
-                tracked.push(std::mem::take(current));
-                solver.add(0);
-            }
-        }
-        CallType::WriteDimacs => {
-            // The executor-tracked implementation below does not
-            // call 'Solver::write_dimacs'; emit its trace lines
-            // (and the two nested 'traverse_clauses' lines) through
-            // the solver's trace writer.
-            solver.trace_api_call(&format!("write_dimacs {} {}", call.name, call.arg));
-            solver.trace_api_call("traverse_clauses");
-            solver.trace_api_call("traverse_clauses");
-            let path = call.name.clone();
-            let mut out = String::new();
-            let ext_max_var = unsafe { (*solver.internal).ext_max_var };
-            let nv = (ext_max_var.max(call.arg)).max(0) as usize;
-            out.push_str(&format!("p cnf {} {}\n", nv, tracked.len()));
-            for clause in tracked.iter() {
-                for &l in clause {
-                    out.push_str(&format!("{} ", l));
-                }
-                out.push_str("0\n");
-            }
-            if let Err(e) = write_text_file(&path, &out) {
-                if catching {
-                    caught(mob, call);
-                    return Ok(());
-                }
-                return Err(format!("'write_dimacs {}': {}", path, e));
-            }
-        }
-        CallType::ReadSolution => {
-            solver.trace_api_call(&format!("read_solution {}", call.name));
-            let path = call.name.clone();
-            let text = match read_text_file(&path) {
-                Ok(t) => t,
-                Err(e) => {
-                    if catching {
-                        caught(mob, call);
-                        return Ok(());
-                    }
-                    return Err(format!("'read_solution {}': {}", path, e));
-                }
-            };
-            let model = parse_solution_text(&text);
-            let mut max_var = 0usize;
-            for c in tracked.iter() {
-                for &l in c {
-                    max_var = max_var.max(l.unsigned_abs() as usize);
-                }
-            }
-            let mut assignment = vec![false; max_var + 1];
-            for &l in &model {
-                let v = l.unsigned_abs() as usize;
-                if v >= assignment.len() {
-                    assignment.resize(v + 1, false);
-                }
-                assignment[v] = l > 0;
-            }
-            if !tracked.is_empty() {
-                if let Some(ci) = check_model(tracked, &assignment) {
-                    return Err(format!("solution falsifies clause {} {:?}", ci, tracked[ci]));
-                }
-            }
-        }
-        CallType::Copy => {
-            if catching && !ready {
-                caught(mob, call);
-                return Ok(());
-            }
-            mob.trace_api("copy");
-            mob.trace_api("traverse_clauses");
-            mob.trace_api("traverse_witnesses_forward");
-            let mut other = Solver::new();
-            solver.copy(&mut other);
-        }
-        CallType::Connect => {
-            if catching && !ready {
-                caught(mob, call);
-                return Ok(());
-            }
-            if solver.propagator_connected() || prop.mock.is_some() || prop.replay.is_some() {
-                if catching {
-                    caught(mob, call);
-                    return Ok(());
-                }
-                return Err("can not connect more than one propagator".to_string());
-            }
-            if mob.donot.mock_propagator {
-                let ctx = ReplayCtx {
-                    solver_opt: solver_opt_ptr,
-                    map_opt: map_opt_ptr,
-                    mob: mob as *mut Mobical,
-                    tracked: tracked as *mut Vec<Vec<i32>>,
-                    current: current as *mut Vec<i32>,
-                    prop: prop as *mut PropExecState,
-                    trace: std::ptr::null_mut(),
-                };
-                let inner = Rc::new(RefCell::new(ReplayInner { actions: Vec::new(), current: 0, ctx: Some(ctx) }));
-                mob.trace_api("connect_external_propagator");
-                solver.connect_external_propagator(Box::new(ReplayPropagator { inner: inner.clone() }));
-                prop.replay = Some(inner);
-            } else {
-                let shared: MockShared = Rc::new(RefCell::new(MockInner::new(mob.donot.catching)));
-                let solver_ptr = solver as *mut Solver;
-                mob.trace_api("connect_external_propagator");
-                solver.connect_external_propagator(Box::new(MockPropagator { shared: shared.clone(), solver: solver_ptr, mob: mob as *mut Mobical }));
-                mob.trace_api("connect_fixed_listener");
-                solver.connect_fixed_listener(Box::new(MockFixedListener { shared: shared.clone() }));
-                mock_collect_prev_fixed(&shared, solver);
-                prop.mock = Some(shared);
-            }
-        }
-        CallType::Disconnect => {
-            if catching && !ready {
-                caught(mob, call);
-                return Ok(());
-            }
-            if mob.donot.mock_propagator {
-                if solver.propagator_connected() && prop.replay.is_some() {
-                    mob.trace_api("disconnect_external_propagator");
-                    solver.disconnect_external_propagator();
-                    prop.replay = None;
-                } else if !catching {
-                    return Err("can not disconnect propagator without a connected propagator".to_string());
-                }
-            } else if solver.propagator_connected() && prop.mock.is_some() {
-                mob.trace_api("disconnect_fixed_listener");
-                solver.disconnect_fixed_listener();
-                mob.trace_api("disconnect_external_propagator");
-                solver.disconnect_external_propagator();
-                prop.mock = None;
-            } else if !catching {
-                return Err("can not disconnect propagator without a connected propagator".to_string());
-            }
-        }
-        CallType::Observe => {
-            let lit = map_arg(mob, call, solver, map, true);
-            if !valid_lit(lit) || (catching && !valid_or_solving) {
-                if catching {
-                    caught(mob, call);
-                    return Ok(());
-                }
-                return Err("invalid literal for 'observe'".to_string());
-            }
-            if mob.donot.mock_propagator {
-                if catching && !solver.propagator_connected() {
-                    caught(mob, call);
-                    return Ok(());
-                }
-                mob.trace_api(&format!("observe {}", lit));
-                solver.add_observed_var(lit);
-            } else if solver.propagator_connected() {
-                match prop.mock.clone() {
-                    Some(shared) => {
-                        mob.trace_api(&format!("observe {}", lit));
-                        mock_add_observed(&shared, solver, lit);
-                    }
-                    None => {
-                        if catching {
-                            caught(mob, call);
-                            return Ok(());
-                        }
-                        return Err("'observe' without mock propagator".to_string());
-                    }
-                }
-            } else if catching {
-                caught(mob, call);
-                return Ok(());
-            } else {
-                return Err("can not observe variables without a connected propagator".to_string());
-            }
-        }
-        CallType::UnObserve => {
-            let lit = map_arg(mob, call, solver, map, true);
-            if !valid_lit(lit) || (catching && !valid_or_solving) {
-                if catching {
-                    caught(mob, call);
-                    return Ok(());
-                }
-                return Err("invalid literal for 'unobserve'".to_string());
-            }
-            if mob.donot.mock_propagator {
-                if catching && !solver.propagator_connected() {
-                    caught(mob, call);
-                    return Ok(());
-                }
-                mob.trace_api(&format!("unobserve {}", lit));
-                solver.remove_observed_var(lit);
-            } else if solver.propagator_connected() {
-                match prop.mock.clone() {
-                    Some(shared) => {
-                        mob.trace_api(&format!("unobserve {}", lit));
-                        mock_remove_observed(&shared, solver, lit);
-                    }
-                    None => {
-                        if catching {
-                            caught(mob, call);
-                            return Ok(());
-                        }
-                        return Err("'unobserve' without mock propagator".to_string());
-                    }
-                }
-            } else if catching {
-                caught(mob, call);
-                return Ok(());
-            } else {
-                return Err("can not unobserve variables without a connected propagator".to_string());
-            }
-        }
-        CallType::ResetObserved => {
-            if catching && !valid_or_solving {
-                caught(mob, call);
-                return Ok(());
-            }
-            if mob.donot.mock_propagator {
-                if catching && !solver.propagator_connected() {
-                    caught(mob, call);
-                    return Ok(());
-                }
-                mob.trace_api("reset_observed");
-                solver.reset_observed_vars();
-            } else if solver.propagator_connected() {
-                match prop.mock.clone() {
-                    Some(shared) => {
-                        mob.trace_api("reset_observed");
-                        mock_reset_observed(&shared, solver);
-                    }
-                    None => {
-                        if catching {
-                            caught(mob, call);
-                            return Ok(());
-                        }
-                        return Err("'reset_observed' without mock propagator".to_string());
-                    }
-                }
-            } else if catching {
-                caught(mob, call);
-                return Ok(());
-            } else {
-                return Err("can not reset observed variables without a connected propagator".to_string());
-            }
-        }
-        CallType::IsWitness => {
-            let lit = map_arg(mob, call, solver, map, true);
-            if !valid_lit(lit) || (catching && !valid_or_solving) {
-                if catching {
-                    caught(mob, call);
-                    return Ok(());
-                }
-                return Err("invalid literal for 'is_witness'".to_string());
-            }
-            call.res = solver.is_witness(lit) as i64;
-        }
-        CallType::Observed => {
-            let lit = map_arg(mob, call, solver, map, true);
-            if !valid_lit(lit) || (catching && !valid_or_solving) {
-                if catching {
-                    caught(mob, call);
-                    return Ok(());
-                }
-                return Err("invalid literal for 'observed'".to_string());
-            }
-            mob.trace_api(&format!("observed {}", lit));
-            call.res = solver.observed(lit) as i64;
-        }
-        CallType::IsDecision => {
-            let lit = map_arg(mob, call, solver, map, true);
-            if !valid_lit(lit) || (catching && !valid_or_solving) {
-                if catching {
-                    caught(mob, call);
-                    return Ok(());
-                }
-                return Err("invalid literal for 'is_decision'".to_string());
-            }
-            mob.trace_api(&format!("is_decision {}", lit));
-            call.res = solver.is_decision(lit) as i64;
-        }
-        CallType::ForceBacktrack => {
-            // 'arg' is a decision level (not a literal, unmapped).
-            let lvl = call.arg;
-            let allowed = state == State::Solving
-                && solver.propagator_connected()
-                && lvl >= 0
-                && lvl < solver_level(solver)
-                && solver_forced_backt_allowed(solver);
-            if allowed {
-                mob.trace_api(&format!("force_backtrack {}", lvl));
-                solver.force_backtrack(lvl);
-            } else if catching {
-                caught(mob, call);
-                return Ok(());
-            } else {
-                return Err("force_backtrack not allowed in this state".to_string());
-            }
-        }
-        CallType::ForceUnassign => {
-            let lit = map_arg(mob, call, solver, map, true);
-            let allowed = state == State::Solving
-                && valid_lit(lit)
-                && solver.propagator_connected()
-                && !solver_force_no_backtrack(solver)
-                && solver.observed(lit);
-            if allowed {
-                mob.trace_api(&format!("force_unassign {}", lit));
-                call.res = solver.force_unassign(lit) as i64;
-            } else if catching {
-                caught(mob, call);
-                return Ok(());
-            } else {
-                return Err("force_unassign not allowed in this state".to_string());
-            }
-        }
-        CallType::Lemma => {
-            if !mob.donot.mock_propagator && solver.propagator_connected() {
-                match prop.mock.clone() {
-                    Some(shared) => {
-                        let lit = map_arg(mob, call, solver, map, false);
-                        shared.borrow_mut().push_lemma_lit(lit, call.extra, call.val);
-                    }
-                    None => caught(mob, call),
-                }
-            } else {
-                caught(mob, call);
-            }
-        }
-        CallType::Decide => {
-            if !mob.donot.mock_propagator && solver.propagator_connected() {
-                match prop.mock.clone() {
-                    Some(shared) => {
-                        let lit = map_arg(mob, call, solver, map, false);
-                        shared.borrow_mut().push_decide_lit(lit, call.val);
-                    }
-                    None => caught(mob, call),
-                }
-            } else {
-                caught(mob, call);
-            }
-        }
-        CallType::Force => {
-            if !mob.donot.mock_propagator && solver.propagator_connected() {
-                match prop.mock.clone() {
-                    Some(shared) => {
-                        let lit = map_arg(mob, call, solver, map, false);
-                        shared.borrow_mut().push_force(lit, call.extra, call.val);
-                    }
-                    None => caught(mob, call),
-                }
-            } else {
-                caught(mob, call);
-            }
-        }
+        CallType::ReadDimacs => exec_read_dimacs(&mut ctx),
+        CallType::WriteDimacs => exec_write_dimacs(&mut ctx),
+        CallType::ReadSolution => exec_read_solution(&mut ctx),
+        CallType::Copy => exec_copy(&mut ctx),
+        CallType::Connect => exec_connect(&mut ctx),
+        CallType::Disconnect => exec_disconnect(&mut ctx),
+        CallType::Observe => exec_observe(&mut ctx),
+        CallType::UnObserve => exec_unobserve(&mut ctx),
+        CallType::ResetObserved => exec_reset_observed(&mut ctx),
+        CallType::IsWitness => exec_is_witness(&mut ctx),
+        CallType::Observed => exec_observed(&mut ctx),
+        CallType::IsDecision => exec_is_decision(&mut ctx),
+        CallType::ForceBacktrack => exec_force_backtrack(&mut ctx),
+        CallType::ForceUnassign => exec_force_unassign(&mut ctx),
+        CallType::Lemma => exec_lemma(&mut ctx),
+        CallType::Decide => exec_decide(&mut ctx),
+        CallType::Force => exec_force(&mut ctx),
         CallType::CbDecide | CallType::CbPropagate | CallType::CbHasClause
         | CallType::CbAddClause | CallType::CbAddReason | CallType::CbCheckModel
-        | CallType::NotifyAssignment | CallType::NotifyBacktrack | CallType::NotifyLevel => {
-            // Replay actions: queued at 'connect' and consumed by
-            // the replay propagator during search.  Reached by the
-            // main loop only when unconsumed (deviation (f)).
-            if prop.replay.is_some() && solver.propagator_connected() {
-                // nothing to do here
-            } else if catching {
-                caught(mob, call);
-                return Ok(());
-            } else {
-                return Err(format!("'{}' without replay propagator", call.keyword()));
-            }
-        }
+        | CallType::NotifyAssignment | CallType::NotifyBacktrack | CallType::NotifyLevel => exec_replay_cb(&mut ctx),
         CallType::Dump => {
-            solver.dump_cnf();
+            ctx.solver.dump_cnf();
+            Ok(())
         }
-        CallType::TraceProof => {
-            if catching && state != State::Configuring {
-                caught(mob, call);
-                return Ok(());
-            }
-            if state != State::Configuring {
-                return Err("can only start proof tracing right after initialization".to_string());
-            }
-            if solver.proof_trace_open() {
-                if catching {
-                    caught(mob, call);
-                    return Ok(());
-                }
-                return Err("proof trace already open".to_string());
-            }
-            mob.trace_api(&format!("trace_proof {}", call.name));
-            // Upstream ignores the false-on-open-failure result
-            // (it connects a null-file tracer); the Rust solver
-            // connects nothing, and flush/close below then take
-            // the caught path.
-            let _ = solver.trace_proof(&call.name.clone());
-        }
-        CallType::FlushProofTrace => {
-            if solver.proof_trace_open() {
-                mob.trace_api("flush_proof_trace");
-                solver.flush_proof_trace(false);
-            } else if catching {
-                caught(mob, call);
-                return Ok(());
-            } else {
-                return Err("proof is not traced".to_string());
-            }
-        }
-        CallType::CloseProofTrace => {
-            if solver.proof_trace_open() {
-                mob.trace_api("close_proof_trace");
-                solver.close_proof_trace(false);
-            } else if catching {
-                caught(mob, call);
-                return Ok(());
-            } else {
-                return Err("proof is not traced".to_string());
-            }
-        }
+        CallType::TraceProof => exec_trace_proof(&mut ctx),
+        CallType::FlushProofTrace => exec_flush_proof_trace(&mut ctx),
+        CallType::CloseProofTrace => exec_close_proof_trace(&mut ctx),
         CallType::TraverseClauses => {
             let mut sink = MockClauseSink { count: 0 };
-            solver.traverse_clauses(&mut sink);
+            ctx.solver.traverse_clauses(&mut sink);
+            Ok(())
         }
         CallType::TraverseConstraint => {
             let mut sink = MockClauseSink { count: 0 };
-            solver.traverse_constraint(&mut sink);
+            ctx.solver.traverse_constraint(&mut sink);
+            Ok(())
         }
         CallType::TraverseWitnessesBackward => {
             let mut sink = MockWitnessSink { count: 0 };
-            solver.traverse_witnesses_backward(&mut sink);
+            ctx.solver.traverse_witnesses_backward(&mut sink);
+            Ok(())
         }
         CallType::TraverseWitnessesForward => {
             let mut sink = MockWitnessSink { count: 0 };
-            solver.traverse_witnesses_forward(&mut sink);
+            ctx.solver.traverse_witnesses_forward(&mut sink);
+            Ok(())
         }
-        CallType::WriteExtension => {
-            solver.trace_api_call(&format!("write_extension {}", call.name));
-            solver.trace_api_call("traverse_witnesses_backward");
-            match write_extension_to_path(solver, &call.name.clone()) {
-                Ok(()) => {}
-                Err(e) => {
-                    if catching {
-                        caught(mob, call);
-                        return Ok(());
-                    }
-                    return Err(format!("'write_extension {}': {}", call.name, e));
-                }
-            }
-        }
+        CallType::WriteExtension => exec_write_extension(&mut ctx),
         _ => {
             // Init/Reset/memory calls handled above.
+            caught(ctx.mob, ctx.call);
+            Ok(())
+        }
+    }
+}
+
+
+/*========================================================================*/
+// Per-`CallType` handlers extracted from `execute_one` (pure
+// mechanical extraction: same order, guards and `trace_api`
+// calls as the original match arms; in `exec_*` bodies `ctx.`
+// prefixes the former `execute_one` locals, and the `valid_lit`
+// closure became the `ExecCtx::valid_lit` method).
+
+struct ExecCtx<'a> {
+    call: &'a mut Call,
+    solver: &'a mut Solver,
+    map: &'a mut ExtendMap,
+    mob: &'a mut Mobical,
+    tracked: &'a mut Vec<Vec<i32>>,
+    current: &'a mut Vec<i32>,
+    prop: &'a mut PropExecState,
+    catching: bool,
+    ready: bool,
+    valid_or_solving: bool,
+    state: State,
+    solver_opt_ptr: *mut Option<Solver>,
+    map_opt_ptr: *mut Option<ExtendMap>,
+}
+
+impl ExecCtx<'_> {
+    fn valid_lit(&self, lit: i32) -> bool {
+        lit != 0 && lit != i32::MIN
+    }
+}
+
+
+fn exec_init(
+    call: &mut Call,
+    solver_opt: &mut Option<Solver>,
+    map_opt: &mut Option<ExtendMap>,
+    mob: &mut Mobical,
+    tracked: &mut Vec<Vec<i32>>,
+    current: &mut Vec<i32>,
+    prop: &mut PropExecState,
+    catching: bool,
+) -> Result<(), String> {
+    if solver_opt.is_some() {
+        if catching {
             caught(mob, call);
+            return Ok(());
+        }
+        return Err("second 'init' call".to_string());
+    }
+    *solver_opt = Some(Solver::new());
+    *map_opt = Some(ExtendMap::new());
+    tracked.clear();
+    current.clear();
+    prop.fuzz.borrow_mut().leak_allocs.clear();
+    if mob.add_set_log_to_true {
+        if let Some(s) = solver_opt.as_mut() {
+            let _ = s.set("log", 1);
+        }
+    }
+    // Upstream enables tracing right after 'init' executes
+    // ('Trace::execute(FILE *)': 'trace_api_calls' writes
+    // the 'init' line), before the fixed options are
+    // forced; the preceding 'set log 1' is not traced.
+    // A cloned descriptor keeps the mobical file open
+    // across later 'init'/'reset' cycles.
+    if mob.trace_file.is_some() {
+        if let Ok(file) = mob.trace_file.as_ref().unwrap().try_clone() {
+            solver_opt.as_mut().unwrap().trace_api_calls_file(file);
+        }
+    }
+    // MOBICAL_TERMINATE: connect the terminator (never
+    // disconnected, as upstream).
+    if mob.terminator {
+        let cell = prop.fuzz.borrow().terminator.clone();
+        solver_opt.as_mut().unwrap().connect_terminator(Box::new(MobicalTerminator {
+            cell,
+            shared_addr: mob.shared_addr,
+        }));
+    }
+    apply_fixed_options(
+        mob,
+        solver_opt.as_mut().unwrap(),
+        map_opt.as_mut().unwrap(),
+    );
+    return Ok(());
+}
+
+fn exec_reset(
+    solver_opt: &mut Option<Solver>,
+    map_opt: &mut Option<ExtendMap>,
+    mob: &mut Mobical,
+    tracked: &mut Vec<Vec<i32>>,
+    current: &mut Vec<i32>,
+    prop: &mut PropExecState,
+) -> Result<(), String> {
+    if mob.summary != 0 {
+        if let Some(s) = solver_opt.as_ref() {
+            mob.add_statistics(s);
+        }
+    }
+    // The solver destructor traces 'reset' (upstream
+    // 'Solver::~Solver') while the trace file is open.
+    if solver_opt.is_some() {
+        mob.trace_api("reset");
+    }
+    *solver_opt = None;
+    *map_opt = None;
+    // A propagator still connected at 'reset' is dropped
+    // with the solver; clear the per-execution handles
+    // (deviation (c) in the header comment).
+    prop.mock = None;
+    prop.replay = None;
+    tracked.clear();
+    current.clear();
+    // MOBICAL_MEMORY subset: the executor allocations freed
+    // here are exactly the tracked ones, so no leak remains.
+    prop.fuzz.borrow_mut().leak_allocs.clear();
+    return Ok(());
+}
+
+fn exec_max_alloc(
+    call: &mut Call,
+    mob: &mut Mobical,
+    prop: &mut PropExecState,
+    catching: bool,
+) -> Result<(), String> {
+    if catching && !mob.bad_alloc {
+        caught(mob, call);
+        return Ok(());
+    }
+    let mut f = prop.fuzz.borrow_mut();
+    f.bad_alloc_limit = call.val as i64;
+    f.bad_alloc_size = 0;
+    f.bad_failed = false;
+    return Ok(());
+}
+
+fn exec_leak_alloc(
+    call: &mut Call,
+    mob: &mut Mobical,
+    prop: &mut PropExecState,
+    catching: bool,
+) -> Result<(), String> {
+    if catching && !mob.leak_alloc {
+        caught(mob, call);
+        return Ok(());
+    }
+    let mut f = prop.fuzz.borrow_mut();
+    f.leak_tracking = true;
+    f.leak_allocs.clear();
+    return Ok(());
+}
+
+fn exec_terminate(
+    call: &mut Call,
+    mob: &mut Mobical,
+    prop: &mut PropExecState,
+    catching: bool,
+) -> Result<(), String> {
+    if catching && !mob.terminator {
+        caught(mob, call);
+        return Ok(());
+    }
+    let f = prop.fuzz.borrow();
+    let mut cell = f.terminator.borrow_mut();
+    cell.enabled = true;
+    cell.remaining = call.val as i64;
+    cell.call_index = f.current_call_index;
+    cell.fired = false;
+    return Ok(());
+}
+
+fn exec_set(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if ctx.catching && ctx.state != State::Configuring && !matches!(ctx.call.name.as_str(), "log" | "quiet" | "report" | "verbose") {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    ctx.mob.trace_api(&format!("set {} {}", ctx.call.name, ctx.call.val));
+    if !ctx.solver.set(&ctx.call.name.clone(), ctx.call.val) {
+        caught(ctx.mob, ctx.call);
+    }
+    if ctx.call.name == "factorcheck" {
+        ctx.map.factor_check = ctx.call.val != 0;
+    }
+    Ok(())
+}
+
+fn exec_configure(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if ctx.catching && ctx.state != State::Configuring {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    ctx.mob.trace_api(&format!("configure {}", ctx.call.name));
+    if !ctx.solver.configure(&ctx.call.name.clone()) {
+        caught(ctx.mob, ctx.call);
+    }
+    apply_fixed_options(ctx.mob, ctx.solver, ctx.map);
+    Ok(())
+}
+
+fn exec_limit(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    let ok = Solver::is_valid_limit(&ctx.call.name)
+        && ctx.call.large_val >= i32::MIN as i64
+        && ctx.call.large_val <= i32::MAX as i64;
+    if ctx.catching && !ok {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    if ok {
+        ctx.mob.trace_api(&format!("limit {} {}", ctx.call.name, ctx.call.large_val));
+        ctx.solver.limit(&ctx.call.name.clone(), ctx.call.large_val as i32);
+    }
+    Ok(())
+}
+
+fn exec_resize(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if ctx.call.arg >= 0 {
+        ctx.map.extend_map_to(ctx.call.arg);
+        ctx.mob.trace_api(&format!("resize {}", ctx.call.arg));
+        ctx.solver.resize(ctx.call.arg);
+    } else if ctx.catching {
+        caught(ctx.mob, ctx.call);
+    }
+    Ok(())
+}
+
+fn exec_declare_vars(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if ctx.call.arg >= 0 {
+        if !ctx.mob.donot.extend_map {
+            ctx.map.extend_map_by(ctx.solver, ctx.call.arg);
+        }
+        ctx.mob.trace_api(&format!("declare_vars {}", ctx.call.arg));
+        ctx.solver.declare_more_variables(ctx.call.arg);
+    } else if ctx.catching {
+        caught(ctx.mob, ctx.call);
+    }
+    Ok(())
+}
+
+fn exec_declare(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if !ctx.mob.donot.extend_map {
+        ctx.map.extend_map_by(ctx.solver, 1);
+    }
+    ctx.mob.trace_api("declare_var");
+    ctx.solver.declare_one_more_variable();
+    Ok(())
+}
+
+fn exec_phase(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    let lit = map_arg(ctx.mob, ctx.call, ctx.solver, ctx.map, true);
+    if ctx.valid_lit(lit) || ctx.catching {
+        if ctx.valid_lit(lit) {
+            ctx.mob.trace_api(&format!("phase {}", lit));
+            ctx.solver.phase(lit);
+        }
+    }
+    Ok(())
+}
+
+fn exec_unphase(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    let lit = map_arg(ctx.mob, ctx.call, ctx.solver, ctx.map, false);
+    if ctx.valid_lit(lit) {
+        ctx.mob.trace_api(&format!("unphase {}", lit));
+        ctx.solver.unphase(lit);
+    }
+    Ok(())
+}
+
+fn exec_add(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    let lit = map_arg(ctx.mob, ctx.call, ctx.solver, ctx.map, true);
+    if lit != 0 {
+        ctx.current.push(lit);
+    } else {
+        ctx.tracked.push(std::mem::take(ctx.current));
+    }
+    if lit == i32::MIN && ctx.catching {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    ctx.mob.trace_api(&format!("add {}", lit));
+    let bytes = if lit != 0 {
+        4
+    } else {
+        ctx.tracked.last().map(|c| 4 * c.len() as i64 + 8).unwrap_or(8)
+    };
+    ctx.solver.add(lit);
+    fuzz_account(ctx.mob, &ctx.prop.fuzz, bytes);
+    Ok(())
+}
+
+fn exec_constrain(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    let lit = map_arg(ctx.mob, ctx.call, ctx.solver, ctx.map, true);
+    if lit == i32::MIN && ctx.catching {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    ctx.mob.trace_api(&format!("constrain {}", lit));
+    ctx.solver.constrain(lit);
+    if lit != 0 {
+        fuzz_account(ctx.mob, &ctx.prop.fuzz, 4);
+    }
+    Ok(())
+}
+
+fn exec_assume(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    let lit = map_arg(ctx.mob, ctx.call, ctx.solver, ctx.map, true);
+    if !ctx.valid_lit(lit) {
+        if ctx.catching {
+            caught(ctx.mob, ctx.call);
+            return Ok(());
+        }
+        return Err("invalid assumption literal".to_string());
+    }
+    if ctx.catching && !ctx.ready {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    ctx.mob.trace_api(&format!("assume {}", lit));
+    ctx.solver.assume(lit);
+    Ok(())
+}
+
+fn exec_reset_assumptions(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if ctx.catching && !ctx.ready {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    ctx.mob.trace_api("reset_assumptions");
+    ctx.solver.reset_assumptions();
+    Ok(())
+}
+
+fn exec_solve(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if ctx.catching && !ctx.ready {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    ctx.mob.trace_api("solve");
+    ctx.call.res = ctx.solver.solve() as i64;
+    check_model_after_solve(ctx.solver, ctx.tracked)?;
+    Ok(())
+}
+
+fn exec_simplify(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if ctx.catching && !ctx.ready {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    ctx.mob.trace_api(&format!("simplify {}", ctx.call.arg));
+    ctx.call.res = ctx.solver.simplify(ctx.call.arg) as i64;
+    check_model_after_solve(ctx.solver, ctx.tracked)?;
+    Ok(())
+}
+
+fn exec_propagate(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if ctx.catching && !ctx.ready {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    ctx.mob.trace_api("propagate_assumptions");
+    // C++ discards the result of 'propagate'.
+    let _ = ctx.solver.propagate();
+    check_model_after_solve(ctx.solver, ctx.tracked)?;
+    Ok(())
+}
+
+fn exec_implied(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if ctx.catching && !matches!(ctx.state, State::Satisfied | State::Inconclusive) {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    let mut entrailed: Vec<i32> = Vec::new();
+    ctx.mob.trace_api("implied");
+    ctx.solver.implied(&mut entrailed);
+    Ok(())
+}
+
+fn exec_lookahead(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if ctx.catching && matches!(ctx.state, State::Satisfied | State::Unsatisfied) {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    ctx.mob.trace_api("lookahead");
+    ctx.call.res = ctx.solver.lookahead() as i64;
+    check_model_after_solve(ctx.solver, ctx.tracked)?;
+    Ok(())
+}
+
+fn exec_cubing(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if ctx.catching && matches!(ctx.state, State::Satisfied | State::Unsatisfied) {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    // 'res' holds the min depth (C++ bug-compatible).
+    ctx.mob.trace_api(&format!("generate_cubes {} {}", ctx.call.arg, ctx.call.res as i32));
+    let _ = ctx.solver.generate_cubes(ctx.call.arg, ctx.call.res as i32);
+    check_model_after_solve(ctx.solver, ctx.tracked)?;
+    Ok(())
+}
+
+fn exec_val(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    let lit = map_arg(ctx.mob, ctx.call, ctx.solver, ctx.map, false);
+    if ctx.catching && (ctx.state != State::Satisfied || !ctx.valid_lit(lit)) {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    ctx.mob.trace_api(&format!("val {} 1", lit));
+    ctx.call.res = ctx.solver.val(lit, true) as i64;
+    Ok(())
+}
+
+fn exec_flip(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    let lit = map_arg(ctx.mob, ctx.call, ctx.solver, ctx.map, false);
+    if ctx.catching && (ctx.state != State::Satisfied || !ctx.valid_lit(lit)) {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    ctx.mob.trace_api(&format!("flip {}", lit));
+    ctx.call.res = ctx.solver.flip(lit) as i64;
+    Ok(())
+}
+
+fn exec_flippable(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    let lit = map_arg(ctx.mob, ctx.call, ctx.solver, ctx.map, false);
+    if ctx.catching && (ctx.state != State::Satisfied || !ctx.valid_lit(lit)) {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    ctx.mob.trace_api(&format!("flippable {}", lit));
+    ctx.call.res = ctx.solver.flippable(lit) as i64;
+    Ok(())
+}
+
+fn exec_failed(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    let lit = map_arg(ctx.mob, ctx.call, ctx.solver, ctx.map, false);
+    if ctx.catching && (ctx.state != State::Unsatisfied || !ctx.valid_lit(lit)) {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    ctx.mob.trace_api(&format!("failed {}", lit));
+    ctx.call.res = ctx.solver.failed(lit) as i64;
+    Ok(())
+}
+
+fn exec_fixed(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    let lit = map_arg(ctx.mob, ctx.call, ctx.solver, ctx.map, false);
+    if !ctx.valid_lit(lit) {
+        if ctx.catching {
+            caught(ctx.mob, ctx.call);
+            return Ok(());
+        }
+        return Err("invalid literal for 'fixed'".to_string());
+    }
+    ctx.mob.trace_api(&format!("fixed {}", lit));
+    ctx.call.res = ctx.solver.fixed(lit) as i64;
+    Ok(())
+}
+
+fn exec_conclude(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if ctx.catching && !matches!(ctx.state, State::Satisfied | State::Unsatisfied | State::Inconclusive) {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    ctx.mob.trace_api("conclude");
+    ctx.solver.conclude();
+    Ok(())
+}
+
+fn exec_freeze(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    let lit = map_arg(ctx.mob, ctx.call, ctx.solver, ctx.map, true);
+    if ctx.catching && (!ctx.ready || !ctx.valid_lit(lit)) {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    ctx.mob.trace_api(&format!("freeze {}", lit));
+    ctx.solver.freeze(lit);
+    Ok(())
+}
+
+fn exec_melt(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    let lit = map_arg(ctx.mob, ctx.call, ctx.solver, ctx.map, true);
+    if !ctx.valid_lit(lit) || (ctx.catching && !ctx.solver.frozen(lit)) {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    ctx.mob.trace_api(&format!("melt {}", lit));
+    ctx.solver.melt(lit);
+    Ok(())
+}
+
+fn exec_frozen(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    let lit = map_arg(ctx.mob, ctx.call, ctx.solver, ctx.map, false);
+    if !ctx.valid_lit(lit) {
+        if ctx.catching {
+            caught(ctx.mob, ctx.call);
+            return Ok(());
+        }
+        return Err("invalid literal for 'frozen'".to_string());
+    }
+    ctx.mob.trace_api(&format!("frozen {}", lit));
+    ctx.call.res = ctx.solver.frozen(lit) as i64;
+    Ok(())
+}
+
+fn exec_read_dimacs(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    let path = ctx.call.name.clone();
+    let text = match read_text_file(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            if ctx.catching {
+                caught(ctx.mob, ctx.call);
+                return Ok(());
+            }
+            return Err(format!("'read_dimacs {}': {}", path, e));
+        }
+    };
+    let formula = match parse_dimacs(&text) {
+        Ok(f) => f,
+        Err(e) => {
+            if ctx.catching {
+                caught(ctx.mob, ctx.call);
+                return Ok(());
+            }
+            return Err(format!("'read_dimacs {}': {}", path, e));
+        }
+    };
+    for clause in &formula.clauses {
+        for &lit in clause {
+            if !ctx.mob.donot.extend_map {
+                ctx.map.extend_map_to(lit);
+            }
+            let m = if ctx.mob.donot.extend_map { lit } else { ctx.map.map_arg(ctx.solver, lit, true) };
+            ctx.current.push(m);
+            ctx.solver.add(m);
+            fuzz_account(ctx.mob, &ctx.prop.fuzz, 4);
+        }
+        ctx.tracked.push(std::mem::take(ctx.current));
+        ctx.solver.add(0);
+    }
+    Ok(())
+}
+
+fn exec_write_dimacs(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    // The executor-tracked implementation below does not
+    // call 'Solver::write_dimacs'; emit its trace lines
+    // (and the two nested 'traverse_clauses' lines) through
+    // the solver's trace writer.
+    ctx.solver.trace_api_call(&format!("write_dimacs {} {}", ctx.call.name, ctx.call.arg));
+    ctx.solver.trace_api_call("traverse_clauses");
+    ctx.solver.trace_api_call("traverse_clauses");
+    let path = ctx.call.name.clone();
+    let mut out = String::new();
+    let ext_max_var = unsafe { (*ctx.solver.internal).ext_max_var };
+    let nv = (ext_max_var.max(ctx.call.arg)).max(0) as usize;
+    out.push_str(&format!("p cnf {} {}\n", nv, ctx.tracked.len()));
+    for clause in ctx.tracked.iter() {
+        for &l in clause {
+            out.push_str(&format!("{} ", l));
+        }
+        out.push_str("0\n");
+    }
+    if let Err(e) = write_text_file(&path, &out) {
+        if ctx.catching {
+            caught(ctx.mob, ctx.call);
+            return Ok(());
+        }
+        return Err(format!("'write_dimacs {}': {}", path, e));
+    }
+    Ok(())
+}
+
+fn exec_read_solution(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    ctx.solver.trace_api_call(&format!("read_solution {}", ctx.call.name));
+    let path = ctx.call.name.clone();
+    let text = match read_text_file(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            if ctx.catching {
+                caught(ctx.mob, ctx.call);
+                return Ok(());
+            }
+            return Err(format!("'read_solution {}': {}", path, e));
+        }
+    };
+    let model = parse_solution_text(&text);
+    let mut max_var = 0usize;
+    for c in ctx.tracked.iter() {
+        for &l in c {
+            max_var = max_var.max(l.unsigned_abs() as usize);
+        }
+    }
+    let mut assignment = vec![false; max_var + 1];
+    for &l in &model {
+        let v = l.unsigned_abs() as usize;
+        if v >= assignment.len() {
+            assignment.resize(v + 1, false);
+        }
+        assignment[v] = l > 0;
+    }
+    if !ctx.tracked.is_empty() {
+        if let Some(ci) = check_model(ctx.tracked, &assignment) {
+            return Err(format!("solution falsifies clause {} {:?}", ci, ctx.tracked[ci]));
+        }
+    }
+    Ok(())
+}
+
+fn exec_copy(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if ctx.catching && !ctx.ready {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    ctx.mob.trace_api("copy");
+    ctx.mob.trace_api("traverse_clauses");
+    ctx.mob.trace_api("traverse_witnesses_forward");
+    let mut other = Solver::new();
+    ctx.solver.copy(&mut other);
+    Ok(())
+}
+
+fn exec_connect(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if ctx.catching && !ctx.ready {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    if ctx.solver.propagator_connected() || ctx.prop.mock.is_some() || ctx.prop.replay.is_some() {
+        if ctx.catching {
+            caught(ctx.mob, ctx.call);
+            return Ok(());
+        }
+        return Err("can not connect more than one propagator".to_string());
+    }
+    if ctx.mob.donot.mock_propagator {
+        // Renamed from `ctx` (as in the original arm) so it does
+        // not shadow the `ExecCtx` parameter of this handler.
+        let replay_ctx = ReplayCtx {
+            solver_opt: ctx.solver_opt_ptr,
+            map_opt: ctx.map_opt_ptr,
+            mob: ctx.mob as *mut Mobical,
+            tracked: ctx.tracked as *mut Vec<Vec<i32>>,
+            current: ctx.current as *mut Vec<i32>,
+            prop: ctx.prop as *mut PropExecState,
+            trace: std::ptr::null_mut(),
+        };
+        let inner = Rc::new(RefCell::new(ReplayInner { actions: Vec::new(), current: 0, ctx: Some(replay_ctx) }));
+        ctx.mob.trace_api("connect_external_propagator");
+        ctx.solver.connect_external_propagator(Box::new(ReplayPropagator { inner: inner.clone() }));
+        ctx.prop.replay = Some(inner);
+    } else {
+        let shared: MockShared = Rc::new(RefCell::new(MockInner::new(ctx.mob.donot.catching)));
+        let solver_ptr = ctx.solver as *mut Solver;
+        ctx.mob.trace_api("connect_external_propagator");
+        ctx.solver.connect_external_propagator(Box::new(MockPropagator { shared: shared.clone(), solver: solver_ptr, mob: ctx.mob as *mut Mobical }));
+        ctx.mob.trace_api("connect_fixed_listener");
+        ctx.solver.connect_fixed_listener(Box::new(MockFixedListener { shared: shared.clone() }));
+        mock_collect_prev_fixed(&shared, ctx.solver);
+        ctx.prop.mock = Some(shared);
+    }
+    Ok(())
+}
+
+fn exec_disconnect(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if ctx.catching && !ctx.ready {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    if ctx.mob.donot.mock_propagator {
+        if ctx.solver.propagator_connected() && ctx.prop.replay.is_some() {
+            ctx.mob.trace_api("disconnect_external_propagator");
+            ctx.solver.disconnect_external_propagator();
+            ctx.prop.replay = None;
+        } else if !ctx.catching {
+            return Err("can not disconnect propagator without a connected propagator".to_string());
+        }
+    } else if ctx.solver.propagator_connected() && ctx.prop.mock.is_some() {
+        ctx.mob.trace_api("disconnect_fixed_listener");
+        ctx.solver.disconnect_fixed_listener();
+        ctx.mob.trace_api("disconnect_external_propagator");
+        ctx.solver.disconnect_external_propagator();
+        ctx.prop.mock = None;
+    } else if !ctx.catching {
+        return Err("can not disconnect propagator without a connected propagator".to_string());
+    }
+    Ok(())
+}
+
+fn exec_observe(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    let lit = map_arg(ctx.mob, ctx.call, ctx.solver, ctx.map, true);
+    if !ctx.valid_lit(lit) || (ctx.catching && !ctx.valid_or_solving) {
+        if ctx.catching {
+            caught(ctx.mob, ctx.call);
+            return Ok(());
+        }
+        return Err("invalid literal for 'observe'".to_string());
+    }
+    if ctx.mob.donot.mock_propagator {
+        if ctx.catching && !ctx.solver.propagator_connected() {
+            caught(ctx.mob, ctx.call);
+            return Ok(());
+        }
+        ctx.mob.trace_api(&format!("observe {}", lit));
+        ctx.solver.add_observed_var(lit);
+    } else if ctx.solver.propagator_connected() {
+        match ctx.prop.mock.clone() {
+            Some(shared) => {
+                ctx.mob.trace_api(&format!("observe {}", lit));
+                mock_add_observed(&shared, ctx.solver, lit);
+            }
+            None => {
+                if ctx.catching {
+                    caught(ctx.mob, ctx.call);
+                    return Ok(());
+                }
+                return Err("'observe' without mock propagator".to_string());
+            }
+        }
+    } else if ctx.catching {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    } else {
+        return Err("can not observe variables without a connected propagator".to_string());
+    }
+    Ok(())
+}
+
+fn exec_unobserve(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    let lit = map_arg(ctx.mob, ctx.call, ctx.solver, ctx.map, true);
+    if !ctx.valid_lit(lit) || (ctx.catching && !ctx.valid_or_solving) {
+        if ctx.catching {
+            caught(ctx.mob, ctx.call);
+            return Ok(());
+        }
+        return Err("invalid literal for 'unobserve'".to_string());
+    }
+    if ctx.mob.donot.mock_propagator {
+        if ctx.catching && !ctx.solver.propagator_connected() {
+            caught(ctx.mob, ctx.call);
+            return Ok(());
+        }
+        ctx.mob.trace_api(&format!("unobserve {}", lit));
+        ctx.solver.remove_observed_var(lit);
+    } else if ctx.solver.propagator_connected() {
+        match ctx.prop.mock.clone() {
+            Some(shared) => {
+                ctx.mob.trace_api(&format!("unobserve {}", lit));
+                mock_remove_observed(&shared, ctx.solver, lit);
+            }
+            None => {
+                if ctx.catching {
+                    caught(ctx.mob, ctx.call);
+                    return Ok(());
+                }
+                return Err("'unobserve' without mock propagator".to_string());
+            }
+        }
+    } else if ctx.catching {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    } else {
+        return Err("can not unobserve variables without a connected propagator".to_string());
+    }
+    Ok(())
+}
+
+fn exec_reset_observed(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if ctx.catching && !ctx.valid_or_solving {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    if ctx.mob.donot.mock_propagator {
+        if ctx.catching && !ctx.solver.propagator_connected() {
+            caught(ctx.mob, ctx.call);
+            return Ok(());
+        }
+        ctx.mob.trace_api("reset_observed");
+        ctx.solver.reset_observed_vars();
+    } else if ctx.solver.propagator_connected() {
+        match ctx.prop.mock.clone() {
+            Some(shared) => {
+                ctx.mob.trace_api("reset_observed");
+                mock_reset_observed(&shared, ctx.solver);
+            }
+            None => {
+                if ctx.catching {
+                    caught(ctx.mob, ctx.call);
+                    return Ok(());
+                }
+                return Err("'reset_observed' without mock propagator".to_string());
+            }
+        }
+    } else if ctx.catching {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    } else {
+        return Err("can not reset observed variables without a connected propagator".to_string());
+    }
+    Ok(())
+}
+
+fn exec_is_witness(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    let lit = map_arg(ctx.mob, ctx.call, ctx.solver, ctx.map, true);
+    if !ctx.valid_lit(lit) || (ctx.catching && !ctx.valid_or_solving) {
+        if ctx.catching {
+            caught(ctx.mob, ctx.call);
+            return Ok(());
+        }
+        return Err("invalid literal for 'is_witness'".to_string());
+    }
+    ctx.call.res = ctx.solver.is_witness(lit) as i64;
+    Ok(())
+}
+
+fn exec_observed(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    let lit = map_arg(ctx.mob, ctx.call, ctx.solver, ctx.map, true);
+    if !ctx.valid_lit(lit) || (ctx.catching && !ctx.valid_or_solving) {
+        if ctx.catching {
+            caught(ctx.mob, ctx.call);
+            return Ok(());
+        }
+        return Err("invalid literal for 'observed'".to_string());
+    }
+    ctx.mob.trace_api(&format!("observed {}", lit));
+    ctx.call.res = ctx.solver.observed(lit) as i64;
+    Ok(())
+}
+
+fn exec_is_decision(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    let lit = map_arg(ctx.mob, ctx.call, ctx.solver, ctx.map, true);
+    if !ctx.valid_lit(lit) || (ctx.catching && !ctx.valid_or_solving) {
+        if ctx.catching {
+            caught(ctx.mob, ctx.call);
+            return Ok(());
+        }
+        return Err("invalid literal for 'is_decision'".to_string());
+    }
+    ctx.mob.trace_api(&format!("is_decision {}", lit));
+    ctx.call.res = ctx.solver.is_decision(lit) as i64;
+    Ok(())
+}
+
+fn exec_force_backtrack(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    // 'arg' is a decision level (not a literal, unmapped).
+    let lvl = ctx.call.arg;
+    let allowed = ctx.state == State::Solving
+        && ctx.solver.propagator_connected()
+        && lvl >= 0
+        && lvl < solver_level(ctx.solver)
+        && solver_forced_backt_allowed(ctx.solver);
+    if allowed {
+        ctx.mob.trace_api(&format!("force_backtrack {}", lvl));
+        ctx.solver.force_backtrack(lvl);
+    } else if ctx.catching {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    } else {
+        return Err("force_backtrack not allowed in this state".to_string());
+    }
+    Ok(())
+}
+
+fn exec_force_unassign(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    let lit = map_arg(ctx.mob, ctx.call, ctx.solver, ctx.map, true);
+    let allowed = ctx.state == State::Solving
+        && ctx.valid_lit(lit)
+        && ctx.solver.propagator_connected()
+        && !solver_force_no_backtrack(ctx.solver)
+        && ctx.solver.observed(lit);
+    if allowed {
+        ctx.mob.trace_api(&format!("force_unassign {}", lit));
+        ctx.call.res = ctx.solver.force_unassign(lit) as i64;
+    } else if ctx.catching {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    } else {
+        return Err("force_unassign not allowed in this state".to_string());
+    }
+    Ok(())
+}
+
+fn exec_lemma(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if !ctx.mob.donot.mock_propagator && ctx.solver.propagator_connected() {
+        match ctx.prop.mock.clone() {
+            Some(shared) => {
+                let lit = map_arg(ctx.mob, ctx.call, ctx.solver, ctx.map, false);
+                shared.borrow_mut().push_lemma_lit(lit, ctx.call.extra, ctx.call.val);
+            }
+            None => caught(ctx.mob, ctx.call),
+        }
+    } else {
+        caught(ctx.mob, ctx.call);
+    }
+    Ok(())
+}
+
+fn exec_decide(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if !ctx.mob.donot.mock_propagator && ctx.solver.propagator_connected() {
+        match ctx.prop.mock.clone() {
+            Some(shared) => {
+                let lit = map_arg(ctx.mob, ctx.call, ctx.solver, ctx.map, false);
+                shared.borrow_mut().push_decide_lit(lit, ctx.call.val);
+            }
+            None => caught(ctx.mob, ctx.call),
+        }
+    } else {
+        caught(ctx.mob, ctx.call);
+    }
+    Ok(())
+}
+
+fn exec_force(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if !ctx.mob.donot.mock_propagator && ctx.solver.propagator_connected() {
+        match ctx.prop.mock.clone() {
+            Some(shared) => {
+                let lit = map_arg(ctx.mob, ctx.call, ctx.solver, ctx.map, false);
+                shared.borrow_mut().push_force(lit, ctx.call.extra, ctx.call.val);
+            }
+            None => caught(ctx.mob, ctx.call),
+        }
+    } else {
+        caught(ctx.mob, ctx.call);
+    }
+    Ok(())
+}
+
+fn exec_replay_cb(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    // Replay actions: queued at 'connect' and consumed by
+    // the replay propagator during search.  Reached by the
+    // main loop only when unconsumed (deviation (f)).
+    if ctx.prop.replay.is_some() && ctx.solver.propagator_connected() {
+        // nothing to do here
+    } else if ctx.catching {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    } else {
+        return Err(format!("'{}' without replay propagator", ctx.call.keyword()));
+    }
+    Ok(())
+}
+
+fn exec_trace_proof(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if ctx.catching && ctx.state != State::Configuring {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    }
+    if ctx.state != State::Configuring {
+        return Err("can only start proof tracing right after initialization".to_string());
+    }
+    if ctx.solver.proof_trace_open() {
+        if ctx.catching {
+            caught(ctx.mob, ctx.call);
+            return Ok(());
+        }
+        return Err("proof trace already open".to_string());
+    }
+    ctx.mob.trace_api(&format!("trace_proof {}", ctx.call.name));
+    // Upstream ignores the false-on-open-failure result
+    // (it connects a null-file tracer); the Rust solver
+    // connects nothing, and flush/close below then take
+    // the caught path.
+    let _ = ctx.solver.trace_proof(&ctx.call.name.clone());
+    Ok(())
+}
+
+fn exec_flush_proof_trace(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if ctx.solver.proof_trace_open() {
+        ctx.mob.trace_api("flush_proof_trace");
+        ctx.solver.flush_proof_trace(false);
+    } else if ctx.catching {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    } else {
+        return Err("proof is not traced".to_string());
+    }
+    Ok(())
+}
+
+fn exec_close_proof_trace(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    if ctx.solver.proof_trace_open() {
+        ctx.mob.trace_api("close_proof_trace");
+        ctx.solver.close_proof_trace(false);
+    } else if ctx.catching {
+        caught(ctx.mob, ctx.call);
+        return Ok(());
+    } else {
+        return Err("proof is not traced".to_string());
+    }
+    Ok(())
+}
+
+fn exec_write_extension(ctx: &mut ExecCtx<'_>) -> Result<(), String> {
+    ctx.solver.trace_api_call(&format!("write_extension {}", ctx.call.name));
+    ctx.solver.trace_api_call("traverse_witnesses_backward");
+    match write_extension_to_path(ctx.solver, &ctx.call.name.clone()) {
+        Ok(()) => {}
+        Err(e) => {
+            if ctx.catching {
+                caught(ctx.mob, ctx.call);
+                return Ok(());
+            }
+            return Err(format!("'write_extension {}': {}", ctx.call.name, e));
         }
     }
     Ok(())
@@ -6821,358 +7084,91 @@ pub const LEGACY_STAT_NAMES: [&str; 10] = [
 /// 'CADICAL_STATISTICS' entry; here through the public
 /// 'Solver::internal' pointer, as 'solver.rs' has no full-table
 /// accessor).  Unknown names yield 0.
-fn solver_statistic_field_value(solver: &Solver, name: &str) -> i64 {
-    if solver.internal.is_null() {
-        return 0;
-    }
-    let internal: &crate::internal::Internal = unsafe { &*solver.internal };
-    match name {
+// Declarative `name -> stats field` table: every statistic name
+// is identical to its `Statistics` field name (verified against
+// the hand-written match this replaces: all 342 `STAT_NAMES`
+// entries, in the same order), so one identifier list generates
+// both the match keys (via `stringify!`) and the field accesses.
+// A misspelled field fails to compile, and the test-only
+// `STAT_FIELD_IDENTS` lets the unit test assert that this table
+// and `STAT_NAMES` still agree element-for-element.
+macro_rules! stat_fields {
+    ($($field:ident),+ $(,)?) => {
+        fn solver_statistic_field_value(solver: &Solver, name: &str) -> i64 {
+            if solver.internal.is_null() {
+                return 0;
+            }
+            let internal: &crate::internal::Internal = unsafe { &*solver.internal };
+            match name {
+                $(stringify!($field) => internal.stats.$field,)+
+                _ => 0,
+            }
+        }
 
-        "backbone_phases" => internal.stats.backbone_phases,
-        "backbone_probes" => internal.stats.backbone_probes,
-        "backbone_rounds" => internal.stats.backbone_rounds,
-        "backbone_units" => internal.stats.backbone_units,
-        "backtracked" => internal.stats.backtracked,
-        "blocked" => internal.stats.blocked,
-        "blocked_candidates" => internal.stats.blocked_candidates,
-        "blocked_pure_clauses" => internal.stats.blocked_pure_clauses,
-        "blocked_pure_literals" => internal.stats.blocked_pure_literals,
-        "blocked_resolutions" => internal.stats.blocked_resolutions,
-        "blockings" => internal.stats.blockings,
-        "clause_improved_glue" => internal.stats.clause_improved_glue,
-        "clause_promoted_tier1" => internal.stats.clause_promoted_tier1,
-        "clause_promoted_tier2" => internal.stats.clause_promoted_tier2,
-        "clause_recompute_glue" => internal.stats.clause_recompute_glue,
-        "clauses" => internal.stats.clauses,
-        "clauses_irredundant" => internal.stats.clauses_irredundant,
-        "clauses_now_irr" => internal.stats.clauses_now_irr,
-        "clauses_now_red" => internal.stats.clauses_now_red,
-        "clauses_now_total" => internal.stats.clauses_now_total,
-        "clauses_redundant" => internal.stats.clauses_redundant,
-        "collected" => internal.stats.collected,
-        "collections" => internal.stats.collections,
-        "compacts" => internal.stats.compacts,
-        "condition_active" => internal.stats.condition_active,
-        "condition_candidates" => internal.stats.condition_candidates,
-        "conditioned" => internal.stats.conditioned,
-        "conditioned_assign" => internal.stats.conditioned_assign,
-        "conditioned_autarky" => internal.stats.conditioned_autarky,
-        "conditioned_cond" => internal.stats.conditioned_cond,
-        "conditioned_initial" => internal.stats.conditioned_initial,
-        "conditionings" => internal.stats.conditionings,
-        "condition_pre_assign" => internal.stats.condition_pre_assign,
-        "condition_pre_autarky" => internal.stats.condition_pre_autarky,
-        "condition_pre_cond" => internal.stats.condition_pre_cond,
-        "condition_propagated" => internal.stats.condition_propagated,
-        "conflicts" => internal.stats.conflicts,
-        "conflicts_chrono" => internal.stats.conflicts_chrono,
-        "congruence_ands" => internal.stats.congruence_ands,
-        "congruence_dummy_ands" => internal.stats.congruence_dummy_ands,
-        "congruence_gates" => internal.stats.congruence_gates,
-        "congruence_gates_and" => internal.stats.congruence_gates_and,
-        "congruence_gates_ite" => internal.stats.congruence_gates_ite,
-        "congruence_gates_xor" => internal.stats.congruence_gates_xor,
-        "congruence_ites" => internal.stats.congruence_ites,
-        "congruence_rounds" => internal.stats.congruence_rounds,
-        "congruence_rw_ands" => internal.stats.congruence_rw_ands,
-        "congruence_rw_ites" => internal.stats.congruence_rw_ites,
-        "congruence_rw_xors" => internal.stats.congruence_rw_xors,
-        "congruence_simp_ands" => internal.stats.congruence_simp_ands,
-        "congruence_simp_ites" => internal.stats.congruence_simp_ites,
-        "congruence_simplified" => internal.stats.congruence_simplified,
-        "congruence_simp_xors" => internal.stats.congruence_simp_xors,
-        "congruence_subsumed" => internal.stats.congruence_subsumed,
-        "congruence_trite" => internal.stats.congruence_trite,
-        "congruence_unary" => internal.stats.congruence_unary,
-        "congruence_unary_and" => internal.stats.congruence_unary_and,
-        "congruence_unary_ite" => internal.stats.congruence_unary_ite,
-        "congruence_units" => internal.stats.congruence_units,
-        "congruence_xors" => internal.stats.congruence_xors,
-        "congruent" => internal.stats.congruent,
-        "cover_asymmetric" => internal.stats.cover_asymmetric,
-        "cover_blocked" => internal.stats.cover_blocked,
-        "coverings" => internal.stats.coverings,
-        "cover_total" => internal.stats.cover_total,
-        "decision_random" => internal.stats.decision_random,
-        "decision_random_phase" => internal.stats.decision_random_phase,
-        "decisions" => internal.stats.decisions,
-        "decision_searched" => internal.stats.decision_searched,
-        "decompositions" => internal.stats.decompositions,
-        "deduplicated" => internal.stats.deduplicated,
-        "deduplicate_init" => internal.stats.deduplicate_init,
-        "deduplicate_rounds" => internal.stats.deduplicate_rounds,
-        "deduplicate_unary" => internal.stats.deduplicate_unary,
-        "deduplications" => internal.stats.deduplications,
-        "eager_subsumed" => internal.stats.eager_subsumed,
-        "eager_subsumptions" => internal.stats.eager_subsumptions,
-        "eliminate_and" => internal.stats.eliminate_and,
-        "eliminate_complete" => internal.stats.eliminate_complete,
-        "eliminated" => internal.stats.eliminated,
-        "eliminated_and" => internal.stats.eliminated_and,
-        "eliminated_defs" => internal.stats.eliminated_defs,
-        "eliminate_def_check" => internal.stats.eliminate_def_check,
-        "eliminate_def_success" => internal.stats.eliminate_def_success,
-        "eliminate_def_ticks" => internal.stats.eliminate_def_ticks,
-        "eliminate_def_unit" => internal.stats.eliminate_def_unit,
-        "eliminated_equivalent" => internal.stats.eliminated_equivalent,
-        "eliminated_ite" => internal.stats.eliminated_ite,
-        "eliminated_xor" => internal.stats.eliminated_xor,
-        "eliminate_equivalence" => internal.stats.eliminate_equivalence,
-        "eliminate_fast_phases" => internal.stats.eliminate_fast_phases,
-        "eliminate_fast_rounds" => internal.stats.eliminate_fast_rounds,
-        "eliminate_gates" => internal.stats.eliminate_gates,
-        "eliminate_ite" => internal.stats.eliminate_ite,
-        "eliminate_otf_str" => internal.stats.eliminate_otf_str,
-        "eliminate_otf_sub" => internal.stats.eliminate_otf_sub,
-        "eliminate_phases" => internal.stats.eliminate_phases,
-        "eliminate_resolved" => internal.stats.eliminate_resolved,
-        "eliminate_strength_bw" => internal.stats.eliminate_strength_bw,
-        "eliminate_substituted" => internal.stats.eliminate_substituted,
-        "eliminate_subsumed_bw" => internal.stats.eliminate_subsumed_bw,
-        "eliminate_tried" => internal.stats.eliminate_tried,
-        "eliminate_tried_res" => internal.stats.eliminate_tried_res,
-        "eliminate_xor" => internal.stats.eliminate_xor,
-        "eliminations" => internal.stats.eliminations,
-        "extensions" => internal.stats.extensions,
-        "extended" => internal.stats.extended,
-        "extend_clause_blocked" => internal.stats.extend_clause_blocked,
-        "extend_clause_read" => internal.stats.extend_clause_read,
-        "exttointchecked" => internal.stats.exttointchecked,
-        "exttointswitched" => internal.stats.exttointswitched,
-        "factor_added_clauses" => internal.stats.factor_added_clauses,
-        "factor_added_literals" => internal.stats.factor_added_literals,
-        "factored" => internal.stats.factored,
-        "factored_and" => internal.stats.factored_and,
-        "factored_eliminated" => internal.stats.factored_eliminated,
-        "factored_ite" => internal.stats.factored_ite,
-        "factored_xor" => internal.stats.factored_xor,
-        "factorings" => internal.stats.factorings,
-        "factor_removed_irr" => internal.stats.factor_removed_irr,
-        "factor_removed_lits" => internal.stats.factor_removed_lits,
-        "factor_removed_red" => internal.stats.factor_removed_red,
-        "failed_literals" => internal.stats.failed_literals,
-        "flush_hyper" => internal.stats.flush_hyper,
-        "flushings" => internal.stats.flushings,
-        "flush_learned" => internal.stats.flush_learned,
-        "garbage_bytes" => internal.stats.garbage_bytes,
-        "garbage_clauses" => internal.stats.garbage_clauses,
-        "garbage_literals" => internal.stats.garbage_literals,
-        "hbr_redundant" => internal.stats.hbr_redundant,
-        "hbrs" => internal.stats.hbrs,
-        "hbr_sizes" => internal.stats.hbr_sizes,
-        "hbr_subsuming" => internal.stats.hbr_subsuming,
-        "ilb_reuse_assumptions" => internal.stats.ilb_reuse_assumptions,
-        "ilb_reuse_levels" => internal.stats.ilb_reuse_levels,
-        "ilb_reuse_literals" => internal.stats.ilb_reuse_literals,
-        "ilb_success" => internal.stats.ilb_success,
-        "ilb_triggers" => internal.stats.ilb_triggers,
-        "incremental_decay" => internal.stats.incremental_decay,
-        "inprobingphases" => internal.stats.inprobingphases,
-        "inprobingsuccess" => internal.stats.inprobingsuccess,
-        "instantiated" => internal.stats.instantiated,
-        "instantiate_tried" => internal.stats.instantiate_tried,
-        "instantiations" => internal.stats.instantiations,
-        "irredundant_literals" => internal.stats.irredundant_literals,
-        "learned_binaries" => internal.stats.learned_binaries,
-        "learned_clauses" => internal.stats.learned_clauses,
-        "learned_literals" => internal.stats.learned_literals,
-        "learned_units" => internal.stats.learned_units,
-        "lucky" => internal.stats.lucky,
-        "lucky_backward_one" => internal.stats.lucky_backward_one,
-        "lucky_backward_zero" => internal.stats.lucky_backward_zero,
-        "lucky_constant_one" => internal.stats.lucky_constant_one,
-        "lucky_constant_zero" => internal.stats.lucky_constant_zero,
-        "lucky_forward_one" => internal.stats.lucky_forward_one,
-        "lucky_forward_zero" => internal.stats.lucky_forward_zero,
-        "lucky_random" => internal.stats.lucky_random,
-        "lucky_tried" => internal.stats.lucky_tried,
-        "lucky_units" => internal.stats.lucky_units,
-        "mark_block" => internal.stats.mark_block,
-        "mark_elim" => internal.stats.mark_elim,
-        "mark_factor" => internal.stats.mark_factor,
-        "mark_subsume" => internal.stats.mark_subsume,
-        "mark_ternary" => internal.stats.mark_ternary,
-        "minimized" => internal.stats.minimized,
-        "otfs_strengthened" => internal.stats.otfs_strengthened,
-        "otfs_subsumed" => internal.stats.otfs_subsumed,
-        "preprocessings" => internal.stats.preprocessings,
-        "probed" => internal.stats.probed,
-        "probe_failed_literals" => internal.stats.probe_failed_literals,
-        "probingrounds" => internal.stats.probingrounds,
-        "propagations" => internal.stats.propagations,
-        "propagations_backbone" => internal.stats.propagations_backbone,
-        "propagations_cover" => internal.stats.propagations_cover,
-        "propagations_inst" => internal.stats.propagations_inst,
-        "propagations_probe" => internal.stats.propagations_probe,
-        "propagations_search" => internal.stats.propagations_search,
-        "propagations_transred" => internal.stats.propagations_transred,
-        "propagations_vivify" => internal.stats.propagations_vivify,
-        "recomputed_tiers" => internal.stats.recomputed_tiers,
-        "reduced" => internal.stats.reduced,
-        "reductions" => internal.stats.reductions,
-        "rephased" => internal.stats.rephased,
-        "rephased_best" => internal.stats.rephased_best,
-        "rephased_flipped" => internal.stats.rephased_flipped,
-        "rephased_inverted" => internal.stats.rephased_inverted,
-        "rephased_original" => internal.stats.rephased_original,
-        "rephased_random" => internal.stats.rephased_random,
-        "rephased_walk" => internal.stats.rephased_walk,
-        "restart" => internal.stats.restart,
-        "restart_levels" => internal.stats.restart_levels,
-        "restart_stable" => internal.stats.restart_stable,
-        "restorations" => internal.stats.restorations,
-        "restored_clauses" => internal.stats.restored_clauses,
-        "restored_literals" => internal.stats.restored_literals,
-        "restore_defrags" => internal.stats.restore_defrags,
-        "reused" => internal.stats.reused,
-        "reused_levels" => internal.stats.reused_levels,
-        "reused_stable" => internal.stats.reused_stable,
-        "scores_rescored" => internal.stats.scores_rescored,
-        "scores_shuffled" => internal.stats.scores_shuffled,
-        "searches" => internal.stats.searches,
-        "sections" => internal.stats.sections,
-        "shrunken" => internal.stats.shrunken,
-        "shrunken_minimize" => internal.stats.shrunken_minimize,
-        "stable_conflicts" => internal.stats.stable_conflicts,
-        "stable_phases_current" => internal.stats.stable_phases_current,
-        "stable_phases_total" => internal.stats.stable_phases_total,
-        "strengthened" => internal.stats.strengthened,
-        "subsume_checks" => internal.stats.subsume_checks,
-        "subsume_checks_binary" => internal.stats.subsume_checks_binary,
-        "subsumed" => internal.stats.subsumed,
-        "subsumed_irredundant" => internal.stats.subsumed_irredundant,
-        "subsumed_redundant" => internal.stats.subsumed_redundant,
-        "subsume_phases" => internal.stats.subsume_phases,
-        "subsume_rounds" => internal.stats.subsume_rounds,
-        "subsume_tried" => internal.stats.subsume_tried,
-        "sweepings" => internal.stats.sweepings,
-        "sweep_bb_fixed" => internal.stats.sweep_bb_fixed,
-        "sweep_bb_flip" => internal.stats.sweep_bb_flip,
-        "sweep_bb_flipped" => internal.stats.sweep_bb_flipped,
-        "sweep_bb_solved" => internal.stats.sweep_bb_solved,
-        "sweep_bb_solved_sat" => internal.stats.sweep_bb_solved_sat,
-        "sweep_bb_solved_to" => internal.stats.sweep_bb_solved_to,
-        "sweep_bb_solved_unsat" => internal.stats.sweep_bb_solved_unsat,
-        "sweep_clauses" => internal.stats.sweep_clauses,
-        "sweep_completed" => internal.stats.sweep_completed,
-        "sweep_depth" => internal.stats.sweep_depth,
-        "sweep_environment" => internal.stats.sweep_environment,
-        "sweep_eq" => internal.stats.sweep_eq,
-        "sweep_eq_flip" => internal.stats.sweep_eq_flip,
-        "sweep_eq_flipped" => internal.stats.sweep_eq_flipped,
-        "sweep_eq_solved" => internal.stats.sweep_eq_solved,
-        "sweep_eq_solved_sat" => internal.stats.sweep_eq_solved_sat,
-        "sweep_eq_solved_to" => internal.stats.sweep_eq_solved_to,
-        "sweep_eq_solved_unsat" => internal.stats.sweep_eq_solved_unsat,
-        "sweep_solved" => internal.stats.sweep_solved,
-        "sweep_solved_sat" => internal.stats.sweep_solved_sat,
-        "sweep_solved_to" => internal.stats.sweep_solved_to,
-        "sweep_solved_unsat" => internal.stats.sweep_solved_unsat,
-        "sweep_units" => internal.stats.sweep_units,
-        "sweep_variables" => internal.stats.sweep_variables,
-        "ternary" => internal.stats.ternary,
-        "ternary_htrs" => internal.stats.ternary_htrs,
-        "ternary_htrs_binary" => internal.stats.ternary_htrs_binary,
-        "ternary_htrs_ternary" => internal.stats.ternary_htrs_ternary,
-        "ternary_resolutions" => internal.stats.ternary_resolutions,
-        "ticks" => internal.stats.ticks,
-        "ticks_backbone" => internal.stats.ticks_backbone,
-        "ticks_elim" => internal.stats.ticks_elim,
-        "ticks_fastelim" => internal.stats.ticks_fastelim,
-        "ticks_factor" => internal.stats.ticks_factor,
-        "ticks_probe" => internal.stats.ticks_probe,
-        "ticks_search_stable" => internal.stats.ticks_search_stable,
-        "ticks_search_unstable" => internal.stats.ticks_search_unstable,
-        "ticks_sweep" => internal.stats.ticks_sweep,
-        "ticks_ternary" => internal.stats.ticks_ternary,
-        "ticks_vivify" => internal.stats.ticks_vivify,
-        "ticks_walk" => internal.stats.ticks_walk,
-        "ticks_walk_break" => internal.stats.ticks_walk_break,
-        "ticks_walk_flip" => internal.stats.ticks_walk_flip,
-        "ticks_walk_flip_broke" => internal.stats.ticks_walk_flip_broke,
-        "ticks_walk_flip_wl" => internal.stats.ticks_walk_flip_wl,
-        "ticks_walk_pick" => internal.stats.ticks_walk_pick,
-        "transitive_clauses" => internal.stats.transitive_clauses,
-        "transitive_rounds" => internal.stats.transitive_rounds,
-        "transitive_units" => internal.stats.transitive_units,
-        "up_cb" => internal.stats.up_cb,
-        "up_cb_add" => internal.stats.up_cb_add,
-        "up_cb_check_model" => internal.stats.up_cb_check_model,
-        "up_cb_decide" => internal.stats.up_cb_decide,
-        "up_cb_decided" => internal.stats.up_cb_decided,
-        "up_cb_decide_force_bt" => internal.stats.up_cb_decide_force_bt,
-        "up_cb_prop" => internal.stats.up_cb_prop,
-        "up_cb_prop_assign" => internal.stats.up_cb_prop_assign,
-        "up_cb_prop_clash" => internal.stats.up_cb_prop_clash,
-        "up_cb_prop_explain" => internal.stats.up_cb_prop_explain,
-        "up_learn" => internal.stats.up_learn,
-        "up_learn_conflict" => internal.stats.up_learn_conflict,
-        "up_learn_elevating" => internal.stats.up_learn_elevating,
-        "up_learn_empty" => internal.stats.up_learn_empty,
-        "up_learn_lazy_elevate" => internal.stats.up_learn_lazy_elevate,
-        "up_learn_out_of_order" => internal.stats.up_learn_out_of_order,
-        "up_learn_propagating" => internal.stats.up_learn_propagating,
-        "up_learn_satisfied" => internal.stats.up_learn_satisfied,
-        "up_learn_unit" => internal.stats.up_learn_unit,
-        "variables_extension" => internal.stats.variables_extension,
-        "variables_original" => internal.stats.variables_original,
-        "vars" => internal.stats.vars,
-        "vars_active" => internal.stats.vars_active,
-        "vars_all_elim" => internal.stats.vars_all_elim,
-        "vars_all_elim_fast" => internal.stats.vars_all_elim_fast,
-        "vars_all_fixed" => internal.stats.vars_all_fixed,
-        "vars_all_pure" => internal.stats.vars_all_pure,
-        "vars_all_substituted" => internal.stats.vars_all_substituted,
-        "vars_bumped" => internal.stats.vars_bumped,
-        "vars_declared" => internal.stats.vars_declared,
-        "vars_inactive" => internal.stats.vars_inactive,
-        "vars_now_eliminated" => internal.stats.vars_now_eliminated,
-        "vars_now_fixed" => internal.stats.vars_now_fixed,
-        "vars_now_pure" => internal.stats.vars_now_pure,
-        "vars_now_substituted" => internal.stats.vars_now_substituted,
-        "vars_reactivated" => internal.stats.vars_reactivated,
-        "vars_unused" => internal.stats.vars_unused,
-        "vivifications" => internal.stats.vivifications,
-        "vivified" => internal.stats.vivified,
-        "vivified_irr" => internal.stats.vivified_irr,
-        "vivified_tier1" => internal.stats.vivified_tier1,
-        "vivified_tier2" => internal.stats.vivified_tier2,
-        "vivified_tier3" => internal.stats.vivified_tier3,
-        "vivify_checks" => internal.stats.vivify_checks,
-        "vivify_decisions" => internal.stats.vivify_decisions,
-        "vivify_demote" => internal.stats.vivify_demote,
-        "vivify_flushed" => internal.stats.vivify_flushed,
-        "vivify_implied" => internal.stats.vivify_implied,
-        "vivify_instantiated" => internal.stats.vivify_instantiated,
-        "vivify_reused" => internal.stats.vivify_reused,
-        "vivify_scheduled" => internal.stats.vivify_scheduled,
-        "vivify_strength" => internal.stats.vivify_strength,
-        "vivify_strength_irr" => internal.stats.vivify_strength_irr,
-        "vivify_strength_tier1" => internal.stats.vivify_strength_tier1,
-        "vivify_strength_tier2" => internal.stats.vivify_strength_tier2,
-        "vivify_strength_tier3" => internal.stats.vivify_strength_tier3,
-        "vivify_subsumed" => internal.stats.vivify_subsumed,
-        "vivify_subsumed_irr" => internal.stats.vivify_subsumed_irr,
-        "vivify_subsumed_red" => internal.stats.vivify_subsumed_red,
-        "vivify_units" => internal.stats.vivify_units,
-        "walk" => internal.stats.walk,
-        "walk_broken" => internal.stats.walk_broken,
-        "walk_flips" => internal.stats.walk_flips,
-        "walk_flips_reducing" => internal.stats.walk_flips_reducing,
-        "walk_flips_sideways" => internal.stats.walk_flips_sideways,
-        "walk_flips_transfer" => internal.stats.walk_flips_transfer,
-        "walk_improved" => internal.stats.walk_improved,
-        "walk_warmup" => internal.stats.walk_warmup,
-        "walk_warmup_conflicts" => internal.stats.walk_warmup_conflicts,
-        "walk_warmup_decision" => internal.stats.walk_warmup_decision,
-        "walk_warmup_dummy" => internal.stats.walk_warmup_dummy,
-        "walk_warmup_propagate" => internal.stats.walk_warmup_propagate,
-        "weakened" => internal.stats.weakened,
-        "weakened_cube_cls" => internal.stats.weakened_cube_cls,
-        "weakened_lengths" => internal.stats.weakened_lengths,
-        _ => 0,
-    }
+        #[cfg(test)]
+        const STAT_FIELD_IDENTS: &[&str] = &[$(stringify!($field)),+];
+    };
 }
+
+stat_fields!(
+    backbone_phases, backbone_probes, backbone_rounds, backbone_units, backtracked, blocked,
+    blocked_candidates, blocked_pure_clauses, blocked_pure_literals, blocked_resolutions, blockings, clause_improved_glue,
+    clause_promoted_tier1, clause_promoted_tier2, clause_recompute_glue, clauses, clauses_irredundant, clauses_now_irr,
+    clauses_now_red, clauses_now_total, clauses_redundant, collected, collections, compacts,
+    condition_active, condition_candidates, conditioned, conditioned_assign, conditioned_autarky, conditioned_cond,
+    conditioned_initial, conditionings, condition_pre_assign, condition_pre_autarky, condition_pre_cond, condition_propagated,
+    conflicts, conflicts_chrono, congruence_ands, congruence_dummy_ands, congruence_gates, congruence_gates_and,
+    congruence_gates_ite, congruence_gates_xor, congruence_ites, congruence_rounds, congruence_rw_ands, congruence_rw_ites,
+    congruence_rw_xors, congruence_simp_ands, congruence_simp_ites, congruence_simplified, congruence_simp_xors, congruence_subsumed,
+    congruence_trite, congruence_unary, congruence_unary_and, congruence_unary_ite, congruence_units, congruence_xors,
+    congruent, cover_asymmetric, cover_blocked, coverings, cover_total, decision_random,
+    decision_random_phase, decisions, decision_searched, decompositions, deduplicated, deduplicate_init,
+    deduplicate_rounds, deduplicate_unary, deduplications, eager_subsumed, eager_subsumptions, eliminate_and,
+    eliminate_complete, eliminated, eliminated_and, eliminated_defs, eliminate_def_check, eliminate_def_success,
+    eliminate_def_ticks, eliminate_def_unit, eliminated_equivalent, eliminated_ite, eliminated_xor, eliminate_equivalence,
+    eliminate_fast_phases, eliminate_fast_rounds, eliminate_gates, eliminate_ite, eliminate_otf_str, eliminate_otf_sub,
+    eliminate_phases, eliminate_resolved, eliminate_strength_bw, eliminate_substituted, eliminate_subsumed_bw, eliminate_tried,
+    eliminate_tried_res, eliminate_xor, eliminations, extensions, extended, extend_clause_blocked,
+    extend_clause_read, exttointchecked, exttointswitched, factor_added_clauses, factor_added_literals, factored,
+    factored_and, factored_eliminated, factored_ite, factored_xor, factorings, factor_removed_irr,
+    factor_removed_lits, factor_removed_red, failed_literals, flush_hyper, flushings, flush_learned,
+    garbage_bytes, garbage_clauses, garbage_literals, hbr_redundant, hbrs, hbr_sizes,
+    hbr_subsuming, ilb_reuse_assumptions, ilb_reuse_levels, ilb_reuse_literals, ilb_success, ilb_triggers,
+    incremental_decay, inprobingphases, inprobingsuccess, instantiated, instantiate_tried, instantiations,
+    irredundant_literals, learned_binaries, learned_clauses, learned_literals, learned_units, lucky,
+    lucky_backward_one, lucky_backward_zero, lucky_constant_one, lucky_constant_zero, lucky_forward_one, lucky_forward_zero,
+    lucky_random, lucky_tried, lucky_units, mark_block, mark_elim, mark_factor,
+    mark_subsume, mark_ternary, minimized, otfs_strengthened, otfs_subsumed, preprocessings,
+    probed, probe_failed_literals, probingrounds, propagations, propagations_backbone, propagations_cover,
+    propagations_inst, propagations_probe, propagations_search, propagations_transred, propagations_vivify, recomputed_tiers,
+    reduced, reductions, rephased, rephased_best, rephased_flipped, rephased_inverted,
+    rephased_original, rephased_random, rephased_walk, restart, restart_levels, restart_stable,
+    restorations, restored_clauses, restored_literals, restore_defrags, reused, reused_levels,
+    reused_stable, scores_rescored, scores_shuffled, searches, sections, shrunken,
+    shrunken_minimize, stable_conflicts, stable_phases_current, stable_phases_total, strengthened, subsume_checks,
+    subsume_checks_binary, subsumed, subsumed_irredundant, subsumed_redundant, subsume_phases, subsume_rounds,
+    subsume_tried, sweepings, sweep_bb_fixed, sweep_bb_flip, sweep_bb_flipped, sweep_bb_solved,
+    sweep_bb_solved_sat, sweep_bb_solved_to, sweep_bb_solved_unsat, sweep_clauses, sweep_completed, sweep_depth,
+    sweep_environment, sweep_eq, sweep_eq_flip, sweep_eq_flipped, sweep_eq_solved, sweep_eq_solved_sat,
+    sweep_eq_solved_to, sweep_eq_solved_unsat, sweep_solved, sweep_solved_sat, sweep_solved_to, sweep_solved_unsat,
+    sweep_units, sweep_variables, ternary, ternary_htrs, ternary_htrs_binary, ternary_htrs_ternary,
+    ternary_resolutions, ticks, ticks_backbone, ticks_elim, ticks_fastelim, ticks_factor,
+    ticks_probe, ticks_search_stable, ticks_search_unstable, ticks_sweep, ticks_ternary, ticks_vivify,
+    ticks_walk, ticks_walk_break, ticks_walk_flip, ticks_walk_flip_broke, ticks_walk_flip_wl, ticks_walk_pick,
+    transitive_clauses, transitive_rounds, transitive_units, up_cb, up_cb_add, up_cb_check_model,
+    up_cb_decide, up_cb_decided, up_cb_decide_force_bt, up_cb_prop, up_cb_prop_assign, up_cb_prop_clash,
+    up_cb_prop_explain, up_learn, up_learn_conflict, up_learn_elevating, up_learn_empty, up_learn_lazy_elevate,
+    up_learn_out_of_order, up_learn_propagating, up_learn_satisfied, up_learn_unit, variables_extension, variables_original,
+    vars, vars_active, vars_all_elim, vars_all_elim_fast, vars_all_fixed, vars_all_pure,
+    vars_all_substituted, vars_bumped, vars_declared, vars_inactive, vars_now_eliminated, vars_now_fixed,
+    vars_now_pure, vars_now_substituted, vars_reactivated, vars_unused, vivifications, vivified,
+    vivified_irr, vivified_tier1, vivified_tier2, vivified_tier3, vivify_checks, vivify_decisions,
+    vivify_demote, vivify_flushed, vivify_implied, vivify_instantiated, vivify_reused, vivify_scheduled,
+    vivify_strength, vivify_strength_irr, vivify_strength_tier1, vivify_strength_tier2, vivify_strength_tier3, vivify_subsumed,
+    vivify_subsumed_irr, vivify_subsumed_red, vivify_units, walk, walk_broken, walk_flips,
+    walk_flips_reducing, walk_flips_sideways, walk_flips_transfer, walk_improved, walk_warmup, walk_warmup_conflicts,
+    walk_warmup_decision, walk_warmup_dummy, walk_warmup_propagate, weakened, weakened_cube_cls, weakened_lengths,
+);
 
 /// Shared statistics layout, mirroring upstream 'struct Shared'
 /// (with the full 'CADICAL_STATISTICS' sums/counts, scalar
@@ -10420,6 +10416,45 @@ mod tests {
         m.mode_bits = 0;
         assert!(!m.check_mode_valid());
     }
+
+    #[test]
+    fn test_solver_statistic_field_value_parity() {
+        // The macro table and STAT_NAMES agree element-for-element
+        // (342 entries), and every table identifier is a real
+        // Statistics field (compile-time checked by the macro).
+        assert_eq!(STAT_FIELD_IDENTS, STAT_NAMES);
+        let mut solver = Solver::new();
+        unsafe {
+            let internal = &mut *solver.internal;
+            internal.stats.backbone_phases = 11;
+            internal.stats.conflicts = 22;
+            internal.stats.decisions = 33;
+            internal.stats.weakened_lengths = 44;
+        }
+        // Spot checks at the boundaries of the table.
+        assert_eq!(solver_statistic_field_value(&solver, "backbone_phases"), 11);
+        assert_eq!(solver_statistic_field_value(&solver, "weakened_lengths"), 44);
+        // Parity with `Solver::get_statistic_value` for the two
+        // legacy names that map identically to a single field
+        // (the other legacy aliases are sums/other fields there,
+        // so they intentionally do not compare equal here).
+        assert_eq!(solver_statistic_field_value(&solver, "conflicts"), 22);
+        assert_eq!(solver_statistic_field_value(&solver, "decisions"), 33);
+        assert_eq!(
+            solver_statistic_field_value(&solver, "conflicts"),
+            solver.get_statistic_value("conflicts")
+        );
+        assert_eq!(
+            solver_statistic_field_value(&solver, "decisions"),
+            solver.get_statistic_value("decisions")
+        );
+        // Every STAT_NAMES entry resolves without panicking, and
+        // unknown names yield 0.
+        for name in STAT_NAMES {
+            let _ = solver_statistic_field_value(&solver, name);
+        }
+        assert_eq!(solver_statistic_field_value(&solver, "nosuchstat"), 0);
+    }
 }
 
 impl TraceGen {
@@ -10428,4 +10463,5 @@ impl TraceGen {
         // disabling propagator generation
         self.generate_propagator = 0;
     }
+
 }

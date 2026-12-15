@@ -258,6 +258,15 @@ fn trace_line(this: *mut c_void, line: &str) {
     }
 }
 
+/// `trace_line` for macro-generated shims: `Some(text)` emits the
+/// line, `None` emits nothing (the typed `Option<String>` also
+/// pins the type of the `None` trace spec at call sites).
+fn trace_opt(this: *mut c_void, t: Option<String>) {
+    if let Some(t) = t {
+        trace_line(this, &t);
+    }
+}
+
 fn trace_open_env(this: *mut c_void) {
     let name = match CString::new("CADICAL_API_TRACE") {
         Ok(s) => s,
@@ -663,6 +672,242 @@ unsafe fn internal_of(this: *const c_void) -> Option<*mut Internal> {
 }
 
 /*========================================================================*/
+// Declarative shim generators (behavior-preserving table).
+//
+// Most `Solver` exports below are one-line delegations.  Each macro
+// in this block encodes ONE such shape: how to reach the wrapped
+// solver (`handle`/`wrapper_mut`/`wrapper_ref`/`RustSolver`), whether
+// an API-call trace line is emitted first, and whether the
+// C++-visible state is re-synced afterwards.  The per-shim trace
+// text (`Some(...)`/`None`, via `trace_opt`) and sync flag are
+// explicit at every call site so the original per-function order is
+// preserved exactly (trace-then-call-then-sync, no sync where the
+// hand-written shim had none, and so on).  The argument identifier
+// (`lit`/`name`) is passed through explicitly so trace expressions
+// can refer to the generated parameter despite macro hygiene; the
+// exported symbol (the mangled name) and the machine-level
+// signature are unchanged by these renamings.
+//
+// Hand-written and deliberately NOT macro-generated (kept as-is):
+//  * constructors/destructors: they initialise or tear down the
+//    object layout itself (zeroing, handle store/release, trace
+//    slots, dummy vtables), which is not a delegation;
+//  * `connect_*`/`disconnect_*` callback registration: each builds
+//    a different boxed C++-callback adapter (or disconnects it,
+//    with per-callback null/trace semantics);
+//  * proof tracing: the `connect/disconnect_proof_tracer` no-op
+//    shims and the `trace_proof`/`flush`/`close` plumbing have
+//    distinct argument handling;
+//  * one-off shapes with no exact sibling: `std::vector` args
+//    (`clause` vec/ptr, `implied`), the sret return of
+//    `generate_cubes`, `copy`, traversal/DIMACS writers, `build`,
+//    `val` (its `use_default` argument has no `ccadical_*`
+//    equivalent), and string conversions with one-off defaults
+//    (`get_statistic_value`, `prefix`, `get`, `set`, `limit` pair,
+//    `is_valid_limit`, `declare_one_more_variable` whose trace
+//    line reports the result after the call).
+
+/// `ccadical_*` void `(handle, lit)`: optional trace, then sync.
+macro_rules! shim_cc_void_i32 {
+    ($name:ident, $m:literal, $target:ident, $arg:ident, $trace:expr) => {
+        #[export_name = $m]
+        pub extern "C" fn $name(this: *mut c_void, $arg: c_int) {
+            trace_opt(this, $trace);
+            $target(unsafe { handle(this) }, $arg);
+            unsafe { sync_state(this) };
+        }
+    };
+}
+
+/// `ccadical_*` void `(handle)`: optional trace, optional sync.
+macro_rules! shim_cc_void_this {
+    ($name:ident, $m:literal, $target:ident, $trace:expr, $sync:expr) => {
+        #[export_name = $m]
+        pub extern "C" fn $name(this: *mut c_void) {
+            trace_opt(this, $trace);
+            $target(unsafe { handle(this) });
+            if $sync {
+                unsafe { sync_state(this) };
+            }
+        }
+    };
+}
+
+/// `ccadical_*` `(handle) -> $ret` (cast to `$ret`): optional
+/// trace before the call, optional sync before returning it.
+macro_rules! shim_cc_ret_this {
+    ($name:ident, $m:literal, $ret:ty, $target:ident, $trace:expr, $sync:expr) => {
+        #[export_name = $m]
+        pub extern "C" fn $name(this: *mut c_void) -> $ret {
+            trace_opt(this, $trace);
+            let res = $target(unsafe { handle(this) }) as $ret;
+            if $sync {
+                unsafe { sync_state(this) };
+            }
+            res
+        }
+    };
+}
+
+/// `ccadical_*` `(handle, lit) -> c_int`: optional trace before the
+/// call, optional sync before returning the result.
+macro_rules! shim_cc_ret_i32 {
+    ($name:ident, $m:literal, $target:ident, $arg:ident, $trace:expr, $sync:expr) => {
+        #[export_name = $m]
+        pub extern "C" fn $name(this: *mut c_void, $arg: c_int) -> c_int {
+            trace_opt(this, $trace);
+            let res = $target(unsafe { handle(this) }, $arg);
+            if $sync {
+                unsafe { sync_state(this) };
+            }
+            res
+        }
+    };
+}
+
+/// `ccadical_*` `(handle, lit) -> c_int`, exported as `bool`
+/// (`!= 0`), as in the hand-written shims.
+macro_rules! shim_cc_bool_i32 {
+    ($name:ident, $m:literal, $target:ident) => {
+        #[export_name = $m]
+        pub extern "C" fn $name(this: *mut c_void, lit: c_int) -> bool {
+            $target(unsafe { handle(this) }, lit) != 0
+        }
+    };
+}
+
+/// Unit-to-quintuple `clause(a, ..., 0)` overloads.
+macro_rules! shim_clause {
+    ($name:ident, $m:literal $(, $arg:ident)*) => {
+        #[export_name = $m]
+        pub extern "C" fn $name(this: *mut c_void $(, $arg: c_int)*) {
+            let h = unsafe { handle(this) };
+            $(ccadical_add(h, $arg);)*
+            ccadical_add(h, 0);
+            unsafe { sync_state(this) };
+        }
+    };
+}
+
+/// `Solver::$method(lit)` through `wrapper_mut`: optional sync.
+macro_rules! shim_solver_void_i32 {
+    ($name:ident, $m:literal, $method:ident, $sync:expr) => {
+        #[export_name = $m]
+        pub extern "C" fn $name(this: *mut c_void, lit: c_int) {
+            if let Some(w) = unsafe { wrapper_mut(this) } {
+                w.solver.$method(lit);
+            }
+            if $sync {
+                unsafe { sync_state(this) };
+            }
+        }
+    };
+}
+
+/// `Solver::$method()` through `wrapper_mut`: optional sync.
+macro_rules! shim_solver_void_this {
+    ($name:ident, $m:literal, $method:ident, $sync:expr) => {
+        #[export_name = $m]
+        pub extern "C" fn $name(this: *mut c_void) {
+            if let Some(w) = unsafe { wrapper_mut(this) } {
+                w.solver.$method();
+            }
+            if $sync {
+                unsafe { sync_state(this) };
+            }
+        }
+    };
+}
+
+/// `Solver::$method(lit) -> $ret` through `$wrap`
+/// (`wrapper_mut`/`wrapper_ref`), `$def` when there is no wrapped
+/// solver: optional trace before the call, optional sync before
+/// returning the result.
+macro_rules! shim_solver_ret_i32 {
+    ($name:ident, $m:literal, $ret:ty, $method:ident, $def:expr, $wrap:ident,
+        $arg:ident, $trace:expr, $sync:expr) => {
+        #[export_name = $m]
+        pub extern "C" fn $name(this: *mut c_void, $arg: c_int) -> $ret {
+            trace_opt(this, $trace);
+            let res = match unsafe { $wrap(this) } {
+                Some(w) => w.solver.$method($arg),
+                None => $def,
+            };
+            if $sync {
+                unsafe { sync_state(this) };
+            }
+            res
+        }
+    };
+}
+
+/// `Solver::$method() -> $ret` through `$wrap`, `$def` when there
+/// is no wrapped solver: optional trace, optional sync.
+macro_rules! shim_solver_ret_this {
+    ($name:ident, $m:literal, $ret:ty, $method:ident, $def:expr, $wrap:ident,
+        $trace:expr, $sync:expr) => {
+        #[export_name = $m]
+        pub extern "C" fn $name(this: *mut c_void) -> $ret {
+            trace_opt(this, $trace);
+            let res = match unsafe { $wrap(this) } {
+                Some(w) => w.solver.$method(),
+                None => $def,
+            };
+            if $sync {
+                unsafe { sync_state(this) };
+            }
+            res
+        }
+    };
+}
+
+/// `Solver::$method(&name) -> bool` through `wrapper_mut` with a
+/// C-string argument (`false` for a null/invalid name), optional
+/// trace before the conversion, sync before returning the result.
+macro_rules! shim_solver_bool_str {
+    ($name:ident, $m:literal, $method:ident, $arg:ident, $trace:expr) => {
+        #[export_name = $m]
+        pub extern "C" fn $name(this: *mut c_void, $arg: *const c_char) -> bool {
+            trace_opt(this, $trace);
+            let $arg = match c_string($arg) {
+                Some(n) => n,
+                None => return false,
+            };
+            let res = match unsafe { wrapper_mut(this) } {
+                Some(w) => w.solver.$method(&$arg),
+                None => false,
+            };
+            unsafe { sync_state(this) };
+            res
+        }
+    };
+}
+
+/// Static `Solver::$method(&name) -> bool` (`false` for a
+/// null/invalid name).
+macro_rules! shim_static_bool_str {
+    ($name:ident, $m:literal, $method:ident) => {
+        #[export_name = $m]
+        pub extern "C" fn $name(name: *const c_char) -> bool {
+            match c_string(name) {
+                Some(n) => RustSolver::$method(&n),
+                None => false,
+            }
+        }
+    };
+}
+
+/// Static `Solver::$method()`.
+macro_rules! shim_static_void {
+    ($name:ident, $m:literal, $method:ident) => {
+        #[export_name = $m]
+        pub extern "C" fn $name() {
+            RustSolver::$method();
+        }
+    };
+}
+
+/*========================================================================*/
 // `CaDiCaL::Solver` construction / destruction.
 
 fn solver_ctor_impl(this: *mut c_void) -> *mut c_void {
@@ -751,69 +996,18 @@ pub extern "C" fn solver_version() -> *const c_char {
 /*========================================================================*/
 // `CaDiCaL::Solver` core (IPASIR) functions.
 
-/// `CaDiCaL::Solver::add(int)`.
-#[export_name = "_ZN7CaDiCaL6Solver3addEi"]
-pub extern "C" fn solver_add(this: *mut c_void, lit: c_int) {
-    trace_line(this, &format!("add {}", lit));
-    ccadical_add(unsafe { handle(this) }, lit);
-    unsafe { sync_state(this) };
-}
+shim_cc_void_i32!(solver_add, "_ZN7CaDiCaL6Solver3addEi", ccadical_add, lit,
+    Some(format!("add {}", lit)));
 
-/// `CaDiCaL::Solver::clause(int)` (unit clause).
-#[export_name = "_ZN7CaDiCaL6Solver6clauseEi"]
-pub extern "C" fn solver_clause_1(this: *mut c_void, a: c_int) {
-    ccadical_add(unsafe { handle(this) }, a);
-    ccadical_add(unsafe { handle(this) }, 0);
-    unsafe { sync_state(this) };
-}
+shim_clause!(solver_clause_1, "_ZN7CaDiCaL6Solver6clauseEi", a);
 
-/// `CaDiCaL::Solver::clause(int, int)`.
-#[export_name = "_ZN7CaDiCaL6Solver6clauseEii"]
-pub extern "C" fn solver_clause_2(this: *mut c_void, a: c_int, b: c_int) {
-    let h = unsafe { handle(this) };
-    ccadical_add(h, a);
-    ccadical_add(h, b);
-    ccadical_add(h, 0);
-    unsafe { sync_state(this) };
-}
+shim_clause!(solver_clause_2, "_ZN7CaDiCaL6Solver6clauseEii", a, b);
 
-/// `CaDiCaL::Solver::clause(int, int, int)`.
-#[export_name = "_ZN7CaDiCaL6Solver6clauseEiii"]
-pub extern "C" fn solver_clause_3(this: *mut c_void, a: c_int, b: c_int, c: c_int) {
-    let h = unsafe { handle(this) };
-    ccadical_add(h, a);
-    ccadical_add(h, b);
-    ccadical_add(h, c);
-    ccadical_add(h, 0);
-    unsafe { sync_state(this) };
-}
+shim_clause!(solver_clause_3, "_ZN7CaDiCaL6Solver6clauseEiii", a, b, c);
 
-/// `CaDiCaL::Solver::clause(int, int, int, int)`.
-#[export_name = "_ZN7CaDiCaL6Solver6clauseEiiii"]
-pub extern "C" fn solver_clause_4(this: *mut c_void, a: c_int, b: c_int, c: c_int, d: c_int) {
-    let h = unsafe { handle(this) };
-    for lit in [a, b, c, d, 0] {
-        ccadical_add(h, lit);
-    }
-    unsafe { sync_state(this) };
-}
+shim_clause!(solver_clause_4, "_ZN7CaDiCaL6Solver6clauseEiiii", a, b, c, d);
 
-/// `CaDiCaL::Solver::clause(int, int, int, int, int)`.
-#[export_name = "_ZN7CaDiCaL6Solver6clauseEiiiii"]
-pub extern "C" fn solver_clause_5(
-    this: *mut c_void,
-    a: c_int,
-    b: c_int,
-    c: c_int,
-    d: c_int,
-    e: c_int,
-) {
-    let h = unsafe { handle(this) };
-    for lit in [a, b, c, d, e, 0] {
-        ccadical_add(h, lit);
-    }
-    unsafe { sync_state(this) };
-}
+shim_clause!(solver_clause_5, "_ZN7CaDiCaL6Solver6clauseEiiiii", a, b, c, d, e);
 
 /// `CaDiCaL::Solver::clause(std::vector<int> const&)`.
 #[export_name = "_ZN7CaDiCaL6Solver6clauseERKSt6vectorIiSaIiEE"]
@@ -839,31 +1033,14 @@ pub extern "C" fn solver_clause_ptr(this: *mut c_void, lits: *const c_int, size:
     unsafe { sync_state(this) };
 }
 
-/// `CaDiCaL::Solver::inconsistent()`.
-#[export_name = "_ZN7CaDiCaL6Solver12inconsistentEv"]
-pub extern "C" fn solver_inconsistent(this: *mut c_void) -> bool {
-    match unsafe { wrapper_ref(this) } {
-        Some(w) => w.solver.inconsistent(),
-        None => false,
-    }
-}
+shim_solver_ret_this!(solver_inconsistent, "_ZN7CaDiCaL6Solver12inconsistentEv", bool,
+    inconsistent, false, wrapper_ref, None, false);
 
-/// `CaDiCaL::Solver::assume(int)`.
-#[export_name = "_ZN7CaDiCaL6Solver6assumeEi"]
-pub extern "C" fn solver_assume(this: *mut c_void, lit: c_int) {
-    trace_line(this, &format!("assume {}", lit));
-    ccadical_assume(unsafe { handle(this) }, lit);
-    unsafe { sync_state(this) };
-}
+shim_cc_void_i32!(solver_assume, "_ZN7CaDiCaL6Solver6assumeEi", ccadical_assume, lit,
+    Some(format!("assume {}", lit)));
 
-/// `CaDiCaL::Solver::solve()`.
-#[export_name = "_ZN7CaDiCaL6Solver5solveEv"]
-pub extern "C" fn solver_solve(this: *mut c_void) -> c_int {
-    trace_line(this, "solve");
-    let res = ccadical_solve(unsafe { handle(this) });
-    unsafe { sync_state(this) };
-    res
-}
+shim_cc_ret_this!(solver_solve, "_ZN7CaDiCaL6Solver5solveEv", c_int, ccadical_solve,
+    Some("solve".to_string()), true);
 
 /// `CaDiCaL::Solver::val(int, bool)`.
 #[export_name = "_ZN7CaDiCaL6Solver3valEib"]
@@ -875,32 +1052,13 @@ pub extern "C" fn solver_val(this: *mut c_void, lit: c_int, use_default: bool) -
     }
 }
 
-/// `CaDiCaL::Solver::flip(int)`.
-#[export_name = "_ZN7CaDiCaL6Solver4flipEi"]
-pub extern "C" fn solver_flip(this: *mut c_void, lit: c_int) -> bool {
-    match unsafe { wrapper_mut(this) } {
-        Some(w) => {
-            let r = w.solver.flip(lit);
-            r
-        }
-        None => false,
-    }
-}
+shim_solver_ret_i32!(solver_flip, "_ZN7CaDiCaL6Solver4flipEi", bool, flip, false, wrapper_mut,
+    lit, None, false);
 
-/// `CaDiCaL::Solver::flippable(int)`.
-#[export_name = "_ZN7CaDiCaL6Solver9flippableEi"]
-pub extern "C" fn solver_flippable(this: *const c_void, lit: c_int) -> bool {
-    match unsafe { wrapper_ref(this) } {
-        Some(w) => w.solver.flippable(lit),
-        None => false,
-    }
-}
+shim_solver_ret_i32!(solver_flippable, "_ZN7CaDiCaL6Solver9flippableEi", bool, flippable, false,
+    wrapper_ref, lit, None, false);
 
-/// `CaDiCaL::Solver::failed(int)`.
-#[export_name = "_ZN7CaDiCaL6Solver6failedEi"]
-pub extern "C" fn solver_failed(this: *mut c_void, lit: c_int) -> bool {
-    ccadical_failed(unsafe { handle(this) }, lit) != 0
-}
+shim_cc_bool_i32!(solver_failed, "_ZN7CaDiCaL6Solver6failedEi", ccadical_failed);
 
 /*========================================================================*/
 // Connection functions.
@@ -996,79 +1154,32 @@ pub extern "C" fn solver_disconnect_external_propagator(this: *mut c_void) {
     unsafe { sync_state(this) };
 }
 
-/// `CaDiCaL::Solver::add_observed_var(int)`.
-#[export_name = "_ZN7CaDiCaL6Solver16add_observed_varEi"]
-pub extern "C" fn solver_add_observed_var(this: *mut c_void, var: c_int) {
-    if let Some(w) = unsafe { wrapper_mut(this) } {
-        w.solver.add_observed_var(var);
-    }
-    unsafe { sync_state(this) };
-}
+shim_solver_void_i32!(solver_add_observed_var, "_ZN7CaDiCaL6Solver16add_observed_varEi",
+    add_observed_var, true);
 
-/// `CaDiCaL::Solver::remove_observed_var(int)`.
-#[export_name = "_ZN7CaDiCaL6Solver19remove_observed_varEi"]
-pub extern "C" fn solver_remove_observed_var(this: *mut c_void, var: c_int) {
-    if let Some(w) = unsafe { wrapper_mut(this) } {
-        w.solver.remove_observed_var(var);
-    }
-    unsafe { sync_state(this) };
-}
+shim_solver_void_i32!(solver_remove_observed_var, "_ZN7CaDiCaL6Solver19remove_observed_varEi",
+    remove_observed_var, true);
 
-/// `CaDiCaL::Solver::reset_observed_vars()`.
-#[export_name = "_ZN7CaDiCaL6Solver19reset_observed_varsEv"]
-pub extern "C" fn solver_reset_observed_vars(this: *mut c_void) {
-    if let Some(w) = unsafe { wrapper_mut(this) } {
-        w.solver.reset_observed_vars();
-    }
-    unsafe { sync_state(this) };
-}
+shim_solver_void_this!(solver_reset_observed_vars, "_ZN7CaDiCaL6Solver19reset_observed_varsEv",
+    reset_observed_vars, true);
 
-/// `CaDiCaL::Solver::is_decision(int)`.
-#[export_name = "_ZN7CaDiCaL6Solver11is_decisionEi"]
-pub extern "C" fn solver_is_decision(this: *const c_void, lit: c_int) -> bool {
-    match unsafe { wrapper_ref(this) } {
-        Some(w) => w.solver.is_decision(lit),
-        None => false,
-    }
-}
+shim_solver_ret_i32!(solver_is_decision, "_ZN7CaDiCaL6Solver11is_decisionEi", bool, is_decision,
+    false, wrapper_ref, lit, None, false);
 
-/// `CaDiCaL::Solver::force_backtrack(int)`.
-#[export_name = "_ZN7CaDiCaL6Solver15force_backtrackEi"]
-pub extern "C" fn solver_force_backtrack(this: *mut c_void, new_level: c_int) {
-    if let Some(w) = unsafe { wrapper_mut(this) } {
-        w.solver.force_backtrack(new_level);
-    }
-}
+shim_solver_void_i32!(solver_force_backtrack, "_ZN7CaDiCaL6Solver15force_backtrackEi",
+    force_backtrack, false);
 
-/// `CaDiCaL::Solver::force_unassign(int)`.
-#[export_name = "_ZN7CaDiCaL6Solver14force_unassignEi"]
-pub extern "C" fn solver_force_unassign(this: *mut c_void, lit: c_int) -> bool {
-    match unsafe { wrapper_mut(this) } {
-        Some(w) => w.solver.force_unassign(lit),
-        None => false,
-    }
-}
+shim_solver_ret_i32!(solver_force_unassign, "_ZN7CaDiCaL6Solver14force_unassignEi", bool,
+    force_unassign, false, wrapper_mut, lit, None, false);
 
-/// `CaDiCaL::Solver::observed(int)` (private in the header, used
-/// by mobical; exported for completeness).
-#[export_name = "_ZN7CaDiCaL6Solver8observedEi"]
-pub extern "C" fn solver_observed(this: *const c_void, lit: c_int) -> bool {
-    match unsafe { wrapper_ref(this) } {
-        Some(w) => w.solver.observed(lit),
-        None => false,
-    }
-}
+shim_solver_ret_i32!(solver_observed, "_ZN7CaDiCaL6Solver8observedEi", bool, observed, false,
+    wrapper_ref, lit, None, false);
 
 /*========================================================================*/
 // Constraint / propagation / lookahead functions.
 
-/// `CaDiCaL::Solver::constrain(int)`.
-#[export_name = "_ZN7CaDiCaL6Solver9constrainEi"]
-pub extern "C" fn solver_constrain(this: *mut c_void, lit: c_int) {
-    trace_line(this, &format!("constrain {}", lit));
-    ccadical_constrain(unsafe { handle(this) }, lit);
-    unsafe { sync_state(this) };
-}
+shim_cc_void_i32!(solver_constrain, "_ZN7CaDiCaL6Solver9constrainEi", ccadical_constrain, lit,
+    Some(format!("constrain {}", lit)));
 
 /// `CaDiCaL::Solver::constraint_failed()`.
 #[export_name = "_ZN7CaDiCaL6Solver17constraint_failedEv"]
@@ -1076,27 +1187,11 @@ pub extern "C" fn solver_constraint_failed(this: *mut c_void) -> bool {
     ccadical_constraint_failed(unsafe { handle(this) }) != 0
 }
 
-/// `CaDiCaL::Solver::reset_constraint()` (not declared in the
-/// shipped header, but present in upstream builds / the task list).
-#[export_name = "_ZN7CaDiCaL6Solver16reset_constraintEv"]
-pub extern "C" fn solver_reset_constraint(this: *mut c_void) {
-    if let Some(w) = unsafe { wrapper_mut(this) } {
-        w.solver.reset_constraint();
-    }
-    unsafe { sync_state(this) };
-}
+shim_solver_void_this!(solver_reset_constraint, "_ZN7CaDiCaL6Solver16reset_constraintEv",
+    reset_constraint, true);
 
-/// `CaDiCaL::Solver::propagate()`.
-#[export_name = "_ZN7CaDiCaL6Solver9propagateEv"]
-pub extern "C" fn solver_propagate(this: *mut c_void) -> c_int {
-    trace_line(this, "propagate");
-    let res = match unsafe { wrapper_mut(this) } {
-        Some(w) => w.solver.propagate(),
-        None => 0,
-    };
-    unsafe { sync_state(this) };
-    res
-}
+shim_solver_ret_this!(solver_propagate, "_ZN7CaDiCaL6Solver9propagateEv", c_int, propagate, 0,
+    wrapper_mut, Some("propagate".to_string()), true);
 
 /// `CaDiCaL::Solver::implied(std::vector<int>&)`.
 #[export_name = "_ZN7CaDiCaL6Solver7impliedERSt6vectorIiSaIiEE"]
@@ -1109,16 +1204,8 @@ pub extern "C" fn solver_implied(this: *mut c_void, implicates: *mut c_void) {
     unsafe { cpp_vec_assign(implicates, &collected) };
 }
 
-/// `CaDiCaL::Solver::lookahead()`.
-#[export_name = "_ZN7CaDiCaL6Solver9lookaheadEv"]
-pub extern "C" fn solver_lookahead(this: *mut c_void) -> c_int {
-    let res = match unsafe { wrapper_mut(this) } {
-        Some(w) => w.solver.lookahead(),
-        None => 0,
-    };
-    unsafe { sync_state(this) };
-    res
-}
+shim_solver_ret_this!(solver_lookahead, "_ZN7CaDiCaL6Solver9lookaheadEv", c_int, lookahead, 0,
+    wrapper_mut, None, true);
 
 /// `CaDiCaL::Solver::generate_cubes(int, int)`: returns
 /// `CubesWithStatus` by value (hidden SysV sret pointer first):
@@ -1190,14 +1277,8 @@ pub extern "C" fn solver_generate_cubes(
     }
 }
 
-/// `CaDiCaL::Solver::reset_assumptions()`.
-#[export_name = "_ZN7CaDiCaL6Solver17reset_assumptionsEv"]
-pub extern "C" fn solver_reset_assumptions(this: *mut c_void) {
-    if let Some(w) = unsafe { wrapper_mut(this) } {
-        w.solver.reset_assumptions();
-    }
-    unsafe { sync_state(this) };
-}
+shim_solver_void_this!(solver_reset_assumptions, "_ZN7CaDiCaL6Solver17reset_assumptionsEv",
+    reset_assumptions, true);
 
 /*========================================================================*/
 // Variable management.
@@ -1217,35 +1298,15 @@ pub extern "C" fn solver_copy(this: *const c_void, other: *mut c_void) {
     unsafe { sync_state(other) };
 }
 
-/// `CaDiCaL::Solver::vars() const`.
-#[export_name = "_ZNK7CaDiCaL6Solver4varsEv"]
-pub extern "C" fn solver_vars(this: *mut c_void) -> c_int {
-    ccadical_vars(unsafe { handle(this) })
-}
+shim_cc_ret_this!(solver_vars, "_ZNK7CaDiCaL6Solver4varsEv", c_int, ccadical_vars, None, false);
 
-/// Non-const `vars()` mangling (present in some upstream builds).
-#[export_name = "_ZN7CaDiCaL6Solver4varsEv"]
-pub extern "C" fn solver_vars_nonconst(this: *mut c_void) -> c_int {
-    ccadical_vars(unsafe { handle(this) })
-}
+shim_cc_ret_this!(solver_vars_nonconst, "_ZN7CaDiCaL6Solver4varsEv", c_int, ccadical_vars, None,
+    false);
 
-/// `CaDiCaL::Solver::resize(int)`.
-#[export_name = "_ZN7CaDiCaL6Solver6resizeEi"]
-pub extern "C" fn solver_resize(this: *mut c_void, min_max_var: c_int) {
-    if let Some(w) = unsafe { wrapper_mut(this) } {
-        w.solver.resize(min_max_var);
-    }
-    unsafe { sync_state(this) };
-}
+shim_solver_void_i32!(solver_resize, "_ZN7CaDiCaL6Solver6resizeEi", resize, true);
 
-/// `CaDiCaL::Solver::declare_more_variables(int)`.
-#[export_name = "_ZN7CaDiCaL6Solver22declare_more_variablesEi"]
-pub extern "C" fn solver_declare_more_variables(this: *mut c_void, n: c_int) -> c_int {
-    trace_line(this, &format!("declare_more_variables {}", n));
-    let r = ccadical_declare_more_variables(unsafe { handle(this) }, n);
-    unsafe { sync_state(this) };
-    r
-}
+shim_cc_ret_i32!(solver_declare_more_variables, "_ZN7CaDiCaL6Solver22declare_more_variablesEi",
+    ccadical_declare_more_variables, lit, Some(format!("declare_more_variables {}", lit)), true);
 
 /// `CaDiCaL::Solver::declare_one_more_variable()`.
 #[export_name = "_ZN7CaDiCaL6Solver25declare_one_more_variableEv"]
@@ -1308,41 +1369,17 @@ pub extern "C" fn solver_trace_api_calls_path(this: *mut c_void, path: *const c_
 /*========================================================================*/
 // Options, configurations and limits.
 
-/// `CaDiCaL::Solver::is_valid_option(char const*)` (static).
-#[export_name = "_ZN7CaDiCaL6Solver15is_valid_optionEPKc"]
-pub extern "C" fn solver_is_valid_option(name: *const c_char) -> bool {
-    match c_string(name) {
-        Some(n) => RustSolver::is_valid_option(&n),
-        None => false,
-    }
-}
+shim_static_bool_str!(solver_is_valid_option, "_ZN7CaDiCaL6Solver15is_valid_optionEPKc",
+    is_valid_option);
 
-/// `CaDiCaL::Solver::is_preprocessing_option(char const*)` (static).
-#[export_name = "_ZN7CaDiCaL6Solver23is_preprocessing_optionEPKc"]
-pub extern "C" fn solver_is_preprocessing_option(name: *const c_char) -> bool {
-    match c_string(name) {
-        Some(n) => RustSolver::is_preprocessing_option(&n),
-        None => false,
-    }
-}
+shim_static_bool_str!(solver_is_preprocessing_option,
+    "_ZN7CaDiCaL6Solver23is_preprocessing_optionEPKc", is_preprocessing_option);
 
-/// `CaDiCaL::Solver::is_valid_long_option(char const*)` (static).
-#[export_name = "_ZN7CaDiCaL6Solver20is_valid_long_optionEPKc"]
-pub extern "C" fn solver_is_valid_long_option(arg: *const c_char) -> bool {
-    match c_string(arg) {
-        Some(n) => RustSolver::is_valid_long_option(&n),
-        None => false,
-    }
-}
+shim_static_bool_str!(solver_is_valid_long_option, "_ZN7CaDiCaL6Solver20is_valid_long_optionEPKc",
+    is_valid_long_option);
 
-/// `CaDiCaL::Solver::is_valid_configuration(char const*)` (static).
-#[export_name = "_ZN7CaDiCaL6Solver22is_valid_configurationEPKc"]
-pub extern "C" fn solver_is_valid_configuration(name: *const c_char) -> bool {
-    match c_string(name) {
-        Some(n) => RustSolver::is_valid_configuration(&n),
-        None => false,
-    }
-}
+shim_static_bool_str!(solver_is_valid_configuration,
+    "_ZN7CaDiCaL6Solver22is_valid_configurationEPKc", is_valid_configuration);
 
 /// `CaDiCaL::Solver::get(char const*)`.
 #[export_name = "_ZN7CaDiCaL6Solver3getEPKc"]
@@ -1387,45 +1424,13 @@ pub extern "C" fn solver_set(this: *mut c_void, name: *const c_char, val: c_int)
     res
 }
 
-/// `CaDiCaL::Solver::set_long_option(char const*)`.
-#[export_name = "_ZN7CaDiCaL6Solver15set_long_optionEPKc"]
-pub extern "C" fn solver_set_long_option(this: *mut c_void, arg: *const c_char) -> bool {
-    let arg = match c_string(arg) {
-        Some(a) => a,
-        None => return false,
-    };
-    let res = match unsafe { wrapper_mut(this) } {
-        Some(w) => w.solver.set_long_option(&arg),
-        None => false,
-    };
-    unsafe { sync_state(this) };
-    res
-}
+shim_solver_bool_str!(solver_set_long_option, "_ZN7CaDiCaL6Solver15set_long_optionEPKc",
+    set_long_option, name, None);
 
-/// `CaDiCaL::Solver::configure(char const*)`.
-#[export_name = "_ZN7CaDiCaL6Solver9configureEPKc"]
-pub extern "C" fn solver_configure(this: *mut c_void, name: *const c_char) -> bool {
-    trace_line(this, &format!("configure {}", c_string(name).unwrap_or_default()));
-    let name = match c_string(name) {
-        Some(n) => n,
-        None => return false,
-    };
-    let res = match unsafe { wrapper_mut(this) } {
-        Some(w) => w.solver.configure(&name),
-        None => false,
-    };
-    unsafe { sync_state(this) };
-    res
-}
+shim_solver_bool_str!(solver_configure, "_ZN7CaDiCaL6Solver9configureEPKc", configure, name,
+    Some(format!("configure {}", c_string(name).unwrap_or_default())));
 
-/// `CaDiCaL::Solver::optimize(int)`.
-#[export_name = "_ZN7CaDiCaL6Solver8optimizeEi"]
-pub extern "C" fn solver_optimize(this: *mut c_void, val: c_int) {
-    if let Some(w) = unsafe { wrapper_mut(this) } {
-        w.solver.optimize(val);
-    }
-    unsafe { sync_state(this) };
-}
+shim_solver_void_i32!(solver_optimize, "_ZN7CaDiCaL6Solver8optimizeEi", optimize, true);
 
 fn solver_limit_impl(this: *mut c_void, name: *const c_char, val: i64) -> bool {
     let name = match c_string(name) {
@@ -1462,88 +1467,36 @@ pub extern "C" fn solver_is_valid_limit(_this: *mut c_void, name: *const c_char)
     }
 }
 
-/// `CaDiCaL::Solver::active() const`.
-#[export_name = "_ZNK7CaDiCaL6Solver6activeEv"]
-pub extern "C" fn solver_active(this: *mut c_void) -> c_int {
-    ccadical_active(unsafe { handle(this) }) as c_int
-}
+shim_cc_ret_this!(solver_active, "_ZNK7CaDiCaL6Solver6activeEv", c_int, ccadical_active, None,
+    false);
 
-/// `CaDiCaL::Solver::redundant() const`.
-#[export_name = "_ZNK7CaDiCaL6Solver9redundantEv"]
-pub extern "C" fn solver_redundant(this: *const c_void) -> i64 {
-    match unsafe { wrapper_ref(this) } {
-        Some(w) => w.solver.redundant(),
-        None => 0,
-    }
-}
+shim_solver_ret_this!(solver_redundant, "_ZNK7CaDiCaL6Solver9redundantEv", i64, redundant, 0,
+    wrapper_ref, None, false);
 
-/// `CaDiCaL::Solver::irredundant() const`.
-#[export_name = "_ZNK7CaDiCaL6Solver11irredundantEv"]
-pub extern "C" fn solver_irredundant(this: *mut c_void) -> i64 {
-    ccadical_irredundant(unsafe { handle(this) })
-}
+shim_cc_ret_this!(solver_irredundant, "_ZNK7CaDiCaL6Solver11irredundantEv", i64,
+    ccadical_irredundant, None, false);
 
 /*========================================================================*/
 // Simplification, termination, freezing, phases.
 
-/// `CaDiCaL::Solver::simplify(int)`.
-#[export_name = "_ZN7CaDiCaL6Solver8simplifyEi"]
-pub extern "C" fn solver_simplify(this: *mut c_void, rounds: c_int) -> c_int {
-    trace_line(this, &format!("simplify {}", rounds));
-    let res = match unsafe { wrapper_mut(this) } {
-        Some(w) => w.solver.simplify(rounds),
-        None => 0,
-    };
-    unsafe { sync_state(this) };
-    res
-}
+shim_solver_ret_i32!(solver_simplify, "_ZN7CaDiCaL6Solver8simplifyEi", c_int, simplify, 0,
+    wrapper_mut, lit, Some(format!("simplify {}", lit)), true);
 
-/// `CaDiCaL::Solver::terminate()`.
-#[export_name = "_ZN7CaDiCaL6Solver9terminateEv"]
-pub extern "C" fn solver_terminate(this: *mut c_void) {
-    ccadical_terminate(unsafe { handle(this) });
-}
+shim_cc_void_this!(solver_terminate, "_ZN7CaDiCaL6Solver9terminateEv", ccadical_terminate, None,
+    false);
 
-/// `CaDiCaL::Solver::frozen(int) const`.
-#[export_name = "_ZNK7CaDiCaL6Solver6frozenEi"]
-pub extern "C" fn solver_frozen(this: *mut c_void, lit: c_int) -> bool {
-    ccadical_frozen(unsafe { handle(this) }, lit) != 0
-}
+shim_cc_bool_i32!(solver_frozen, "_ZNK7CaDiCaL6Solver6frozenEi", ccadical_frozen);
 
-/// `CaDiCaL::Solver::freeze(int)`.
-#[export_name = "_ZN7CaDiCaL6Solver6freezeEi"]
-pub extern "C" fn solver_freeze(this: *mut c_void, lit: c_int) {
-    trace_line(this, &format!("freeze {}", lit));
-    ccadical_freeze(unsafe { handle(this) }, lit);
-    unsafe { sync_state(this) };
-}
+shim_cc_void_i32!(solver_freeze, "_ZN7CaDiCaL6Solver6freezeEi", ccadical_freeze, lit,
+    Some(format!("freeze {}", lit)));
 
-/// `CaDiCaL::Solver::melt(int)`.
-#[export_name = "_ZN7CaDiCaL6Solver4meltEi"]
-pub extern "C" fn solver_melt(this: *mut c_void, lit: c_int) {
-    ccadical_melt(unsafe { handle(this) }, lit);
-    unsafe { sync_state(this) };
-}
+shim_cc_void_i32!(solver_melt, "_ZN7CaDiCaL6Solver4meltEi", ccadical_melt, lit, None);
 
-/// `CaDiCaL::Solver::fixed(int) const`.
-#[export_name = "_ZNK7CaDiCaL6Solver5fixedEi"]
-pub extern "C" fn solver_fixed(this: *mut c_void, lit: c_int) -> c_int {
-    ccadical_fixed(unsafe { handle(this) }, lit)
-}
+shim_cc_ret_i32!(solver_fixed, "_ZNK7CaDiCaL6Solver5fixedEi", ccadical_fixed, lit, None, false);
 
-/// `CaDiCaL::Solver::phase(int)`.
-#[export_name = "_ZN7CaDiCaL6Solver5phaseEi"]
-pub extern "C" fn solver_phase(this: *mut c_void, lit: c_int) {
-    ccadical_phase(unsafe { handle(this) }, lit);
-    unsafe { sync_state(this) };
-}
+shim_cc_void_i32!(solver_phase, "_ZN7CaDiCaL6Solver5phaseEi", ccadical_phase, lit, None);
 
-/// `CaDiCaL::Solver::unphase(int)`.
-#[export_name = "_ZN7CaDiCaL6Solver7unphaseEi"]
-pub extern "C" fn solver_unphase(this: *mut c_void, lit: c_int) {
-    ccadical_unphase(unsafe { handle(this) }, lit);
-    unsafe { sync_state(this) };
-}
+shim_cc_void_i32!(solver_unphase, "_ZN7CaDiCaL6Solver7unphaseEi", ccadical_unphase, lit, None);
 
 /*========================================================================*/
 // Proof tracing (via `trace_proof`; externally connected C++
@@ -1590,13 +1543,8 @@ pub extern "C" fn solver_close_proof_trace(this: *mut c_void, print: bool) {
     unsafe { sync_state(this) };
 }
 
-/// `CaDiCaL::Solver::conclude()`.
-#[export_name = "_ZN7CaDiCaL6Solver8concludeEv"]
-pub extern "C" fn solver_conclude(this: *mut c_void) {
-    trace_line(this, "conclude");
-    ccadical_conclude(unsafe { handle(this) });
-    unsafe { sync_state(this) };
-}
+shim_cc_void_this!(solver_conclude, "_ZN7CaDiCaL6Solver8concludeEv", ccadical_conclude,
+    Some("conclude".to_string()), true);
 
 // `connect_proof_tracer` overloads: no-op shims (see header).
 
@@ -1670,39 +1618,16 @@ pub extern "C" fn solver_disconnect_proof_tracer_file(
 /*========================================================================*/
 // Statistics / resources / options printing, usage, build.
 
-/// `CaDiCaL::Solver::statistics()`.
-#[export_name = "_ZN7CaDiCaL6Solver10statisticsEv"]
-pub extern "C" fn solver_statistics(this: *mut c_void) {
-    ccadical_print_statistics(unsafe { handle(this) });
-}
+shim_cc_void_this!(solver_statistics, "_ZN7CaDiCaL6Solver10statisticsEv",
+    ccadical_print_statistics, None, false);
 
-/// `CaDiCaL::Solver::resources()`.
-#[export_name = "_ZN7CaDiCaL6Solver9resourcesEv"]
-pub extern "C" fn solver_resources(this: *mut c_void) {
-    if let Some(w) = unsafe { wrapper_mut(this) } {
-        w.solver.resources();
-    }
-}
+shim_solver_void_this!(solver_resources, "_ZN7CaDiCaL6Solver9resourcesEv", resources, false);
 
-/// `CaDiCaL::Solver::options()`.
-#[export_name = "_ZN7CaDiCaL6Solver7optionsEv"]
-pub extern "C" fn solver_options(this: *mut c_void) {
-    if let Some(w) = unsafe { wrapper_mut(this) } {
-        w.solver.options();
-    }
-}
+shim_solver_void_this!(solver_options, "_ZN7CaDiCaL6Solver7optionsEv", options, false);
 
-/// `CaDiCaL::Solver::usage()` (static).
-#[export_name = "_ZN7CaDiCaL6Solver5usageEv"]
-pub extern "C" fn solver_usage() {
-    RustSolver::usage();
-}
+shim_static_void!(solver_usage, "_ZN7CaDiCaL6Solver5usageEv", usage);
 
-/// `CaDiCaL::Solver::configurations()` (static).
-#[export_name = "_ZN7CaDiCaL6Solver14configurationsEv"]
-pub extern "C" fn solver_configurations() {
-    RustSolver::configurations();
-}
+shim_static_void!(solver_configurations, "_ZN7CaDiCaL6Solver14configurationsEv", configurations);
 
 /// `CaDiCaL::Solver::build(FILE*, char const*)` (static): minimal
 /// banner to the given file (see the header comment).
@@ -1927,15 +1852,8 @@ pub extern "C" fn solver_write_extension(
     }
 }
 
-/// `CaDiCaL::Solver::transition_to_steady_state()` (private in
-/// the header; exported for completeness).
-#[export_name = "_ZN7CaDiCaL6Solver26transition_to_steady_stateEv"]
-pub extern "C" fn solver_transition_to_steady(this: *mut c_void) {
-    if let Some(w) = unsafe { wrapper_mut(this) } {
-        w.solver.transition_to_steady_state();
-    }
-    unsafe { sync_state(this) };
-}
+shim_solver_void_this!(solver_transition_to_steady,
+    "_ZN7CaDiCaL6Solver26transition_to_steady_stateEv", transition_to_steady_state, true);
 
 /*========================================================================*/
 // `CaDiCaL::File` shims (layout in the header comment above).
