@@ -113,8 +113,8 @@ impl Internal {
 
             crate::LOG!(c, "checking transitive reduction of");
 
-            let src0 = unsafe { -(&(*c).literals)[0] };
-            let dst0 = unsafe { (&(*c).literals)[1] };
+            let src0 = unsafe { -(*c).lits()[0] };
+            let dst0 = unsafe { (*c).lits()[1] };
             let mut src = src0;
             let mut dst = dst0;
             if self.val(src) != 0 || self.val(dst) != 0 {

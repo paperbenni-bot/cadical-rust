@@ -78,7 +78,7 @@ impl Internal {
         if c.is_null() {
             return;
         }
-        let lits = unsafe { (*c).literals.clone() };
+        let lits = unsafe { (*c).lits().to_vec() };
         for &lit in &lits {
             if self.sol(self.externalize(lit)) == lit {
                 return;

@@ -6,8 +6,14 @@ use crate::util::align;
 pub type LiteralIterator = *mut i32;
 pub type ConstLiteralIterator = *const i32;
 
-// Flexible array member replaced by Vec.
-#[derive(Clone)]
+// Flexible array member: one allocation holds this header followed
+// inline by 'cap' literals (only the first 'size' are live), exactly
+// like the C++ 'Clause' in 'legacy/src/clause.hpp'.  The header is
+// kept field-compatible with the previous Rust layout (the seventeen
+// bools stay unpacked bools rather than a bitfield word, to avoid
+// churning every access site); the locality win comes from the
+// inline literals, not from packing the header.
+#[repr(C)]
 pub struct Clause {
     // union { id; copy; } -> keep id; copy address stored separately if needed.
     pub id: i64,
@@ -35,43 +41,135 @@ pub struct Clause {
     pub glue: i32,
     pub size: i32,
     pub pos: i32,
-
-    pub literals: Vec<i32>,
+    // Allocated literal capacity of this allocation ('cap >= size';
+    // only the first 'size' literals are live).  Needed to rebuild
+    // the allocation 'Layout' on free, since 'size' shrinks over the
+    // clause's lifetime while the allocation size is fixed at
+    // creation (or, for arena copies, at copy time: 'cap == size').
+    pub cap: i32,
 }
 
 impl Clause {
-    pub fn new(id: i64, redundant: bool, glue: i32, literals: Vec<i32>) -> Self {
+    // Physical header size; live literals start at this offset.
+    pub const HEADER_SIZE: usize = std::mem::size_of::<Clause>();
+
+    // Physical allocation size for a clause with 'cap' literal slots:
+    // header plus inline literals, 8-byte aligned (the arena slot
+    // stride uses the same formula with 'cap == size' at copy time).
+    pub fn alloc_bytes_for_cap(cap: usize) -> usize {
+        debug_assert_eq!(std::mem::align_of::<Clause>(), 8);
+        debug_assert_eq!(Self::HEADER_SIZE % 8, 0);
+        align(Self::HEADER_SIZE + cap * std::mem::size_of::<i32>(), 8)
+    }
+
+    /// The live literals, stored inline right behind the header.
+    pub fn lits(&self) -> &[i32] {
+        unsafe {
+            std::slice::from_raw_parts(
+                (self as *const Self).add(1) as *const i32,
+                self.size.max(0) as usize,
+            )
+        }
+    }
+
+    /// The live literals as a mutable slice (bounded by 'size';
+    /// shrinking only lowers 'size', dead slots up to 'cap' are
+    /// never exposed).
+    pub fn lits_mut(&mut self) -> &mut [i32] {
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                (self as *mut Self).add(1) as *mut i32,
+                self.size.max(0) as usize,
+            )
+        }
+    }
+
+    pub fn lit(&self, i: usize) -> i32 {
+        self.lits()[i]
+    }
+
+    pub fn set_lit(&mut self, i: usize, v: i32) {
+        self.lits_mut()[i] = v;
+    }
+
+    /// Copy 'new_lits' over the front of the inline literals.  The
+    /// caller keeps ownership of 'size' bookkeeping (as the old
+    /// 'Vec' assignment sites did, followed by 'shrink_clause').
+    pub fn replace_lits(&mut self, new_lits: &[i32]) {
+        assert!(new_lits.len() <= self.cap.max(0) as usize);
+        assert!(new_lits.len() <= self.size.max(0) as usize);
+        self.lits_mut()[..new_lits.len()].copy_from_slice(new_lits);
+    }
+
+    /// Allocate a clause (header plus inline literals) in a single
+    /// allocation and return its pointer.  Replaces the old
+    /// 'Box::new(Clause::new(...))' constructor (a second allocation
+    /// for the literals 'Vec', plus a clone of the caller's buffer).
+    pub fn new_alloc(id: i64, redundant: bool, glue: i32, literals: &[i32]) -> *mut Clause {
         let size = literals.len() as i32;
-        let mut glue = glue;
-        if glue > size {
-            glue = size;
+        let glue = if glue > size { size } else { glue };
+        let cap = size;
+        let layout =
+            std::alloc::Layout::from_size_align(Self::alloc_bytes_for_cap(cap as usize), 8)
+                .unwrap();
+        let ptr = unsafe { std::alloc::alloc(layout) } as *mut Clause;
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
         }
-        Clause {
-            id,
-            copy: 0,
-            used: 0,
-            conditioned: false,
-            covered: false,
-            enqueued: false,
-            frozen: false,
-            garbage: false,
-            gate: false,
-            hyper: false,
-            instantiated: false,
-            moved: false,
-            reason: false,
-            redundant,
-            transred: false,
-            subsume: false,
-            swept: false,
-            flushed: false,
-            vivified: false,
-            vivify: false,
-            glue,
-            size,
-            pos: 2,
-            literals,
+        unsafe {
+            std::ptr::write(
+                ptr,
+                Clause {
+                    id,
+                    copy: 0,
+                    used: 0,
+                    conditioned: false,
+                    covered: false,
+                    enqueued: false,
+                    frozen: false,
+                    garbage: false,
+                    gate: false,
+                    hyper: false,
+                    instantiated: false,
+                    moved: false,
+                    reason: false,
+                    redundant,
+                    transred: false,
+                    subsume: false,
+                    swept: false,
+                    flushed: false,
+                    vivified: false,
+                    vivify: false,
+                    glue,
+                    size,
+                    pos: 2,
+                    cap,
+                },
+            );
+            if cap > 0 {
+                std::ptr::copy_nonoverlapping(
+                    literals.as_ptr(),
+                    (ptr as *mut u8).add(Self::HEADER_SIZE) as *mut i32,
+                    cap as usize,
+                );
+            }
         }
+        ptr
+    }
+
+    /// Free a heap allocation made by 'new_alloc' (never an arena
+    /// slot: arena memory is reclaimed in bulk by the arena).
+    ///
+    /// # Safety
+    /// 'ptr' must come from 'new_alloc' and not have been freed.
+    pub unsafe fn free_alloc(ptr: *mut Clause) {
+        if ptr.is_null() {
+            return;
+        }
+        let cap = (*ptr).cap.max(0) as usize;
+        let layout = std::alloc::Layout::from_size_align(Self::alloc_bytes_for_cap(cap), 8)
+            .unwrap();
+        std::alloc::dealloc(ptr as *mut u8, layout);
     }
 
     pub fn bytes(size: usize) -> usize {
@@ -80,14 +178,14 @@ impl Clause {
         // C++-equivalent accounting: the C++ 'Clause' header is 24 bytes
         // (8-byte id/copy union, bitfields, glue/size/pos) with literals
         // in a flexible array member behind it, aligned to 8.  This is
-        // deliberately decoupled from 'size_of::<Clause>()' (~80 in the
-        // Rust port, where literals live in a separate 'Vec'): it is the
-        // measure used for 'garbage_bytes'/'collected' statistics (added
-        // in 'mark_garbage', subtracted in 'delete_clause', both via
-        // this function) and for the arena 'moved_bytes' scheduling
+        // deliberately decoupled from the physical Rust header
+        // ('HEADER_SIZE', which keeps the unpacked bool fields): it is
+        // the measure used for 'garbage_bytes'/'collected' statistics
+        // (added in 'mark_garbage', subtracted in 'delete_clause', both
+        // via this function) and for the arena 'moved_bytes' scheduling
         // totals in 'copy_non_garbage_clauses', for parity with C++.
-        // It is *not* the physical arena slot size in the Rust port;
-        // see 'copy_clause' in 'collect.rs'.
+        // The physical allocation/arena slot size is
+        // 'alloc_bytes_for_cap' (see 'copy_clause' in 'collect.rs').
         align(24 + size * std::mem::size_of::<i32>(), 8)
     }
 
@@ -96,11 +194,11 @@ impl Clause {
     }
 
     pub fn begin(&self) -> &[i32] {
-        &self.literals
+        self.lits()
     }
 
     pub fn end(&self) -> &[i32] {
-        &self.literals
+        self.lits()
     }
 
     pub fn collect(&self) -> bool {
@@ -135,16 +233,20 @@ pub const MAX_USED: u32 = 31;
 impl Internal {
     /// Signed marking of all literals of a clause ('mark (Clause *)' in C++).
     pub fn mark_clause_literals(&mut self, c: *mut Clause) {
-        let lits = unsafe { (*c).literals.clone() };
-        for lit in lits {
+        // Index loop over the inline literals: 'mark_lit' does not
+        // mutate (or reallocate) this clause.
+        let size = unsafe { (*c).size } as usize;
+        for i in 0..size {
+            let lit = unsafe { (*c).lits()[i] };
             self.mark_lit(lit);
         }
     }
 
     /// ('unmark (Clause *)' in C++)
     pub fn unmark_clause_literals(&mut self, c: *mut Clause) {
-        let lits = unsafe { (*c).literals.clone() };
-        for lit in lits {
+        let size = unsafe { (*c).size } as usize;
+        for i in 0..size {
+            let lit = unsafe { (*c).lits()[i] };
             self.unmark_lit(lit);
         }
     }
@@ -192,7 +294,7 @@ impl Internal {
         // 'mark_added_literal' only marks variables, it does not mutate
         // (or reallocate) this clause's literals.
         let (lits_ptr, lits_len) = unsafe {
-            let lits = &(*c).literals;
+            let lits = (*c).lits();
             (lits.as_ptr(), lits.len())
         };
         crate::LOG!(c, "marking added");
@@ -245,8 +347,9 @@ impl Internal {
             self.clause_id
         };
 
-        let c = Box::new(Clause::new(id, red, glue, self.clause.clone()));
-        let ptr = Box::into_raw(c);
+        // Single allocation: header plus a copy of the literals of
+        // the global 'clause' buffer written inline behind it.
+        let ptr = Clause::new_alloc(id, red, glue, &self.clause);
 
         self.stats.clauses_now_total += 1;
         self.stats.clauses += 1;
@@ -427,7 +530,9 @@ impl Internal {
             if (*c).pos >= new_size {
                 (*c).pos = 2;
             }
-            (*c).literals.truncate(new_size as usize);
+            // Only the live size shrinks; the allocation (and its
+            // 'cap') is unchanged, dead literals are simply no
+            // longer exposed by 'lits()'.
             (*c).size = new_size;
         }
 
@@ -458,8 +563,9 @@ impl Internal {
     pub fn mark_removed_clause(&mut self, c: *mut Clause, except: i32) {
         crate::LOG!(c, "marking removed");
         assert!(!unsafe { (*c).redundant });
-        let lits = unsafe { (*c).literals.clone() };
-        for lit in lits {
+        let size = unsafe { (*c).size } as usize;
+        for i in 0..size {
+            let lit = unsafe { (*c).lits()[i] };
             if lit != except {
                 self.mark_removed(lit);
             }
@@ -516,20 +622,17 @@ impl Internal {
     }
 
     /// This is the 'raw' deallocation of a clause.  If the clause is in the
-    /// arena nothing happens (its memory is reclaimed in bulk when the arena
-    /// space is swapped); only the owned literal buffer is released here,
-    /// which in C++ is part of the clause memory itself.  If the clause is
-    /// not in the arena its memory is reclaimed immediately
-    /// ('deallocate_clause' in C++).  After 'copy_clause' has stolen the
-    /// literals 'Vec' into the arena copy, the source slot holds an empty
-    /// 'Vec', so dropping it here frees no literal buffer (no double free).
+    /// arena nothing happens (its memory, header and inline literals
+    /// alike, is reclaimed in bulk when the arena space is swapped; there
+    /// is no owned 'Vec' to drop).  If the clause is not in the arena its
+    /// single allocation is freed immediately with the layout recorded
+    /// in its 'cap' field ('deallocate_clause' in C++).
     pub fn deallocate_clause(&mut self, c: *mut Clause) {
         crate::LOG!(c, "deallocate pointer {:p}", c);
         if self.arena.contains(c as *const std::ffi::c_void) {
-            unsafe { std::ptr::drop_in_place(c) };
             return;
         }
-        unsafe { drop(Box::from_raw(c)) };
+        unsafe { Clause::free_alloc(c) };
     }
 
     /// Free the memory of a (usually garbage) clause and update the

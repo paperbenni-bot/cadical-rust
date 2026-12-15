@@ -15,7 +15,7 @@ use std::cmp::Ordering;
 /// while the slice is live.
 #[inline]
 fn clause_lits<'a>(c: *mut Clause) -> &'a [i32] {
-    unsafe { std::slice::from_raw_parts((*c).literals.as_ptr(), (*c).size as usize) }
+    unsafe { std::slice::from_raw_parts((*c).lits().as_ptr(), (*c).size as usize) }
 }
 
 /// The 'Eliminator' of 'elim.hpp' (shared by 'elim.cpp' and 'backward.cpp').
@@ -1562,7 +1562,7 @@ mod tests {
     fn add_clause(internal: &mut Internal, literals: Vec<i32>) -> *mut Clause {
         internal.clause_id += 1;
         let id = internal.clause_id;
-        let c = Box::into_raw(Box::new(Clause::new(id, false, 0, literals)));
+        let c = Clause::new_alloc(id, false, 0, &literals);
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
@@ -1574,7 +1574,7 @@ mod tests {
     }
 
     fn literals_of(c: *mut Clause) -> Vec<i32> {
-        unsafe { (*c).literals.clone() }
+        unsafe { (*c).lits().to_vec() }
     }
 
     #[test]
@@ -1630,7 +1630,7 @@ mod tests {
         assert_eq!(internal.noccs_of(-2), 0);
         assert!(eliminator.schedule.contains(2));
 
-        unsafe { drop(Box::from_raw(c)) };
+        unsafe { crate::clause::Clause::free_alloc(c) };
     }
 
     #[test]
@@ -1646,8 +1646,8 @@ mod tests {
         // All marks on the first antecedent have been cleaned up.
         assert_eq!(internal.marked_lit(2), 0);
         unsafe {
-            drop(Box::from_raw(c));
-            drop(Box::from_raw(d));
+            crate::clause::Clause::free_alloc(c);
+            crate::clause::Clause::free_alloc(d);
         }
     }
 
@@ -1681,7 +1681,7 @@ mod tests {
         assert_eq!(internal.noccs_of(3), 1);
 
         for clause in internal.clauses.clone() {
-            unsafe { drop(Box::from_raw(clause)) };
+            unsafe { crate::clause::Clause::free_alloc(clause) };
         }
     }
 
@@ -1713,7 +1713,7 @@ mod tests {
         assert!(!deleted_binary_clause);
 
         for clause in internal.clauses.clone() {
-            unsafe { drop(Box::from_raw(clause)) };
+            unsafe { crate::clause::Clause::free_alloc(clause) };
         }
     }
 
@@ -1766,7 +1766,7 @@ mod tests {
         assert!(internal.ntab.is_empty());
 
         for clause in internal.clauses.clone() {
-            unsafe { drop(Box::from_raw(clause)) };
+            unsafe { crate::clause::Clause::free_alloc(clause) };
         }
     }
 }

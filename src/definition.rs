@@ -320,7 +320,7 @@ impl Internal {
                             citten,
                             exported,
                             (*c).size as usize,
-                            (*c).literals.as_ptr(),
+                            (*c).lits().as_ptr(),
                             except,
                         );
                     }
@@ -473,12 +473,12 @@ mod tests {
     }
 
     fn new_clause(literals: Vec<i32>, id: i64) -> *mut Clause {
-        Box::into_raw(Box::new(Clause::new(id, false, 0, literals)))
+        Clause::new_alloc(id, false, 0, &literals)
     }
 
     /// Add a clause to the occurrence lists of all its literals.
     fn add_clause(internal: &mut Internal, c: *mut Clause) {
-        let lits = unsafe { (*c).literals.clone() };
+        let lits = unsafe { (*c).lits().to_vec() };
         for lit in lits {
             internal.occs(lit).push(c);
         }
@@ -486,7 +486,7 @@ mod tests {
 
     fn free_clauses(clauses: &[*mut Clause]) {
         for &c in clauses.iter() {
-            unsafe { drop(Box::from_raw(c)) };
+            unsafe { crate::clause::Clause::free_alloc(c) };
         }
     }
 

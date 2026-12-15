@@ -128,14 +128,14 @@ fn set_vivifier_mode(vivifier: &mut Vivifier, tier: VivifyMode) {
 /// separate Vec and assigns it only after its scan loop has ended).
 fn clause_lits<'a>(c: *mut Clause) -> &'a [i32] {
     unsafe {
-        std::slice::from_raw_parts((*c).literals.as_ptr(), (*c).size as usize)
+        std::slice::from_raw_parts((*c).lits().as_ptr(), (*c).size as usize)
     }
 }
 
 /// Lexicographic comparison of two clauses ('vivify_flush_smaller').
 fn vivify_flush_smaller_cmp(a: *mut Clause, b: *mut Clause) -> Ordering {
-    let alits = unsafe { &(&(*a).literals)[..(*a).size as usize] };
-    let blits = unsafe { &(&(*b).literals)[..(*b).size as usize] };
+    let alits = unsafe { &(*a).lits()[..(*a).size as usize] };
+    let blits = unsafe { &(*b).lits()[..(*b).size as usize] };
     for i in 0..std::cmp::min(alits.len(), blits.len()) {
         if alits[i] != blits[i] {
             return alits[i].cmp(&blits[i]);
@@ -216,7 +216,7 @@ impl Internal {
 
     /// ('unwatch_clause' in legacy/src/internal.hpp)
     fn vivify_unwatch_clause(&mut self, c: *mut Clause) {
-        let (l0, l1) = unsafe { ((&(*c).literals)[0], (&(*c).literals)[1]) };
+        let (l0, l1) = unsafe { ((*c).lits()[0], (*c).lits()[1]) };
         crate::watch::remove_watch(self.watches(l0), c);
         crate::watch::remove_watch(self.watches(l1), c);
     }
@@ -270,7 +270,10 @@ impl Internal {
         }
         let new_size = kept.len() as i32;
         unsafe {
-            (*c).literals = kept;
+            // Copy the kept literals inline (the old 'Vec'
+            // assignment left 'size' untouched; the
+            // 'shrink_clause' below sets it to 'new_size').
+            (*c).replace_lits(&kept);
         }
         self.shrink_clause(c, new_size);
         if self.proof != 0 {
@@ -514,7 +517,7 @@ impl Internal {
                         j -= 1;
                         continue;
                     }
-                    let lits: *mut i32 = unsafe { (*clause).literals.as_mut_ptr() };
+                    let lits: *mut i32 = unsafe { (*clause).lits_mut().as_mut_ptr() };
                     let other = unsafe { *lits } ^ unsafe { *lits.add(1) } ^ lit;
                     let u = self.val(other);
                     if u > 0 {
@@ -837,12 +840,12 @@ impl Internal {
 
     pub fn vivify_sort_watched(&mut self, c: *mut Clause) {
         unsafe {
-            (*c).literals.sort_by(|&a, &b| self.vivify_cmp_better_watch(a, b));
+            (*c).lits_mut().sort_by(|&a, &b| self.vivify_cmp_better_watch(a, b));
         }
 
         let mut new_level = self.level;
 
-        let lit0 = unsafe { (&(*c).literals)[0] };
+        let lit0 = unsafe { (*c).lits()[0] };
         let val0 = self.val(lit0);
         if val0 < 0 {
             let level0 = self.var(lit0).level;
@@ -850,7 +853,7 @@ impl Internal {
             new_level = level0 - 1;
         }
 
-        let lit1 = unsafe { (&(*c).literals)[1] };
+        let lit1 = unsafe { (*c).lits()[1] };
         let val1 = self.val(lit1);
         if val1 < 0 && !(val0 > 0 && self.var(lit0).level <= self.var(lit1).level) {
             let level1 = self.var(lit1).level;
@@ -1636,7 +1639,7 @@ impl Internal {
                 for si in 0..sched_len {
                     let c = sched[si];
                     unsafe {
-                        (*c).literals.sort_by(|&a, &b| self.vivify_cmp_more_noccs(a, b));
+                        (*c).lits_mut().sort_by(|&a, &b| self.vivify_cmp_more_noccs(a, b));
                     }
                 }
                 self.flush_vivification_schedule(sched, ticks);
@@ -2155,7 +2158,7 @@ mod tests {
     ) -> *mut Clause {
         internal.clause_id += 1;
         let id = internal.clause_id;
-        let c = Box::into_raw(Box::new(Clause::new(id, redundant, glue, literals)));
+        let c = Clause::new_alloc(id, redundant, glue, &literals);
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
@@ -2175,13 +2178,13 @@ mod tests {
     fn drop_clauses(internal: &mut Internal) {
         let clauses = internal.clauses.clone();
         for c in clauses {
-            unsafe { drop(Box::from_raw(c)) };
+            unsafe { crate::clause::Clause::free_alloc(c) };
         }
         internal.clauses.clear();
     }
 
     fn literals_of(c: *mut Clause) -> Vec<i32> {
-        unsafe { (*c).literals.clone() }
+        unsafe { (*c).lits().to_vec() }
     }
 
     #[test]

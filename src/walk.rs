@@ -66,7 +66,7 @@ pub struct TaggedBinary {
 /// Borrowed snapshot slice instead of cloning the `Vec`.
 #[inline]
 fn clause_lits<'a>(c: *mut Clause) -> &'a [i32] {
-    unsafe { std::slice::from_raw_parts((*c).literals.as_ptr(), (*c).size as usize) }
+    unsafe { std::slice::from_raw_parts((*c).lits().as_ptr(), (*c).size as usize) }
 }
 
 fn u2i(code: u32) -> i32 {
@@ -125,7 +125,7 @@ impl ClauseOrBinary {
     pub fn from_clause_internal(internal: &Internal, c: *mut Clause) -> Self {
         if unsafe { (*c).size } == 2 {
             let limit: usize = 1usize << (internal.opts.walkbinarylimit as u32);
-            let (l0, l1) = unsafe { ((&(*c).literals)[0], (&(*c).literals)[1]) };
+            let (l0, l1) = unsafe { ((*c).lits()[0], (*c).lits()[1]) };
             let lit1 = internal.vlit(l0);
             if lit1 < limit {
                 return ClauseOrBinary::Binary(TaggedBinary {
@@ -514,14 +514,14 @@ impl Internal {
             let c = w.clause;
             local_ticks += 1;
 
-            assert!(lit == unsafe { *(*c).literals.as_ptr() });
+            assert!(lit == unsafe { *(*c).lits().as_ptr() });
 
             // Now try to find a second satisfied literal starting at 'literals[1]'
             // shifting all the traversed literals to right by one position in order
             // to move such a second satisfying literal to 'literals[1]'.  This move
             // to front strategy improves the chances to find the second satisfying
             // literal earlier in subsequent break-count computations.
-            let lits = unsafe { (*c).literals.as_mut_ptr() };
+            let lits = unsafe { (*c).lits_mut().as_mut_ptr() };
             let size = unsafe { (*c).size } as usize;
             let mut i = 1usize;
             let mut prev = 0i32;
@@ -712,7 +712,7 @@ impl Internal {
                 // now the expansive part
                 let d = tagged.clause();
                 ticks += 1;
-                let literals = unsafe { (*d).literals.as_mut_ptr() };
+                let literals = unsafe { (*d).lits_mut().as_mut_ptr() };
                 let mut prev = 0i32;
                 // Find 'lit' in 'd'.
                 let size = unsafe { (*d).size };
@@ -804,7 +804,7 @@ impl Internal {
                 // now the expansive part
                 assert!(unsafe { (*d).size } != 2);
                 ticks += 1;
-                let literals = unsafe { (*d).literals.as_mut_ptr() };
+                let literals = unsafe { (*d).lits_mut().as_mut_ptr() };
                 let mut replacement = 0i32;
                 let mut prev = neg_lit;
                 assert!(unsafe { (*d).size } == w.size);
@@ -1015,7 +1015,7 @@ impl Internal {
                 let mut satisfiable = false; // contains not only assumptions
                 let mut satisfied = 0i32; // clause satisfied?
 
-                let lits_ptr = unsafe { (*c).literals.as_mut_ptr() };
+                let lits_ptr = unsafe { (*c).lits_mut().as_mut_ptr() };
                 size_sum += unsafe { (*c).size } as f64;
                 n += 1;
                 let csize = unsafe { (*c).size };
@@ -1286,7 +1286,7 @@ impl DDFWCounter {
         assert!(!d.is_null());
         if unsafe { (*d).size } == 2 {
             self.binary = true;
-            let (l0, l1) = unsafe { ((&(*d).literals)[0], (&(*d).literals)[1]) };
+            let (l0, l1) = unsafe { ((*d).lits()[0], (*d).lits()[1]) };
             self.binary_clause = DDFWCompactBinary {
                 lit: l0,
                 other: l1,
@@ -2183,7 +2183,7 @@ impl WalkerDDFW {
             // back. The reordering persists even on the failure
             // `break` below, exactly as the former assign-back (which
             // also preceded that check) did.
-            let lits_ptr = unsafe { (*c).literals.as_mut_ptr() };
+            let lits_ptr = unsafe { (*c).lits_mut().as_mut_ptr() };
             let size = unsafe { (*c).size };
             let mut critical = 0u32;
 
@@ -2666,7 +2666,7 @@ mod tests {
     #[test]
     fn clause_or_binary_tagged_roundtrip() {
         let internal = test_internal(10);
-        let binary = Box::into_raw(Box::new(Clause::new(1, false, 0, vec![-3, 5])));
+        let binary = Clause::new_alloc(1, false, 0, &vec![-3, 5]);
         let cob = ClauseOrBinary::from_clause_internal(&internal, binary);
         assert!(cob.is_binary());
         let tagged = cob.tagged_binary();
@@ -2679,7 +2679,7 @@ mod tests {
         assert_eq!(cob2.tagged_binary().lit(&internal), 5);
         assert_eq!(cob2.tagged_binary().other, -3);
 
-        let long = Box::into_raw(Box::new(Clause::new(2, false, 0, vec![1, -2, 3])));
+        let long = Clause::new_alloc(2, false, 0, &vec![1, -2, 3]);
         let cob3 = ClauseOrBinary::from_clause_internal(&internal, long);
         assert!(!cob3.is_binary());
         assert_eq!(cob3.clause(), long);
@@ -2688,7 +2688,7 @@ mod tests {
 
     #[test]
     fn ddfw_counter_binary_initialization() {
-        let binary = Box::into_raw(Box::new(Clause::new(1, false, 0, vec![-3, 5])));
+        let binary = Clause::new_alloc(1, false, 0, &vec![-3, 5]);
         let counter = DDFWCounter::new(1, DDFW_INVALID_POSITION, 3, binary, WalkerDDFW::BASE_WEIGHT);
         assert!(counter.binary);
         assert_eq!(counter.binary_clause.lit, -3);
@@ -2696,7 +2696,7 @@ mod tests {
         assert_eq!(counter.always_clause, binary);
         assert!(counter.satisfied());
 
-        let long = Box::into_raw(Box::new(Clause::new(2, false, 0, vec![1, -2, 3])));
+        let long = Clause::new_alloc(2, false, 0, &vec![1, -2, 3]);
         let counter2 = DDFWCounter::new_with_invalid_pos(0, long, WalkerDDFW::BASE_WEIGHT);
         assert!(!counter2.binary);
         assert_eq!(counter2.clause, long);
@@ -2734,7 +2734,7 @@ mod tests {
     fn walk_add_clause(internal: &mut Internal, literals: Vec<i32>) -> *mut Clause {
         internal.clause_id += 1;
         let id = internal.clause_id;
-        let c = Box::into_raw(Box::new(Clause::new(id, false, 0, literals)));
+        let c = Clause::new_alloc(id, false, 0, &literals);
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
@@ -2748,7 +2748,7 @@ mod tests {
 
     fn walk_drop_clauses(internal: &mut Internal) {
         for &c in internal.clauses.iter() {
-            unsafe { drop(Box::from_raw(c)) };
+            unsafe { crate::clause::Clause::free_alloc(c) };
         }
         internal.clauses.clear();
     }
@@ -2756,7 +2756,7 @@ mod tests {
     fn saved_assignment_satisfies_all(internal: &Internal) -> bool {
         for &c in internal.clauses.iter() {
             let mut satisfied = false;
-            for lit in unsafe { (*c).literals.clone() } {
+            for lit in unsafe { (*c).lits().to_vec() } {
                 let var_val = internal.phases.saved[lit.unsigned_abs() as usize];
                 if (lit > 0 && var_val > 0) || (lit < 0 && var_val < 0) {
                     satisfied = true;

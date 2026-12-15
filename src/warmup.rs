@@ -67,7 +67,7 @@ impl Internal {
                     j -= 1;
                     continue;
                 }
-                let lits = unsafe { (*clause).literals.as_mut_ptr() };
+                let lits = unsafe { (*clause).lits_mut().as_mut_ptr() };
                 let other = unsafe { *lits } ^ unsafe { *lits.add(1) } ^ lit;
                 let u = self.val(other);
                 if u > 0 {

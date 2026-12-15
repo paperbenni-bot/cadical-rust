@@ -154,7 +154,7 @@ impl Internal {
         }
         assert!(unsafe { (*reason).size } == 2);
         self.mini_chain.push(unsafe { (*reason).id });
-        let (l0, l1) = unsafe { ((&(*reason).literals)[0], (&(*reason).literals)[1]) };
+        let (l0, l1) = unsafe { ((*reason).lits()[0], (*reason).lits()[1]) };
         let mut other = l0;
         other = if other == from { -l1 } else { -other };
         if self.flags(other).seen {
@@ -179,7 +179,7 @@ impl Internal {
         while !reason.is_null() {
             result.push(reason);
             assert!(unsafe { (*reason).size } == 2);
-            let (l0, l1) = unsafe { ((&(*reason).literals)[0], (&(*reason).literals)[1]) };
+            let (l0, l1) = unsafe { ((*reason).lits()[0], (*reason).lits()[1]) };
             let mut other = l0;
             other = if other == from { -l1 } else { -other };
             if self.flags(other).seen {
@@ -258,7 +258,7 @@ impl Internal {
                     continue;
                 }
                 self.mark_decomposed(other);
-                let (l0, l1) = unsafe { ((&(*p).literals)[0], (&(*p).literals)[1]) };
+                let (l0, l1) = unsafe { ((*p).lits()[0], (*p).lits()[1]) };
                 let mut implied = l0;
                 implied = if implied == other { -l1 } else { -implied };
                 crate::LOG!("ADDED {} -> {} ({})", implied, other, unsafe { (*p).id });
@@ -775,7 +775,7 @@ impl Internal {
             let size = unsafe { (*c).size };
             let mut j = 0;
             while j < size {
-                let lit = unsafe { (&(*c).literals)[j as usize] };
+                let lit = unsafe { (*c).lits()[j as usize] };
                 if decomp.reprs[self.vlit(lit)] != lit {
                     break;
                 }
@@ -809,7 +809,7 @@ impl Internal {
                 if satisfied {
                     break;
                 }
-                let lit = unsafe { (&(*c).literals)[k as usize] };
+                let lit = unsafe { (*c).lits()[k as usize] };
                 let mut tmp = self.val(lit);
                 if tmp > 0 {
                     satisfied = true;
@@ -885,8 +885,8 @@ impl Internal {
                 self.mark_garbage(c);
                 new_unit = true;
                 garbage += 1;
-            } else if unsafe { (&(*c).literals)[0] } != self.clause[0]
-                || unsafe { (&(*c).literals)[1] } != self.clause[1]
+            } else if unsafe { (*c).lits()[0] } != self.clause[0]
+                || unsafe { (*c).lits()[1] } != self.clause[1]
             {
                 crate::LOG!(c, "need new clause since at least one watched literal changed");
                 if self.clause.len() == 2 {
@@ -918,7 +918,7 @@ impl Internal {
                 }
                 let mut l = 2usize;
                 while l < self.clause.len() {
-                    unsafe { (&mut (*c).literals)[l] = self.clause[l] };
+                    unsafe { (*c).lits_mut()[l] = self.clause[l] };
                     l += 1;
                 }
                 let flushed = unsafe { (*c).size } - l as i32;
@@ -937,8 +937,8 @@ impl Internal {
                 if unsafe { (*c).size } == 2 {
                     // cheaper to update only new binary clauses
                     assert!(new_binary_clause);
-                    let l0 = unsafe { (&(*c).literals)[0] };
-                    let l1 = unsafe { (&(*c).literals)[1] };
+                    let l0 = unsafe { (*c).lits()[0] };
+                    let l1 = unsafe { (*c).lits()[1] };
                     crate::watch::update_watch_size(self.watches(l0), l1, c);
                     crate::watch::update_watch_size(self.watches(l1), l0, c);
                 }
@@ -1108,7 +1108,7 @@ mod tests {
     fn add_clause(internal: &mut Internal, literals: Vec<i32>) -> *mut Clause {
         internal.clause_id += 1;
         let id = internal.clause_id;
-        let c = Box::into_raw(Box::new(Clause::new(id, false, 0, literals)));
+        let c = Clause::new_alloc(id, false, 0, &literals);
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
@@ -1186,7 +1186,7 @@ mod tests {
                 continue;
             }
             num_clauses += 1;
-            let literals = unsafe { (*c).literals.clone() };
+            let literals = unsafe { (*c).lits().to_vec() };
             assert_eq!(literals, vec![1, 4]);
         }
         assert_eq!(num_clauses, 1);
@@ -1230,7 +1230,7 @@ mod tests {
             // The 'gate' flags of the frozen equivalence clauses
             // must have been cleared again at the end of the round.
             assert!(!unsafe { (*c).gate });
-            let mut literals = unsafe { (*c).literals.clone() };
+            let mut literals = unsafe { (*c).lits().to_vec() };
             literals.sort_unstable();
             live.push(literals);
         }
@@ -1302,7 +1302,7 @@ mod tests {
                     continue;
                 }
                 print!("c");
-                for lit in unsafe { (*c).literals.clone() } {
+                for lit in unsafe { (*c).lits().to_vec() } {
                     print!(" {}", lit);
                 }
                 println!();

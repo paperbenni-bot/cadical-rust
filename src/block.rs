@@ -256,7 +256,7 @@ impl Internal {
 
     /// ('mark2 (Clause *)' in legacy/src/clause.cpp)
     fn block_mark2_clause(&mut self, c: *mut Clause) {
-        let lits = unsafe { (*c).literals.clone() };
+        let lits = unsafe { (*c).lits().to_vec() };
         for lit in lits {
             self.block_mark2_lit(lit);
         }
@@ -278,7 +278,7 @@ impl Internal {
                 continue;
             }
             let mut clean = true;
-            for &lit in unsafe { (*c).literals.clone() }.iter() {
+            for &lit in unsafe { (*c).lits().to_vec() }.iter() {
                 let f = self.flags(lit);
                 if f.eliminated() || f.pure() {
                     clean = false;
@@ -353,8 +353,8 @@ impl Internal {
                 // Same move-to-front mechanism for literals within a
                 // clause: moves the first negatively marked literal to
                 // the front to find it faster in the future.
-                let other = unsafe { (&(*d).literals)[l] };
-                unsafe { (&mut (*d).literals)[l] = prev_other };
+                let other = unsafe { (*d).lits()[l] };
+                unsafe { (*d).lits_mut()[l] = prev_other };
                 prev_other = other;
                 l += 1;
                 if other == -lit {
@@ -365,7 +365,7 @@ impl Internal {
                 assert!(self.val(other) == 0);
                 if self.marked_lit(other) < 0 {
                     crate::LOG!("found tautological literal {}", other);
-                    unsafe { (&mut (*d).literals)[0] = other }; // Move to front of 'd'.
+                    unsafe { (*d).lits_mut()[0] = other }; // Move to front of 'd'.
                     found = true;
                     break;
                 }
@@ -377,8 +377,8 @@ impl Internal {
                 // the old order of literals in the clause.
                 while l > 0 {
                     l -= 1;
-                    let other = unsafe { (&(*d).literals)[l] };
-                    unsafe { (&mut (*d).literals)[l] = prev_other };
+                    let other = unsafe { (*d).lits()[l] };
+                    unsafe { (*d).lits_mut()[l] = prev_other };
                     prev_other = other;
                 }
                 res = false; // Now 'd' is a witness that 'c' is not blocked.
@@ -420,7 +420,7 @@ impl Internal {
             if unsafe { (*c).size } <= self.opts.blockmaxclslim {
                 continue;
             }
-            let lits = unsafe { (*c).literals.clone() };
+            let lits = unsafe { (*c).lits().to_vec() };
             for lit in lits {
                 self.block_mark_skip(-lit);
             }
@@ -434,7 +434,7 @@ impl Internal {
             if unsafe { (*c).redundant } {
                 continue;
             }
-            let lits = unsafe { (*c).literals.clone() };
+            let lits = unsafe { (*c).lits().to_vec() };
             for lit in lits {
                 assert!(self.active(lit));
                 assert!(self.val(lit) == 0);
@@ -625,8 +625,8 @@ impl Internal {
             let mut l = 0usize;
             let mut found = false;
             while l != end_of_c {
-                let other = unsafe { (&(*c).literals)[l] };
-                unsafe { (&mut (*c).literals)[l] = prev_other };
+                let other = unsafe { (*c).lits()[l] };
+                unsafe { (*c).lits_mut()[l] = prev_other };
                 prev_other = other;
                 l += 1;
                 if other == lit {
@@ -637,7 +637,7 @@ impl Internal {
                 assert!(self.val(other) == 0);
                 if self.marked_lit(other) < 0 {
                     crate::LOG!("found tautological literal {}", other);
-                    unsafe { (&mut (*c).literals)[0] = other }; // Move to front of 'c'.
+                    unsafe { (*c).lits_mut()[0] = other }; // Move to front of 'c'.
                     found = true;
                     break;
                 }
@@ -648,8 +648,8 @@ impl Internal {
                 // Restore old literal order in the clause.
                 while l > 0 {
                     l -= 1;
-                    let other = unsafe { (&(*c).literals)[l] };
-                    unsafe { (&mut (*c).literals)[l] = prev_other };
+                    let other = unsafe { (*c).lits()[l] };
+                    unsafe { (*c).lits_mut()[l] = prev_other };
                     prev_other = other;
                 }
                 continue; // ... with next candidate 'c' in 'pos'.
@@ -726,7 +726,7 @@ impl Internal {
             if unsafe { (*c).size } < self.opts.blockminclslim {
                 continue;
             }
-            let lits = unsafe { (*c).literals.clone() };
+            let lits = unsafe { (*c).lits().to_vec() };
             let mut candidate = false;
             for other in lits {
                 if other == lit {
@@ -783,7 +783,7 @@ impl Internal {
             assert!(!unsafe { (*c).garbage });
             assert!(!unsafe { (*c).redundant });
             assert!(unsafe { (*c).size } <= self.opts.blockmaxclslim);
-            let lits = unsafe { (*c).literals.clone() };
+            let lits = unsafe { (*c).lits().to_vec() };
             let mut found = false;
             for other in lits {
                 if other == -lit {
@@ -948,7 +948,7 @@ impl Internal {
     pub fn block_reschedule_clause(&mut self, blocker: &mut Blocker, lit: i32, c: *mut Clause) {
         assert!(unsafe { (*c).garbage });
 
-        let lits = unsafe { (*c).literals.clone() };
+        let lits = unsafe { (*c).lits().to_vec() };
         for other in lits {
             let n = self.noccs(other);
             assert!(*n > 0);
@@ -1193,7 +1193,7 @@ mod tests {
     fn add_clause(internal: &mut Internal, literals: Vec<i32>) -> *mut Clause {
         internal.clause_id += 1;
         let id = internal.clause_id;
-        let c = Box::into_raw(Box::new(Clause::new(id, false, 0, literals)));
+        let c = Clause::new_alloc(id, false, 0, &literals);
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
@@ -1206,13 +1206,13 @@ mod tests {
 
     fn drop_clauses(internal: &mut Internal) {
         for &c in internal.clauses.iter() {
-            unsafe { drop(Box::from_raw(c)) };
+            unsafe { crate::clause::Clause::free_alloc(c) };
         }
         internal.clauses.clear();
     }
 
     fn lits_of(c: *mut Clause) -> Vec<i32> {
-        unsafe { (*c).literals.clone() }
+        unsafe { (*c).lits().to_vec() }
     }
 
     #[test]

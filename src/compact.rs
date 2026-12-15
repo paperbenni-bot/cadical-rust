@@ -297,12 +297,12 @@ impl Internal {
             assert!(!unsafe { (*c).garbage });
             let size = unsafe { (*c).size } as usize;
             for j in 0..size {
-                let src = unsafe { (&(*c).literals)[j] };
+                let src = unsafe { (*c).lits()[j] };
                 assert!(self.val(src) == 0);
                 let dst = mapper.map_lit(src);
                 assert!(dst != 0 || unsafe { (*c).garbage });
                 unsafe {
-                    (&mut (*c).literals)[j] = dst;
+                    (*c).lits_mut()[j] = dst;
                 }
             }
         }

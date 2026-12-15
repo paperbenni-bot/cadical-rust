@@ -191,7 +191,7 @@ impl Internal {
         self.extension.push(higher_bits);
         self.extension.push(lower_bits);
         self.extension.push(0);
-        let lits = unsafe { (*c).literals.clone() };
+        let lits = unsafe { (*c).lits().to_vec() };
         for &lit in lits.iter() {
             let elit = self.condition_externalize(lit);
             if elit == 0 {
@@ -423,7 +423,7 @@ impl Internal {
             let mut minsize = size_max; // Number of occurrences of 'watch'.
             let mut satisfied = false; // Root level satisfied.
 
-            let lits = unsafe { (*c).literals.clone() };
+            let lits = unsafe { (*c).lits().to_vec() };
             for &lit in lits.iter() {
                 let tmp = self.val(lit);
                 if tmp != 0 && self.var(lit).level == 0 {
@@ -635,7 +635,7 @@ impl Internal {
             // trying to globally block the clause as soon it turns
             // into a conditional literal and we can not find another
             // one.
-            let c_lits = unsafe { (*c).literals.clone() };
+            let c_lits = unsafe { (*c).lits().to_vec() };
             let mut watched_autarky_literal: i32 = 0;
 
             // First mark all true literals in the candidate clause and
@@ -740,7 +740,7 @@ impl Internal {
                         let mut replacement: i32 = 0; // New watched literal in 'd'.
                         let mut negative: i32 = 0; // Negative autarky literals in 'd'.
 
-                        let d_lits = unsafe { (*d).literals.clone() };
+                        let d_lits = unsafe { (*d).lits().to_vec() };
                         for &lit in d_lits.iter() {
                             let tmp = self.val(lit);
                             if tmp > 0 {
@@ -1112,7 +1112,7 @@ mod tests {
     fn add_clause(internal: &mut Internal, literals: Vec<i32>) -> *mut Clause {
         internal.clause_id += 1;
         let id = internal.clause_id;
-        let c = Box::into_raw(Box::new(Clause::new(id, false, 0, literals)));
+        let c = Clause::new_alloc(id, false, 0, &literals);
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
@@ -1125,7 +1125,7 @@ mod tests {
 
     fn drop_clauses(internal: &Internal) {
         for &c in internal.clauses.iter() {
-            unsafe { drop(Box::from_raw(c)) };
+            unsafe { crate::clause::Clause::free_alloc(c) };
         }
     }
 
@@ -1243,7 +1243,7 @@ mod tests {
         // The candidate clause was marked garbage and collected; the
         // seeding clause remains.
         assert_eq!(internal.clauses.len(), 1);
-        assert_eq!(unsafe { (*internal.clauses[0]).literals.clone() }, vec![-1, 2]);
+        assert_eq!(unsafe { (*internal.clauses[0]).lits().to_vec() }, vec![-1, 2]);
         assert!(!unsafe { (*internal.clauses[0]).garbage });
 
         // The original assignment and decision level are restored and

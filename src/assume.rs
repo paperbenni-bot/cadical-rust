@@ -67,7 +67,7 @@ impl Internal {
         }
         if self.var(lit).reason as usize != 0 {
             let reason = self.var(lit).reason as *mut Clause;
-            let r_lits = unsafe { (*reason).literals.clone() };
+            let r_lits = unsafe { (*reason).lits().to_vec() };
             for &other in &r_lits {
                 self.assume_analyze_literal(other);
             }
@@ -84,7 +84,7 @@ impl Internal {
         assert!(reason != self.external_reason);
         assert!(self.lrat);
         assert!(self.lrat_chain.is_empty());
-        let r_lits = unsafe { (*reason).literals.clone() };
+        let r_lits = unsafe { (*reason).lits().to_vec() };
         for &other in &r_lits {
             if other != lit {
                 self.assume_analyze_literal(other);
@@ -136,7 +136,7 @@ impl Internal {
                         break;
                     }
                     self.var_mut(lit).level = 0;
-                    let r_lits = unsafe { (*r).literals.clone() };
+                    let r_lits = unsafe { (*r).lits().to_vec() };
                     for &other in &r_lits {
                         if other == -lit {
                             continue;
@@ -312,7 +312,7 @@ impl Internal {
                     let reason = self.var(lit).reason as *mut Clause;
                     assert!(vlevel != 0);
                     crate::LOG!(reason, "analyze reason");
-                    let r_lits = unsafe { (*reason).literals.clone() };
+                    let r_lits = unsafe { (*reason).lits().to_vec() };
                     for &other in &r_lits {
                         let f = self.flags(other);
                         if f.seen {

@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 /// Borrowed snapshot slice instead of cloning the `Vec`.
 #[inline]
 fn clause_lits<'a>(c: *mut Clause) -> &'a [i32] {
-    unsafe { std::slice::from_raw_parts((*c).literals.as_ptr(), (*c).size as usize) }
+    unsafe { std::slice::from_raw_parts((*c).lits().as_ptr(), (*c).size as usize) }
 }
 
 impl Internal {
@@ -871,7 +871,7 @@ mod tests {
     }
 
     fn new_clause(literals: Vec<i32>) -> *mut Clause {
-        Box::into_raw(Box::new(Clause::new(0, false, 0, literals)))
+        Clause::new_alloc(0, false, 0, &literals)
     }
 
     #[test]
@@ -896,9 +896,9 @@ mod tests {
         assert_eq!(internal.occs(1)[1], c3);
 
         unsafe {
-            drop(Box::from_raw(c1));
-            drop(Box::from_raw(c2));
-            drop(Box::from_raw(c3));
+            crate::clause::Clause::free_alloc(c1);
+            crate::clause::Clause::free_alloc(c2);
+            crate::clause::Clause::free_alloc(c3);
         }
     }
 
@@ -922,9 +922,9 @@ mod tests {
         assert_eq!(internal.occs(1).len(), 3);
 
         unsafe {
-            drop(Box::from_raw(c1));
-            drop(Box::from_raw(c2));
-            drop(Box::from_raw(c3));
+            crate::clause::Clause::free_alloc(c1);
+            crate::clause::Clause::free_alloc(c2);
+            crate::clause::Clause::free_alloc(c3);
         }
     }
 
@@ -945,8 +945,8 @@ mod tests {
         assert_eq!(internal.flush_elimfast_occs(1), internal.opts.fastelimocclim as i64 + 1);
 
         unsafe {
-            drop(Box::from_raw(c1));
-            drop(Box::from_raw(c2));
+            crate::clause::Clause::free_alloc(c1);
+            crate::clause::Clause::free_alloc(c2);
         }
     }
 

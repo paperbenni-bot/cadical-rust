@@ -276,12 +276,12 @@ impl DratTracer {
                     continue;
                 }
                 let clause = &**c;
-                if clause.size == 0 || clause.literals.is_empty() {
+                if clause.size == 0 || clause.lits().is_empty() {
                     continue;
                 }
-                let mut eclause: Vec<i32> = Vec::with_capacity(clause.literals.len());
+                let mut eclause: Vec<i32> = Vec::with_capacity(clause.lits().len());
                 let mut ok = true;
-                for &ilit in &clause.literals {
+                for &ilit in clause.lits() {
                     let idx = ilit.unsigned_abs() as usize;
                     if idx == 0 || idx >= internal.i2e.len() || internal.i2e[idx] == 0 {
                         ok = false;

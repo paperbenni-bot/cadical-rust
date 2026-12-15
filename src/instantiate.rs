@@ -103,7 +103,7 @@ impl Internal {
                     }
                     let mut satisfied = false;
                     let mut unassigned = 0;
-                    for &other in unsafe { (*c).literals.iter() } {
+                    for &other in unsafe { (*c).lits().iter() } {
                         let tmp = self.val(other);
                         if tmp > 0 {
                             satisfied = true;
@@ -204,7 +204,7 @@ impl Internal {
                     // pointer, since the clause is only modified in place
                     // (its size never changes during propagation).
                     //
-                    let lits: *mut i32 = unsafe { (*clause).literals.as_mut_ptr() };
+                    let lits: *mut i32 = unsafe { (*clause).lits_mut().as_mut_ptr() };
 
                     // Simplify code by forcing 'lit' to be the second literal
                     // in the clause.
@@ -339,8 +339,8 @@ impl Internal {
     // Remove the watches of a clause ('unwatch_clause' in C++).
 
     fn unwatch_clause(&mut self, c: *mut Clause) {
-        let l0 = unsafe { (&(*c).literals)[0] };
-        let l1 = unsafe { (&(*c).literals)[1] };
+        let l0 = unsafe { (*c).lits()[0] };
+        let l1 = unsafe { (*c).lits()[1] };
         crate::watch::remove_watch(self.watches(l0), c);
         crate::watch::remove_watch(self.watches(l1), c);
     }
@@ -359,7 +359,7 @@ impl Internal {
         let mut satisfied = false;
         let mut inactive = false;
         let mut unassigned = 0;
-        let literals = unsafe { (*c).literals.clone() };
+        let literals = unsafe { (*c).lits().to_vec() };
         for &other in literals.iter() {
             if other == lit {
                 found = true;
@@ -419,7 +419,7 @@ impl Internal {
             assert!(!self.inst_chain.is_empty());
             let reason = self.inst_chain.pop().unwrap();
             self.lrat_chain.push(unsafe { (*reason).id });
-            for &other in unsafe { (*reason).literals.iter() } {
+            for &other in unsafe { (*reason).lits().iter() } {
                 assert!(!self.flags(other).seen);
                 self.flags_mut(other).seen = true;
                 self.analyzed.push(other);
@@ -438,7 +438,7 @@ impl Internal {
                 if self.flags(other).seen {
                     let reason = *self.inst_chain.last().unwrap();
                     self.lrat_chain.push(unsafe { (*reason).id });
-                    for &o in unsafe { (*reason).literals.iter() } {
+                    for &o in unsafe { (*reason).lits().iter() } {
                         if self.flags(o).seen {
                             continue;
                         }
@@ -598,7 +598,7 @@ mod tests {
     fn add_clause(internal: &mut Internal, redundant: bool, literals: Vec<i32>) -> *mut Clause {
         internal.clause_id += 1;
         let id = internal.clause_id;
-        let c = Box::into_raw(Box::new(Clause::new(id, redundant, 0, literals)));
+        let c = Clause::new_alloc(id, redundant, 0, &literals);
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
@@ -615,7 +615,7 @@ mod tests {
     }
 
     fn literals_of(c: *mut Clause) -> Vec<i32> {
-        unsafe { (*c).literals.clone() }
+        unsafe { (*c).lits().to_vec() }
     }
 
     /// Connect the occurrence lists and the one-sided occurrence counters
@@ -634,7 +634,7 @@ mod tests {
             if unsafe { (*c).garbage } {
                 continue;
             }
-            for &lit in unsafe { (*c).literals.iter() } {
+            for &lit in unsafe { (*c).lits().iter() } {
                 internal.occs(lit).push(c);
                 *internal.noccs(lit) += 1;
             }
@@ -662,7 +662,7 @@ mod tests {
             assert_eq!(cand.negoccs, 0);
         }
 
-        unsafe { drop(Box::from_raw(c)) };
+        unsafe { crate::clause::Clause::free_alloc(c) };
     }
 
     #[test]
@@ -690,8 +690,8 @@ mod tests {
         assert_eq!(instantiator.candidates[0].size, 3);
 
         unsafe {
-            drop(Box::from_raw(c));
-            drop(Box::from_raw(d));
+            crate::clause::Clause::free_alloc(c);
+            crate::clause::Clause::free_alloc(d);
         }
     }
 
@@ -753,7 +753,7 @@ mod tests {
         assert_eq!(internal.num_assigned, 0);
         assert_eq!(internal.level, 0);
 
-        unsafe { drop(Box::from_raw(c)) };
+        unsafe { crate::clause::Clause::free_alloc(c) };
     }
 
     #[test]

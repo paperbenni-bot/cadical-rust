@@ -617,7 +617,7 @@ impl Internal {
         if reason.is_null() {
             return;
         }
-        let lits: Vec<i32> = unsafe { std::slice::from_raw_parts((*reason).literals.as_ptr(), (*reason).size as usize).to_vec() };
+        let lits: Vec<i32> = unsafe { std::slice::from_raw_parts((*reason).lits().as_ptr(), (*reason).size as usize).to_vec() };
         for &other in &lits {
             if other == ilit {
                 continue;
@@ -682,7 +682,7 @@ impl Internal {
                     let mut real_level = 0i32;
                     let reason_ptr = self.var(lit).reason as *mut Clause;
                     if !reason_ptr.is_null() {
-                        let lits = unsafe { std::slice::from_raw_parts((*reason_ptr).literals.as_ptr(), (*reason_ptr).size as usize) };
+                        let lits = unsafe { std::slice::from_raw_parts((*reason_ptr).lits().as_ptr(), (*reason_ptr).size as usize) };
                         for &other in lits {
                             if other == lit { continue; }
                             let tmp = self.var(other).level;
@@ -742,8 +742,8 @@ impl Internal {
         }
         assert!(!res.is_null());
         assert!(unsafe { (*res).size >= 2 });
-        let pos0 = unsafe { (&(*res).literals)[0] };
-        let pos1 = unsafe { (&(*res).literals)[1] };
+        let pos0 = unsafe { (*res).lits()[0] };
+        let pos1 = unsafe { (*res).lits()[1] };
         let l1 = self.var(pos1).level;
         let l0 = self.var(pos0).level;
         if self.force_no_backtrack {
@@ -799,8 +799,8 @@ impl Internal {
         if v.trail < m_trail && self.opts.elevate > 0 {
             if highest_idx != 1 {
                 unsafe {
-                    (&mut (*res).literals)[1] = highest_literal;
-                    (&mut (*res).literals)[highest_idx] = pos1;
+                    (*res).lits_mut()[1] = highest_literal;
+                    (*res).lits_mut()[highest_idx] = pos1;
                 }
             }
             return;
@@ -908,7 +908,7 @@ impl Internal {
         }
         if !self.unsat && !self.conflict.is_null() {
             let conflict_lits =
-                unsafe { (*self.conflict).literals.clone() };
+                unsafe { (*self.conflict).lits().to_vec() };
             if !conflict_lits.is_empty() {
                 let conflict_level = self.var(conflict_lits[0]).level;
                 if conflict_level != self.level {

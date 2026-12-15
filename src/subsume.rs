@@ -72,7 +72,7 @@ pub struct ClauseSize {
 /// loops below only read these literals while holding `&mut self`
 /// (strengthening/subsuming the candidate happens after the scan).
 fn clause_lits<'a>(c: *mut Clause) -> &'a [i32] {
-    unsafe { std::slice::from_raw_parts((*c).literals.as_ptr(), (*c).size as usize) }
+    unsafe { std::slice::from_raw_parts((*c).lits().as_ptr(), (*c).size as usize) }
 }
 
 impl Internal {
@@ -90,9 +90,9 @@ impl Internal {
     // changed later on.
     fn dummy_binary_clause(&mut self) -> *mut Clause {
         if self.dummy_binary.is_null() {
-            let mut c = Box::new(Clause::new(0, false, 0, vec![0, 0]));
-            c.pos = 0;
-            self.dummy_binary = Box::into_raw(c);
+            let c = Clause::new_alloc(0, false, 0, &[0, 0]);
+            unsafe { (*c).pos = 0 };
+            self.dummy_binary = c;
         }
         self.dummy_binary
     }
@@ -137,7 +137,7 @@ impl Internal {
         // checked (the last literal is moved to the front), which avoids
         // copying them around.  The set of literals is preserved though.
         {
-            let literals = unsafe { &mut (*subsuming).literals };
+            let literals = unsafe { (*subsuming).lits_mut() };
             for i in 0..size {
                 if failed {
                     break;
@@ -159,8 +159,8 @@ impl Internal {
         }
         assert!(prev != 0);
         unsafe {
-            assert!((&(*subsuming).literals)[0] == 0);
-            (&mut (*subsuming).literals)[0] = prev;
+            assert!((*subsuming).lits()[0] == 0);
+            (*subsuming).lits_mut()[0] = prev;
         }
         if failed {
             return 0;
@@ -231,11 +231,12 @@ impl Internal {
             self.mark_removed(lit);
         }
         unsafe {
-            let literals = &mut (*c).literals;
+            let literals = (*c).lits_mut();
             let pos = literals.iter().position(|&l| l == lit);
             assert!(pos.is_some());
             if let Some(pos) = pos {
-                literals.remove(pos);
+                let len = literals.len();
+                literals.copy_within(pos + 1..len, pos);
             }
         }
         let new_size = unsafe { (*c).size } - 1;
@@ -320,14 +321,14 @@ impl Internal {
                             continue; // tautological resolvent
                         }
                         unsafe {
-                            (&mut (*dummy).literals)[0] = lit;
-                            (&mut (*dummy).literals)[1] = other;
+                            (*dummy).lits_mut()[0] = lit;
+                            (*dummy).lits_mut()[1] = other;
                         }
                         flipped = other;
                     } else {
                         unsafe {
-                            (&mut (*dummy).literals)[0] = sign * lit;
-                            (&mut (*dummy).literals)[1] = other;
+                            (*dummy).lits_mut()[0] = sign * lit;
+                            (*dummy).lits_mut()[1] = other;
                         }
                         flipped = if sign < 0 { -lit } else { i32::MIN };
                     }
@@ -716,7 +717,7 @@ impl Internal {
                 // avoid 'marked' calls and thus might be slightly faster but could
                 // not take benefit of this sorting optimization.
                 //
-                let lits = unsafe { &mut (*c).literals };
+                let lits = unsafe { (*c).lits_mut() };
                 lits.sort_by(|&a, &b| {
                     if self.subsume_less_noccs(a, b) {
                         Ordering::Less
@@ -741,8 +742,8 @@ impl Internal {
                     minoccs
                 );
 
-                let minlit_pos = unsafe { (&(*c).literals)[1] == minlit };
-                let other = unsafe { (&(*c).literals)[usize::from(!minlit_pos)] };
+                let minlit_pos = unsafe { (*c).lits()[1] == minlit };
+                let other = unsafe { (*c).lits()[usize::from(!minlit_pos)] };
                 let id = unsafe { (*c).id };
                 self.bins(minlit).push(Bin { lit: other, id });
             }
@@ -879,7 +880,7 @@ mod tests {
     fn add_clause(internal: &mut Internal, redundant: bool, literals: Vec<i32>) -> *mut Clause {
         internal.clause_id += 1;
         let id = internal.clause_id;
-        let c = Box::into_raw(Box::new(Clause::new(id, redundant, 0, literals)));
+        let c = Clause::new_alloc(id, redundant, 0, &literals);
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
@@ -896,7 +897,7 @@ mod tests {
     }
 
     fn literals_of(c: *mut Clause) -> Vec<i32> {
-        unsafe { (*c).literals.clone() }
+        unsafe { (*c).lits().to_vec() }
     }
 
     #[test]
@@ -911,8 +912,8 @@ mod tests {
         assert_eq!(internal.stats.subsume_checks_binary, 1);
         internal.unmark_clause_literals(subsumed);
         unsafe {
-            drop(Box::from_raw(subsumed));
-            drop(Box::from_raw(subsuming));
+            crate::clause::Clause::free_alloc(subsumed);
+            crate::clause::Clause::free_alloc(subsuming);
         }
     }
 
@@ -927,8 +928,8 @@ mod tests {
         assert_eq!(internal.subsume_check(subsuming, subsumed), -2);
         internal.unmark_clause_literals(subsumed);
         unsafe {
-            drop(Box::from_raw(subsumed));
-            drop(Box::from_raw(subsuming));
+            crate::clause::Clause::free_alloc(subsumed);
+            crate::clause::Clause::free_alloc(subsuming);
         }
     }
 
@@ -942,8 +943,8 @@ mod tests {
         assert_eq!(internal.subsume_check(subsuming, subsumed), 0);
         internal.unmark_clause_literals(subsumed);
         unsafe {
-            drop(Box::from_raw(subsumed));
-            drop(Box::from_raw(subsuming));
+            crate::clause::Clause::free_alloc(subsumed);
+            crate::clause::Clause::free_alloc(subsuming);
         }
     }
 
@@ -961,8 +962,8 @@ mod tests {
         assert_eq!(internal.stats.subsume_rounds, 1);
         assert_eq!(internal.stats.clauses_now_irr, 1);
         unsafe {
-            drop(Box::from_raw(a));
-            drop(Box::from_raw(b));
+            crate::clause::Clause::free_alloc(a);
+            crate::clause::Clause::free_alloc(b);
         }
     }
 
@@ -980,8 +981,8 @@ mod tests {
         assert_eq!(internal.stats.strengthened, 1);
         assert_eq!(internal.stats.subsumed, 0);
         unsafe {
-            drop(Box::from_raw(a));
-            drop(Box::from_raw(b));
+            crate::clause::Clause::free_alloc(a);
+            crate::clause::Clause::free_alloc(b);
         }
     }
 
@@ -1028,7 +1029,7 @@ mod tests {
         }
 
         for c in clauses {
-            unsafe { drop(Box::from_raw(c)) };
+            unsafe { crate::clause::Clause::free_alloc(c) };
         }
     }
 }

@@ -25,7 +25,7 @@ impl Internal {
 
         let mut res = 0;
 
-        for &other in unsafe { (*reason).literals.iter() } {
+        for &other in unsafe { (*reason).lits().iter() } {
             if other == lit {
                 continue;
             }
@@ -49,7 +49,7 @@ impl Internal {
             return;
         }
         assert!(self.lrat_chain.is_empty());
-        for &reason_lit in unsafe { (*reason).literals.iter() } {
+        for &reason_lit in unsafe { (*reason).lits().iter() } {
             if lit == reason_lit {
                 continue;
             }
@@ -74,7 +74,7 @@ impl Internal {
         assert!(!self.conflict.is_null());
         let conflict = self.conflict;
         crate::LOG!(conflict, "lrat for global empty clause with conflict");
-        for &lit in unsafe { (*conflict).literals.iter() } {
+        for &lit in unsafe { (*conflict).lits().iter() } {
             debug_assert!(self.val(lit) < 0);
             let id = self.unit_id(-lit);
             self.lrat_chain.push(id);
@@ -340,7 +340,7 @@ impl Internal {
                         continue;
                     }
 
-                    let lits: *mut i32 = unsafe { (*clause).literals.as_mut_ptr() };
+                    let lits: *mut i32 = unsafe { (*clause).lits_mut().as_mut_ptr() };
                     debug_assert!(unsafe { *lits == lit || *lits.add(1) == lit });
 
                     // Simplify code by forcing 'lit' to be the second literal
@@ -621,7 +621,7 @@ impl Internal {
                     continue;
                 }
 
-                let lits: *mut i32 = unsafe { (*clause).literals.as_mut_ptr() };
+                let lits: *mut i32 = unsafe { (*clause).lits_mut().as_mut_ptr() };
 
                 let other = unsafe { *lits } ^ unsafe { *lits.add(1) } ^ lit;
                 let u = self.val(other);

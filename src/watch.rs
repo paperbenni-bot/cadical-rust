@@ -151,8 +151,8 @@ impl crate::internal::Internal {
             }
             self.watch_clause(c);
             if self.level == 0 {
-                let lit0 = unsafe { (&(*c).literals)[0] };
-                let lit1 = unsafe { (&(*c).literals)[1] };
+                let lit0 = unsafe { (*c).lits()[0] };
+                let lit1 = unsafe { (*c).lits()[1] };
                 let tmp0 = self.val(lit0);
                 let tmp1 = self.val(lit1);
                 if tmp0 > 0 {

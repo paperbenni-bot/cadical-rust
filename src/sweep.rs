@@ -50,7 +50,7 @@ pub struct SweepBinary {
 /// strictly after its scan loop, in `substitute_connected_clauses`).
 #[inline]
 fn clause_lits<'a>(c: *mut Clause) -> &'a [i32] {
-    unsafe { std::slice::from_raw_parts((*c).literals.as_ptr(), (*c).size as usize) }
+    unsafe { std::slice::from_raw_parts((*c).lits().as_ptr(), (*c).size as usize) }
 }
 
 pub struct Sweeper {
@@ -225,7 +225,7 @@ extern "C" fn save_core_clause_with_lrat(
             let c = (*sweeper).clauses[id as usize];
             pc.sweep_id = id;
             pc.cad_id = (*c).id;
-            for lit in (*c).literals.iter() {
+            for lit in (*c).lits().iter() {
                 pc.literals.push(*lit);
             }
         } else {
@@ -1530,7 +1530,7 @@ impl Internal {
             // Replace the literals of the clause in place, reading
             // `self.clause` (a different Vec) element by element.
             unsafe {
-                let lits = &mut (*c).literals;
+                let lits = (*c).lits_mut();
                 for i in 0..self.clause.len() {
                     let new_lit = self.clause[i];
                     lits[i] = new_lit;
@@ -2595,7 +2595,7 @@ mod tests {
     fn add_clause(internal: &mut Internal, redundant: bool, literals: Vec<i32>) -> *mut Clause {
         internal.clause_id += 1;
         let id = internal.clause_id;
-        let c = Box::into_raw(Box::new(Clause::new(id, redundant, 0, literals)));
+        let c = Clause::new_alloc(id, redundant, 0, &literals);
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
@@ -2800,10 +2800,10 @@ mod tests {
         assert!(!internal.can_sweep_clause(garbage));
 
         unsafe {
-            drop(Box::from_raw(c));
-            drop(Box::from_raw(binary));
-            drop(Box::from_raw(ternary));
-            drop(Box::from_raw(garbage));
+            crate::clause::Clause::free_alloc(c);
+            crate::clause::Clause::free_alloc(binary);
+            crate::clause::Clause::free_alloc(ternary);
+            crate::clause::Clause::free_alloc(garbage);
         }
     }
 
@@ -2848,10 +2848,10 @@ mod tests {
         internal.reset_noccs();
 
         unsafe {
-            drop(Box::from_raw(c));
-            drop(Box::from_raw(r));
-            drop(Box::from_raw(t));
-            drop(Box::from_raw(g));
+            crate::clause::Clause::free_alloc(c);
+            crate::clause::Clause::free_alloc(r);
+            crate::clause::Clause::free_alloc(t);
+            crate::clause::Clause::free_alloc(g);
         }
     }
 
@@ -2867,7 +2867,7 @@ mod tests {
 
         internal.release_sweeper(&mut sweeper);
         unsafe {
-            drop(Box::from_raw(c));
+            crate::clause::Clause::free_alloc(c);
         }
     }
 
@@ -2886,7 +2886,7 @@ mod tests {
 
         internal.release_sweeper(&mut sweeper);
         unsafe {
-            drop(Box::from_raw(c));
+            crate::clause::Clause::free_alloc(c);
         }
     }
 
@@ -2913,7 +2913,7 @@ mod tests {
         assert!(internal.ntab.is_empty());
 
         unsafe {
-            drop(Box::from_raw(c));
+            crate::clause::Clause::free_alloc(c);
         }
     }
 

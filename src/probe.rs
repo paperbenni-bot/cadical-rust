@@ -236,7 +236,7 @@ impl Internal {
         }
         crate::LOG!(reason, "probe dominator LRAT for {} from", dom);
         assert!(!reason.is_null());
-        let literals = unsafe { (*reason).literals.clone() };
+        let literals = unsafe { (*reason).lits().to_vec() };
         for &lit in literals.iter() {
             if self.val(lit) >= 0 {
                 continue;
@@ -326,7 +326,7 @@ impl Internal {
         assert!(self.level == 1);
         let size = unsafe { (*reason).size };
         assert!(size > 2);
-        let lits = unsafe { (*reason).literals.clone() };
+        let lits = unsafe { (*reason).lits().to_vec() };
         debug_assert!(self.val(lits[0]) == 0);
         for k in 1..size as usize {
             debug_assert!(self.val(lits[k]) < 0);
@@ -493,7 +493,7 @@ impl Internal {
         assert!(self.lrat_chain.is_empty());
         assert!(!self.probe_reason.is_null());
         let reason = self.probe_reason;
-        let literals = unsafe { (*reason).literals.clone() };
+        let literals = unsafe { (*reason).lits().to_vec() };
         for &reason_lit in literals.iter() {
             if lit == reason_lit {
                 continue;
@@ -601,7 +601,7 @@ impl Internal {
                     if unsafe { (*clause).garbage } {
                         continue;
                     }
-                    let lits: *mut i32 = unsafe { (*clause).literals.as_mut_ptr() };
+                    let lits: *mut i32 = unsafe { (*clause).lits_mut().as_mut_ptr() };
                     let other = unsafe { *lits } ^ unsafe { *lits.add(1) } ^ lit;
                     // lits[0] = other, lits[1] = lit (up to swapping);
                     let u = self.val(other);
@@ -720,7 +720,7 @@ impl Internal {
         crate::LOG!(conflict, "analyzing failed literal conflict");
 
         let mut uip = 0;
-        let conflict_literals = unsafe { (*conflict).literals.clone() };
+        let conflict_literals = unsafe { (*conflict).lits().to_vec() };
         for &lit in conflict_literals.iter() {
             let other = -lit;
             if self.var(other).level == 0 {
@@ -799,7 +799,7 @@ impl Internal {
         }
         let mut first = 0;
         let mut second = 0;
-        let literals = unsafe { (*c).literals.clone() };
+        let literals = unsafe { (*c).lits().to_vec() };
         for &lit in literals.iter() {
             let tmp = self.val(lit);
             if tmp > 0 {
@@ -1274,7 +1274,7 @@ mod tests {
     fn add_clause(internal: &mut Internal, redundant: bool, literals: Vec<i32>) -> *mut Clause {
         internal.clause_id += 1;
         let id = internal.clause_id;
-        let c = Box::into_raw(Box::new(Clause::new(id, redundant, 0, literals)));
+        let c = Clause::new_alloc(id, redundant, 0, &literals);
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
@@ -1293,7 +1293,7 @@ mod tests {
 
     fn drop_clauses(internal: &Internal) {
         for &c in internal.clauses.iter() {
-            unsafe { drop(Box::from_raw(c)) };
+            unsafe { crate::clause::Clause::free_alloc(c) };
         }
     }
 
@@ -1446,7 +1446,7 @@ mod tests {
 
         let resolvent = internal.probe_reason;
         assert!(!resolvent.is_null());
-        assert_eq!(unsafe { (*resolvent).literals.clone() }, vec![-1, 4]);
+        assert_eq!(unsafe { (*resolvent).lits().to_vec() }, vec![-1, 4]);
         assert!(!unsafe { (*resolvent).redundant });
         assert!(!unsafe { (*resolvent).hyper });
         assert!(internal.clause.is_empty());

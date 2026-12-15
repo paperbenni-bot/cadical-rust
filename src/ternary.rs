@@ -53,7 +53,7 @@ impl Internal {
             if unsafe { (*c).size } != 2 {
                 continue;
             }
-            let lits = unsafe { (*c).literals.clone() };
+            let lits = unsafe { (*c).lits().to_vec() };
             if lits[0] == a && lits[1] == b {
                 return true;
             }
@@ -93,7 +93,7 @@ impl Internal {
             return true;
         }
         for &d in self.occs(lit).clone().iter() {
-            let lits = unsafe { (*d).literals.clone() };
+            let lits = unsafe { (*d).lits().to_vec() };
             if unsafe { (*d).size } == 2 {
                 if lits[0] == a && lits[1] == b {
                     return true;
@@ -155,12 +155,12 @@ impl Internal {
         assert!(unsafe { (*c).size } == 3);
         assert!(unsafe { (*d).size } == 3);
         assert!(self.clause.is_empty());
-        for lit in unsafe { (*c).literals.clone() } {
+        for lit in unsafe { (*c).lits().to_vec() } {
             if lit != pivot {
                 self.clause.push(lit);
             }
         }
-        for lit in unsafe { (*d).literals.clone() } {
+        for lit in unsafe { (*d).lits().to_vec() } {
             if lit == -pivot {
                 continue;
             }
@@ -256,7 +256,7 @@ impl Internal {
                 break;
             }
             let mut assigned = false;
-            for lit in unsafe { (*c).literals.clone() } {
+            for lit in unsafe { (*c).lits().to_vec() } {
                 if self.val(lit) != 0 {
                     assigned = true;
                     break;
@@ -282,7 +282,7 @@ impl Internal {
                     assert!(unsafe { (*d).size } == 2);
                     continue;
                 }
-                for lit in unsafe { (*d).literals.clone() } {
+                for lit in unsafe { (*d).lits().to_vec() } {
                     if self.val(lit) != 0 {
                         assigned = true;
                         break;
@@ -310,7 +310,7 @@ impl Internal {
                     self.clause.clear();
                     crate::LOG!(r, "hyper ternary resolved");
                     self.stats.ternary_htrs += 1;
-                    for lit in unsafe { (*r).literals.clone() } {
+                    for lit in unsafe { (*r).lits().to_vec() } {
                         self.occs(lit).push(r);
                     }
                     if size == 2 {
@@ -414,7 +414,7 @@ impl Internal {
             }
             let mut assigned = false;
             let mut marked = false;
-            for lit in unsafe { (*c).literals.clone() } {
+            for lit in unsafe { (*c).lits().to_vec() } {
                 if self.val(lit) != 0 {
                     assigned = true;
                     break;
@@ -436,7 +436,7 @@ impl Internal {
                 terncon += 1;
             }
 
-            for lit in unsafe { (*c).literals.clone() } {
+            for lit in unsafe { (*c).lits().to_vec() } {
                 self.occs(lit).push(c);
             }
         }

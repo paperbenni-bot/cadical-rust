@@ -4716,7 +4716,7 @@ fn dump_solver_cnf(solver: &Solver) {
         }
         m += 1;
         let mut line = String::new();
-        for lit in &clause.literals {
+        for lit in clause.lits() {
             line.push_str(&format!("{} ", lit));
         }
         line.push_str("0\n");
@@ -4763,7 +4763,7 @@ fn traverse_clauses_mock(solver: &Solver) {
             }
             let mut satisfied = false;
             let mut eclause: Vec<i32> = Vec::new();
-            for ilit in &clause.literals {
+            for ilit in clause.lits() {
                 let tmp = internal.fixed(*ilit);
                 if tmp > 0 {
                     satisfied = true;

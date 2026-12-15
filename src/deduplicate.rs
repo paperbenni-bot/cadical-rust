@@ -24,8 +24,8 @@ fn deduplicate_flush_smaller(a: *mut Clause, b: *mut Clause) -> std::cmp::Orderi
     let common = std::cmp::min(asize, bsize);
 
     for i in 0..common {
-        let al = unsafe { (&(*a).literals)[i] };
-        let bl = unsafe { (&(*b).literals)[i] };
+        let al = unsafe { (*a).lits()[i] };
+        let bl = unsafe { (*b).lits()[i] };
         if al != bl {
             return if al < bl { Ordering::Less } else { Ordering::Greater };
         }
@@ -316,9 +316,9 @@ impl Internal {
         for i in 0..mid {
             let c = self.clauses[i];
             let size = unsafe { (*c).size } as usize;
-            let len = unsafe { (*c).literals.len() };
+            let len = unsafe { (*c).lits().len() };
             let k = std::cmp::min(size, len);
-            unsafe { (&mut (*c).literals)[..k].sort_unstable() };
+            unsafe { (*c).lits_mut()[..k].sort_unstable() };
         }
 
         // Sort the non-garbage clauses ('stable_sort' in C++).
@@ -349,8 +349,8 @@ impl Internal {
             // literals of 'c', in which case 'prev' subsumes 'c'.
             let mut k: usize = 0;
             while k < psize as usize {
-                let pl = unsafe { (&(*prev).literals)[k] };
-                let cl = unsafe { (&(*c).literals)[k] };
+                let pl = unsafe { (*prev).lits()[k] };
+                let cl = unsafe { (*c).lits()[k] };
                 if pl != cl {
                     break;
                 }
@@ -441,7 +441,7 @@ mod tests {
     fn add_clause(internal: &mut Internal, redundant: bool, literals: Vec<i32>) -> *mut Clause {
         internal.clause_id += 1;
         let id = internal.clause_id;
-        let c = Box::into_raw(Box::new(Clause::new(id, redundant, 0, literals)));
+        let c = Clause::new_alloc(id, redundant, 0, &literals);
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
@@ -475,8 +475,8 @@ mod tests {
         assert_eq!(internal.stats.deduplications, 1);
         assert!(!internal.new_binary_since_dedup);
         unsafe {
-            drop(Box::from_raw(a));
-            drop(Box::from_raw(b));
+            crate::clause::Clause::free_alloc(a);
+            crate::clause::Clause::free_alloc(b);
         }
     }
 
@@ -495,8 +495,8 @@ mod tests {
         assert!(!unsafe { (*b).garbage });
         assert!(!internal.new_binary_since_dedup);
         unsafe {
-            drop(Box::from_raw(a));
-            drop(Box::from_raw(b));
+            crate::clause::Clause::free_alloc(a);
+            crate::clause::Clause::free_alloc(b);
         }
     }
 }

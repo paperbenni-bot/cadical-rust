@@ -190,7 +190,7 @@ impl Internal {
             }
             let mut satisfied = false;
             let mut found_negative_literal = false;
-            let literals = unsafe { (*c).literals.clone() };
+            let literals = unsafe { (*c).lits().to_vec() };
             for &lit in literals.iter() {
                 let tmp = self.val(lit);
                 if tmp > 0 {
@@ -273,7 +273,7 @@ impl Internal {
             }
             let mut satisfied = false;
             let mut found_positive_literal = false;
-            let literals = unsafe { (*c).literals.clone() };
+            let literals = unsafe { (*c).lits().to_vec() };
             for &lit in literals.iter() {
                 let tmp = self.val(lit);
                 if tmp > 0 {
@@ -520,7 +520,7 @@ impl Internal {
             }
             let mut positive_literal = 0;
             let mut satisfied = false;
-            let literals = unsafe { (*c).literals.clone() };
+            let literals = unsafe { (*c).lits().to_vec() };
             for &lit in literals.iter() {
                 let tmp = self.val(lit);
                 if tmp > 0 {
@@ -643,7 +643,7 @@ impl Internal {
             }
             let mut negative_literal = 0;
             let mut satisfied = false;
-            let literals = unsafe { (*c).literals.clone() };
+            let literals = unsafe { (*c).lits().to_vec() };
             for &lit in literals.iter() {
                 let tmp = self.val(lit);
                 if tmp > 0 {
@@ -1038,7 +1038,7 @@ mod tests {
     fn add_clause(internal: &mut Internal, redundant: bool, literals: Vec<i32>) -> *mut Clause {
         internal.clause_id += 1;
         let id = internal.clause_id;
-        let c = Box::into_raw(Box::new(Clause::new(id, redundant, 0, literals)));
+        let c = Clause::new_alloc(id, redundant, 0, &literals);
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
@@ -1065,7 +1065,7 @@ mod tests {
 
     fn drop_clauses(internal: &mut Internal) {
         for &c in internal.clauses.iter() {
-            unsafe { drop(Box::from_raw(c)) };
+            unsafe { crate::clause::Clause::free_alloc(c) };
         }
         internal.clauses.clear();
     }

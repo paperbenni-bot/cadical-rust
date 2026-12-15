@@ -249,7 +249,7 @@ impl Proof {
     pub fn add_derived_clause_clause(&mut self, c: *mut Clause, chain: &[i64]) {
         assert!(self.clause.is_empty());
         assert!(self.proof_chain.is_empty());
-        let lits = unsafe { (*c).literals.clone() };
+        let lits = unsafe { (*c).lits().to_vec() };
         for lit in lits {
             self.add_literal(lit);
         }
@@ -280,7 +280,7 @@ impl Proof {
     pub fn add_derived_rat_clause_clause(&mut self, c: *mut Clause, w: i32, chain: &[i64]) {
         assert!(self.clause.is_empty());
         assert!(self.proof_chain.is_empty());
-        let lits = unsafe { (*c).literals.clone() };
+        let lits = unsafe { (*c).lits().to_vec() };
         for lit in lits {
             self.add_literal(lit);
         }
@@ -366,7 +366,7 @@ impl Proof {
 
     pub fn delete_clause_ptr(&mut self, c: *mut Clause) {
         self.clause.clear();
-        let lits = unsafe { (*c).literals.clone() };
+        let lits = unsafe { (*c).lits().to_vec() };
         for lit in lits {
             self.add_literal(lit);
         }
@@ -388,7 +388,7 @@ impl Proof {
 
     pub fn weaken_minus_clause(&mut self, c: *mut Clause) {
         assert!(self.clause.is_empty());
-        let lits = unsafe { (*c).literals.clone() };
+        let lits = unsafe { (*c).lits().to_vec() };
         for lit in lits {
             self.add_literal(lit);
         }
@@ -441,7 +441,7 @@ impl Proof {
 
     pub fn finalize_clause_ptr(&mut self, c: *mut Clause) {
         assert!(self.clause.is_empty());
-        let lits = unsafe { (*c).literals.clone() };
+        let lits = unsafe { (*c).lits().to_vec() };
         for lit in lits {
             self.add_literal(lit);
         }
@@ -490,7 +490,7 @@ impl Proof {
         unsafe {
             let antecedents = (*self.internal).lrat || (*self.internal).frat;
             let size = (*c).size as usize;
-            let lits = (*c).literals.clone();
+            let lits = (*c).lits().to_vec();
             for i in 0..size {
                 let internal_lit = lits[i];
                 if (*self.internal).fixed(internal_lit) < 0 {
@@ -513,7 +513,7 @@ impl Proof {
         self.clause.clear();
         unsafe {
             let size = (*c).size as usize;
-            let lits = (*c).literals.clone();
+            let lits = (*c).lits().to_vec();
             for i in 0..size {
                 self.add_literal(lits[i]);
             }
@@ -530,7 +530,7 @@ impl Proof {
         assert!(self.clause.is_empty());
         unsafe {
             let size = (*c).size as usize;
-            let lits = (*c).literals.clone();
+            let lits = (*c).lits().to_vec();
             for i in 0..size {
                 let internal_lit = lits[i];
                 if internal_lit == remove {
@@ -553,7 +553,7 @@ impl Proof {
         self.clause.clear();
         unsafe {
             let size = (*c).size as usize;
-            let lits = (*c).literals.clone();
+            let lits = (*c).lits().to_vec();
             for i in 0..size {
                 self.add_literal(lits[i]);
             }
@@ -570,7 +570,7 @@ impl Proof {
         assert!(self.clause.is_empty());
         unsafe {
             let size = (*c).size as usize;
-            let lits = (*c).literals.clone();
+            let lits = (*c).lits().to_vec();
             for i in 0..size {
                 self.add_literal(lits[i]);
             }

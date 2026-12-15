@@ -1255,7 +1255,7 @@ fn collect_irredundant_clauses(solver: &mut Solver) -> Vec<Vec<i32>> {
         }
         let mut satisfied = false;
         let mut eclause: Vec<i32> = Vec::new();
-        for &ilit in &clause.literals {
+        for &ilit in clause.lits() {
             let tmp = internal.fixed(ilit);
             if tmp > 0 {
                 satisfied = true;

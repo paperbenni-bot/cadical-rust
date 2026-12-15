@@ -282,7 +282,7 @@ impl Internal {
                 }
             } else {
                 let clause = w.clause;
-                let lits: *mut i32 = unsafe { (*clause).literals.as_mut_ptr() };
+                let lits: *mut i32 = unsafe { (*clause).lits_mut().as_mut_ptr() };
                 let size = unsafe { (*clause).size } as usize;
 
                 // Simplify code by forcing 'lit' to be the second literal in
@@ -440,7 +440,7 @@ impl Internal {
             // First check whether clause is 'blocked', i.e., is double satisfied.
 
             let mut blocked = false;
-            for &other in unsafe { (*c).literals.iter() } {
+            for &other in unsafe { (*c).lits().iter() } {
                 if other == -lit {
                     continue;
                 }
@@ -463,7 +463,7 @@ impl Internal {
             if first {
                 // Copy and mark literals of first clause.
 
-                for &other in unsafe { (*c).literals.iter() } {
+                for &other in unsafe { (*c).lits().iter() } {
                     if other == -lit {
                         continue;
                     }
@@ -481,7 +481,7 @@ impl Internal {
             } else {
                 // Unmark all literals in current clause.
 
-                for &other in unsafe { (*c).literals.iter() } {
+                for &other in unsafe { (*c).lits().iter() } {
                     if other == -lit {
                         continue;
                     }
@@ -575,7 +575,7 @@ impl Internal {
     // (ATA) proof, but they are added to avoid RAT proofs.
     //
     fn cover_add_missing_literals(&mut self, c: *mut Clause, coveror: &Coveror) {
-        let lits = unsafe { (*c).literals.clone() };
+        let lits = unsafe { (*c).lits().to_vec() };
         let mut j: i32 = 0;
         for &lit in lits.iter() {
             debug_assert!(j >= 0);
@@ -595,7 +595,7 @@ impl Internal {
 
         crate::LOG!(c, "trying covered clauses elimination on");
         let mut satisfied = false;
-        for &lit in unsafe { (*c).literals.iter() } {
+        for &lit in unsafe { (*c).lits().iter() } {
             if self.val(lit) > 0 {
                 satisfied = true;
             }
@@ -614,7 +614,7 @@ impl Internal {
         assert!(self.level == 0);
         self.level = 1;
         crate::LOG!("assuming literals of candidate clause");
-        for &lit in unsafe { (*c).literals.iter() } {
+        for &lit in unsafe { (*c).lits().iter() } {
             if self.val(lit) != 0 {
                 continue;
             }
@@ -788,7 +788,7 @@ impl Internal {
             }
             let mut satisfied = false;
             let mut allfrozen = true;
-            for &lit in unsafe { (*c).literals.iter() } {
+            for &lit in unsafe { (*c).lits().iter() } {
                 if self.val(lit) > 0 {
                     satisfied = true;
                     break;
@@ -804,7 +804,7 @@ impl Internal {
                 unsafe { (*c).frozen = true };
                 continue;
             }
-            for &lit in unsafe { (*c).literals.iter() } {
+            for &lit in unsafe { (*c).lits().iter() } {
                 self.occs(lit).push(c);
             }
             if unsafe { (*c).size } < self.opts.coverminclslim {
@@ -1054,7 +1054,7 @@ mod tests {
     fn add_clause(internal: &mut Internal, literals: Vec<i32>) -> *mut Clause {
         internal.clause_id += 1;
         let id = internal.clause_id;
-        let c = Box::into_raw(Box::new(Clause::new(id, false, 0, literals)));
+        let c = Clause::new_alloc(id, false, 0, &literals);
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
@@ -1119,7 +1119,7 @@ mod tests {
         );
         for c in internal.clauses.clone() {
             print!("clause {}:", unsafe { (*c).id });
-            for lit in unsafe { (*c).literals.clone() } {
+            for lit in unsafe { (*c).lits().to_vec() } {
                 print!(" {}", lit);
             }
             println!("{}", if unsafe { (*c).garbage } { " GARBAGE" } else { "" });

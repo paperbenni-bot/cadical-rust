@@ -123,7 +123,7 @@ mod tests {
     }
 
     fn new_clause(literals: Vec<i32>) -> *mut Clause {
-        Box::into_raw(Box::new(Clause::new(0, false, 0, literals)))
+        Clause::new_alloc(0, false, 0, &literals)
     }
 
     #[test]
@@ -154,7 +154,7 @@ mod tests {
         assert!(!internal.occurring());
         assert!(internal.otab.is_empty());
 
-        unsafe { drop(Box::from_raw(c)) };
+        unsafe { crate::clause::Clause::free_alloc(c) };
     }
 
     #[test]
@@ -194,8 +194,8 @@ mod tests {
         assert_eq!(internal.occs(1).len(), 1);
         assert_eq!(internal.occs(1)[0], c2);
         unsafe {
-            drop(Box::from_raw(c1));
-            drop(Box::from_raw(c2));
+            crate::clause::Clause::free_alloc(c1);
+            crate::clause::Clause::free_alloc(c2);
         }
     }
 }

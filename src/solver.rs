@@ -858,7 +858,7 @@ fn solver_collect_clauses(internal: &Internal) -> Vec<Vec<i32>> {
         }
         let mut satisfied = false;
         let mut eclause: Vec<i32> = Vec::new();
-        let lits = unsafe { (*c).literals.clone() };
+        let lits = unsafe { (*c).lits().to_vec() };
         for ilit in lits {
             let tmp = internal.fixed(ilit);
             if tmp > 0 {
@@ -4068,7 +4068,7 @@ impl Solver {
             }
             m += 1;
             let mut line = String::new();
-            for lit in &clause.literals {
+            for lit in clause.lits() {
                 line.push_str(&format!("{} ", lit));
             }
             line.push_str("0\n");
@@ -4485,18 +4485,17 @@ impl Drop for Solver {
             let internal = &mut *ptr;
             // As in 'Internal::~Internal' in C++: delete all clauses.
             // Clauses copied by the arena garbage collector live in
-            // arena memory: only drop them in place (freeing their
-            // literal vectors), never free the allocation itself.
+            // arena memory: there is nothing to drop (literals are
+            // inline) and the arena buffer itself is freed below via
+            // 'Internal' drop; never free such a slot directly.
+            // Heap clauses are freed with their recorded 'cap' layout.
             for c in internal.clauses.drain(..) {
-                if !c.is_null() {
-                    if internal
+                if !c.is_null()
+                    && !internal
                         .arena
                         .contains(c as *const std::ffi::c_void)
-                    {
-                        std::ptr::drop_in_place(c);
-                    } else {
-                        drop(Box::from_raw(c));
-                    }
+                {
+                    crate::clause::Clause::free_alloc(c);
                 }
             }
             if !internal.vals.is_null() && internal.vsize > 0 {
@@ -5415,7 +5414,7 @@ mod tests {
             if unsafe { (*c).garbage } {
                 continue;
             }
-            let mut literals = unsafe { (*c).literals.clone() };
+            let mut literals = unsafe { (*c).lits().to_vec() };
             literals.sort_unstable();
             if literals == vec![-1, 3] {
                 assert_eq!(

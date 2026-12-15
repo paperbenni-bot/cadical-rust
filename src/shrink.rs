@@ -260,7 +260,7 @@ impl Internal {
             // literal) touches that literal's own, different reason
             // clause -- it never shrinks this reason clause.
             let (lits_ptr, lits_len) = unsafe {
-                let lits = &(*reason).literals;
+                let lits = (*reason).lits();
                 (lits.as_ptr(), lits.len())
             };
             for i in 0..lits_len {

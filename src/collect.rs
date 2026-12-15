@@ -4,12 +4,13 @@ use crate::clause::Clause;
 use crate::internal::Internal;
 use crate::watch::Watches;
 
-/// Physical arena slot for one clause in the Rust port: a whole
-/// 'Clause' header ('size_of::<Clause>()', aligned), literals being
-/// in the stolen heap 'Vec'.  Distinct from the C++ accounting
-/// measure 'Clause::bytes(size)' used for statistics totals.
-fn arena_clause_slot_bytes() -> usize {
-    crate::util::align(std::mem::size_of::<Clause>(), std::mem::align_of::<Clause>())
+/// Physical arena slot for a clause with the given live 'size': the
+/// 'Clause' header plus that many inline literals, 8-byte aligned
+/// (the copy sets 'cap == size', see 'copy_clause').  Distinct from
+/// the C++ accounting measure 'Clause::bytes(size)' used for
+/// statistics totals.
+fn arena_clause_slot_bytes(size: usize) -> usize {
+    Clause::alloc_bytes_for_cap(size)
 }
 
 impl Internal {
@@ -23,7 +24,7 @@ impl Internal {
         let mut falsified = 0;
         let size = unsafe { (*c).size } as usize;
         for i in 0..size {
-            let lit = unsafe { (&(*c).literals)[i] };
+            let lit = unsafe { (*c).lits()[i] };
             let tmp = self.fixed(lit);
             if tmp > 0 {
                 crate::LOG!(c, "root level satisfied literal {} in", lit);
@@ -57,7 +58,7 @@ impl Internal {
             if num_non_false >= 2 {
                 break;
             }
-            let lit = unsafe { (&(*c).literals)[i] };
+            let lit = unsafe { (*c).lits()[i] };
             if self.fixed(lit) >= 0 {
                 num_non_false += 1;
             }
@@ -77,9 +78,9 @@ impl Internal {
         }
         let mut j = 0usize;
         for i in 0..size {
-            let lit = unsafe { (&(*c).literals)[i] };
+            let lit = unsafe { (*c).lits()[i] };
             unsafe {
-                (&mut (*c).literals)[j] = lit;
+                (*c).lits_mut()[j] = lit;
             }
             j += 1;
             let tmp = self.fixed(lit);
@@ -232,10 +233,10 @@ impl Internal {
                 w.clause = c;
             }
             w.size = unsafe { (*c).size };
-            let new_blit_pos = (unsafe { (&(*c).literals)[0] } == lit) as usize;
+            let new_blit_pos = (unsafe { (*c).lits()[0] } == lit) as usize;
             crate::LOG!(c, "clause in flush_watch starting from {}", lit);
-            assert!(unsafe { (&(*c).literals)[1 - new_blit_pos] } == lit); /*FW1*/
-            w.blit = unsafe { (&(*c).literals)[new_blit_pos] };
+            assert!(unsafe { (*c).lits()[1 - new_blit_pos] } == lit); /*FW1*/
+            w.blit = unsafe { (*c).lits()[new_blit_pos] };
             if w.binary() {
                 ws[j] = w;
                 j += 1;
@@ -336,28 +337,31 @@ impl Internal {
     pub fn copy_clause(&mut self, c: *mut Clause) {
         crate::LOG!(c, "moving");
         assert!(!unsafe { (*c).moved });
-        // Physical arena slot: a whole Rust 'Clause' header (80 bytes,
-        // including the 'literals' Vec header).  This is deliberately
-        // *not* 'Clause::bytes(size)' (the C++ accounting measure,
-        // 32 bytes for a binary clause): literals live in the stolen
-        // heap 'Vec', not inline, so the header alone needs
-        // 'size_of::<Clause>()'.  Copying only that much also avoids
-        // reading past the source 'Box<Clause>' allocation, which the
-        // old 'bytes_instance()' byte copy did for small clauses.
-        // 'copy_non_garbage_clauses' sizes the arena with this stride.
-        let slot_bytes = arena_clause_slot_bytes();
+        // Physical arena slot: the header plus the live literals
+        // inline, 8-byte aligned.  This is deliberately *not*
+        // 'Clause::bytes(size)' (the C++ accounting measure, 32 bytes
+        // for a binary clause): the Rust header is larger (unpacked
+        // bool fields).  'copy_non_garbage_clauses' sizes the arena
+        // with this stride, per clause, by its current size.
+        let size = unsafe { (*c).size } as usize;
+        let slot_bytes = arena_clause_slot_bytes(size);
         unsafe {
-            // Steal (move) the header -- including the literals 'Vec'
-            // buffer -- out of the source slot, then leave an empty
-            // 'Vec' behind so 'deallocate_clause' dropping the source
-            // frees an empty vec instead of double-freeing the buffer
-            // now owned by the arena copy.
-            let header: Clause = std::ptr::read(c);
-            std::ptr::write(&mut (*c).literals, Vec::new());
             let q = self.arena.alloc_bytes(slot_bytes);
             let dst = q as *mut Clause;
-            crate::LOG!("copied clause[{}] from {:p} to {:p}", header.id, c, dst);
-            std::ptr::write(dst, header);
+            crate::LOG!("copied clause[{}] from {:p} to {:p}", (*c).id, c, dst);
+            // Copy the header verbatim, then the live literals inline
+            // behind it.  Literals beyond 'size' (up to the source
+            // 'cap') are dead, so the copy's capacity is reset to
+            // 'size' -- which is also what the slot was sized for.
+            std::ptr::copy_nonoverlapping(c as *const u8, q, Clause::HEADER_SIZE);
+            if size > 0 {
+                std::ptr::copy_nonoverlapping(
+                    (*c).lits().as_ptr(),
+                    q.add(Clause::HEADER_SIZE) as *mut i32,
+                    size,
+                );
+            }
+            (*dst).cap = size as i32;
             (*c).copy = dst as usize;
             (*c).moved = true;
         }
@@ -383,7 +387,7 @@ impl Internal {
             let c = self.clauses[i];
             if !unsafe { (*c).collect() } {
                 moved_bytes += unsafe { (*c).bytes_instance() };
-                moved_arena_bytes += arena_clause_slot_bytes();
+                moved_arena_bytes += arena_clause_slot_bytes(unsafe { (*c).size } as usize);
                 moved_clauses += 1;
             } else {
                 collected_bytes += unsafe { (*c).bytes_instance() };
@@ -613,7 +617,7 @@ impl Internal {
                     if unsafe { (*c).reason } && unsafe { (*c).garbage } {
                         // COVER (true);
                         assert!(unsafe { (*c).size } == 2);
-                        let first = unsafe { (&(*c).literals)[0] };
+                        let first = unsafe { (*c).lits()[0] };
                         backtrack_level = std::cmp::min(backtrack_level, self.var(first).level);
                         crate::LOG!("need to backtrack to before level {}", backtrack_level);
                         j -= 1;

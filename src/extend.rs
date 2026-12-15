@@ -460,7 +460,7 @@ impl Internal {
         assert!(iwit != 0);
         crate::LOG!(c, "pushing on witness data");
 
-        let (id, lits) = unsafe { ((*c).id, (*c).literals.clone()) };
+        let (id, lits) = unsafe { ((*c).id, (*c).lits().to_vec()) };
         let size = lits.len();
         self.stats.weakened += 1;
         self.stats.weakened_lengths += size as i64;
@@ -586,7 +586,7 @@ impl Internal {
     pub fn push_cube_clause(&mut self, c: *mut Clause) {
         crate::LOG!(c, "pushing on witness data");
 
-        let (id, lits) = unsafe { ((*c).id, (*c).literals.clone()) };
+        let (id, lits) = unsafe { ((*c).id, (*c).lits().to_vec()) };
         let size = lits.len();
 
         self.stats.weakened += 1;
@@ -1449,7 +1449,7 @@ mod tests {
     }
 
     fn make_clause(id: i64, literals: Vec<i32>) -> *mut Clause {
-        Box::into_raw(Box::new(Clause::new(id, false, 0, literals)))
+        Clause::new_alloc(id, false, 0, &literals)
     }
 
     #[derive(Default)]

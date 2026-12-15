@@ -37,7 +37,7 @@ impl Internal {
         crate::LOG!("backbone building chain for units");
         assert!(self.lrat_chain.is_empty());
         assert!(!reason.is_null());
-        for &reason_lit in unsafe { (*reason).literals.iter() } {
+        for &reason_lit in unsafe { (*reason).lits().iter() } {
             if lit == reason_lit {
                 continue;
             }
@@ -113,7 +113,7 @@ impl Internal {
                         j -= 1;
                         continue;
                     }
-                    let lits: *mut i32 = unsafe { (*clause).literals.as_mut_ptr() };
+                    let lits: *mut i32 = unsafe { (*clause).lits_mut().as_mut_ptr() };
                     let other = unsafe { *lits } ^ unsafe { *lits.add(1) } ^ lit;
                     let u = self.val(other);
                     if u > 0 {
@@ -283,7 +283,7 @@ impl Internal {
         assert!(!self.conflict.is_null());
         assert!(unsafe { (*self.conflict).size } == 2);
         let conflict = self.conflict;
-        let (lit0, lit1) = unsafe { ((&(*conflict).literals)[0], (&(*conflict).literals)[1]) };
+        let (lit0, lit1) = unsafe { ((*conflict).lits()[0], (*conflict).lits()[1]) };
         self.analyzed.push(lit0.abs());
         self.flags_mut(lit0).seen = true;
         self.analyzed.push(lit1.abs());
@@ -305,7 +305,7 @@ impl Internal {
             assert!(!reason.is_null());
             assert!(reason != self.decision_reason);
             *ticks += 1;
-            let other = unsafe { (&(*reason).literals)[0] } ^ unsafe { (&(*reason).literals)[1] } ^ lit;
+            let other = unsafe { (*reason).lits()[0] } ^ unsafe { (*reason).lits()[1] } ^ lit;
             if self.lrat {
                 self.lrat_chain.push(unsafe { (*reason).id });
             }
@@ -754,7 +754,7 @@ mod tests {
     fn add_clause(internal: &mut Internal, literals: Vec<i32>) -> *mut Clause {
         internal.clause_id += 1;
         let id = internal.clause_id;
-        let c = Box::into_raw(Box::new(Clause::new(id, false, 0, literals)));
+        let c = Clause::new_alloc(id, false, 0, &literals);
         let size = unsafe { (*c).size };
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
@@ -768,7 +768,7 @@ mod tests {
 
     fn drop_clauses(internal: &mut Internal) {
         for &c in internal.clauses.iter() {
-            unsafe { drop(Box::from_raw(c)) };
+            unsafe { crate::clause::Clause::free_alloc(c) };
         }
         internal.clauses.clear();
     }

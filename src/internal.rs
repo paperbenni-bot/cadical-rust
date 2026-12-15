@@ -40,13 +40,13 @@ static EXTERNAL_REASON_CLAUSE: OnceLock<usize> = OnceLock::new();
 
 pub fn decision_reason_clause() -> *mut Clause {
     *DECISION_REASON_CLAUSE
-        .get_or_init(|| Box::into_raw(Box::new(Clause::new(0, false, 0, Vec::new()))) as usize)
+        .get_or_init(|| Clause::new_alloc(0, false, 0, &Vec::new()) as usize)
         as *mut Clause
 }
 
 pub fn external_reason_clause() -> *mut Clause {
     *EXTERNAL_REASON_CLAUSE
-        .get_or_init(|| Box::into_raw(Box::new(Clause::new(0, false, 0, Vec::new()))) as usize)
+        .get_or_init(|| Clause::new_alloc(0, false, 0, &Vec::new()) as usize)
         as *mut Clause
 }
 // Donald Knuth's reluctant doubling sequence ('Reluctant' in
@@ -519,7 +519,7 @@ impl Internal {
     /// allocation of a clause and during connecting back all watches after
     /// preprocessing ('watch_clause' in C++).
     pub fn watch_clause(&mut self, c: *mut Clause) {
-        let lits = unsafe { std::slice::from_raw_parts((*c).literals.as_ptr(), (*c).size as usize) };
+        let lits = unsafe { std::slice::from_raw_parts((*c).lits().as_ptr(), (*c).size as usize) };
         let (l0, l1) = (lits[0], lits[1]);
         self.watch_literal(l0, l1, c);
         self.watch_literal(l1, l0, c);
@@ -1065,7 +1065,7 @@ impl Internal {
                 if unsafe { (*c).garbage } {
                     continue;
                 }
-                for lit in unsafe { (*c).literals.clone() } {
+                for lit in unsafe { (*c).lits().to_vec() } {
                     let f = self.flags(lit);
                     assert!(f.active() || f.fixed() || f.eliminated());
                 }
@@ -1674,7 +1674,7 @@ impl Internal {
                     (*c).id,
                     (*c).redundant,
                     (*c).garbage,
-                    (*c).literals.clone(),
+                    (*c).lits().to_vec(),
                 )
             };
             if id > clause_id_before && redundant && !garbage && lits.len() >= 2 {

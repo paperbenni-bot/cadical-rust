@@ -51,7 +51,7 @@ impl Internal {
     ) -> i32 {
         assert!(!unsafe { (*c).garbage });
         let mut second: i32 = 0;
-        let lits = unsafe { (*c).literals.clone() };
+        let lits = unsafe { (*c).lits().to_vec() };
         for &lit in lits.iter() {
             if lit == first {
                 continue;
@@ -95,7 +95,7 @@ impl Internal {
             return 0;
         }
         let mut second: i32 = 0;
-        let lits = unsafe { (*c).literals.clone() };
+        let lits = unsafe { (*c).lits().to_vec() };
         for &lit in lits.iter() {
             if lit == first {
                 continue;
@@ -183,7 +183,7 @@ impl Internal {
                 if self.lrat {
                     let d = self.find_binary_clause(first, -second);
                     assert!(!d.is_null());
-                    let dlits = unsafe { (*d).literals.clone() };
+                    let dlits = unsafe { (*d).lits().to_vec() };
                     for &lit in dlits.iter() {
                         if lit == first || lit == -second {
                             continue;
@@ -197,7 +197,7 @@ impl Internal {
                         let id = self.unit_id(-lit);
                         self.lrat_chain.push(id);
                     }
-                    let clits = unsafe { (*c).literals.clone() };
+                    let clits = unsafe { (*c).lits().to_vec() };
                     for &lit in clits.iter() {
                         if lit == first || lit == second {
                             continue;
@@ -289,7 +289,7 @@ impl Internal {
                     if self.lrat {
                         let d = self.find_binary_clause(pivot, second);
                         assert!(!d.is_null());
-                        let dlits = unsafe { (*d).literals.clone() };
+                        let dlits = unsafe { (*d).lits().to_vec() };
                         for &lit in dlits.iter() {
                             if lit == pivot || lit == second {
                                 continue;
@@ -303,7 +303,7 @@ impl Internal {
                             let id = self.unit_id(-lit);
                             self.lrat_chain.push(id);
                         }
-                        let clits = unsafe { (*c).literals.clone() };
+                        let clits = unsafe { (*c).lits().to_vec() };
                         for &lit in clits.iter() {
                             if lit == -pivot || lit == second {
                                 continue;
@@ -408,7 +408,7 @@ impl Internal {
                 let mut arity: u32 = 0;
                 let mut satisfied: i32 = 0;
 
-                let clits = unsafe { (*c).literals.clone() };
+                let clits = unsafe { (*c).lits().to_vec() };
                 for &lit in clits.iter() {
                     if lit == -pivot {
                         continue;
@@ -517,7 +517,7 @@ impl Internal {
         *a = 0;
         *b = 0;
         *c = 0;
-        let lits = unsafe { (*d).literals.clone() };
+        let lits = unsafe { (*d).lits().to_vec() };
         for &lit in lits.iter() {
             if self.val(lit) != 0 {
                 continue;
@@ -543,7 +543,7 @@ impl Internal {
             return false;
         }
         let mut found = 0;
-        let lits = unsafe { (*d).literals.clone() };
+        let lits = unsafe { (*d).lits().to_vec() };
         for &lit in lits.iter() {
             if self.val(lit) != 0 {
                 continue;
@@ -676,7 +676,7 @@ impl Internal {
             return false;
         }
         l.clear();
-        let lits = unsafe { (*c).literals.clone() };
+        let lits = unsafe { (*c).lits().to_vec() };
         for &lit in lits.iter() {
             let tmp = self.val(lit);
             if tmp < 0 {
@@ -702,7 +702,7 @@ impl Internal {
             return false;
         }
         let mut found = 0;
-        let clits = unsafe { (*c).literals.clone() };
+        let clits = unsafe { (*c).lits().to_vec() };
         for &lit in clits.iter() {
             let tmp = self.val(lit);
             if tmp < 0 {
@@ -918,12 +918,12 @@ mod tests {
     }
 
     fn new_clause(literals: Vec<i32>) -> *mut Clause {
-        Box::into_raw(Box::new(Clause::new(0, false, 0, literals)))
+        Clause::new_alloc(0, false, 0, &literals)
     }
 
     /// Add a clause to the occurrence lists of all its literals.
     fn add_clause(internal: &mut Internal, c: *mut Clause) {
-        let lits = unsafe { (*c).literals.clone() };
+        let lits = unsafe { (*c).lits().to_vec() };
         for lit in lits {
             internal.occs(lit).push(c);
         }
@@ -960,9 +960,9 @@ mod tests {
         );
 
         unsafe {
-            drop(Box::from_raw(binary));
-            drop(Box::from_raw(ternary));
-            drop(Box::from_raw(falsified));
+            crate::clause::Clause::free_alloc(binary);
+            crate::clause::Clause::free_alloc(ternary);
+            crate::clause::Clause::free_alloc(falsified);
         }
     }
 
@@ -977,7 +977,7 @@ mod tests {
         unsafe { (*binary).garbage = true };
         assert_eq!(internal.second_literal_in_binary_clause_lrat(binary, 1), 0);
 
-        unsafe { drop(Box::from_raw(binary)) };
+        unsafe { crate::clause::Clause::free_alloc(binary) };
     }
 
     #[test]
@@ -996,8 +996,8 @@ mod tests {
         assert!(internal.find_binary_clause(1, 4).is_null());
 
         unsafe {
-            drop(Box::from_raw(c1));
-            drop(Box::from_raw(c2));
+            crate::clause::Clause::free_alloc(c1);
+            crate::clause::Clause::free_alloc(c2);
         }
     }
 
@@ -1022,8 +1022,8 @@ mod tests {
         assert_eq!(internal.marked_lit(3), 0);
 
         unsafe {
-            drop(Box::from_raw(c1));
-            drop(Box::from_raw(c2));
+            crate::clause::Clause::free_alloc(c1);
+            crate::clause::Clause::free_alloc(c2);
         }
     }
 
@@ -1053,8 +1053,8 @@ mod tests {
         assert!(!unsafe { (*c2).gate });
 
         unsafe {
-            drop(Box::from_raw(c1));
-            drop(Box::from_raw(c2));
+            crate::clause::Clause::free_alloc(c1);
+            crate::clause::Clause::free_alloc(c2);
         }
     }
 
@@ -1082,9 +1082,9 @@ mod tests {
         assert_eq!(eliminator.gatetype, GateType::And as i32);
 
         unsafe {
-            drop(Box::from_raw(c1));
-            drop(Box::from_raw(c2));
-            drop(Box::from_raw(c3));
+            crate::clause::Clause::free_alloc(c1);
+            crate::clause::Clause::free_alloc(c2);
+            crate::clause::Clause::free_alloc(c3);
         }
     }
 
@@ -1106,8 +1106,8 @@ mod tests {
         assert!(!internal.match_ternary_clause(assigned, 1, 2, 3));
 
         unsafe {
-            drop(Box::from_raw(c));
-            drop(Box::from_raw(assigned));
+            crate::clause::Clause::free_alloc(c);
+            crate::clause::Clause::free_alloc(assigned);
         }
     }
 
@@ -1122,7 +1122,7 @@ mod tests {
         assert_eq!(internal.find_ternary_clause(3, 2, 1), c);
         assert!(internal.find_ternary_clause(1, 2, 4).is_null());
 
-        unsafe { drop(Box::from_raw(c)) };
+        unsafe { crate::clause::Clause::free_alloc(c) };
     }
 
     #[test]
@@ -1154,9 +1154,9 @@ mod tests {
         assert!(lits.is_empty());
 
         unsafe {
-            drop(Box::from_raw(c));
-            drop(Box::from_raw(falsified));
-            drop(Box::from_raw(satisfied));
+            crate::clause::Clause::free_alloc(c);
+            crate::clause::Clause::free_alloc(falsified);
+            crate::clause::Clause::free_alloc(satisfied);
         }
     }
 
@@ -1174,8 +1174,8 @@ mod tests {
         assert!(internal.find_clause(&vec![1, 4]).is_null());
 
         unsafe {
-            drop(Box::from_raw(c1));
-            drop(Box::from_raw(c2));
+            crate::clause::Clause::free_alloc(c1);
+            crate::clause::Clause::free_alloc(c2);
         }
     }
 
@@ -1206,10 +1206,10 @@ mod tests {
         }
 
         unsafe {
-            drop(Box::from_raw(c1));
-            drop(Box::from_raw(c2));
-            drop(Box::from_raw(c3));
-            drop(Box::from_raw(c4));
+            crate::clause::Clause::free_alloc(c1);
+            crate::clause::Clause::free_alloc(c2);
+            crate::clause::Clause::free_alloc(c3);
+            crate::clause::Clause::free_alloc(c4);
         }
     }
 
@@ -1238,10 +1238,10 @@ mod tests {
         }
 
         unsafe {
-            drop(Box::from_raw(di));
-            drop(Box::from_raw(dj));
-            drop(Box::from_raw(d1));
-            drop(Box::from_raw(d2));
+            crate::clause::Clause::free_alloc(di);
+            crate::clause::Clause::free_alloc(dj);
+            crate::clause::Clause::free_alloc(d1);
+            crate::clause::Clause::free_alloc(d2);
         }
     }
 }

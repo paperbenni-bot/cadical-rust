@@ -67,7 +67,7 @@ impl Internal {
         // is the reason of exactly its one implied literal, 'lit',
         // which is skipped), and nothing here shrinks clauses.
         let (lits_ptr, lits_len) = unsafe {
-            let lits = &(*reason).literals;
+            let lits = (*reason).lits();
             (lits.as_ptr(), lits.len())
         };
         for i in 0..lits_len {
@@ -206,7 +206,7 @@ impl Internal {
             // or shrunk while walking the reason graph (proof-
             // critical ids below are read from the clause itself).
             let (lits_ptr, lits_len) = unsafe {
-                let lits = &(*reason).literals;
+                let lits = (*reason).lits();
                 (lits.as_ptr(), lits.len())
             };
             crate::LOG!(

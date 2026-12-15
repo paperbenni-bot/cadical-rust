@@ -17,7 +17,7 @@ impl Internal {
         let mut best: i32 = 0;
         let mut satisfied: bool = false;
         assert!(self.mini_chain.is_empty());
-        let c_lits: Vec<i32> = unsafe { (*c).literals.clone() };
+        let c_lits: Vec<i32> = unsafe { (*c).lits().to_vec() };
         for &lit in &c_lits {
             let tmp = self.val(lit);
             if tmp > 0 {
@@ -56,7 +56,7 @@ impl Internal {
                 let mut negated: i32 = 0;
                 let mut found: usize = 0;
                 let mut satisfied_d: bool = false;
-                let d_lits: Vec<i32> = unsafe { (*d).literals.clone() };
+                let d_lits: Vec<i32> = unsafe { (*d).lits().to_vec() };
                 for &lit in &d_lits {
                     let tmp = self.val(lit);
                     if tmp > 0 {

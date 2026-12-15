@@ -237,7 +237,7 @@ impl Internal {
         // loop makes no call that mutates (or shrinks) the clause, it
         // only reads variable levels and writes 'gtab'.
         let (lits_ptr, lits_len) = unsafe {
-            let lits = &(*c).literals;
+            let lits = (*c).lits();
             (lits.as_ptr(), lits.len())
         };
         for i in 0..lits_len {
@@ -403,7 +403,7 @@ impl Internal {
         // different from this one, since a clause is the reason of
         // exactly its one implied literal ('lit', which is skipped).
         let (lits_ptr, lits_len) = unsafe {
-            let lits = &(*reason).literals;
+            let lits = (*reason).lits();
             (lits.as_ptr(), lits.len())
         };
         if self.lrat {
@@ -468,7 +468,7 @@ impl Internal {
         // shrink any clause, and the recursion walks the reason of
         // 'other' (a different implied literal), not this clause.
         let (lits_ptr, lits_len) = unsafe {
-            let lits = &(*reason).literals;
+            let lits = (*reason).lits();
             (lits.as_ptr(), lits.len())
         };
         for i in 0..lits_len {
@@ -665,7 +665,7 @@ impl Internal {
         // Snapshot ptr+len instead of cloning: the loop only reads
         // variable levels, so the conflict cannot be shrunk here.
         let (lits_ptr, lits_len) = unsafe {
-            let lits = &(*conflict).literals;
+            let lits = (*conflict).lits();
             (lits.as_ptr(), lits.len())
         };
         for i in 0..lits_len {
@@ -702,7 +702,7 @@ impl Internal {
         // mutates the conflict in place) starts only after it ends,
         // and re-reads the literals through its own raw pointer.
         let (lits_ptr, lits_len) = unsafe {
-            let lits = &(*conflict).literals;
+            let lits = (*conflict).lits();
             (lits.as_ptr(), lits.len())
         };
         for i in 0..lits_len {
@@ -723,7 +723,7 @@ impl Internal {
         crate::LOG!(conflict, "{} literals on actual conflict level {}", count, res);
 
         let size = unsafe { (*conflict).size } as usize;
-        let lits: *mut i32 = unsafe { (*conflict).literals.as_mut_ptr() };
+        let lits: *mut i32 = unsafe { (*conflict).lits_mut().as_mut_ptr() };
 
         // Move the two highest level literals to the front.
         //
@@ -936,7 +936,7 @@ impl Internal {
             // below runs only after it has finished (it does not
             // shrink literal lists in any case).
             let (d_ptr, d_len) = unsafe {
-                let lits = &(*d).literals;
+                let lits = (*d).lits();
                 (lits.as_ptr(), lits.len())
             };
             let mut needed = unsafe { (*c).size };
@@ -970,7 +970,7 @@ impl Internal {
         let mut sorted: Vec<i32> = Vec::with_capacity(unsafe { (*new_conflict).size } as usize);
         self.stats.otfs_strengthened += 1;
 
-        let lits: *mut i32 = unsafe { (*new_conflict).literals.as_mut_ptr() };
+        let lits: *mut i32 = unsafe { (*new_conflict).lits_mut().as_mut_ptr() };
 
         assert!(unsafe { *lits == uip || *lits.add(1) == uip });
         let other_init = unsafe { *lits } ^ unsafe { *lits.add(1) } ^ uip;
@@ -1220,7 +1220,7 @@ impl Internal {
             // only reads levels.  'learn_unit_clause' /
             // 'mark_garbage(reason)' below run after it finishes.
             let (lits_ptr, lits_len) = unsafe {
-                let lits = &(*reason).literals;
+                let lits = (*reason).lits();
                 (lits.as_ptr(), lits.len())
             };
             for i in 0..lits_len {
@@ -1420,7 +1420,7 @@ impl Internal {
                 // the only later use, 'other'); no pointer into the
                 // clause is held across the call.
                 let (first, second) = unsafe {
-                    let lits = &(*reason).literals;
+                    let lits = (*reason).lits();
                     (*lits.as_ptr(), *lits.as_ptr().add(1))
                 };
                 let other = first ^ second ^ uip;
@@ -1820,7 +1820,7 @@ mod tests {
     }
 
     fn redundant_clause(id: i64, glue: i32, literals: Vec<i32>) -> *mut Clause {
-        Box::into_raw(Box::new(Clause::new(id, true, glue, literals)))
+        Clause::new_alloc(id, true, glue, &literals)
     }
 
     #[test]
@@ -1833,7 +1833,7 @@ mod tests {
         internal.otfs_strengthen_clause(c, 3, 2, &vec![1, 2, 3]);
         assert_eq!(unsafe { (*c).size }, 2);
         assert!(internal.new_binary_since_dedup);
-        unsafe { drop(Box::from_raw(c)) };
+        unsafe { crate::clause::Clause::free_alloc(c) };
     }
 
     #[test]
@@ -1844,6 +1844,6 @@ mod tests {
         internal.otfs_strengthen_clause(c, 4, 3, &vec![1, 2, 3, 4]);
         assert_eq!(unsafe { (*c).size }, 3);
         assert!(!internal.new_binary_since_dedup);
-        unsafe { drop(Box::from_raw(c)) };
+        unsafe { crate::clause::Clause::free_alloc(c) };
     }
 }
