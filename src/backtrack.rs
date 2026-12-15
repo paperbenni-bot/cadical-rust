@@ -69,9 +69,13 @@ impl Internal {
             }
         }
 
+        // Upstream (legacy/src/backtrack.cpp:62-71) saves the phases of
+        // the assigned trail literals below the current level via
+        // 'save_assigned_phases' (legacy/src/phases.cpp:14-23), not the
+        // 'saved' phases via 'copy_phases'.
         if self.no_conflict_until > self.target_assigned {
             let mut target = std::mem::take(&mut self.phases.target);
-            self.copy_phases(&mut target);
+            self.save_assigned_phases(&mut target);
             self.phases.target = target;
             self.target_assigned = self.no_conflict_until;
             crate::LOG!("new target trail level {}", self.target_assigned);
@@ -79,7 +83,7 @@ impl Internal {
 
         if self.no_conflict_until > self.best_assigned {
             let mut best = std::mem::take(&mut self.phases.best);
-            self.copy_phases(&mut best);
+            self.save_assigned_phases(&mut best);
             self.phases.best = best;
             self.best_assigned = self.no_conflict_until;
             crate::LOG!("new best trail level {}", self.best_assigned);
@@ -230,5 +234,64 @@ impl Internal {
             self.notify_assignments();
         }
         self.level = new_level;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::var::Var;
+
+    /// Minimal 'Internal' setup (as in the 'condition.rs' tests).
+    fn new_internal(max_var: i32) -> Internal {
+        let mut internal = Internal::default();
+        let nvars = (max_var + 1) as usize;
+        internal.max_var = max_var;
+        let vals = vec![0i8; 2 * nvars].into_boxed_slice();
+        internal.vals = unsafe { (Box::into_raw(vals) as *mut i8).offset(nvars as isize) };
+        internal.vtab = vec![Var::default(); nvars];
+        internal.phases.best = vec![0i8; nvars];
+        internal.phases.forced = vec![0i8; nvars];
+        internal.phases.prev = vec![0i8; nvars];
+        internal.phases.saved = vec![0i8; nvars];
+        internal.phases.target = vec![0i8; nvars];
+        internal.opts.quiet = 1;
+        internal.opts.rephase = 1;
+        internal
+    }
+
+    fn assign(internal: &mut Internal, lit: i32, level: i32) {
+        internal.set_val(lit, 1);
+        internal.var_mut(lit).level = level;
+        internal.trail.push(lit);
+    }
+
+    /// 'update_target_and_best' must save the assigned trail phases
+    /// below the current level (upstream 'save_assigned_phases',
+    /// legacy/src/backtrack.cpp:62-71 and legacy/src/phases.cpp:14-23),
+    /// not copy the 'saved' phases for all variables.
+    #[test]
+    fn update_target_and_best_saves_assigned_phases() {
+        let mut internal = new_internal(4);
+        internal.phases.saved = vec![0, -1, 1, -1, 1];
+        assign(&mut internal, 1, 0);
+        assign(&mut internal, -2, 1);
+        assign(&mut internal, 3, 2);
+        internal.level = 2;
+        internal.no_conflict_until = 2;
+
+        internal.update_target_and_best();
+        assert_eq!(internal.phases.target, vec![0, 1, -1, 0, 0]);
+        assert_eq!(internal.phases.best, vec![0, 1, -1, 0, 0]);
+        assert_eq!(internal.target_assigned, 2);
+        assert_eq!(internal.best_assigned, 2);
+
+        // A later call whose conflict-free trail prefix is not longer
+        // must not overwrite the saved target/best phases.
+        internal.set_val(1, -1);
+        internal.no_conflict_until = 1;
+        internal.update_target_and_best();
+        assert_eq!(internal.phases.target, vec![0, 1, -1, 0, 0]);
+        assert_eq!(internal.phases.best, vec![0, 1, -1, 0, 0]);
     }
 }
