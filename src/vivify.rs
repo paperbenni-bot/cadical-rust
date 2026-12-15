@@ -577,8 +577,8 @@ impl Internal {
                         j += 1;
                         i += 1;
                     }
+                    ws.truncate(j);
                 }
-                ws.truncate(j);
                 self.wtab[widx] = ws;
             } else {
                 break;

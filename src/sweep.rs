@@ -1204,8 +1204,9 @@ impl Internal {
             }
         }
 
-        // TODO: external->push_binary_clause_on_extension (id, lit, other);
-        // The Rust port does not have the 'External' solver state yet.
+        if self.external != 0 {
+            self.push_binary_clause_on_extension(id, lit, other);
+        }
 
         // TODO: tracer->notify_equivalence (elit, -eother);
         // The Rust port does not have a common tracer base object yet.

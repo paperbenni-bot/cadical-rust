@@ -72,11 +72,13 @@
 //    tracked clauses, and 'copy' uses 'Solver::copy'.
 //  * Model checking is always on in the executor (C++ relies on the
 //    solver's internal 'check' option for this).  Replaying
-//    test/trace/reg*.trace through this port passes 74 of 79 traces;
-//    reg0048, reg0052, reg0056, reg0058 and reg0060 currently fail the
-//    model check ('solve' returns SAT with a model falsifying a tracked
-//    clause), which indicates model-extension bugs in the Rust solver
-//    for those elimination configurations, not parser/executor errors.
+//    test/trace/reg*.trace through this port passes all 79 traces
+//    (reg0048, reg0052, reg0056, reg0058 and reg0060 used to fail the
+//    model check: a watch-list truncation bug in 'propagate' on
+//    conflict breaks, and missing extension-stack pushes for clauses
+//    weakened by elimination/decomposition/sweeping/blocking; both
+//    are fixed, see the regression tests in 'solver.rs' and
+//    'test_replay_reg_traces_model_check' below).
 //  * Signal handling (Ctrl-C) is not ported.
 //  * 'Mobical::die' exits the process in C++; here errors are reported
 //    on stderr and 'main' returns 1 ('--help'/'--version'/'--build'
@@ -5480,6 +5482,54 @@ mod tests {
         m.quiet = true;
         m.summary = 0;
         m
+    }
+
+    #[test]
+    fn test_replay_reg_traces_model_check() {
+        // Regression test: these mobical regression traces used to
+        // fail the model check (a SAT solve whose model falsified a
+        // tracked clause).  Root causes were a watch-list truncation
+        // bug in 'propagate' on conflict breaks (reg0048) and
+        // missing extension-stack pushes for clauses weakened by
+        // elimination/decomposition/sweeping/blocking (the others);
+        // see 'test_propagate_conflict_keeps_remaining_watches' and
+        // 'test_elim_extension_assigns_eliminated_variable' in
+        // 'solver.rs'.
+        for name in ["reg0048", "reg0052", "reg0056", "reg0058", "reg0060"] {
+            // Locate the trace file: 'scripts/test-rust.sh' runs the
+            // tests in a temporary copy of the crate (with
+            // 'CADICAL_ROOT' pointing at this repository), while a
+            // plain 'cargo test' runs in the repository root.
+            let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+            if let Ok(root) = std::env::var("CADICAL_ROOT") {
+                candidates.push(std::path::PathBuf::from(root).join(format!("test/trace/{}.trace", name)));
+            }
+            candidates.push(std::path::PathBuf::from(format!("test/trace/{}.trace", name)));
+            if let Ok(exe) = std::env::current_exe() {
+                let mut dir = exe.parent().map(|p| p.to_path_buf());
+                for _ in 0..6 {
+                    match dir {
+                        Some(ref d) => {
+                            candidates.push(d.join(format!("test/trace/{}.trace", name)));
+                            dir = d.parent().map(|p| p.to_path_buf());
+                        }
+                        None => break,
+                    }
+                }
+            }
+            let path = candidates
+                .iter()
+                .find(|p| p.is_file())
+                .unwrap_or_else(|| panic!("trace file for {} not found in {:?}", name, candidates));
+            let text = std::fs::read_to_string(path)
+                .unwrap_or_else(|e| panic!("reading {}: {}", path.display(), e));
+            let mut mob = quiet_mobical();
+            let mut trace = parse_trace_str(&text, &mut mob)
+                .unwrap_or_else(|e| panic!("parsing {}.trace: {}", name, e));
+            mob.executed_traces += 1;
+            let code = trace.execute(&mut mob);
+            assert_eq!(code, 0, "{} failed: {:?}", name, mob.failure_message);
+        }
     }
 
     #[test]

@@ -11,10 +11,12 @@
 //    'block' saves the mode bits it replaces (pause 'Search', enter
 //    'Block' and 'Simplify') and restores them afterwards, like the
 //    C++ RAII mode contexts (see 'backbone.rs').
-//  * 'external->push_clause_on_extension (lit, c)': the 'External'
-//    extension stack is not ported yet ('external' is an opaque
-//    'usize', 0 = none); guarded by 'external != 0' TODOs, exactly as
-//    in 'elim.rs'.  Proof weakening uses 'weaken_minus_clause'.
+//  * 'external->push_clause_on_extension (lit, c)' is implemented
+//    in 'extend.rs' (new-format extension stacks), guarded by
+//    'external != 0' as in 'elim.rs' (the 'External' state is
+//    allocated by 'Solver::new'; internal-only uses with a default
+//    'Internal' have no external mapping to reconstruct and skip
+//    the pushes).  Proof weakening uses 'weaken_minus_clause'.
 //  * Stats fields use the post-3.1.0 flattened names
 //    ('blocked_resolutions', 'blocked_candidates',
 //    'blocked_pure_clauses', 'blocked_pure_literals',
@@ -531,9 +533,7 @@ impl Internal {
                 unsafe { (*proof).weaken_minus_clause(c) };
             }
             if self.external != 0 {
-                // TODO: external->push_clause_on_extension (lit, c)
-                // (the 'External' extension stack is not ported yet;
-                // see the same TODO in 'elim.rs').
+                self.push_clause_on_extension(lit, c);
             }
             self.stats.blocked_pure_clauses += 1;
             self.mark_garbage(c);
@@ -662,7 +662,7 @@ impl Internal {
                 unsafe { (*proof).weaken_minus_clause(c) };
             }
             if self.external != 0 {
-                // TODO: external->push_clause_on_extension (lit, c)
+                self.push_clause_on_extension(lit, c);
             }
             blocker.reschedule.push(c);
             self.mark_garbage(c);
@@ -920,7 +920,7 @@ impl Internal {
                 unsafe { (*proof).weaken_minus_clause(c) };
             }
             if self.external != 0 {
-                // TODO: external->push_clause_on_extension (lit, c)
+                self.push_clause_on_extension(lit, c);
             }
             blocker.reschedule.push(c);
             self.mark_garbage(c);

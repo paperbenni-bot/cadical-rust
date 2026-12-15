@@ -127,7 +127,20 @@ impl Internal {
         }
     }
 
-    pub fn finish_added_clause_with_id(&mut self, _id: i64, _restore: bool) {
+    pub fn finish_added_clause_with_id(&mut self, id: i64, restore: bool) {
+        // 'Internal::finish_added_clause_with_id' in legacy: print the
+        // external clause to the proof (if any), add the clause from
+        // 'original' to the clause database, and clear 'original'.
+        // The clause-adding part is the solver layer's
+        // 'solver_add_new_original_clause' (see 'solver.rs').
+        if self.proof != 0 {
+            let eclause = self.eclause.clone();
+            let proof = self.proof as *mut crate::proof::Proof;
+            unsafe {
+                (*proof).add_external_original_clause(id, false, &eclause, restore);
+            }
+        }
+        crate::solver::solver_add_new_original_clause(self, id);
         self.original.clear();
     }
 
@@ -156,6 +169,27 @@ impl Internal {
                 }
             }
             let ilit = self.internalize(elit);
+            // 'External::internalize' in legacy reactivates eliminated
+            // (or substituted/pure) variables and declares unused ones
+            // eagerly; mirror that here so restored clauses can be
+            // propagated on reactivated variables.  Guarded by the
+            // flags-table size for the best-effort allocation branch
+            // of 'internalize' above (used by factor's new variables,
+            // which are enlarged separately there).
+            {
+                let idx = ilit.unsigned_abs() as i32;
+                if (idx as usize) < self.ftab.len() {
+                    let status = self.flags(ilit).status;
+                    if status == crate::flags::Flags::UNUSED {
+                        crate::solver::solver_declare_variable(self, idx);
+                    } else if status != crate::flags::Flags::DECLARED
+                        && status != crate::flags::Flags::ACTIVE
+                        && status != crate::flags::Flags::FIXED
+                    {
+                        crate::solver::solver_reactivate(self, ilit);
+                    }
+                }
+            }
             self.add_original_lit(ilit);
             self.stats.restored_literals += 1;
         }
@@ -172,6 +206,94 @@ impl Internal {
         self.stats.restored_clauses += 1;
     }
 
+    /// Restore clauses recorded on the new-format extension stacks
+    /// ('External::restore' / 'restore_cube_stack' in legacy
+    /// 'restore.cpp'): entries whose witness literal is tainted
+    /// (or all entries under 'restoreall') are restored as original
+    /// clauses and removed from the stacks; the kept records are
+    /// compacted into fresh stacks (instead of the legacy
+    /// fragmentation/defragmentation scheme).  The 'tainted' marks
+    /// are left in place for the flat-stack processing in
+    /// 'restore_clauses' below and cleared there.
+    fn restore_new_format_stacks(&mut self) {
+        if self.external == 0 {
+            return;
+        }
+        let entries = self.ext_witness_data().clone();
+        if entries.is_empty() {
+            return;
+        }
+        let clause_data = self.ext_clause_data().clone();
+        let mut new_clause_data: Vec<i32> = Vec::new();
+        let mut new_entries: Vec<crate::extend::WitnessEntry> = Vec::new();
+        for entry in entries.iter() {
+            let idx = entry.idx as usize;
+            if entry.ewit == 0 {
+                // Witness cube stack.
+                assert!(entry.blit == 0);
+                let mut q = idx;
+                let mut cube: Vec<i32> = Vec::new();
+                while clause_data[q] != 0 {
+                    cube.push(clause_data[q]);
+                    q += 1;
+                }
+                q += 1; // Skip the cube terminator.
+                let mut records: Vec<(i64, Vec<i32>)> = Vec::new();
+                while clause_data[q] != 0 {
+                    let (_embedded, id_long, other_size) =
+                        crate::extend::decode_size_field(clause_data[q]);
+                    let id = crate::extend::decode_id(&clause_data, q, id_long);
+                    let lit_start = q + if id_long { 3 } else { 2 };
+                    let lit_end = lit_start + other_size as usize;
+                    records.push((id, clause_data[lit_start..lit_end].to_vec()));
+                    q = lit_end;
+                }
+                q += 1; // Include the final terminator.
+                let restore_needed = self.opts.restoreall != 0
+                    || cube.iter().any(|&ewit| marked_ext(&self.tainted, -ewit));
+                if restore_needed {
+                    for (id, lits) in records.iter() {
+                        self.restore_clause(lits, *id);
+                    }
+                } else {
+                    let new_idx = new_clause_data.len() as u64;
+                    new_clause_data.extend_from_slice(&clause_data[idx..q]);
+                    new_entries.push(crate::extend::WitnessEntry {
+                        ewit: 0,
+                        blit: 0,
+                        idx: new_idx,
+                    });
+                }
+                continue;
+            }
+            let ewit = entry.ewit;
+            let blit = entry.blit;
+            let (_embedded, id_long, other_size) =
+                crate::extend::decode_size_field(clause_data[idx]);
+            let id = crate::extend::decode_id(&clause_data, idx, id_long);
+            let lit_start = idx + if id_long { 3 } else { 2 };
+            let lit_end = lit_start + other_size as usize;
+            let record_size = lit_end - idx;
+            if self.opts.restoreall != 0 || marked_ext(&self.tainted, -ewit) {
+                let mut clause: Vec<i32> = clause_data[lit_start..lit_end].to_vec();
+                if blit != 0 {
+                    clause.push(blit);
+                }
+                clause.push(ewit);
+                self.restore_clause(&clause, id);
+            } else {
+                let new_idx = new_clause_data.len() as u64;
+                new_clause_data.extend_from_slice(&clause_data[idx..idx + record_size]);
+                new_entries.push(crate::extend::WitnessEntry {
+                    ewit,
+                    blit,
+                    idx: new_idx,
+                });
+            }
+        }
+        self.ext_replace_stacks(new_clause_data, new_entries);
+    }
+
     pub fn restore_clauses(&mut self) -> i32 {
         assert!(self.opts.restoreall != 0 || !self.tainted.is_empty());
 
@@ -181,6 +303,11 @@ impl Internal {
         if self.opts.restoreall != 0 && self.tainted.is_empty() {
             crate::PHASE!("restore", self.stats.restorations, "forced to restore all clauses");
         }
+
+        // New-format extension stacks first (legacy 'External::restore');
+        // the flat 'extension' stack below is retained for the
+        // cover/condition pushers in this port (see 'extend.rs').
+        self.restore_new_format_stacks();
 
         let initial_len = self.extension.len();
         let mut p = 0usize;
@@ -278,8 +405,24 @@ impl Internal {
         self.tainted.clear();
         util::shrink_vector(&mut self.tainted);
 
-        // Recompute witness bits.
+        // Recompute witness bits from the kept records on both the
+        // new-format stacks and the flat 'extension' stack.
         self.witness.clear();
+        if self.external != 0 {
+            let entries = self.ext_witness_data().clone();
+            let clause_data = self.ext_clause_data().clone();
+            for entry in entries.iter() {
+                if entry.ewit != 0 {
+                    mark_ext(&mut self.witness, entry.ewit);
+                } else {
+                    let mut q = entry.idx as usize;
+                    while q < clause_data.len() && clause_data[q] != 0 {
+                        mark_ext(&mut self.witness, clause_data[q]);
+                        q += 1;
+                    }
+                }
+            }
+        }
         let ext_len = self.extension.len();
         let mut p = ext_len;
         while p != 0 {

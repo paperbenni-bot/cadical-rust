@@ -98,6 +98,9 @@ impl Eliminator {
         if c.is_null() {
             return;
         }
+        if !self.internal.is_null() && unsafe { (*self.internal).opts.elimbackward == 0 } {
+            return;
+        }
         unsafe {
             if (*c).enqueued {
                 return;
@@ -856,9 +859,7 @@ impl Internal {
                     *deleted_binary_clause = true;
                 }
                 if self.external != 0 {
-                    // TODO: external->push_clause_on_extension_stack (c, pivot)
-                    // (the 'External' extension stack is not ported yet;
-                    // see the same TODO in 'decompose.rs').
+                    self.push_clause_on_extension(pivot, c);
                 }
                 pushed += 1;
             }
@@ -884,7 +885,7 @@ impl Internal {
                     *deleted_binary_clause = true;
                 }
                 if self.external != 0 {
-                    // TODO: external->push_clause_on_extension_stack (d, -pivot)
+                    self.push_clause_on_extension(-pivot, d);
                 }
                 pushed += 1;
             }

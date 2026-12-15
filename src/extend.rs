@@ -77,8 +77,9 @@
 //    caller is expected to use one format. The old-named
 //    'push_clause_on_extension_stack', 'push_binary_clause_on_extension_stack'
 //    and 'push_external_clause_and_witness_on_extension_stack' wrappers
-//    delegate to the new-format implementations (and therefore do not
-//    append to the flat 'extension' stack that 'restore.rs' reads).
+//    delegate to the new-format implementations.  'restore.rs'
+//    processes the new-format stacks first (legacy 'restore.cpp')
+//    and then the flat 'extension' stack.
 //  * Private copies of helpers which are not (yet) provided canonically
 //    elsewhere are kept in this file with an 'extend_' prefix: the
 //    external-literal marking helpers 'extend_marked'/'extend_mark'
@@ -105,7 +106,7 @@ const EMBEDDED: u32 = 1u32 << 30;
 const ID_LONG: u32 = 1u32 << 29;
 const SIZE_MASK: u32 = (1u32 << 29) - 1;
 
-fn decode_size_field(size_field: i32) -> (bool, bool, u32) {
+pub(crate) fn decode_size_field(size_field: i32) -> (bool, bool, u32) {
     // In the binary clause case size can be zero but then we have the witness
     // implicit and have set the corresponding bit.
     assert!(size_field != 0);
@@ -123,7 +124,7 @@ fn decode_size_field(size_field: i32) -> (bool, bool, u32) {
     (wit_embedded, id_long, other_lits_size)
 }
 
-fn decode_id(clause_data: &[i32], p: usize, id_long: bool) -> i64 {
+pub(crate) fn decode_id(clause_data: &[i32], p: usize, id_long: bool) -> i64 {
     if !id_long {
         clause_data[p + 1] as u32 as i64
     } else {
@@ -251,6 +252,17 @@ impl Internal {
     /// The external (extended) assignment (see the header comment).
     pub fn ext_vals(&mut self) -> &mut Vec<bool> {
         &mut self.ensure_extend_state().vals
+    }
+
+    /// Replace the new-format extension stacks (used by
+    /// 'restore.rs' after restoring some records: the kept records
+    /// are compacted into fresh stacks, cf. the fragmentation /
+    /// defragmentation in legacy 'restore.cpp').
+    pub fn ext_replace_stacks(&mut self, clause_data: Vec<i32>, witness_data: Vec<WitnessEntry>) {
+        let st = self.ensure_extend_state();
+        st.clause_data = clause_data;
+        st.witness_data = witness_data;
+        st.fragmented_clause_data = 0;
     }
 
     /// Clear the new-format extension stacks (the flat 'extension'

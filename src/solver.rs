@@ -292,7 +292,7 @@ fn solver_enlarge_tables(internal: &mut Internal, new_max_var: i32) {
 
 /// ('Internal::declare_variable' in legacy/src/internal.cpp, with the
 /// eager activation described in the header comment.)
-fn solver_declare_variable(internal: &mut Internal, ilit: i32) {
+pub(crate) fn solver_declare_variable(internal: &mut Internal, ilit: i32) {
     assert!(ilit != 0 && ilit != i32::MIN);
     let idx = ilit.unsigned_abs() as i32;
     solver_enlarge_tables(internal, idx);
@@ -316,7 +316,7 @@ fn solver_declare_variable(internal: &mut Internal, ilit: i32) {
 }
 
 /// ('Internal::reactivate' in legacy/src/flags.cpp.)
-fn solver_reactivate(internal: &mut Internal, ilit: i32) {
+pub(crate) fn solver_reactivate(internal: &mut Internal, ilit: i32) {
     let idx = ilit.unsigned_abs() as i32;
     assert!(!internal.active(ilit));
     let status = internal.flags(ilit).status;
@@ -545,9 +545,12 @@ fn solver_unphase_internal(internal: &mut Internal, lit: i32) {
 // Clause addition: private copies of 'Internal::add_original_lit' and
 // 'Internal::add_new_original_clause' (legacy/src/internal.cpp and
 // legacy/src/clause.cpp), which are not ported as 'Internal' methods
-// in this port ('restore.rs' only has stubs of them).
+// in this port ('restore.rs' collects clause literals via its
+// 'add_original_lit' and finishes restored clauses through
+// 'finish_added_clause_with_id', which calls the clause-adding
+// helper below).
 
-fn solver_add_new_original_clause(internal: &mut Internal, id: i64) {
+pub(crate) fn solver_add_new_original_clause(internal: &mut Internal, id: i64) {
     if !internal.from_propagator && internal.level != 0 && internal.opts.ilb == 0 {
         internal.backtrack_without_updating_phases(0);
     } else if internal.changed_val != 0 {
@@ -833,6 +836,15 @@ impl Solver {
             (*ptr).arena.internal = ptr as usize;
             (*ptr).profiles.internal = ptr as usize;
             (*ptr).internal = ptr as usize;
+            // As in C++ ('external = new External (internal)' in
+            // 'Solver::Solver', with 'Internal::external' pointing to it):
+            // allocate the extension-stack state eagerly so that
+            // 'external != 0' holds for solver-API use and weakened
+            // clauses are recorded on the extension stacks (see
+            // 'extend.rs').  Internal-only uses with a default
+            // 'Internal' keep 'external == 0' and skip the pushes.
+            (*ptr).external =
+                Box::into_raw(Box::new(crate::extend::ExtendState::default())) as usize;
         }
         let checkfrozen = unsafe { (*ptr).opts.checkfrozen != 0 };
         Solver {
@@ -2506,6 +2518,113 @@ mod tests {
         }
         assert_eq!(solver.solve(), 20);
         assert_eq!(solver.state(), State::Unsatisfied);
+    }
+
+    #[test]
+    fn test_propagate_conflict_keeps_remaining_watches() {
+        // Regression test (mobical-shrunk reg0048): the second solve
+        // must be UNSAT.  Previously, a conflict break in
+        // 'propagate' truncated the rest of the current watch list
+        // (the Rust port had moved 'ws.truncate(j)' outside the
+        // 'if j != i' guard, unlike legacy 'propagate.cpp'), losing
+        // watches; a later lucky assignment then falsified clause
+        // [4, -1, 2] without propagation noticing.  The formula
+        // below has the unique model [-1, -2, 3, -4, 5, -6], and
+        // adding the unit [6] makes it unsatisfiable (both checked
+        // against brute force).
+        let clauses: Vec<Vec<i32>> = vec![
+            vec![1, 4, -2],
+            vec![4, -1, 2],
+            vec![3, -1, -2],
+            vec![-3, 5],
+            vec![-3, 2, -1],
+            vec![-5, 1, -3, -6],
+            vec![-2, -3],
+            vec![3, 2, 1],
+            vec![2, -4],
+            vec![-4, -2],
+        ];
+        let mut solver = Solver::new();
+        for clause in &clauses {
+            solver.clause(clause);
+        }
+        assert_eq!(solver.solve(), 10);
+        let expected = [-1, -2, 3, -4, 5, -6];
+        for (i, &lit) in expected.iter().enumerate() {
+            assert_eq!(solver.val((i + 1) as i32, true), lit);
+        }
+        for clause in &clauses {
+            assert!(clause.iter().any(|&lit| solver.val(lit, true) == lit));
+        }
+        solver.clause(&[6]);
+        assert_eq!(solver.solve(), 20);
+    }
+
+    #[test]
+    fn test_elim_extension_assigns_eliminated_variable() {
+        // Regression test: bounded variable elimination of variable 1
+        // replaces (1 2) and (-1 3) by the resolvent (2 3).  With the
+        // forced phases -2 and 3, the resolvent is satisfied, so the
+        // internal model need not assign the eliminated variable 1;
+        // the extension stack must assign it (to true, to satisfy
+        // (1 2) since 2 is false).  Variables 2 and 3 are frozen so
+        // that only variable 1 is eliminated.  (Assumptions cannot
+        // be used here since they do not survive 'simplify'.)
+        let mut solver = Solver::new();
+        assert!(solver.set("inprobing", 0));
+        assert!(solver.set("lucky", 0));
+        assert!(solver.set("walk", 0));
+        solver.clause(&[1, 2]);
+        solver.clause(&[-1, 3]);
+        solver.freeze(2);
+        solver.freeze(3);
+        solver.phase(-2);
+        solver.phase(3);
+        // Force the eliminated variable itself to false as well, so
+        // that a missing extension flip cannot be masked by the
+        // default decision phase assigning it to true.
+        solver.phase(-1);
+        // Preprocessing (elimination) only.
+        assert_eq!(solver.simplify(1), 0);
+        assert!(
+            solver.internal_ref().stats.vars_all_elim
+                + solver.internal_ref().stats.vars_all_elim_fast
+                > 0,
+            "variable 1 was not eliminated during preprocessing"
+        );
+        assert_eq!(solver.solve(), 10);
+        assert_eq!(solver.val(2, true), -2);
+        assert_eq!(solver.val(3, true), 3);
+        assert_eq!(solver.val(1, true), 1);
+        for clause in [&[1, 2][..], &[-1, 3][..]] {
+            assert!(clause.iter().any(|&lit| solver.val(lit, true) == lit));
+        }
+    }
+
+    #[test]
+    fn test_elim_restore_before_incremental_solve() {
+        // Regression test for restoring weakened clauses before an
+        // incremental solve: after eliminating variable 1 (replacing
+        // (1 2), (-1 3) by (2 3)), adding the units (1) and (-3)
+        // taints the witness -1, so (-1 3) must be restored before
+        // the next solve.  The extended formula is unsatisfiable
+        // (1 true and 3 false falsify (-1 3)); without restore the
+        // solver would wrongly report SAT from the resolvent.
+        let mut solver = Solver::new();
+        assert!(solver.set("inprobing", 0));
+        solver.clause(&[1, 2]);
+        solver.clause(&[-1, 3]);
+        assert_eq!(solver.simplify(1), 0);
+        assert!(
+            solver.internal_ref().stats.vars_all_elim
+                + solver.internal_ref().stats.vars_all_elim_fast
+                > 0,
+            "variable 1 was not eliminated during preprocessing"
+        );
+        assert_eq!(solver.solve(), 10);
+        solver.clause(&[1]);
+        solver.clause(&[-3]);
+        assert_eq!(solver.solve(), 20);
     }
 
     #[test]

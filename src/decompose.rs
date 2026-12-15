@@ -629,7 +629,7 @@ impl Internal {
                 }
             }
             if self.external != 0 {
-                // TODO: external->push_binary_clause_on_extension_stack (id1, -idx, other);
+                self.push_binary_clause_on_extension(id1, -idx, other);
             }
 
             decompose_ids[self.vlit(-idx)] = id1;
@@ -657,7 +657,7 @@ impl Internal {
                 }
             }
             if self.external != 0 {
-                // TODO: external->push_binary_clause_on_extension_stack (id2, idx, -other);
+                self.push_binary_clause_on_extension(id2, idx, -other);
             }
             decompose_ids[self.vlit(idx)] = id2;
             // TODO: tracer->notify_equivalence (eidx, eother); the Rust port
