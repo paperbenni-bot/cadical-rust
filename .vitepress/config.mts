@@ -17,7 +17,18 @@ export default defineConfig({
     'BUILD.md',
     'CONTRIBUTING.md',
     'PORT_PROGRESS.md',
+    'bench/**/*.md',
   ],
+  // ECharts is used by the benchmark bar chart (see theme/BenchChart.vue);
+  // bundle it for SSR instead of externalizing (VitePress build requirement).
+  vite: {
+    ssr: {
+      noExternal: ['echarts', 'zrender', 'vue-echarts'],
+    },
+    optimizeDeps: {
+      include: ['echarts', 'zrender', 'vue-echarts'],
+    },
+  },
   themeConfig: {
     nav: [
       { text: 'Home', link: '/' },

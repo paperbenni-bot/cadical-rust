@@ -1,0 +1,43 @@
+{
+  "title": "C++ vs Rust (faithful) vs Rust (optimized)",
+  "instances": [
+    "php10_9.cnf",
+    "prime4294967297.cnf",
+    "php9_8.cnf",
+    "add128.cnf",
+    "prime65537.cnf",
+    "php8_7.cnf",
+    "add64.cnf",
+    "prime1849.cnf"
+  ],
+  "cpp": [
+    4.673,
+    2.719,
+    0.465,
+    0.114,
+    0.114,
+    0.064,
+    0.032,
+    0.032
+  ],
+  "rustFaithful": [
+    15.597,
+    6.075,
+    1.116,
+    0.114,
+    0.214,
+    0.114,
+    0.064,
+    0.032
+  ],
+  "rustOptimized": [
+    null,
+    null,
+    0.548,
+    null,
+    0.117,
+    0.049,
+    null,
+    null
+  ]
+}
