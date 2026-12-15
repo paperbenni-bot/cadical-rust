@@ -236,7 +236,15 @@ impl Internal {
 
     // Clauses resolved since the last reduction are marked as 'used', their
     // glue is recomputed and they are promoted if the glue shrinks.  Note
-    // that promotion from 'tier3' to 'tier2' will set 'used' to '2'.
+    // that promotion from 'tier3' to 'tier2' will set 'used' to 'max_used'.
+    //
+    // In order to limit the recomputations of the glue, we don't recompute
+    // the glue if the clause is already tier1.  However, if we recompute the
+    // tier, we still have to do it for the tier limit to be correct.  Since
+    // the tier limit is slowly moving down, we actually use the limit
+    // '(tier_limit + 1) / 2' (glues are >= 1, so this is the upper-half
+    // midpoint) which skips enough recomputation but should allow the solver
+    // to find the proper tier-1 limit.
     pub fn bump_clause(&mut self, c: *mut Clause) {
         crate::LOG!(c, "bumping");
         unsafe { (*c).used = MAX_USED };
@@ -247,10 +255,16 @@ impl Internal {
         if !redundant {
             return;
         }
-        let new_glue = self.recompute_glue(c);
-        let glue = unsafe { (*c).glue };
-        if new_glue < glue {
-            self.promote_clause(c, new_glue);
+        let tier_limit = std::cmp::min(self.tier1[0], self.tier1[1]);
+        let c_glue = unsafe { (*c).glue };
+        let recompute = self.opts.recomputetier > 1
+            || (self.opts.recomputetier == 1 && c_glue > (tier_limit + 1) / 2)
+            || (self.opts.recomputetier == 0 && c_glue > tier_limit);
+        if recompute {
+            let new_glue = self.recompute_glue(c);
+            if new_glue < c_glue {
+                self.promote_clause(c, new_glue);
+            }
         }
 
         let stable = self.stable as usize;
@@ -310,7 +324,7 @@ impl Internal {
                 // actually a unit
                 *antecedent_size -= 1;
                 crate::LOG!("{} unit after explanation", -lit);
-                if self.flags(lit).seen || !self.lrat {
+                if !self.lrat {
                     return;
                 }
                 self.flags_mut(lit).seen = true;
@@ -627,7 +641,7 @@ impl Internal {
             }
         }
 
-        crate::LOG!("{} literals on actual conflict level {}", count, res);
+        crate::LOG!(conflict, "{} literals on actual conflict level {}", count, res);
 
         let size = unsafe { (*conflict).size } as usize;
         let lits: *mut i32 = unsafe { (*conflict).literals.as_mut_ptr() };
@@ -897,6 +911,7 @@ impl Internal {
         crate::LOG!(new_conflict, "removing all units in");
 
         assert!(unsafe { *lits == uip || *lits.add(1) == uip });
+        assert!(new_size >= 2);
         let mut other = unsafe { *lits } ^ unsafe { *lits.add(1) } ^ uip;
         unsafe { *lits = other };
         new_size -= 1;
@@ -1026,6 +1041,11 @@ impl Internal {
             self.mark_garbage(subsumed);
             return;
         }
+        // TODO(post-3.1.0): upstream factors this into 'make_irredundant'
+        // ('clause.rs', not yet ported) and -- unlike 'subsume_clause' in
+        // 'subsume.cpp' -- no longer calls 'mark_garbage (subsumed)' in this
+        // branch.  The inline logic below is the pre-3.1 code; keep the
+        // 'mark_garbage' until 'make_irredundant' exists in 'clause.rs'.
         crate::LOG!("turning redundant subsuming clause into irredundant clause");
         unsafe { (*subsuming).redundant = false };
         if self.proof != 0 {
@@ -1062,6 +1082,8 @@ impl Internal {
         if self.external != 0 {
             // TODO: external->check_shrunken_clause (c);
         }
+        // TODO(post-3.1.0): upstream sets 'new_binary_since_dedup = true'
+        // when 'c->size == 2' here.  Blocked on that field in 'internal.rs'.
         let _ = old;
     }
 
@@ -1122,15 +1144,15 @@ impl Internal {
             }
 
             self.var_mut(lit).level = res;
-            if self.lrat && res == 0 {
-                let tmp = std::mem::take(&mut self.lrat_chain);
-                self.build_chain_for_units(lit, reason, false);
-                self.mark_garbage(reason);
-                self.var_mut(lit).reason = 0;
-                self.learn_unit_clause(lit);
-                self.lrat_chain = tmp;
-            } else if res == 0 {
-                self.mark_fixed(lit);
+            if res == 0 {
+                if self.lrat {
+                    let tmp = std::mem::take(&mut self.lrat_chain);
+                    self.build_chain_for_units(lit, reason, false);
+                    self.learn_unit_clause(lit);
+                    self.lrat_chain = tmp;
+                } else {
+                    self.learn_unit_clause(lit);
+                }
                 self.mark_garbage(reason);
                 self.var_mut(lit).reason = 0;
             }
@@ -1311,8 +1333,6 @@ impl Internal {
                     self.clause.clear();
                     break;
                 }
-                assert!(conflict_size >= 2);
-
                 if resolved == 1 && resolvent_size < conflict_size {
                     // here both clauses are part of the CNF, so one subsumes
                     // the other
@@ -1366,18 +1386,17 @@ impl Internal {
             uip = 0;
             while uip == 0 {
                 if i == 0 {
-                    if self.lazy_external_propagator_out_of_order_clause(&mut uip) {
+                    if self.lazy_external_up_out_of_order_clause(&mut uip) {
                         return;
-                    }
-                    if self.unsat {
+                    } else if self.unsat {
                         return;
                     } else if uip != 0 {
                         open = 1;
                         break;
                     } else {
-                        crate::LOG!(reason, "restarting the analysis on the new conflict");
                         self.stats.conflicts += 1;
                         reason = self.conflict;
+                        crate::LOG!(reason, "restarting the analysis on the new conflict");
                         resolvent_size = 0;
                         antecedent_size = 1;
                         resolved = 0;
@@ -1427,6 +1446,11 @@ impl Internal {
         //
         let mut size = self.clause.len() as i32;
         let glue = self.levels.len() as i32 - 1;
+        // TODO(post-3.1.0): upstream optionally discounts assumption levels
+        // from the glue ('opts.glueassumptions': 0=none, 1=one for all
+        // assumptions, 2=all; default 2, i.e. the adjustment below is
+        // inactive by default).  Blocked on adding the 'glueassumptions'
+        // option to 'options.rs'.
         crate::LOG!(self.clause, "1st UIP size {} and glue {} clause", size, glue);
         self.averages.current.glue.fast.update(glue as f64);
         self.averages.current.glue.slow.update(glue as f64);
@@ -1554,7 +1578,7 @@ impl Internal {
     //
     // TODO: we do not really need to keep the clause longer than the
     // conflict analysis.
-    pub fn lazy_external_propagator_out_of_order_clause(&mut self, uip: &mut i32) -> bool {
+    pub fn lazy_external_up_out_of_order_clause(&mut self, uip: &mut i32) -> bool {
         assert!(self.opts.exteagerreasons == 0);
         assert!(self.external_prop);
         crate::LOG!(self.clause, "out-of-order conflict");

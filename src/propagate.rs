@@ -53,10 +53,7 @@ impl Internal {
             if lit == reason_lit {
                 continue;
             }
-            debug_assert!(self.val(reason_lit) != 0);
-            if self.val(reason_lit) == 0 {
-                continue;
-            }
+            assert!(self.val(reason_lit) != 0);
             let signed_reason_lit = self.val(reason_lit) as i32 * reason_lit;
             let id = self.unit_id(signed_reason_lit);
             self.lrat_chain.push(id);
@@ -93,6 +90,7 @@ impl Internal {
             self.require_mode(Mode::Search);
         }
 
+        assert!(!self.flags(lit).unused());
         let idx = self.vidx(lit);
         let from_external = reason == self.external_reason;
         assert!(self.val(idx) == 0);
@@ -236,6 +234,10 @@ impl Internal {
         assert!(!self.unsat);
         crate::LOG!("starting propagate");
         // START (propagate): time profiling is not ported yet.
+        // TODO(post-3.1.0): upstream activates newly imported literals here
+        // ('if (!imports.empty ()) activating_all_new_imported_literals ();').
+        // Blocked on the 'imports' field / activation helpers in
+        // 'internal.rs', which are not ported yet.
 
         // Updating statistics counter in the propagation loops is costly so
         // we delay until propagation ran to completion.
@@ -520,6 +522,7 @@ impl Internal {
         }
         // STOP (propagate): time profiling is not ported yet.
 
+        assert!(ticks >= 0);
         self.conflict.is_null()
     }
 

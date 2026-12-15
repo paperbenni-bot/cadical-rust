@@ -17,6 +17,11 @@ impl Internal {
         crate::LOG!("unassign {} @ {}", lit, self.var(lit).level);
         self.num_assigned -= 1;
 
+        // TODO(post-3.1.0): upstream returns here for declared-but-not-yet
+        // activated variables ('if (flags (idx).declared ()) return;'), so
+        // they are not pushed back into the score heap / decision queue.
+        // Blocked on the new 'DECLARED' flag status in 'flags.rs'.
+
         // In the standard EVSIDS variable decision heuristic of MiniSAT, we need
         // to push variables which become unassigned back to the heap.
         //
@@ -86,6 +91,10 @@ impl Internal {
 
     // ------------------------------------------------------------------
 
+    // Backtrack to the given level (by default 0), updating the target and
+    // best levels if required.  Also handles out-of-order literals correctly
+    // by reassigning them (but you have to repropagate afterwards).  For
+    // inprocessing use 'backtrack_without_updating_phases' instead.
     pub fn backtrack(&mut self, new_level: i32) {
         assert!(new_level <= self.level);
         if new_level == self.level {
@@ -96,6 +105,11 @@ impl Internal {
         self.backtrack_without_updating_phases(new_level);
     }
 
+    // Backtrack to the given level (by default 0) without updating the
+    // target and best levels.  Also handles out-of-order literals correctly
+    // by reassigning them (but you have to repropagate afterwards) if you
+    // did out-of-order assignment.  Use 'backtrack' to also save the phases;
+    // this one is mostly for inprocessing.
     pub fn backtrack_without_updating_phases(&mut self, new_level: i32) {
         assert!(new_level <= self.level);
         if new_level == self.level {
@@ -121,7 +135,6 @@ impl Internal {
 
         let mut reassigned: i32 = 0;
 
-        self.notify_backtrack(new_level as usize);
         if self.external_prop
             && !self.external_prop_is_lazy
             && !self.private_steps
@@ -150,6 +163,7 @@ impl Internal {
                 //       did_external_prop);
                 if lit_level == 0 {
                     crate::LOG!("reassign {} @ 0 unit clause {}", lit, lit);
+                    assert!(!self.lrat || self.unit_id(lit) != 0);
                 } else {
                     crate::LOG!(
                         self.var(lit).reason as *mut crate::clause::Clause,
@@ -198,12 +212,9 @@ impl Internal {
         self.propergated = 0; // Always go back to root-level.
 
         assert!(self.notified <= assigned + reassigned as usize);
-        if reassigned != 0 {
-            self.notify_assignments();
-        }
 
         self.control.resize((new_level + 1) as usize, Level::default());
-        self.level = new_level;
+        // Upstream post-3.1.0: 'earliest_changed_val' (pre-rename name here).
         if self.changed_val != 0 {
             assert!(self.opts.ilb != 0);
             if self.val(self.changed_val) == 0 {
@@ -211,5 +222,10 @@ impl Internal {
             }
         }
         assert_eq!(self.num_assigned, self.trail.len());
+        self.notify_backtrack(new_level as usize);
+        if reassigned != 0 {
+            self.notify_assignments();
+        }
+        self.level = new_level;
     }
 }

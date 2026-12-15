@@ -62,9 +62,11 @@ impl Internal {
             self.last.stabilize.conflicts >= 0
                 && self.last.stabilize.conflicts <= self.stats.conflicts
         );
-        assert!(self.last.stabilize.ticks <= self.stats.ticks.search[stable]);
 
+        // Upstream post-3.1.0: 'stats.ticks_search_stable/unstable' (here the
+        // pre-rename 'stats.ticks.search[stable]').
         let delta_ticks = self.stats.ticks.search[stable] - self.last.stabilize.ticks;
+        assert!(delta_ticks >= 0);
 
         crate::PHASE!(
             "stabilizing",
@@ -93,11 +95,13 @@ impl Internal {
             .saturating_mul(stabphases.saturating_mul(stabphases));
 
         let next_stable = (!self.stable) as usize;
-        self.lim.stabilize = self.stats.ticks.search[next_stable].saturating_add(next_delta_ticks);
-        self.last.stabilize.ticks = self.stats.ticks.search[next_stable];
-        if self.lim.stabilize <= self.stats.ticks.search[next_stable] {
-            self.lim.stabilize = self.stats.ticks.search[next_stable] + 1;
+        let next_ticks = self.stats.ticks.search[next_stable];
+        let mut next_delta_ticks = next_delta_ticks;
+        if next_delta_ticks < 1 {
+            next_delta_ticks = 1;
         }
+        self.lim.stabilize = next_ticks.saturating_add(next_delta_ticks);
+        self.last.stabilize.ticks = next_ticks;
         crate::PHASE!(
             "stabilizing",
             self.stats.stabphases,
@@ -110,6 +114,12 @@ impl Internal {
         self.stable = !self.stable; // Switch!!!!!
 
         if self.stable {
+            // TODO(post-3.1.0): upstream splits this into
+            // 'stable_phases_current' (reset per solve, used for the
+            // quadratic growth above) and 'stable_phases_total' (used for
+            // the PHASE numbering).  Blocked on the split fields in
+            // 'stats.rs'/'internal.rs'; the single pre-rename field conflates
+            // the two here.
             self.stats.stabphases += 1;
         }
 

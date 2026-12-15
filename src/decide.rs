@@ -114,6 +114,9 @@ impl Internal {
             if self.val(idx) != 0 {
                 continue;
             }
+            if self.flags(idx).unused() {
+                continue;
+            }
             return idx;
         }
     }
@@ -202,18 +205,25 @@ impl Internal {
     /*------------------------------------------------------------------------*/
 
     pub fn satisfied(&mut self) -> bool {
+        self.check_var_stats();
+        crate::LOG!("checking satisfied");
         if (self.level as usize) < self.assumptions.len() + (self.constraint.len() != 0) as usize {
             return false;
         }
-        if self.num_assigned < self.max_var as usize {
+        // Upstream post-3.1.0: 'stats.vars_unused' (here the pre-rename
+        // 'stats.unused') counts declared-but-not-yet-activated variables,
+        // which do not block satisfiability.  The reserve/declare split in
+        // 'internal.rs' is not ported yet, so this is currently ~0.
+        let unused = self.stats.unused as usize;
+        if self.num_assigned + unused < self.max_var as usize {
             return false;
         }
-        assert!(self.num_assigned == self.max_var as usize);
+        assert!(self.num_assigned + unused == self.max_var as usize);
         if self.propagated < self.trail.len() {
             return false;
         }
         let assigned = self.num_assigned;
-        assigned == self.max_var as usize
+        assigned + unused == self.max_var as usize
     }
 
     pub fn better_decision(&mut self, lit: i32, other: i32) -> bool {
@@ -231,6 +241,11 @@ impl Internal {
     pub fn decide(&mut self) -> i32 {
         assert!(!self.satisfied());
         // START (decide): time profiling is not ported yet.
+        // TODO(post-3.1.0): upstream activates newly imported literals here
+        // ('if (!imports.empty ()) activating_all_new_imported_literals ();')
+        // and calls the debug-only 'check_queue ()' / 'CHECK_MISSED ()'.
+        // Blocked on 'imports'/'check_queue' in 'internal.rs'/'queue.rs'
+        // (CHECK_MISSED is disabled upstream unless CHECKMISSED is defined).
         let mut res = 0i32;
         if (self.level as usize) < self.assumptions.len() {
             let lit = self.assumptions[self.level as usize];
@@ -333,24 +348,22 @@ impl Internal {
             {
                 // Forced backtrack below pseudo decision levels.
                 // So one of the two branches above will handle it.
-                // STOP (decide): time profiling is not ported yet.
-                res = self.decide(); // STARTS and STOPS profiling
-                // START (decide): time profiling is not ported yet.
-            } else {
-                self.stats.decisions += 1;
-                let mut decision = decision;
-                if decision == 0 {
-                    let idx = self.next_decision_variable();
-                    let target = self.opts.target > 1 || (self.stable && self.opts.target != 0);
-                    decision = self.decide_phase(idx, target);
-                }
-                self.search_assume_decision(decision);
+                return self.decide();
             }
+            self.stats.decisions += 1;
+            let mut decision = decision;
+            if decision == 0 {
+                let idx = self.next_decision_variable();
+                let target = self.opts.target > 1 || (self.stable && self.opts.target != 0);
+                decision = self.decide_phase(idx, target);
+            }
+            assert!(!self.flags(decision).unused());
+            self.search_assume_decision(decision);
         }
         if res != 0 {
             self.marked_failed = false;
         }
-        // STOP (decide): time profiling is not ported yet.
+        self.check_var_stats();
         res
     }
 }
