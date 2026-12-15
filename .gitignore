@@ -3,3 +3,6 @@ target
 makefile
 .aider*
 *~
+node_modules
+.vitepress/dist
+.vitepress/cache
