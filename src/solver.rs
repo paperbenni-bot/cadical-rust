@@ -2161,9 +2161,19 @@ impl Drop for Solver {
         unsafe {
             let internal = &mut *ptr;
             // As in 'Internal::~Internal' in C++: delete all clauses.
+            // Clauses copied by the arena garbage collector live in
+            // arena memory: only drop them in place (freeing their
+            // literal vectors), never free the allocation itself.
             for c in internal.clauses.drain(..) {
                 if !c.is_null() {
-                    drop(Box::from_raw(c));
+                    if internal
+                        .arena
+                        .contains(c as *const std::ffi::c_void)
+                    {
+                        std::ptr::drop_in_place(c);
+                    } else {
+                        drop(Box::from_raw(c));
+                    }
                 }
             }
             if !internal.vals.is_null() && internal.vsize > 0 {
@@ -2517,6 +2527,36 @@ mod tests {
         }
         assert_eq!(solver.solve(), 20);
         assert_eq!(solver.state(), State::Unsatisfied);
+    }
+
+    #[test]
+    fn test_pigeonhole_drop_after_arena_gc() {
+        // Regression test: solving ph6 (here nm 6 pigeons, 5 holes is
+        // too slow in a unit test, so 7 pigeons / 6 holes with a
+        // conflict budget removed) used to abort in 'Solver::drop'
+        // with "free(): invalid pointer": the arena garbage
+        // collector copies live clauses into arena memory, but the
+        // drop code 'Box::from_raw'ed every clause pointer.  Force
+        // arenas by reducing with a small clause limit, then drop.
+        let mut solver = Solver::new();
+        assert!(solver.set("reduce", 1));
+        let npigeons = 8i32;
+        let nholes = 7i32;
+        let var = |p: i32, h: i32| p * nholes + h + 1;
+        for p in 0..npigeons {
+            let clause: Vec<i32> = (0..nholes).map(|h| var(p, h)).collect();
+            solver.clause(&clause);
+        }
+        for h in 0..nholes {
+            for p in 0..npigeons {
+                for q in (p + 1)..npigeons {
+                    solver.clause(&[-var(p, h), -var(q, h)]);
+                }
+            }
+        }
+        assert_eq!(solver.solve(), 20);
+        // Dropping here previously aborted the process.
+        drop(solver);
     }
 
     #[test]
