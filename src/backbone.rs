@@ -109,7 +109,7 @@ impl Internal {
                     }
                     *ticks += 1;
                     let clause = w.clause;
-                    if unsafe { (*clause).garbage } {
+                    if unsafe { (*clause).garbage() } {
                         j -= 1;
                         continue;
                     }

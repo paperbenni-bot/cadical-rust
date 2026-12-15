@@ -66,8 +66,8 @@ pub struct LessConditioned;
 
 impl LessConditioned {
     pub fn call(&self, a: *mut Clause, b: *mut Clause) -> Ordering {
-        let a_conditioned = unsafe { (*a).conditioned };
-        let b_conditioned = unsafe { (*b).conditioned };
+        let a_conditioned = unsafe { (*a).conditioned() };
+        let b_conditioned = unsafe { (*b).conditioned() };
         if !a_conditioned && b_conditioned {
             Ordering::Less
         } else if a_conditioned && !b_conditioned {
@@ -410,10 +410,10 @@ impl Internal {
         // the negation of some of their literals to be conditional.
         let clauses_snapshot = self.clauses.clone();
         for &c in clauses_snapshot.iter() {
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue; // Can already be ignored.
             }
-            if unsafe { (*c).redundant } {
+            if unsafe { (*c).redundant() } {
                 continue; // Ignore redundant clauses too.
             }
 
@@ -453,7 +453,7 @@ impl Internal {
             if positive > 0 {
                 crate::LOG!(c, "found {} positive literals in candidate", positive);
                 candidates.push(c);
-                if unsafe { (*c).conditioned } {
+                if unsafe { (*c).conditioned() } {
                     conditioned += 1;
                 } else {
                     unconditioned += 1;
@@ -569,8 +569,8 @@ impl Internal {
             );
         } else if conditioned > 0 && unconditioned == 0 {
             for &c in candidates.iter() {
-                assert!(unsafe { (*c).conditioned });
-                unsafe { (*c).conditioned = false; } // Reset 'conditioned' bit.
+                assert!(unsafe { (*c).conditioned() });
+                unsafe { (*c).set_conditioned(false); } // Reset 'conditioned' bit.
             }
             crate::PHASE!(
                 "condition",
@@ -599,7 +599,7 @@ impl Internal {
                 break;
             }
 
-            if unsafe { (*c).reason } {
+            if unsafe { (*c).reason() } {
                 continue;
             }
 
@@ -625,11 +625,11 @@ impl Internal {
             }
             untried -= 1;
 
-            assert!(!unsafe { (*c).garbage });
-            assert!(!unsafe { (*c).redundant });
+            assert!(!unsafe { (*c).garbage() });
+            assert!(!unsafe { (*c).redundant() });
 
             crate::LOG!(c, "candidate");
-            unsafe { (*c).conditioned = true; } // Next time later.
+            unsafe { (*c).set_conditioned(true); } // Next time later.
 
             // We watch an autarky literal in the clause, and can stop
             // trying to globally block the clause as soon it turns
@@ -1244,7 +1244,7 @@ mod tests {
         // seeding clause remains.
         assert_eq!(internal.clauses.len(), 1);
         assert_eq!(unsafe { (*internal.clauses[0]).lits().to_vec() }, vec![-1, 2]);
-        assert!(!unsafe { (*internal.clauses[0]).garbage });
+        assert!(!unsafe { (*internal.clauses[0]).garbage() });
 
         // The original assignment and decision level are restored and
         // no marks are left behind.
@@ -1286,7 +1286,7 @@ mod tests {
         assert_eq!(internal.clauses.len(), 2);
         assert!(internal.clauses
             .iter()
-            .all(|&c| !unsafe { (*c).garbage }));
+            .all(|&c| !unsafe { (*c).garbage() }));
         assert_eq!(internal.trail, vec![1, -2]);
         assert_eq!(internal.level, 1);
         assert!(internal.val(1) > 0);

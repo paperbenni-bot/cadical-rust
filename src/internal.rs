@@ -1063,7 +1063,7 @@ impl Internal {
         #[cfg(debug_assertions)]
         {
             for c in self.clauses.clone() {
-                if unsafe { (*c).garbage } {
+                if unsafe { (*c).garbage() } {
                     continue;
                 }
                 for lit in unsafe { (*c).lits().to_vec() } {
@@ -1673,8 +1673,8 @@ impl Internal {
             let (id, redundant, garbage, lits) = unsafe {
                 (
                     (*c).id,
-                    (*c).redundant,
-                    (*c).garbage,
+                    (*c).redundant(),
+                    (*c).garbage(),
                     (*c).lits().to_vec(),
                 )
             };
@@ -2343,7 +2343,7 @@ impl Internal {
 
         let clauses = self.clauses.clone();
         for c in clauses {
-            if unsafe { (*c).garbage } || !unsafe { (*c).redundant } {
+            if unsafe { (*c).garbage() } || !unsafe { (*c).redundant() } {
                 continue;
             }
             if unsafe { (*c).id } >= self.last.incremental_decay.last_id {
@@ -2852,7 +2852,7 @@ impl Internal {
             }
             let clauses = self.clauses.clone();
             for c in clauses {
-                if !unsafe { (*c).garbage } || (unsafe { (*c).size } == 2 && !unsafe { (*c).flushed }) {
+                if !unsafe { (*c).garbage() } || (unsafe { (*c).size } == 2 && !unsafe { (*c).flushed() }) {
                     unsafe {
                         (*proof).finalize_clause_ptr(c);
                     }

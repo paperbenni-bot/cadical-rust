@@ -4711,7 +4711,7 @@ fn dump_solver_cnf(solver: &Solver) {
     let mut clause_lines: Vec<String> = Vec::new();
     for c in internal.clauses.clone() {
         let clause = unsafe { &*c };
-        if clause.garbage {
+        if clause.garbage() {
             continue;
         }
         m += 1;
@@ -4758,7 +4758,7 @@ fn traverse_clauses_mock(solver: &Solver) {
         }
         for c in internal.clauses.clone() {
             let clause = unsafe { &*c };
-            if clause.garbage || clause.redundant {
+            if clause.garbage() || clause.redundant() {
                 continue;
             }
             let mut satisfied = false;

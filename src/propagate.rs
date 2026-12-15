@@ -366,7 +366,7 @@ impl Internal {
 
                     let clause = w.clause;
 
-                    if unsafe { (*clause).garbage } {
+                    if unsafe { (*clause).garbage() } {
                         j -= 1;
                         continue;
                     }
@@ -647,7 +647,7 @@ impl Internal {
                     continue;
                 }
                 let clause = w.clause;
-                if unsafe { (*clause).garbage } {
+                if unsafe { (*clause).garbage() } {
                     j -= 1;
                     continue;
                 }

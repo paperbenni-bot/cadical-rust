@@ -363,10 +363,10 @@ impl Internal {
     /// ('can_sweep_clause' in 'legacy/src/sweep.cpp').
     pub fn can_sweep_clause(&mut self, c: *mut Clause) -> bool {
         unsafe {
-            if (*c).garbage {
+            if (*c).garbage() {
                 return false;
             }
-            if !(*c).redundant {
+            if !(*c).redundant() {
                 return true;
             }
             (*c).size == 2
@@ -419,16 +419,16 @@ impl Internal {
                 break;
             }
             unsafe {
-                if !(*c).garbage {
+                if !(*c).garbage() {
                     for &lit in clause_lits(c) {
                         if self.active(lit) {
                             self.occs(lit).push(c);
                         }
                     }
                 } else if (*c).size == 2 {
-                    if !(*c).flushed {
+                    if !(*c).flushed() {
                         if self.proof != 0 {
-                            (*c).flushed = true;
+                            (*c).set_flushed(true);
                             let proof = self.proof as *mut crate::proof::Proof;
                             (*proof).delete_clause_ptr(c);
                         }
@@ -525,7 +525,7 @@ impl Internal {
             for pi in 0..ps_len {
                 let c = self.occs(lit)[pi];
                 sweeper.current_ticks += 1;
-                if unsafe { (*c).garbage } {
+                if unsafe { (*c).garbage() } {
                     continue;
                 }
                 self.sweep_update_noccs(c);
@@ -668,7 +668,7 @@ impl Internal {
         let clauses_len = sweeper.clauses.len();
         for ci in 0..clauses_len {
             let c = sweeper.clauses[ci];
-            unsafe { (*c).swept = false };
+            unsafe { (*c).set_swept(false) };
         }
         sweeper.clauses.clear();
 
@@ -749,7 +749,7 @@ impl Internal {
     /// Add the given clause to the sweeping environment ('sweep_clause' in
     /// 'legacy/src/sweep.cpp').
     pub fn sweep_clause(&mut self, sweeper: &mut Sweeper, depth: u32, c: *mut Clause) {
-        if unsafe { (*c).swept } {
+        if unsafe { (*c).swept() } {
             return;
         }
         assert!(self.can_sweep_clause(c));
@@ -773,7 +773,7 @@ impl Internal {
             }
             sweeper.clause.push(lit);
         }
-        unsafe { (*c).swept = true };
+        unsafe { (*c).set_swept(true) };
         self.sweep_add_clause(sweeper, depth);
         sweeper.clauses.push(c);
     }
@@ -832,7 +832,7 @@ impl Internal {
                             id = cpc.cad_id;
                             let c = sweeper.clauses[cpc.sweep_id as usize];
                             debug_assert_eq!(cpc.cad_id, unsafe { (*c).id });
-                            debug_assert!(!unsafe { (*c).garbage });
+                            debug_assert!(!unsafe { (*c).garbage() });
                             for li in 0..cpc.literals.len() {
                                 let lit = cpc.literals[li];
                                 if self.val(lit) >= 0 {
@@ -1434,7 +1434,7 @@ impl Internal {
             q += 1;
             sweeper.current_ticks += 1;
 
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
 
@@ -1504,7 +1504,7 @@ impl Internal {
 
             debug_assert!(unsafe { (*c).size } >= 2);
 
-            if !unsafe { (*c).redundant } {
+            if !unsafe { (*c).redundant() } {
                 self.mark_removed_clause(c, 0);
             }
 
@@ -1516,7 +1516,7 @@ impl Internal {
                 unsafe {
                     (*proof).add_derived_clause_literals(
                         new_id,
-                        (*c).redundant,
+                        (*c).redundant(),
                         &self.clause,
                         &self.lrat_chain,
                     );
@@ -1550,7 +1550,7 @@ impl Internal {
             // that shrank ('flushed') is counted under *all* its literals;
             // otherwise the representative is only counted if the clause
             // can still be swept.
-            if flushed > 0 && unsafe { (*c).size } == 2 && unsafe { (*c).redundant } {
+            if flushed > 0 && unsafe { (*c).size } == 2 && unsafe { (*c).redundant() } {
                 for &l in clause_lits(c) {
                     *self.noccs(l) += 1;
                 }
@@ -2789,7 +2789,7 @@ mod tests {
         let binary = add_clause(&mut internal, true, vec![1, 2]);
         let ternary = add_clause(&mut internal, true, vec![1, 2, 3]);
         let garbage = add_clause(&mut internal, false, vec![1, 2]);
-        unsafe { (*garbage).garbage = true };
+        unsafe { (*garbage).set_garbage(true) };
 
         // Irredundant clauses can always be swept.
         assert!(internal.can_sweep_clause(c));
@@ -2841,7 +2841,7 @@ mod tests {
 
         // Garbage clauses cannot be swept either: no decrement.
         let g = add_clause(&mut internal, false, vec![1, 2]);
-        unsafe { (*g).garbage = true };
+        unsafe { (*g).set_garbage(true) };
         internal.sweep_update_noccs(g);
         assert_eq!(internal.noccs_of(1), 1);
         assert_eq!(internal.noccs_of(2), 1);

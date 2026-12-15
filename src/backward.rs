@@ -8,8 +8,8 @@ use crate::occs;
 impl Internal {
     pub fn elim_backward_clause(&mut self, eliminator: &mut Eliminator, c: *mut Clause) {
         assert!(self.opts.elimbackward != 0);
-        assert!(!unsafe { (*c).redundant });
-        if unsafe { (*c).garbage } {
+        assert!(!unsafe { (*c).redundant() });
+        if unsafe { (*c).garbage() } {
             return;
         }
         let mut len: usize = usize::MAX;
@@ -47,7 +47,7 @@ impl Internal {
                 if d == c {
                     continue;
                 }
-                if unsafe { (*d).garbage } {
+                if unsafe { (*d).garbage() } {
                     continue;
                 }
                 if (unsafe { (*d).size } as usize) < size {

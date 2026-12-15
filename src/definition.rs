@@ -100,7 +100,7 @@ extern "C" fn traverse_definition_core(state: *mut c_void, id: c_uint) {
 
     let (clause, sign) = clause_for_id(extractor, id);
     unsafe {
-        (*clause).gate = true;
+        (*clause).set_gate(true);
     }
     unsafe { (*eliminator).gates.push(clause) };
     crate::LOG!(clause, "extracted gate");
@@ -313,7 +313,7 @@ impl Internal {
                 // representation we instead implement the translation in
                 // 'citten': the pivot literal itself is passed as the
                 // 'except' literal and skipped there.
-                if !unsafe { (*c).garbage } {
+                if !unsafe { (*c).garbage() } {
                     crate::LOG!(c, "adding to citten");
                     unsafe {
                         kit::kitten_clause_with_id_and_exception(
@@ -521,7 +521,7 @@ mod tests {
         assert_eq!(eliminator.definition_unit, 3);
         assert_eq!(eliminator.gates.len(), 3);
         for &c in [c1, c2, c3].iter() {
-            assert!(unsafe { (*c).gate });
+            assert!(unsafe { (*c).gate() });
             assert!(eliminator.gates.contains(&c));
         }
 
@@ -551,7 +551,7 @@ mod tests {
         assert!(eliminator.gates.is_empty());
         assert_eq!(eliminator.definition_unit, 0);
         for &c in [c1, c2, c3].iter() {
-            assert!(!unsafe { (*c).gate });
+            assert!(!unsafe { (*c).gate() });
         }
 
         internal.reset_citten();
@@ -578,7 +578,7 @@ mod tests {
         assert!(eliminator.gates.is_empty());
         assert_eq!(eliminator.definition_unit, 0);
         for &c in [c1, c2].iter() {
-            assert!(!unsafe { (*c).gate });
+            assert!(!unsafe { (*c).gate() });
         }
 
         internal.reset_citten();

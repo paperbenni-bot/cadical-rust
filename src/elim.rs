@@ -113,10 +113,10 @@ impl Eliminator {
             return;
         }
         unsafe {
-            if (*c).enqueued {
+            if (*c).enqueued() {
                 return;
             }
-            (*c).enqueued = true;
+            (*c).set_enqueued(true);
         }
         crate::LOG!(c, "backward enqueue");
         self.backward.push(c);
@@ -131,8 +131,8 @@ impl Eliminator {
         let res = self.backward.remove(0);
         assert!(!res.is_null());
         unsafe {
-            assert!((*res).enqueued);
-            (*res).enqueued = false;
+            assert!((*res).enqueued());
+            (*res).set_enqueued(false);
         }
         crate::LOG!(res, "backward dequeue");
         res
@@ -194,7 +194,7 @@ impl Internal {
         let clauses_len = self.clauses.len();
         for ci in 0..clauses_len {
             let c = self.clauses[ci];
-            if unsafe { (*c).garbage } || !unsafe { (*c).redundant } {
+            if unsafe { (*c).garbage() } || !unsafe { (*c).redundant() } {
                 continue;
             }
             let mut clean = true;
@@ -293,7 +293,7 @@ impl Internal {
     // 'elim_update_removed_clause' in C++).
 
     pub fn elim_update_added_clause(&mut self, eliminator: &mut Eliminator, c: *mut Clause) {
-        assert!(!unsafe { (*c).redundant });
+        assert!(!unsafe { (*c).redundant() });
         // Slice snapshot: pushing to `occs(lit)` reallocates that
         // occurrence Vec, never this clause's `literals`.
         for &lit in clause_lits(c) {
@@ -337,7 +337,7 @@ impl Internal {
         c: *mut Clause,
         except: i32,
     ) {
-        assert!(!unsafe { (*c).redundant });
+        assert!(!unsafe { (*c).redundant() });
         for &lit in clause_lits(c) {
             if lit == except {
                 continue;
@@ -370,7 +370,7 @@ impl Internal {
             let ns_len = self.occs(-lit).len();
             for ni in 0..ns_len {
                 let c = self.occs(-lit)[ni];
-                if unsafe { (*c).garbage } {
+                if unsafe { (*c).garbage() } {
                     continue;
                 }
                 let mut unit: i32 = 0;
@@ -422,7 +422,7 @@ impl Internal {
             let ps_len = self.occs(lit).len();
             for pi in 0..ps_len {
                 let c = self.occs(lit)[pi];
-                if unsafe { (*c).garbage } {
+                if unsafe { (*c).garbage() } {
                     continue;
                 }
                 crate::LOG!(c, "elimination propagation of {} produces satisfied", lit);
@@ -483,12 +483,12 @@ impl Internal {
         d_in: *mut Clause,
         propagate_eagerly: bool,
     ) -> bool {
-        assert!(!unsafe { (*c_in).redundant });
-        assert!(!unsafe { (*d_in).redundant });
+        assert!(!unsafe { (*c_in).redundant() });
+        assert!(!unsafe { (*d_in).redundant() });
 
         self.stats.eliminate_resolved += 1;
 
-        if unsafe { (*c_in).garbage } || unsafe { (*d_in).garbage } {
+        if unsafe { (*c_in).garbage() } || unsafe { (*d_in).garbage() } {
             return false;
         }
 
@@ -730,17 +730,17 @@ impl Internal {
 
         for pi in 0..ps_len {
             let c = self.occs(pivot)[pi];
-            assert!(!unsafe { (*c).redundant });
-            if unsafe { (*c).garbage } {
+            assert!(!unsafe { (*c).redundant() });
+            if unsafe { (*c).garbage() } {
                 continue;
             }
             for di in 0..ns_len {
                 let d = self.occs(-pivot)[di];
-                assert!(!unsafe { (*d).redundant });
-                if unsafe { (*d).garbage } {
+                assert!(!unsafe { (*d).redundant() });
+                if unsafe { (*d).garbage() } {
                     continue;
                 }
-                if !resolve_gates && substitute && unsafe { (*c).gate } == unsafe { (*d).gate } {
+                if !resolve_gates && substitute && unsafe { (*c).gate() } == unsafe { (*d).gate() } {
                     continue;
                 }
                 self.stats.eliminate_tried_res += 1;
@@ -824,7 +824,7 @@ impl Internal {
             if self.unsat {
                 break;
             }
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
             for di in 0..ns_len {
@@ -832,10 +832,10 @@ impl Internal {
                 if self.unsat {
                     break;
                 }
-                if unsafe { (*d).garbage } {
+                if unsafe { (*d).garbage() } {
                     continue;
                 }
-                if !resolve_gates && substitute && unsafe { (*c).gate } == unsafe { (*d).gate } {
+                if !resolve_gates && substitute && unsafe { (*c).gate() } == unsafe { (*d).gate() } {
                     continue;
                 }
                 if !self.resolve_clauses(eliminator, c, pivot, d, false) {
@@ -882,11 +882,11 @@ impl Internal {
         let ps_len = self.occs(pivot).len();
         for pi in 0..ps_len {
             let c = self.occs(pivot)[pi];
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
-            assert!(!unsafe { (*c).redundant });
-            if substitute == 0 || unsafe { (*c).gate } {
+            assert!(!unsafe { (*c).redundant() });
+            if substitute == 0 || unsafe { (*c).gate() } {
                 if self.proof != 0 {
                     let proof = self.proof as *mut crate::proof::Proof;
                     unsafe { (*proof).weaken_minus_clause(c) };
@@ -909,11 +909,11 @@ impl Internal {
         let ns_len = self.occs(-pivot).len();
         for di in 0..ns_len {
             let d = self.occs(-pivot)[di];
-            if unsafe { (*d).garbage } {
+            if unsafe { (*d).garbage() } {
                 continue;
             }
-            assert!(!unsafe { (*d).redundant });
-            if substitute == 0 || unsafe { (*d).gate } {
+            assert!(!unsafe { (*d).redundant() });
+            if substitute == 0 || unsafe { (*d).gate() } {
                 if self.proof != 0 {
                     let proof = self.proof as *mut crate::proof::Proof;
                     unsafe { (*proof).weaken_minus_clause(d) };
@@ -1094,7 +1094,7 @@ impl Internal {
         let clauses_len = self.clauses.len();
         for ci in 0..clauses_len {
             let c = self.clauses[ci];
-            if unsafe { (*c).garbage } || unsafe { (*c).redundant } {
+            if unsafe { (*c).garbage() } || unsafe { (*c).redundant() } {
                 continue;
             }
             let mut satisfied = false;
@@ -1167,7 +1167,7 @@ impl Internal {
             if self.terminated_asynchronously() {
                 break;
             }
-            if !unsafe { (*c).garbage } && !unsafe { (*c).redundant } {
+            if !unsafe { (*c).garbage() } && !unsafe { (*c).redundant() } {
                 for &lit in clause_lits(c) {
                     if self.active(lit) {
                         self.occs(lit).push(c);
@@ -1666,8 +1666,8 @@ mod tests {
         // The resolvent [2, 3] subsumes both antecedents, so the pivot is
         // resolved away on-the-fly and no resolvent is returned.
         assert!(!internal.resolve_clauses(&mut eliminator, c, 1, d, true));
-        assert!(unsafe { (*c).garbage });
-        assert!(unsafe { (*d).garbage });
+        assert!(unsafe { (*c).garbage() });
+        assert!(unsafe { (*d).garbage() });
         assert_eq!(internal.stats.eliminate_otf_str, 1);
         assert_eq!(internal.stats.eliminate_otf_sub, 1);
         assert_eq!(internal.stats.subsumed, 1);
@@ -1706,8 +1706,8 @@ mod tests {
         // Wait: resolving [1,2,3] and [-1,2,3] on '1' is a double
         // self-subsuming resolution, so both antecedents are garbage and
         // the strengthened clause [2,3] is the only resolvent added.
-        assert!(unsafe { (*c).garbage });
-        assert!(unsafe { (*d).garbage });
+        assert!(unsafe { (*c).garbage() });
+        assert!(unsafe { (*d).garbage() });
         assert_eq!(internal.clauses.len(), 3);
         assert_eq!(literals_of(internal.clauses[2]), vec![2, 3]);
         assert!(!deleted_binary_clause);
@@ -1758,8 +1758,8 @@ mod tests {
         assert!(completed);
         assert!(eliminated > 0);
         assert!(internal.flags(1).eliminated());
-        assert!(unsafe { (*c).garbage });
-        assert!(unsafe { (*d).garbage });
+        assert!(unsafe { (*c).garbage() });
+        assert!(unsafe { (*d).garbage() });
         assert_eq!(internal.stats.eliminations, 1);
         // Occurrence lists and counters are reset at the end of the round.
         assert!(!internal.occurring());

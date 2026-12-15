@@ -602,7 +602,7 @@ fn collect_clauses(internal: &Internal) -> Vec<Vec<i32>> {
             continue;
         }
         let clause = unsafe { &*c };
-        if clause.garbage || clause.redundant {
+        if clause.garbage() || clause.redundant() {
             continue;
         }
         let mut satisfied = false;

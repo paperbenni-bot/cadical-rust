@@ -92,10 +92,10 @@ impl Internal {
                 let negoccs = self.occs(-lit).len();
                 let os = self.occs(lit).clone();
                 for &c in os.iter() {
-                    if unsafe { (*c).garbage } {
+                    if unsafe { (*c).garbage() } {
                         continue;
                     }
-                    if self.opts.instantiateonce != 0 && unsafe { (*c).instantiated } {
+                    if self.opts.instantiateonce != 0 && unsafe { (*c).instantiated() } {
                         continue;
                     }
                     if unsafe { (*c).size } < self.opts.instantiateclslim {
@@ -351,7 +351,7 @@ impl Internal {
 
     pub fn instantiate_candidate(&mut self, lit: i32, c: *mut Clause) -> bool {
         self.stats.instantiate_tried += 1;
-        if unsafe { (*c).garbage } {
+        if unsafe { (*c).garbage() } {
             return false;
         }
         assert!(self.level == 0);
@@ -394,8 +394,8 @@ impl Internal {
         assert!(self.active(lit));
         assert!(self.inst_chain.is_empty());
         crate::LOG!(c, "trying to instantiate {} in", lit);
-        assert!(!unsafe { (*c).garbage });
-        unsafe { (*c).instantiated = true };
+        assert!(!unsafe { (*c).garbage() });
+        unsafe { (*c).set_instantiated(true) };
         assert!(self.lrat_chain.is_empty());
         self.level += 1;
         self.inst_assign(lit); // Assume 'lit' to true.
@@ -631,7 +631,7 @@ mod tests {
         internal.init_noccs();
         let clauses = internal.clauses.clone();
         for c in clauses {
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
             for &lit in unsafe { (*c).lits().iter() } {
@@ -723,7 +723,7 @@ mod tests {
         assert_eq!(internal.stats.instantiate_tried, 1);
         assert_eq!(internal.stats.instantiated, 1);
         assert_eq!(internal.stats.strengthened, 1);
-        assert!(unsafe { (*c).instantiated });
+        assert!(unsafe { (*c).instantiated() });
 
         // The trail and the assignments have been restored.
         assert!(internal.trail.is_empty());

@@ -244,7 +244,7 @@ impl Internal {
             if state.htrs < 0 {
                 break;
             }
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
             if unsafe { (*c).size } != 3 {
@@ -275,7 +275,7 @@ impl Internal {
                 if state.steps < 0 {
                     break;
                 }
-                if unsafe { (*d).garbage } {
+                if unsafe { (*d).garbage() } {
                     continue;
                 }
                 if unsafe { (*d).size } != 3 {
@@ -296,7 +296,7 @@ impl Internal {
                 if self.hyper_ternary_resolve(c, pivot, d) {
                     let size = self.clause.len();
                     let red = size == 3
-                        || (unsafe { (*c).redundant } && unsafe { (*d).redundant });
+                        || (unsafe { (*c).redundant() } && unsafe { (*d).redundant() });
                     if self.lrat {
                         assert!(self.lrat_chain.is_empty());
                         self.lrat_chain.push(unsafe { (*c).id });
@@ -304,7 +304,7 @@ impl Internal {
                     }
                     let r = self.new_ternary_resolved_clause(red);
                     if red {
-                        unsafe { (*r).hyper = true };
+                        unsafe { (*r).set_hyper(true) };
                     }
                     self.lrat_chain.clear();
                     self.clause.clear();
@@ -403,7 +403,7 @@ impl Internal {
             1 + self.cache_lines_of(self.clauses.len(), std::mem::size_of::<*mut Clause>());
         for &c in self.clauses.clone().iter() {
             state.steps -= 1;
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
             if unsafe { (*c).size } > 3 {

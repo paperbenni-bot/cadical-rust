@@ -361,7 +361,7 @@ impl Internal {
                     break;
                 }
             }
-            let redundant = unsafe { (*reason).redundant };
+            let redundant = unsafe { (*reason).redundant() };
             let red = !contained || redundant;
             if red {
                 self.stats.hbr_redundant += 1;
@@ -382,7 +382,7 @@ impl Internal {
             let c = self.new_hyper_binary_resolved_clause(red, 2);
             self.probe_reason = c;
             if red {
-                unsafe { (*c).hyper = true };
+                unsafe { (*c).set_hyper(true) };
             }
             self.clause.clear();
             self.lrat_chain.clear();
@@ -598,7 +598,7 @@ impl Internal {
                     self.stats.ticks_probe += 1;
 
                     let clause = w.clause;
-                    if unsafe { (*clause).garbage } {
+                    if unsafe { (*clause).garbage() } {
                         continue;
                     }
                     let lits: *mut i32 = unsafe { (*clause).lits_mut().as_mut_ptr() };
@@ -794,7 +794,7 @@ impl Internal {
 
     pub fn is_binary_clause(&mut self, c: *mut Clause, a: &mut i32, b: &mut i32) -> bool {
         assert!(self.level == 0);
-        if unsafe { (*c).garbage } {
+        if unsafe { (*c).garbage() } {
             return false;
         }
         let mut first = 0;
@@ -1442,13 +1442,13 @@ mod tests {
         assert_eq!(internal.stats.hbrs, 1);
         assert_eq!(internal.stats.hbr_subsuming, 1);
         assert_eq!(internal.stats.hbr_redundant, 0);
-        assert!(unsafe { (*reason).garbage });
+        assert!(unsafe { (*reason).garbage() });
 
         let resolvent = internal.probe_reason;
         assert!(!resolvent.is_null());
         assert_eq!(unsafe { (*resolvent).lits().to_vec() }, vec![-1, 4]);
-        assert!(!unsafe { (*resolvent).redundant });
-        assert!(!unsafe { (*resolvent).hyper });
+        assert!(!unsafe { (*resolvent).redundant() });
+        assert!(!unsafe { (*resolvent).hyper() });
         assert!(internal.clause.is_empty());
 
         drop_clauses(&internal);

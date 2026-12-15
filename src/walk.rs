@@ -994,13 +994,13 @@ impl Internal {
             let clauses_len = self.clauses.len();
             for ci in 0..clauses_len {
                 let c = self.clauses[ci];
-                if unsafe { (*c).garbage } {
+                if unsafe { (*c).garbage() } {
                     continue;
                 }
-                if unsafe { (*c).redundant } {
-                    let redundant = unsafe { (*c).redundant };
+                if unsafe { (*c).redundant() } {
+                    let redundant = unsafe { (*c).redundant() };
                     let csize = unsafe { (*c).size };
-                    let hyper = unsafe { (*c).hyper };
+                    let hyper = unsafe { (*c).hyper() };
                     if self.opts.walkredundant == 1 && csize == 2 && !hyper {
                         crate::LOG!(c, "importing binary clause");
                     } else if self.opts.walkredundant == 0 {
@@ -2182,10 +2182,10 @@ impl WalkerDDFW {
         let clauses_len = internal.clauses.len();
         for ci in 0..clauses_len {
             let c = internal.clauses[ci];
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
-            if unsafe { (*c).redundant } {
+            if unsafe { (*c).redundant() } {
                 if internal.opts.walkredundant == 0 {
                     continue;
                 }

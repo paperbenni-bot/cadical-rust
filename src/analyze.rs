@@ -268,7 +268,7 @@ impl Internal {
     pub fn bump_clause(&mut self, c: *mut Clause) {
         crate::LOG!(c, "bumping");
         unsafe { (*c).used = MAX_USED };
-        let (hyper, redundant) = unsafe { ((*c).hyper, (*c).redundant) };
+        let (hyper, redundant) = unsafe { ((*c).hyper(), (*c).redundant()) };
         if hyper {
             return;
         }
@@ -924,7 +924,7 @@ impl Internal {
                 continue;
             }
             let (garbage, redundant) =
-                unsafe { ((*d).garbage, (*d).redundant) };
+                unsafe { ((*d).garbage(), (*d).redundant()) };
             if garbage {
                 continue;
             }
@@ -1122,7 +1122,7 @@ impl Internal {
         assert!(unsafe { (*subsuming).size } <= unsafe { (*subsumed).size });
         crate::LOG!(subsumed, "subsumed");
         let (subsumed_redundant, subsuming_redundant) =
-            unsafe { ((*subsumed).redundant, (*subsuming).redundant) };
+            unsafe { ((*subsumed).redundant(), (*subsuming).redundant()) };
         if subsumed_redundant {
             self.stats.subsumed_redundant += 1;
         } else {
@@ -1138,7 +1138,7 @@ impl Internal {
         // branch.  The inline logic below is the pre-3.1 code; keep the
         // 'mark_garbage' until 'make_irredundant' exists in 'clause.rs'.
         crate::LOG!("turning redundant subsuming clause into irredundant clause");
-        unsafe { (*subsuming).redundant = false };
+        unsafe { (*subsuming).set_redundant(false) };
         if self.proof != 0 {
             let proof = self.proof as *mut crate::proof::Proof;
             let id = unsafe { (*subsuming).id };
@@ -1168,7 +1168,7 @@ impl Internal {
             let chain = self.mini_chain.clone();
             unsafe { (*proof).otfs_strengthen_clause(c, old, &chain) };
         }
-        if !unsafe { (*c).redundant } {
+        if !unsafe { (*c).redundant() } {
             self.mark_removed(lit);
         }
         self.mini_chain.clear();

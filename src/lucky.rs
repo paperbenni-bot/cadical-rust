@@ -182,10 +182,10 @@ impl Internal {
             if self.lucky_terminated_asynchronously(100) {
                 return self.unlucky(-1);
             }
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
-            if unsafe { (*c).redundant } {
+            if unsafe { (*c).redundant() } {
                 continue;
             }
             let mut satisfied = false;
@@ -265,10 +265,10 @@ impl Internal {
             if self.lucky_terminated_asynchronously(100) {
                 return self.unlucky(-1);
             }
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
-            if unsafe { (*c).redundant } {
+            if unsafe { (*c).redundant() } {
                 continue;
             }
             let mut satisfied = false;
@@ -512,10 +512,10 @@ impl Internal {
             if self.lucky_terminated_asynchronously(10) {
                 return self.unlucky(-1);
             }
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
-            if unsafe { (*c).redundant } {
+            if unsafe { (*c).redundant() } {
                 continue;
             }
             let mut positive_literal = 0;
@@ -635,10 +635,10 @@ impl Internal {
             if self.lucky_terminated_asynchronously(10) {
                 return self.unlucky(-1);
             }
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
-            if unsafe { (*c).redundant } {
+            if unsafe { (*c).redundant() } {
                 continue;
             }
             let mut negative_literal = 0;

@@ -41,7 +41,7 @@ fn deduplicate_flush_smaller(a: *mut Clause, b: *mut Clause) -> std::cmp::Orderi
         };
     }
 
-    let (aredundant, bredundant) = unsafe { ((*a).redundant, (*b).redundant) };
+    let (aredundant, bredundant) = unsafe { ((*a).redundant(), (*b).redundant()) };
     if aredundant != bredundant {
         // Irredundant clauses come first.
         return if aredundant {
@@ -151,7 +151,7 @@ impl Internal {
                     if tmp > 0 {
                         // Found duplicated binary clause.
 
-                        if unsafe { (*c).garbage } {
+                        if unsafe { (*c).garbage() } {
                             j -= 1;
                             continue;
                         }
@@ -162,7 +162,7 @@ impl Internal {
                         // irredundant), then we have to keep 'c' instead of
                         // 'd', thus we search for it and replace it.
 
-                        if !unsafe { (*c).redundant } {
+                        if !unsafe { (*c).redundant() } {
                             // Search for the previously seen identical binary
                             // clause in the already compacted part of the
                             // watch list.
@@ -172,7 +172,7 @@ impl Internal {
                                 let wk = ws[k];
                                 if wk.binary() && wk.blit == other {
                                     let d = wk.clause;
-                                    if !unsafe { (*d).garbage } {
+                                    if !unsafe { (*d).garbage() } {
                                         found = Some((k, d));
                                         break;
                                     }
@@ -224,7 +224,7 @@ impl Internal {
                         j = 0; // Flush 'ws'.
                         units += 1;
                     } else {
-                        if unsafe { (*c).garbage } {
+                        if unsafe { (*c).garbage() } {
                             j -= 1;
                             continue;
                         }
@@ -301,7 +301,7 @@ impl Internal {
         let mut non_garbage: Vec<*mut Clause> = Vec::with_capacity(self.clauses.len());
         let mut garbage: Vec<*mut Clause> = Vec::with_capacity(self.clauses.len());
         for &c in self.clauses.iter() {
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 garbage.push(c);
             } else {
                 non_garbage.push(c);
@@ -360,15 +360,15 @@ impl Internal {
             if k == psize as usize {
                 crate::LOG!(c, "found subsumed");
                 crate::LOG!(prev, "subsuming");
-                debug_assert!(!unsafe { (*c).garbage });
-                debug_assert!(!unsafe { (*prev).garbage });
+                debug_assert!(!unsafe { (*c).garbage() });
+                debug_assert!(!unsafe { (*prev).garbage() });
                 // Defensive code that upstream does not manage to
                 // trigger with an assertion (identical clauses are
                 // redundant/irredundant in the same way), kept for
                 // faithfulness: an irredundant clause subsumed by a
                 // redundant identical clause makes the latter
                 // irredundant first ('make_irredundant' in C++).
-                if !unsafe { (*c).redundant } && unsafe { (*prev).redundant } {
+                if !unsafe { (*c).redundant() } && unsafe { (*prev).redundant() } {
                     self.make_irredundant(prev);
                 }
                 self.mark_garbage(c);
@@ -383,7 +383,7 @@ impl Internal {
         // Delete the remaining garbage clauses.
         for i in mid..n {
             let c = self.clauses[i];
-            debug_assert!(unsafe { (*c).garbage });
+            debug_assert!(unsafe { (*c).garbage() });
             self.delete_clause(c);
         }
 
@@ -468,7 +468,7 @@ mod tests {
         // Exactly one of the duplicated binary clauses is garbage and
         // the flag is consumed for the next round.
         assert_eq!(
-            (unsafe { (*a).garbage } as i32) + (unsafe { (*b).garbage } as i32),
+            (unsafe { (*a).garbage() } as i32) + (unsafe { (*b).garbage() } as i32),
             1
         );
         assert_eq!(internal.stats.deduplicated, 1);
@@ -491,8 +491,8 @@ mod tests {
         // Upstream ('#ifndef NDEBUG' in 'deduplicate.cpp') returns
         // early without counting a deduplication round.
         assert_eq!(internal.stats.deduplications, 0);
-        assert!(!unsafe { (*a).garbage });
-        assert!(!unsafe { (*b).garbage });
+        assert!(!unsafe { (*a).garbage() });
+        assert!(!unsafe { (*b).garbage() });
         assert!(!internal.new_binary_since_dedup);
         unsafe {
             crate::clause::Clause::free_alloc(a);

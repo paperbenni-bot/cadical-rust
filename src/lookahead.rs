@@ -157,7 +157,7 @@ impl Internal {
             .collect();
         let clauses = self.clauses.clone();
         for &c in clauses.iter() {
-            if unsafe { (*c).redundant } {
+            if unsafe { (*c).redundant() } {
                 continue;
             }
             let literals = unsafe { (*c).lits().to_vec() };
@@ -201,7 +201,7 @@ impl Internal {
         self.init_noccs();
         let clauses = self.clauses.clone();
         for &c in clauses.iter() {
-            if unsafe { (*c).redundant } {
+            if unsafe { (*c).redundant() } {
                 continue;
             }
             let literals = unsafe { (*c).lits().to_vec() };

@@ -46,13 +46,13 @@ impl Internal {
         while i < n {
             let c = self.clauses[i];
             let is_candidate = unsafe {
-                !(*c).garbage && (*c).size == 2 && !((*c).redundant && (*c).hyper)
+                !(*c).garbage() && (*c).size == 2 && !((*c).redundant() && (*c).hyper())
             };
             if !is_candidate {
                 i += 1;
                 continue;
             }
-            let tr = unsafe { (*c).transred };
+            let tr = unsafe { (*c).transred() };
             if !tr {
                 break;
             }
@@ -69,8 +69,8 @@ impl Internal {
             for idx in 0..n {
                 let c = self.clauses[idx];
                 unsafe {
-                    if (*c).transred {
-                        (*c).transred = false;
+                    if (*c).transred() {
+                        (*c).set_transred(false);
                     }
                 }
             }
@@ -96,19 +96,19 @@ impl Internal {
 
             // candidate checks
             unsafe {
-                if (*c).garbage {
+                if (*c).garbage() {
                     continue;
                 }
                 if (*c).size != 2 {
                     continue;
                 }
-                if (*c).redundant && (*c).hyper {
+                if (*c).redundant() && (*c).hyper() {
                     continue;
                 }
-                if (*c).transred {
+                if (*c).transred() {
                     continue;
                 }
-                (*c).transred = true;
+                (*c).set_transred(true);
             }
 
             crate::LOG!(c, "checking transitive reduction of");
@@ -131,7 +131,7 @@ impl Internal {
 
             crate::LOG!("searching path from {} to {}", src, dst);
 
-            let irredundant = !unsafe { (*c).redundant };
+            let irredundant = !unsafe { (*c).redundant() };
 
             work.clear();
             self.mark_lit(src);
@@ -172,10 +172,10 @@ impl Internal {
                     if d == c {
                         continue;
                     }
-                    if irredundant && unsafe { (*d).redundant } {
+                    if irredundant && unsafe { (*d).redundant() } {
                         continue;
                     }
-                    if unsafe { (*d).garbage } {
+                    if unsafe { (*d).garbage() } {
                         continue;
                     }
                     let other = w.blit;

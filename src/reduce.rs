@@ -45,12 +45,12 @@ impl Internal {
             // the next garbage collection ('mark_garbage' only marks here).
             let (redundant, garbage, reason, used, glue, hyper) = unsafe {
                 (
-                    (*c).redundant,
-                    (*c).garbage,
-                    (*c).reason,
+                    (*c).redundant(),
+                    (*c).garbage(),
+                    (*c).reason(),
                     (*c).used,
                     (*c).glue,
-                    (*c).hyper,
+                    (*c).hyper(),
                 )
             };
             if !redundant {
@@ -132,12 +132,12 @@ impl Internal {
             // SAFETY: see 'mark_clauses_to_be_flushed'.
             let (redundant, garbage, reason, used, glue, hyper, size) = unsafe {
                 (
-                    (*c).redundant,
-                    (*c).garbage,
-                    (*c).reason,
+                    (*c).redundant(),
+                    (*c).garbage(),
+                    (*c).reason(),
                     (*c).used,
                     (*c).glue,
-                    (*c).hyper,
+                    (*c).hyper(),
                     (*c).size,
                 )
             };

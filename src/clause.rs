@@ -8,35 +8,40 @@ pub type ConstLiteralIterator = *const i32;
 
 // Flexible array member: one allocation holds this header followed
 // inline by 'cap' literals (only the first 'size' are live), exactly
-// like the C++ 'Clause' in 'legacy/src/clause.hpp'.  The header is
-// kept field-compatible with the previous Rust layout (the seventeen
-// bools stay unpacked bools rather than a bitfield word, to avoid
-// churning every access site); the locality win comes from the
-// inline literals, not from packing the header.
+// like the C++ 'Clause' in 'legacy/src/clause.hpp'.
+//
+// Packed header (32 bytes: id/copy word + 'used' + 'flags' +
+// glue/size/pos/cap), mirroring the C++ 24-byte layout plus the
+// Rust-only 'cap' word (needed to rebuild the allocation layout on
+// free) and 8-byte alignment padding:
+//
+//   * The seventeen former `bool` fields are bits of the single
+//     `flags` word below (accessors `garbage()`, `set_garbage(v)`,
+//     ...).  `used` keeps its own `u32` word: in the C++ bitfield
+//     word it would share this word, but that saves nothing here
+//     (the word would be tail padding up to the 8-byte alignment),
+//     and keeping it a plain field preserves all `used` sites
+//     (including `-= 1`) unchanged.
+//   * C++ union { int64_t id; Clause *copy; }: the two uses are
+//     mutually exclusive (`copy` valid only while `moved`, inside
+//     the copying GC), so they share the first word.  We do not use
+//     a Rust `union` (reading the inactive variant would be UB);
+//     instead the storage stays a plain `i64` field `id` and
+//     `copy()`/`set_copy()` reinterpret its bits (`as usize` /
+//     `as i64`, the same exposed-provenance idiom `Var::reason`
+//     already uses for clause pointers).  Reading `id` while
+//     `moved()` would yield the copy pointer's bits: the GC code
+//     in 'collect.rs' reads only `moved()`/`copy()` in that window,
+//     and `copy_clause` copies the header (preserving the
+//     destination's `id`) before overwriting the source word.
+//     This reaches 32 bytes; keeping a separate `copy: usize`
+//     (the safe alternative) would cost 40 bytes for no gain.
 #[repr(C)]
 pub struct Clause {
-    // union { id; copy; } -> keep id; copy address stored separately if needed.
     pub id: i64,
-    pub copy: usize,
 
-    pub used: u32, // USED_SIZE bits, stored as u32
-    pub conditioned: bool,
-    pub covered: bool,
-    pub enqueued: bool,
-    pub frozen: bool,
-    pub garbage: bool,
-    pub gate: bool,
-    pub hyper: bool,
-    pub instantiated: bool,
-    pub moved: bool,
-    pub reason: bool,
-    pub redundant: bool,
-    pub transred: bool,
-    pub subsume: bool,
-    pub swept: bool,
-    pub flushed: bool,
-    pub vivified: bool,
-    pub vivify: bool,
+    pub used: u32,  // USED_SIZE bits, stored as u32
+    pub flags: u32, // bitfield word, see FLAG_* below
 
     pub glue: i32,
     pub size: i32,
@@ -52,6 +57,145 @@ pub struct Clause {
 impl Clause {
     // Physical header size; live literals start at this offset.
     pub const HEADER_SIZE: usize = std::mem::size_of::<Clause>();
+
+    // Bitfield word ('flags'): one bit per former bool field, in
+    // the C++ declaration order.
+    pub const FLAG_CONDITIONED: u32 = 1 << 0;
+    pub const FLAG_COVERED: u32 = 1 << 1;
+    pub const FLAG_ENQUEUED: u32 = 1 << 2;
+    pub const FLAG_FROZEN: u32 = 1 << 3;
+    pub const FLAG_GARBAGE: u32 = 1 << 4;
+    pub const FLAG_GATE: u32 = 1 << 5;
+    pub const FLAG_HYPER: u32 = 1 << 6;
+    pub const FLAG_INSTANTIATED: u32 = 1 << 7;
+    pub const FLAG_MOVED: u32 = 1 << 8;
+    pub const FLAG_REASON: u32 = 1 << 9;
+    pub const FLAG_REDUNDANT: u32 = 1 << 10;
+    pub const FLAG_TRANSRED: u32 = 1 << 11;
+    pub const FLAG_SUBSUME: u32 = 1 << 12;
+    pub const FLAG_SWEPT: u32 = 1 << 13;
+    pub const FLAG_FLUSHED: u32 = 1 << 14;
+    pub const FLAG_VIVIFIED: u32 = 1 << 15;
+    pub const FLAG_VIVIFY: u32 = 1 << 16;
+
+    pub fn conditioned(&self) -> bool {
+        self.flags & Self::FLAG_CONDITIONED != 0
+    }
+    pub fn set_conditioned(&mut self, v: bool) {
+        if v { self.flags |= Self::FLAG_CONDITIONED } else { self.flags &= !Self::FLAG_CONDITIONED }
+    }
+    pub fn covered(&self) -> bool {
+        self.flags & Self::FLAG_COVERED != 0
+    }
+    pub fn set_covered(&mut self, v: bool) {
+        if v { self.flags |= Self::FLAG_COVERED } else { self.flags &= !Self::FLAG_COVERED }
+    }
+    pub fn enqueued(&self) -> bool {
+        self.flags & Self::FLAG_ENQUEUED != 0
+    }
+    pub fn set_enqueued(&mut self, v: bool) {
+        if v { self.flags |= Self::FLAG_ENQUEUED } else { self.flags &= !Self::FLAG_ENQUEUED }
+    }
+    pub fn frozen(&self) -> bool {
+        self.flags & Self::FLAG_FROZEN != 0
+    }
+    pub fn set_frozen(&mut self, v: bool) {
+        if v { self.flags |= Self::FLAG_FROZEN } else { self.flags &= !Self::FLAG_FROZEN }
+    }
+    pub fn garbage(&self) -> bool {
+        self.flags & Self::FLAG_GARBAGE != 0
+    }
+    pub fn set_garbage(&mut self, v: bool) {
+        if v { self.flags |= Self::FLAG_GARBAGE } else { self.flags &= !Self::FLAG_GARBAGE }
+    }
+    pub fn gate(&self) -> bool {
+        self.flags & Self::FLAG_GATE != 0
+    }
+    pub fn set_gate(&mut self, v: bool) {
+        if v { self.flags |= Self::FLAG_GATE } else { self.flags &= !Self::FLAG_GATE }
+    }
+    pub fn hyper(&self) -> bool {
+        self.flags & Self::FLAG_HYPER != 0
+    }
+    pub fn set_hyper(&mut self, v: bool) {
+        if v { self.flags |= Self::FLAG_HYPER } else { self.flags &= !Self::FLAG_HYPER }
+    }
+    pub fn instantiated(&self) -> bool {
+        self.flags & Self::FLAG_INSTANTIATED != 0
+    }
+    pub fn set_instantiated(&mut self, v: bool) {
+        if v { self.flags |= Self::FLAG_INSTANTIATED } else { self.flags &= !Self::FLAG_INSTANTIATED }
+    }
+    pub fn moved(&self) -> bool {
+        self.flags & Self::FLAG_MOVED != 0
+    }
+    pub fn set_moved(&mut self, v: bool) {
+        if v { self.flags |= Self::FLAG_MOVED } else { self.flags &= !Self::FLAG_MOVED }
+    }
+    pub fn reason(&self) -> bool {
+        self.flags & Self::FLAG_REASON != 0
+    }
+    pub fn set_reason(&mut self, v: bool) {
+        if v { self.flags |= Self::FLAG_REASON } else { self.flags &= !Self::FLAG_REASON }
+    }
+    pub fn redundant(&self) -> bool {
+        self.flags & Self::FLAG_REDUNDANT != 0
+    }
+    pub fn set_redundant(&mut self, v: bool) {
+        if v { self.flags |= Self::FLAG_REDUNDANT } else { self.flags &= !Self::FLAG_REDUNDANT }
+    }
+    pub fn transred(&self) -> bool {
+        self.flags & Self::FLAG_TRANSRED != 0
+    }
+    pub fn set_transred(&mut self, v: bool) {
+        if v { self.flags |= Self::FLAG_TRANSRED } else { self.flags &= !Self::FLAG_TRANSRED }
+    }
+    pub fn subsume(&self) -> bool {
+        self.flags & Self::FLAG_SUBSUME != 0
+    }
+    pub fn set_subsume(&mut self, v: bool) {
+        if v { self.flags |= Self::FLAG_SUBSUME } else { self.flags &= !Self::FLAG_SUBSUME }
+    }
+    pub fn swept(&self) -> bool {
+        self.flags & Self::FLAG_SWEPT != 0
+    }
+    pub fn set_swept(&mut self, v: bool) {
+        if v { self.flags |= Self::FLAG_SWEPT } else { self.flags &= !Self::FLAG_SWEPT }
+    }
+    pub fn flushed(&self) -> bool {
+        self.flags & Self::FLAG_FLUSHED != 0
+    }
+    pub fn set_flushed(&mut self, v: bool) {
+        if v { self.flags |= Self::FLAG_FLUSHED } else { self.flags &= !Self::FLAG_FLUSHED }
+    }
+    pub fn vivified(&self) -> bool {
+        self.flags & Self::FLAG_VIVIFIED != 0
+    }
+    pub fn set_vivified(&mut self, v: bool) {
+        if v { self.flags |= Self::FLAG_VIVIFIED } else { self.flags &= !Self::FLAG_VIVIFIED }
+    }
+    pub fn vivify(&self) -> bool {
+        self.flags & Self::FLAG_VIVIFY != 0
+    }
+    pub fn set_vivify(&mut self, v: bool) {
+        if v { self.flags |= Self::FLAG_VIVIFY } else { self.flags &= !Self::FLAG_VIVIFY }
+    }
+
+    /// The arena copy of this clause ('copy' in the C++ union).
+    /// Only valid while `moved()` (see the header comment); the
+    /// storage is the `id` word reinterpreted as a pointer.
+    pub fn copy(&self) -> *mut Clause {
+        debug_assert!(self.moved());
+        self.id as usize as *mut Clause
+    }
+
+    /// Store the arena copy of this clause in the `id` word
+    /// (overwriting `id`, as the C++ union does); callers set
+    /// `moved` right after ('copy_clause' in 'collect.rs').
+    pub fn set_copy(&mut self, dst: *mut Clause) {
+        debug_assert!(!self.moved());
+        self.id = dst as usize as i64;
+    }
 
     // Physical allocation size for a clause with 'cap' literal slots:
     // header plus inline literals, 8-byte aligned (the arena slot
@@ -121,25 +265,8 @@ impl Clause {
                 ptr,
                 Clause {
                     id,
-                    copy: 0,
                     used: 0,
-                    conditioned: false,
-                    covered: false,
-                    enqueued: false,
-                    frozen: false,
-                    garbage: false,
-                    gate: false,
-                    hyper: false,
-                    instantiated: false,
-                    moved: false,
-                    reason: false,
-                    redundant,
-                    transred: false,
-                    subsume: false,
-                    swept: false,
-                    flushed: false,
-                    vivified: false,
-                    vivify: false,
+                    flags: if redundant { Self::FLAG_REDUNDANT } else { 0 },
                     glue,
                     size,
                     pos: 2,
@@ -179,11 +306,12 @@ impl Clause {
         // (8-byte id/copy union, bitfields, glue/size/pos) with literals
         // in a flexible array member behind it, aligned to 8.  This is
         // deliberately decoupled from the physical Rust header
-        // ('HEADER_SIZE', which keeps the unpacked bool fields): it is
-        // the measure used for 'garbage_bytes'/'collected' statistics
-        // (added in 'mark_garbage', subtracted in 'delete_clause', both
-        // via this function) and for the arena 'moved_bytes' scheduling
-        // totals in 'copy_non_garbage_clauses', for parity with C++.
+        // ('HEADER_SIZE', 32 bytes: the C++ layout plus the 'cap' word
+        // and alignment): it is the measure used for
+        // 'garbage_bytes'/'collected' statistics (added in
+        // 'mark_garbage', subtracted in 'delete_clause', both via this
+        // function) and for the arena 'moved_bytes' scheduling totals
+        // in 'copy_non_garbage_clauses', for parity with C++.
         // The physical allocation/arena slot size is
         // 'alloc_bytes_for_cap' (see 'copy_clause' in 'collect.rs').
         align(24 + size * std::mem::size_of::<i32>(), 8)
@@ -202,7 +330,7 @@ impl Clause {
     }
 
     pub fn collect(&self) -> bool {
-        !self.reason && self.garbage
+        !self.reason() && self.garbage()
     }
 
     pub fn binary(&self) -> bool {
@@ -256,7 +384,7 @@ impl Internal {
     /// in the next 'reduce' phase ('likely_to_be_kept_clause' in C++).
     pub fn likely_to_be_kept_clause(&self, c: *const Clause) -> bool {
         unsafe {
-            if !(*c).redundant {
+            if !(*c).redundant() {
                 return true;
             }
             if (*c).glue <= self.tier2[0] {
@@ -289,7 +417,7 @@ impl Internal {
 
     /// ('mark_added (Clause *)' in C++)
     pub fn mark_added_clause(&mut self, c: *mut Clause) {
-        let (size, redundant) = unsafe { ((*c).size, (*c).redundant) };
+        let (size, redundant) = unsafe { ((*c).size, (*c).redundant()) };
         // Snapshot ptr+len instead of cloning the literals 'Vec':
         // 'mark_added_literal' only marks variables, it does not mutate
         // (or reallocate) this clause's literals.
@@ -380,10 +508,10 @@ impl Internal {
     /// Makes a redundant clause irredundant and update the statistics
     /// ('make_irredundant' in legacy/src/clause.cpp).
     pub fn make_irredundant(&mut self, subsuming: *mut Clause) {
-        assert!(unsafe { (*subsuming).redundant });
-        assert!(!unsafe { (*subsuming).garbage });
+        assert!(unsafe { (*subsuming).redundant() });
+        assert!(!unsafe { (*subsuming).garbage() });
         crate::LOG!("turning redundant subsuming clause into irredundant clause");
-        unsafe { (*subsuming).redundant = false };
+        unsafe { (*subsuming).set_redundant(false) };
         if self.proof != 0 {
             let proof = self.proof as *mut crate::proof::Proof;
             let id = unsafe { (*subsuming).id };
@@ -406,7 +534,7 @@ impl Internal {
         if self.external != 0 {
             // TODO: external->check_learned_clause ();
         }
-        let (new_glue, redundant) = unsafe { ((*orig).glue, (*orig).redundant) };
+        let (new_glue, redundant) = unsafe { ((*orig).glue, (*orig).redundant()) };
         let res = self.new_clause(redundant, new_glue);
         if self.proof != 0 {
             let proof = self.proof as *mut crate::proof::Proof;
@@ -451,14 +579,14 @@ impl Internal {
     /// Promote the glue of a clause, possibly moving it to another tier
     /// ('promote_clause' in C++).
     pub fn promote_clause(&mut self, c: *mut Clause, new_glue: i32) {
-        assert!(unsafe { (*c).redundant });
+        assert!(unsafe { (*c).redundant() });
         assert!(new_glue != 0);
         let tier1limit = self.tier1[0];
         let tier2limit = std::cmp::max(tier1limit, self.tier2[0]);
-        if !unsafe { (*c).redundant } {
+        if !unsafe { (*c).redundant() } {
             return;
         }
-        if unsafe { (*c).hyper } {
+        if unsafe { (*c).hyper() } {
             return;
         }
         let old_glue = unsafe { (*c).glue };
@@ -483,9 +611,9 @@ impl Internal {
 
     /// Like 'promote_clause' but without resetting 'used' ('promote_clause_glue_only' in C++).
     pub fn promote_clause_glue_only(&mut self, c: *mut Clause, new_glue: i32) {
-        assert!(unsafe { (*c).redundant });
+        assert!(unsafe { (*c).redundant() });
         assert!(new_glue != 0);
-        if unsafe { (*c).hyper } {
+        if unsafe { (*c).hyper() } {
             return;
         }
         let old_glue = unsafe { (*c).glue };
@@ -540,7 +668,7 @@ impl Internal {
         let new_bytes = Clause::bytes(new_size as usize);
         let res = old_bytes - new_bytes;
 
-        let (redundant, size, glue) = unsafe { ((*c).redundant, (*c).size, (*c).glue) };
+        let (redundant, size, glue) = unsafe { ((*c).redundant(), (*c).size, (*c).glue) };
         if redundant {
             self.promote_clause_glue_only(c, std::cmp::min(size - 1, glue));
         } else {
@@ -562,7 +690,7 @@ impl Internal {
     /// int)' in C++).
     pub fn mark_removed_clause(&mut self, c: *mut Clause, except: i32) {
         crate::LOG!(c, "marking removed");
-        assert!(!unsafe { (*c).redundant });
+        assert!(!unsafe { (*c).redundant() });
         let size = unsafe { (*c).size } as usize;
         for i in 0..size {
             let lit = unsafe { (*c).lits()[i] };
@@ -577,14 +705,14 @@ impl Internal {
     /// 'subsume' before the next 'reduce'.  Thus we factored out marking
     /// and accounting for garbage clauses ('mark_garbage' in C++).
     pub fn mark_garbage(&mut self, c: *mut Clause) {
-        assert!(!unsafe { (*c).garbage });
-        let (id, size, redundant) = unsafe { ((*c).id, (*c).size, (*c).redundant) };
+        assert!(!unsafe { (*c).garbage() });
+        let (id, size, redundant) = unsafe { ((*c).id, (*c).size, (*c).redundant()) };
 
         // Delay tracing deletion of binary clauses.  See the discussion in
         // 'delete_clause' and also in 'propagate'.
         //
         if self.proof != 0 && (size != 2 || !self.watching()) {
-            unsafe { (*c).flushed = true };
+            unsafe { (*c).set_flushed(true) };
             let proof = self.proof as *mut crate::proof::Proof;
             unsafe { (*proof).delete_clause_ptr(c) };
         }
@@ -614,7 +742,7 @@ impl Internal {
         self.stats.garbage_clauses += 1;
         self.stats.garbage_literals += size as i64;
         unsafe {
-            (*c).garbage = true;
+            (*c).set_garbage(true);
             (*c).used = 0;
         }
 
@@ -644,7 +772,7 @@ impl Internal {
         // so the assertion/subtraction below stays consistent.
         let bytes = unsafe { (*c).bytes_instance() } as i64;
         self.stats.collected += bytes;
-        if unsafe { (*c).garbage } {
+        if unsafe { (*c).garbage() } {
             assert!(self.stats.garbage_bytes >= bytes);
             self.stats.garbage_bytes -= bytes;
             assert!(self.stats.garbage_clauses > 0);
@@ -662,7 +790,7 @@ impl Internal {
             // that the deletion of these binary clauses occurs later in the
             // proof file.
             //
-            if self.proof != 0 && unsafe { (*c).size == 2 && !(*c).flushed } {
+            if self.proof != 0 && unsafe { (*c).size == 2 && !(*c).flushed() } {
                 let proof = self.proof as *mut crate::proof::Proof;
                 unsafe { (*proof).delete_clause_ptr(c) };
             }

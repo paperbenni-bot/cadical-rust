@@ -274,7 +274,7 @@ impl Internal {
         let clauses = self.clauses.clone();
         for &c in clauses.iter() {
             *ticks += 1;
-            if unsafe { (*c).garbage } || !unsafe { (*c).redundant } {
+            if unsafe { (*c).garbage() } || !unsafe { (*c).redundant() } {
                 continue;
             }
             let mut clean = true;
@@ -310,8 +310,8 @@ impl Internal {
         assert!(unsafe { (*c).size } <= self.opts.blockmaxclslim);
         assert!(self.active(lit));
         assert!(self.val(lit) == 0);
-        assert!(!unsafe { (*c).garbage });
-        assert!(!unsafe { (*c).redundant });
+        assert!(!unsafe { (*c).garbage() });
+        assert!(!unsafe { (*c).redundant() });
         assert!(self.level == 0);
 
         self.mark_clause_literals(c); // First mark all literals in 'c'.
@@ -334,8 +334,8 @@ impl Internal {
             // faster later.
             let d = self.otab[os_idx][i];
 
-            assert!(!unsafe { (*d).garbage });
-            assert!(!unsafe { (*d).redundant });
+            assert!(!unsafe { (*d).garbage() });
+            assert!(!unsafe { (*d).redundant() });
             assert!(unsafe { (*d).size } <= self.opts.blockmaxclslim);
 
             self.otab[os_idx][i] = prev_d; // Move previous non-tautological clause
@@ -411,10 +411,10 @@ impl Internal {
         // Set skip flags for all literals in too large clauses.
         let clauses = self.clauses.clone();
         for &c in clauses.iter() {
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
-            if unsafe { (*c).redundant } {
+            if unsafe { (*c).redundant() } {
                 continue;
             }
             if unsafe { (*c).size } <= self.opts.blockmaxclslim {
@@ -428,10 +428,10 @@ impl Internal {
 
         // Connect all literal occurrences in irredundant clauses.
         for &c in clauses.iter() {
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
-            if unsafe { (*c).redundant } {
+            if unsafe { (*c).redundant() } {
                 continue;
             }
             let lits = unsafe { (*c).lits().to_vec() };
@@ -522,10 +522,10 @@ impl Internal {
         crate::LOG!("found pure literal {}", lit);
         let mut pured: i64 = 0;
         for &c in pos.iter() {
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
-            assert!(!unsafe { (*c).redundant });
+            assert!(!unsafe { (*c).redundant() });
             crate::LOG!(c, "pure literal {} in", lit);
             blocker.reschedule.push(c);
             if self.proof != 0 {
@@ -567,7 +567,7 @@ impl Internal {
         let mut d: *mut Clause = std::ptr::null_mut();
         let nos_snapshot = self.otab[nos_idx].clone();
         for &c in nos_snapshot.iter() {
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
             debug_assert!(d.is_null());
@@ -582,8 +582,8 @@ impl Internal {
         }
 
         assert!(!d.is_null());
-        assert!(!unsafe { (*d).garbage });
-        assert!(!unsafe { (*d).redundant });
+        assert!(!unsafe { (*d).garbage() });
+        assert!(!unsafe { (*d).redundant() });
         assert!(unsafe { (*d).size } <= self.opts.blockmaxclslim);
 
         crate::LOG!(d, "common {} antecedent", lit);
@@ -603,7 +603,7 @@ impl Internal {
             self.otab[pos_idx][j] = c;
             j += 1;
 
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 j -= 1;
                 continue;
             }
@@ -715,11 +715,11 @@ impl Internal {
             let c = self.otab[pos_idx][i];
             self.otab[pos_idx][j] = c;
             j += 1;
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 j -= 1;
                 continue;
             }
-            assert!(!unsafe { (*c).redundant });
+            assert!(!unsafe { (*c).redundant() });
             if unsafe { (*c).size } > self.opts.blockmaxclslim {
                 continue;
             }
@@ -780,8 +780,8 @@ impl Internal {
 
         let nos = self.otab[nos_idx].clone();
         for &c in nos.iter() {
-            assert!(!unsafe { (*c).garbage });
-            assert!(!unsafe { (*c).redundant });
+            assert!(!unsafe { (*c).garbage() });
+            assert!(!unsafe { (*c).redundant() });
             assert!(unsafe { (*c).size } <= self.opts.blockmaxclslim);
             let lits = unsafe { (*c).lits().to_vec() };
             let mut found = false;
@@ -841,7 +841,7 @@ impl Internal {
             let c = self.otab[nos_idx][i];
             self.otab[nos_idx][j] = c;
             j += 1;
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 j -= 1;
             } else if unsafe { (*c).size } > max_size {
                 max_size = unsafe { (*c).size };
@@ -908,8 +908,8 @@ impl Internal {
         // Go over all remaining candidates and try to block them on 'lit'.
         let cand_snapshot = blocker.candidates.clone();
         for &c in cand_snapshot.iter() {
-            assert!(!unsafe { (*c).garbage });
-            assert!(!unsafe { (*c).redundant });
+            assert!(!unsafe { (*c).garbage() });
+            assert!(!unsafe { (*c).redundant() });
             if !self.is_blocked_clause(c, lit) {
                 continue;
             }
@@ -946,7 +946,7 @@ impl Internal {
     // Reschedule literals in a clause (except 'lit') which was blocked.
 
     pub fn block_reschedule_clause(&mut self, blocker: &mut Blocker, lit: i32, c: *mut Clause) {
-        assert!(unsafe { (*c).garbage });
+        assert!(unsafe { (*c).garbage() });
 
         let lits = unsafe { (*c).lits().to_vec() };
         for other in lits {
@@ -1294,8 +1294,8 @@ mod tests {
         assert_eq!(internal.noccs_of(-1), 0);
         let mut blocker = Blocker::new();
         internal.block_pure_literal(&mut blocker, 1);
-        assert!(unsafe { (*c1).garbage });
-        assert!(unsafe { (*c2).garbage });
+        assert!(unsafe { (*c1).garbage() });
+        assert!(unsafe { (*c2).garbage() });
         assert_eq!(blocker.reschedule.len(), 2);
         assert!(internal.flags(1).pure());
         assert!(!internal.active(1));
@@ -1323,8 +1323,8 @@ mod tests {
         *internal.noccs(-1) = 1;
         let mut blocker = Blocker::new();
         internal.block_literal_with_one_negative_occ(&mut blocker, 1);
-        assert!(unsafe { (*c).garbage });
-        assert!(!unsafe { (*d).garbage });
+        assert!(unsafe { (*c).garbage() });
+        assert!(!unsafe { (*d).garbage() });
         assert_eq!(internal.stats.blocked, 1);
         assert_eq!(blocker.reschedule, vec![c]);
         // Garbage and blocked clauses flushed from occs(1) (erased if empty).
@@ -1399,10 +1399,10 @@ mod tests {
 
         let mut blocker = Blocker::new();
         internal.block_literal_with_at_least_two_negative_occs(&mut blocker, 1);
-        assert!(unsafe { (*c1).garbage });
-        assert!(unsafe { (*c2).garbage });
-        assert!(!unsafe { (*d1).garbage });
-        assert!(!unsafe { (*d2).garbage });
+        assert!(unsafe { (*c1).garbage() });
+        assert!(unsafe { (*c2).garbage() });
+        assert!(!unsafe { (*d1).garbage() });
+        assert!(!unsafe { (*d2).garbage() });
         assert_eq!(internal.stats.blocked, 2);
         assert!(blocker.candidates.is_empty());
         assert_eq!(blocker.reschedule, vec![c1, c2]);
@@ -1435,8 +1435,8 @@ mod tests {
         // Pure blocking does not increment 'stats.blocked' in C++ either,
         // so 'block' returns false here despite removing both clauses.
         assert!(!result);
-        assert!(unsafe { (*c1).garbage });
-        assert!(unsafe { (*c2).garbage });
+        assert!(unsafe { (*c1).garbage() });
+        assert!(unsafe { (*c2).garbage() });
         assert!(internal.flags(1).pure());
         assert_eq!(internal.stats.blockings, 1);
         assert!(internal.stats.blocked_pure_literals >= 1);

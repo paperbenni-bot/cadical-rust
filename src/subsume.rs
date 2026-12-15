@@ -118,8 +118,8 @@ impl Internal {
         // Only use 'subsumed' for these following assertion checks.  Otherwise we
         // only require that 'subsumed' has all its literals marked.
         //
-        assert!(!unsafe { (*subsumed).garbage });
-        assert!(!unsafe { (*subsuming).garbage });
+        assert!(!unsafe { (*subsumed).garbage() });
+        assert!(!unsafe { (*subsuming).garbage() });
         assert!(subsuming != subsumed);
         assert!(unsafe { (*subsuming).size } <= unsafe { (*subsumed).size });
 
@@ -183,17 +183,17 @@ impl Internal {
         self.stats.subsumed += 1;
         assert!(unsafe { (*subsuming).size } <= unsafe { (*subsumed).size });
         crate::LOG!(subsumed, "subsumed");
-        if unsafe { (*subsumed).redundant } {
+        if unsafe { (*subsumed).redundant() } {
             self.stats.subsumed_redundant += 1;
         } else {
             self.stats.subsumed_irredundant += 1;
         }
-        if unsafe { (*subsumed).redundant } || !unsafe { (*subsuming).redundant } {
+        if unsafe { (*subsumed).redundant() } || !unsafe { (*subsuming).redundant() } {
             self.mark_garbage(subsumed);
             return;
         }
         crate::LOG!("turning redundant subsuming clause into irredundant clause");
-        unsafe { (*subsuming).redundant = false };
+        unsafe { (*subsuming).set_redundant(false) };
         if self.proof != 0 {
             let id = unsafe { (*subsuming).id };
             let proof = self.proof as *mut crate::proof::Proof;
@@ -227,7 +227,7 @@ impl Internal {
             let proof = self.proof as *mut crate::proof::Proof;
             unsafe { (*proof).strengthen_clause(c, lit, &self.lrat_chain) };
         }
-        if !unsafe { (*c).redundant } {
+        if !unsafe { (*c).redundant() } {
             self.mark_removed(lit);
         }
         unsafe {
@@ -361,7 +361,7 @@ impl Internal {
                 let occs_len = self.occs(sign * lit).len();
                 for oi in 0..occs_len {
                     let e = self.occs(sign * lit)[oi];
-                    if unsafe { (*e).garbage } {
+                    if unsafe { (*e).garbage() } {
                         continue; // defensive: not needed
                     }
                     flipped = self.subsume_check(e, c);
@@ -515,7 +515,7 @@ impl Internal {
             if self.terminated_asynchronously() {
                 break;
             }
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
             if unsafe { (*c).size } > self.opts.subsumeclslim {
@@ -556,7 +556,7 @@ impl Internal {
                 continue;
             }
 
-            if unsafe { (*c).subsume } {
+            if unsafe { (*c).subsume() } {
                 left_over_from_last_subsumption_round += 1;
             }
             schedule.push(ClauseSize {
@@ -576,7 +576,7 @@ impl Internal {
         if left_over_from_last_subsumption_round == 0 {
             for cs in schedule.iter() {
                 if unsafe { (*cs.clause).size } > 2 {
-                    unsafe { (*cs.clause).subsume = true };
+                    unsafe { (*cs.clause).set_subsume(true) };
                 }
             }
         }
@@ -618,7 +618,7 @@ impl Internal {
             }
 
             let c = s.clause;
-            assert!(!unsafe { (*c).garbage });
+            assert!(!unsafe { (*c).garbage() });
 
             checked += 1;
 
@@ -630,8 +630,8 @@ impl Internal {
             // care. In the same (lazy) spirit we also ignore clauses with fixed
             // literals (false or true).
             //
-            if unsafe { (*c).size } > 2 && unsafe { (*c).subsume } {
-                unsafe { (*c).subsume = false };
+            if unsafe { (*c).size } > 2 && unsafe { (*c).subsume() } {
+                unsafe { (*c).set_subsume(false) };
                 let tmp = self.try_to_subsume_clause(c, &mut shrunken);
                 if tmp > 0 {
                     subsumed += 1;
@@ -653,7 +653,7 @@ impl Internal {
             let mut minoccs: i64 = 0;
             let mut minsize: usize = 0;
             let mut subsume = true;
-            let binary = unsafe { (*c).size } == 2 && !unsafe { (*c).redundant };
+            let binary = unsafe { (*c).size } == 2 && !unsafe { (*c).redundant() };
 
             // Bounded slice snapshot for the min-occ scan only: the
             // clause's literals are sorted (in place, below) strictly
@@ -955,8 +955,8 @@ mod tests {
         let b = add_clause(&mut internal, false, vec![1, 2, 3]);
         internal.subsume_round();
         // The second clause is subsumed by the first one.
-        assert!(!unsafe { (*a).garbage });
-        assert!(unsafe { (*b).garbage });
+        assert!(!unsafe { (*a).garbage() });
+        assert!(unsafe { (*b).garbage() });
         assert_eq!(internal.stats.subsumed, 1);
         assert_eq!(internal.stats.subsumed_irredundant, 1);
         assert_eq!(internal.stats.subsume_rounds, 1);
@@ -974,8 +974,8 @@ mod tests {
         let b = add_clause(&mut internal, false, vec![1, 2, -3]);
         internal.subsume_round();
         // The second clause is strengthened by the first one.
-        assert!(!unsafe { (*a).garbage });
-        assert!(!unsafe { (*b).garbage });
+        assert!(!unsafe { (*a).garbage() });
+        assert!(!unsafe { (*b).garbage() });
         assert_eq!(unsafe { (*b).size }, 2);
         assert_eq!(literals_of(b), vec![1, 2]);
         assert_eq!(internal.stats.strengthened, 1);
@@ -1025,7 +1025,7 @@ mod tests {
         // Only the two binary clauses survive the subsumption round.
         let garbage = [true, true, true, false, true, false, true];
         for (i, &c) in clauses.iter().enumerate() {
-            assert_eq!(unsafe { (*c).garbage }, garbage[i]);
+            assert_eq!(unsafe { (*c).garbage() }, garbage[i]);
         }
 
         for c in clauses {

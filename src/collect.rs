@@ -113,7 +113,7 @@ impl Internal {
         let n = self.clauses.len();
         for i in 0..n {
             let c = self.clauses[i];
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
             let tmp = self.clause_contains_fixed_literal(c);
@@ -152,8 +152,8 @@ impl Internal {
                 continue;
             }
             crate::LOG!(reason, "protecting assigned {} reason {:p}", lit, reason);
-            assert!(!unsafe { (*reason).reason });
-            unsafe { (*reason).reason = true };
+            assert!(!unsafe { (*reason).reason() });
+            unsafe { (*reason).set_reason(true) };
         }
         crate::LOG!("protected reason clauses referenced on trail");
         self.protected_reasons = true;
@@ -180,8 +180,8 @@ impl Internal {
                 continue;
             }
             crate::LOG!(reason, "unprotecting assigned {} reason {:p}", lit, reason);
-            assert!(unsafe { (*reason).reason });
-            unsafe { (*reason).reason = false };
+            assert!(unsafe { (*reason).reason() });
+            unsafe { (*reason).set_reason(false) };
         }
         crate::LOG!("unprotected reason clauses referenced on trail");
         self.protected_reasons = false;
@@ -201,8 +201,7 @@ impl Internal {
             if unsafe { (*c).collect() } {
                 continue;
             }
-            let copy = unsafe { (*c).copy } as *mut Clause;
-            os[j] = if unsafe { (*c).moved } { copy } else { c };
+            os[j] = if unsafe { (*c).moved() } { unsafe { (*c).copy() } } else { c };
             // assert (!c->redundant); // -> not true in sweeping
             j += 1;
             res += 1;
@@ -228,8 +227,8 @@ impl Internal {
             if unsafe { (*c).collect() } {
                 continue;
             }
-            if unsafe { (*c).moved } {
-                c = unsafe { (*c).copy } as *mut Clause;
+            if unsafe { (*c).moved() } {
+                c = unsafe { (*c).copy() };
                 w.clause = c;
             }
             w.size = unsafe { (*c).size };
@@ -284,9 +283,9 @@ impl Internal {
                 continue;
             }
             crate::LOG!(c, "updating assigned {} reason", lit);
-            assert!(unsafe { (*c).reason });
-            assert!(unsafe { (*c).moved });
-            let d = unsafe { (*c).copy } as *mut Clause;
+            assert!(unsafe { (*c).reason() });
+            assert!(unsafe { (*c).moved() });
+            let d = unsafe { (*c).copy() };
             self.var_mut(lit).reason = d as usize;
         }
         crate::LOG!("updated assigned reason references");
@@ -336,13 +335,14 @@ impl Internal {
     /// ('copy_clause' in C++).
     pub fn copy_clause(&mut self, c: *mut Clause) {
         crate::LOG!(c, "moving");
-        assert!(!unsafe { (*c).moved });
+        assert!(!unsafe { (*c).moved() });
         // Physical arena slot: the header plus the live literals
         // inline, 8-byte aligned.  This is deliberately *not*
         // 'Clause::bytes(size)' (the C++ accounting measure, 32 bytes
-        // for a binary clause): the Rust header is larger (unpacked
-        // bool fields).  'copy_non_garbage_clauses' sizes the arena
-        // with this stride, per clause, by its current size.
+        // for a binary clause): the Rust header is larger (32 bytes,
+        // the C++ layout plus 'cap').  'copy_non_garbage_clauses'
+        // sizes the arena with this stride, per clause, by its
+        // current size.
         let size = unsafe { (*c).size } as usize;
         let slot_bytes = arena_clause_slot_bytes(size);
         unsafe {
@@ -362,8 +362,10 @@ impl Internal {
                 );
             }
             (*dst).cap = size as i32;
-            (*c).copy = dst as usize;
-            (*c).moved = true;
+            // 'copy' shares the 'id' word (C++ union): written only
+            // after the header memcpy above preserved dst's own id.
+            (*c).set_copy(dst);
+            (*c).set_moved(true);
         }
     }
 
@@ -438,7 +440,7 @@ impl Internal {
 
             for i in 0..n {
                 let c = self.clauses[i];
-                if !unsafe { (*c).moved } && !unsafe { (*c).collect() } {
+                if !unsafe { (*c).moved() } && !unsafe { (*c).collect() } {
                     self.copy_clause(c);
                 }
             }
@@ -461,7 +463,7 @@ impl Internal {
                     let ws_len = self.watches(lit).len();
                     for i in 0..ws_len {
                         let wc = self.watches(lit)[i].clause;
-                        if !unsafe { (*wc).moved } && !unsafe { (*wc).collect() } {
+                        if !unsafe { (*wc).moved() } && !unsafe { (*wc).collect() } {
                             self.copy_clause(wc);
                         }
                     }
@@ -488,7 +490,7 @@ impl Internal {
                     let ws_len = self.watches(lit).len();
                     for i in 0..ws_len {
                         let wc = self.watches(lit)[i].clause;
-                        if !unsafe { (*wc).moved } && !unsafe { (*wc).collect() } {
+                        if !unsafe { (*wc).moved() } && !unsafe { (*wc).collect() } {
                             self.copy_clause(wc);
                         }
                     }
@@ -502,7 +504,7 @@ impl Internal {
         //
         for i in 0..n {
             let c = self.clauses[i];
-            if !unsafe { (*c).collect() } && !unsafe { (*c).moved } {
+            if !unsafe { (*c).collect() } && !unsafe { (*c).moved() } {
                 self.copy_clause(c);
             }
         }
@@ -518,8 +520,8 @@ impl Internal {
             if unsafe { (*c).collect() } {
                 self.delete_clause(c);
             } else {
-                assert!(unsafe { (*c).moved });
-                let copy = unsafe { (*c).copy } as *mut Clause;
+                assert!(unsafe { (*c).moved() });
+                let copy = unsafe { (*c).copy() };
                 self.clauses[j] = copy;
                 j += 1;
                 self.deallocate_clause(c);
@@ -565,7 +567,7 @@ impl Internal {
             for i in 0..n {
                 let c = self.clauses[i];
                 let (garbage, redundant_c, size) =
-                    unsafe { ((*c).garbage, (*c).redundant, (*c).size) };
+                    unsafe { ((*c).garbage(), (*c).redundant(), (*c).size) };
                 if garbage {
                     continue;
                 }
@@ -614,7 +616,7 @@ impl Internal {
                     if !w.binary() {
                         continue;
                     }
-                    if unsafe { (*c).reason } && unsafe { (*c).garbage } {
+                    if unsafe { (*c).reason() } && unsafe { (*c).garbage() } {
                         // COVER (true);
                         assert!(unsafe { (*c).size } == 2);
                         let first = unsafe { (*c).lits()[0] };

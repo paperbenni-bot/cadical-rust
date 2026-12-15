@@ -853,7 +853,7 @@ fn solver_collect_clauses(internal: &Internal) -> Vec<Vec<i32>> {
     }
     let clauses = internal.clauses.clone();
     for c in clauses {
-        if unsafe { (*c).garbage } || unsafe { (*c).redundant } {
+        if unsafe { (*c).garbage() } || unsafe { (*c).redundant() } {
             continue;
         }
         let mut satisfied = false;
@@ -4063,7 +4063,7 @@ impl Solver {
         let mut clause_lines: Vec<String> = Vec::new();
         for c in internal.clauses.clone() {
             let clause = unsafe { &*c };
-            if clause.garbage {
+            if clause.garbage() {
                 continue;
             }
             m += 1;
@@ -5411,7 +5411,7 @@ mod tests {
         // Proof-id assertion: the restored clause (-1 3), if still
         // present as a live clause, must carry its original id 2.
         for &c in solver.internal_ref().clauses.clone().iter() {
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
             let mut literals = unsafe { (*c).lits().to_vec() };

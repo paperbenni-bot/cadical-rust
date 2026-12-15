@@ -2080,7 +2080,7 @@ impl Closure {
             if hops_ok {
                 if let Some(equiv) = self.add_tmp_binary_clause(-lit, res) {
                     unsafe {
-                        (*equiv).hyper = true;
+                        (*equiv).set_hyper(true);
                     }
                     let eid = unsafe { (*equiv).id };
                     let idx = self.vlit(lit);
@@ -2361,7 +2361,7 @@ impl Closure {
         // keys are 'binary_key' pairs packed into 'u64's.
         self.binary_set.clear();
         for &c in internal.clauses.iter() {
-            if unsafe { (*c).garbage } || unsafe { (*c).size } != 2 {
+            if unsafe { (*c).garbage() } || unsafe { (*c).size } != 2 {
                 continue;
             }
             let lits: &[i32] = unsafe { (*c).lits() };
@@ -2442,7 +2442,7 @@ impl Closure {
                 return;
             }
             let (garbage, size, redundant) =
-                unsafe { ((*c).garbage, (*c).size, (*c).redundant) };
+                unsafe { ((*c).garbage(), (*c).size, (*c).redundant()) };
             if garbage {
                 continue;
             }
@@ -2494,7 +2494,7 @@ impl Closure {
             }
             let d = internal.clauses[i];
             let (garbage, redundant, size) =
-                unsafe { ((*d).garbage, (*d).redundant, (*d).size) };
+                unsafe { ((*d).garbage(), (*d).redundant(), (*d).size) };
             if garbage || redundant || size != 3 {
                 continue;
             }
@@ -2704,13 +2704,13 @@ impl Closure {
     // Promote a clause from redundant to irredundant
     // ('Closure::promote_clause', non-LRAT part).
     pub fn promote_clause(&mut self, c: *mut Clause) {
-        if c.is_null() || !unsafe { (*c).redundant } {
+        if c.is_null() || !unsafe { (*c).redundant() } {
             return;
         }
         let internal_ptr = self.internal;
         let internal = unsafe { &mut *internal_ptr };
         unsafe {
-            (*c).redundant = false;
+            (*c).set_redundant(false);
         }
         if internal.proof != 0 {
             let proof = internal.proof as *mut crate::proof::Proof;
@@ -2732,7 +2732,7 @@ impl Closure {
         let internal = unsafe { &mut *internal_ptr };
         internal.stats.subsumed += 1;
         crate::LOG!(subsumed, "subsumed");
-        if unsafe { (*subsumed).redundant } || !unsafe { (*subsuming).redundant } {
+        if unsafe { (*subsumed).redundant() } || !unsafe { (*subsuming).redundant() } {
             internal.mark_garbage(subsumed);
             return;
         }
@@ -2760,7 +2760,7 @@ impl Closure {
         let clauses = internal.clauses.clone();
         for &c in clauses.iter() {
             let (garbage, redundant, size) =
-                unsafe { ((*c).garbage, (*c).redundant, (*c).size) };
+                unsafe { ((*c).garbage(), (*c).redundant(), (*c).size) };
             if garbage {
                 continue;
             }
@@ -2907,7 +2907,7 @@ impl Closure {
             if !w.binary() {
                 continue;
             }
-            if unsafe { (*w.clause).garbage } {
+            if unsafe { (*w.clause).garbage() } {
                 continue;
             }
             let other = w.blit;
@@ -2951,7 +2951,7 @@ impl Closure {
             if !w.binary() {
                 continue;
             }
-            if unsafe { (*w.clause).garbage } {
+            if unsafe { (*w.clause).garbage() } {
                 continue;
             }
             let other = w.blit;
@@ -3012,7 +3012,7 @@ impl Closure {
     pub fn extract_and_gates_with_base_clause(&mut self, c: *mut Clause) {
         let internal_ptr = self.internal;
         let internal = unsafe { &mut *internal_ptr };
-        debug_assert!(!unsafe { (*c).garbage });
+        debug_assert!(!unsafe { (*c).garbage() });
         debug_assert!(self.lrat_chain.is_empty());
         crate::LOG!(c, "extracting and gates with clause");
         let arity_limit =
@@ -3092,7 +3092,7 @@ impl Closure {
             if unsafe { (*self.internal).unsat } {
                 break;
             }
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 break;
             }
             if unsafe { (*self.internal).terminated_asynchronously() } {
@@ -3144,7 +3144,7 @@ impl Closure {
             debug_assert!(self.lrat_chain.is_empty());
             let c = unsafe { (&(*self.internal).clauses)[i] };
             let (garbage, size, hyper, redundant) =
-                unsafe { ((*c).garbage, (*c).size, (*c).hyper, (*c).redundant) };
+                unsafe { ((*c).garbage(), (*c).size, (*c).hyper(), (*c).redundant()) };
             if garbage {
                 continue;
             }
@@ -3230,7 +3230,7 @@ impl Closure {
         for &c in clauses.iter() {
             crate::LOG!(c, "considering clause for XOR");
             let (redundant, garbage, size) =
-                unsafe { ((*c).redundant, (*c).garbage, (*c).size) };
+                unsafe { ((*c).redundant(), (*c).garbage(), (*c).size) };
             if redundant || garbage || size < 3 {
                 continue;
             }
@@ -3357,7 +3357,7 @@ impl Closure {
         crate::LOG!("searching XOR side clause watched by {}", least_occurring_literal);
         let occs = internal.occs(least_occurring_literal).clone();
         for &c in occs.iter() {
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
             if (unsafe { (*c).size } as usize) < size_lits {
@@ -3386,7 +3386,7 @@ impl Closure {
                     break;
                 }
             }
-            if !bad && found == size_lits && !unsafe { (*c).garbage } {
+            if !bad && found == size_lits && !unsafe { (*c).garbage() } {
                 res = Some(c);
                 break;
             }
@@ -3546,10 +3546,10 @@ impl Closure {
                     Some(d) => d,
                     None => return,
                 };
-                debug_assert!(!unsafe { (*d).redundant });
+                debug_assert!(!unsafe { (*d).redundant() });
                 glauses.push(LitClausePair::new(i as i32, d));
             } else {
-                debug_assert!(!unsafe { (*c).redundant });
+                debug_assert!(!unsafe { (*c).redundant() });
             }
             inc_lits(&mut self.lits);
         }
@@ -3606,7 +3606,7 @@ impl Closure {
                 self.reset_xor_gate_extraction();
                 return;
             }
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
             self.extract_xor_gates_with_base_clause(c);
@@ -3684,7 +3684,7 @@ impl Closure {
     pub fn get_ternary_clause_cong(&mut self, d: *mut Clause) -> Option<(i32, i32, i32)> {
         let internal_ptr = self.internal;
         let internal = unsafe { &*internal_ptr };
-        if unsafe { (*d).garbage } || unsafe { (*d).size } < 3 {
+        if unsafe { (*d).garbage() } || unsafe { (*d).size } < 3 {
             return None;
         }
         let lits = unsafe { (*d).lits().to_vec() };
@@ -3715,7 +3715,7 @@ impl Closure {
     pub fn match_ternary_clause_cong(&mut self, d: *mut Clause, a: i32, b: i32, c: i32) -> bool {
         let internal_ptr = self.internal;
         let internal = unsafe { &*internal_ptr };
-        if unsafe { (*d).garbage } {
+        if unsafe { (*d).garbage() } {
             return false;
         }
         let lits = unsafe { (*d).lits().to_vec() };
@@ -3904,7 +3904,7 @@ impl Closure {
         let clauses = internal.clauses.clone();
         for &c in clauses.iter() {
             let (garbage, redundant, size) =
-                unsafe { ((*c).garbage, (*c).redundant, (*c).size) };
+                unsafe { ((*c).garbage(), (*c).redundant(), (*c).size) };
             if garbage || redundant || size < 3 {
                 continue;
             }
@@ -3942,8 +3942,8 @@ impl Closure {
         }
         crate::LOG!("counted {} ternary ITE candidates", ternary.len());
         for &c in ternary.iter() {
-            debug_assert!(!unsafe { (*c).garbage });
-            debug_assert!(!unsafe { (*c).redundant });
+            debug_assert!(!unsafe { (*c).garbage() });
+            debug_assert!(!unsafe { (*c).redundant() });
             if internal.terminated_asynchronously() {
                 break;
             }
@@ -4367,7 +4367,7 @@ impl Closure {
         let internal_ptr = self.internal;
         let internal = unsafe { &*internal_ptr };
         for &c in internal.clauses.iter() {
-            if unsafe { (*c).garbage } || unsafe { (*c).size } != 2 {
+            if unsafe { (*c).garbage() } || unsafe { (*c).size } != 2 {
                 continue;
             }
             let lits = unsafe { (*c).lits().to_vec() };
@@ -5005,7 +5005,7 @@ impl Closure {
                         if !w.binary() {
                             break;
                         }
-                        if unsafe { (*w.clause).garbage } {
+                        if unsafe { (*w.clause).garbage() } {
                             continue;
                         }
                         let other = w.blit;
@@ -5108,7 +5108,7 @@ impl Closure {
                     if !w.binary() {
                         break;
                     }
-                    if unsafe { (*w.clause).garbage } {
+                    if unsafe { (*w.clause).garbage() } {
                         continue;
                     }
                     let other = w.blit;
@@ -5134,7 +5134,7 @@ impl Closure {
                     if !w.binary() {
                         break;
                     }
-                    if unsafe { (*w.clause).garbage } {
+                    if unsafe { (*w.clause).garbage() } {
                         continue;
                     }
                     let other = w.blit;
@@ -5694,7 +5694,7 @@ impl Closure {
             if unsafe { (*self.internal).unsat } {
                 break;
             }
-            let (garbage, size) = unsafe { ((*c).garbage, (*c).size) };
+            let (garbage, size) = unsafe { ((*c).garbage(), (*c).size) };
             if garbage || size != 2 {
                 continue;
             }
@@ -8891,10 +8891,10 @@ impl Closure {
         let mut candidates: Vec<*mut Clause> = Vec::new();
         let clauses = unsafe { (*self.internal).clauses.clone() };
         for &c in clauses.iter() {
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
-            if unsafe { (*c).redundant } {
+            if unsafe { (*c).redundant() } {
                 continue;
             }
             if unsafe { (*c).size } == 2 {
@@ -8935,7 +8935,7 @@ impl Closure {
                 *self.marked(*lit) = 0;
             }
             unsafe { (*self.internal).analyzed.clear() };
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
             if !contains_matchable {
@@ -8949,7 +8949,7 @@ impl Closure {
             if unsafe { (*self.internal).terminated_asynchronously() } {
                 break;
             }
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
             self.find_subsuming_clause(c);
@@ -8963,20 +8963,20 @@ impl Closure {
         let internal_ptr = self.internal;
         let internal = unsafe { &mut *internal_ptr };
         internal.stats.subsumed += 1;
-        if unsafe { (*subsumed).redundant } {
+        if unsafe { (*subsumed).redundant() } {
             internal.stats.subsumed_redundant += 1;
         } else {
             internal.stats.subsumed_irredundant += 1;
         }
         crate::LOG!(subsumed, "subsumed (forward)");
         debug_assert!(unsafe { (*subsuming).size } <= unsafe { (*subsumed).size });
-        if unsafe { (*subsumed).redundant } || !unsafe { (*subsuming).redundant } {
+        if unsafe { (*subsumed).redundant() } || !unsafe { (*subsuming).redundant() } {
             internal.mark_garbage(subsumed);
             return;
         }
         crate::LOG!("turning redundant subsuming clause into irredundant clause (forward)");
         unsafe {
-            (*subsuming).redundant = false;
+            (*subsuming).set_redundant(false);
         }
         if internal.proof != 0 {
             let proof = internal.proof as *mut crate::proof::Proof;
@@ -8997,7 +8997,7 @@ impl Closure {
     // start empty here; clauses that are not subsumed are added
     // to the occurrence list of their least occurring literal.
     pub fn find_subsuming_clause(&mut self, subsumed: *mut Clause) -> bool {
-        debug_assert!(!unsafe { (*subsumed).garbage });
+        debug_assert!(!unsafe { (*subsumed).garbage() });
         let internal_ptr = self.internal;
         let subsumed_lits = unsafe { (*subsumed).lits().to_vec() };
         for lit in subsumed_lits.iter() {
@@ -9028,10 +9028,10 @@ impl Closure {
                 least_occurring_lit = repr_lit;
             }
             for &d in occs_snapshot.iter() {
-                if d == subsumed || unsafe { (*d).garbage } {
+                if d == subsumed || unsafe { (*d).garbage() } {
                     continue;
                 }
-                if !unsafe { (*subsumed).redundant } && unsafe { (*d).redundant } {
+                if !unsafe { (*subsumed).redundant() } && unsafe { (*d).redundant() } {
                     continue;
                 }
                 let dlits = unsafe { (*d).lits().to_vec() };
@@ -9112,7 +9112,7 @@ impl Closure {
         let internal = unsafe { &*internal_ptr };
         let mut res: Vec<(i64, Vec<i32>)> = Vec::new();
         for &c in internal.clauses.iter() {
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
             let lits = unsafe { (*c).lits().to_vec() };
@@ -9280,7 +9280,7 @@ impl Closure {
         let internal = unsafe { &*internal_ptr };
         let mut pool: Vec<(i64, Vec<i32>)> = Vec::new();
         for &c in internal.clauses.iter() {
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
             let lits = unsafe { (*c).lits().to_vec() };
@@ -10200,7 +10200,7 @@ mod tests {
         assert!(internal.extract_gates(true));
         assert_eq!(internal.stats.congruent, 1);
         assert_eq!(internal.stats.congruence_subsumed, 1);
-        assert!(unsafe { (*subsumed).garbage });
+        assert!(unsafe { (*subsumed).garbage() });
         assert!(!internal.unsat);
 
         drop_clauses(&internal);

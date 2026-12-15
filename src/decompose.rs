@@ -677,7 +677,7 @@ impl Internal {
                 let c = self.new_clause(false, 1);
                 self.watch_clause(c);
                 crate::LOG!(c, "new clause for frozen literal {}", idx);
-                unsafe { (*c).gate = true };
+                unsafe { (*c).set_gate(true) };
                 id1 = unsafe { (*c).id };
                 assert_eq!(id1, self.clause_id);
                 frozen_binary_reasons.push(c);
@@ -731,7 +731,7 @@ impl Internal {
                 crate::LOG!(c, "new clause for frozen literal {}", idx);
                 id2 = unsafe { (*c).id };
                 assert_eq!(id2, self.clause_id);
-                unsafe { (*c).gate = true };
+                unsafe { (*c).set_gate(true) };
                 frozen_binary_reasons.push(c);
             } else {
                 self.clause_id += 1;
@@ -769,7 +769,7 @@ impl Internal {
                 break;
             }
             let c = self.clauses[i];
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
             let size = unsafe { (*c).size };
@@ -801,7 +801,7 @@ impl Internal {
             // Gate clauses (in particular the frozen equivalence
             // clauses created above) are not rewritten; their
             // 'gate' flag is cleared again after this loop.
-            if unsafe { (*c).gate } {
+            if unsafe { (*c).gate() } {
                 continue;
             }
 
@@ -902,13 +902,13 @@ impl Internal {
             } else {
                 crate::LOG!(c, "simply shrinking clause since watches did not change");
                 assert!(unsafe { (*c).size } > 2);
-                if !unsafe { (*c).redundant } {
+                if !unsafe { (*c).redundant() } {
                     self.mark_removed_clause(c, 0);
                 }
                 if self.proof != 0 {
                     self.clause_id += 1;
                     let id = self.clause_id;
-                    let redundant = unsafe { (*c).redundant };
+                    let redundant = unsafe { (*c).redundant() };
                     let proof = self.proof as *mut crate::proof::Proof;
                     unsafe {
                         (*proof).add_derived_clause_literals(id, redundant, &self.clause, &self.lrat_chain);
@@ -990,7 +990,7 @@ impl Internal {
         }
 
         for &c in frozen_binary_reasons.iter() {
-            unsafe { (*c).gate = false };
+            unsafe { (*c).set_gate(false) };
         }
 
         if !self.unsat && !postponed_garbage.is_empty() {
@@ -1182,7 +1182,7 @@ mod tests {
         // has been replaced by the equivalent clause '1 4'.
         let mut num_clauses = 0;
         for &c in internal.clauses.clone().iter() {
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
             num_clauses += 1;
@@ -1224,12 +1224,12 @@ mod tests {
 
         let mut live: Vec<Vec<i32>> = Vec::new();
         for &c in internal.clauses.clone().iter() {
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
             // The 'gate' flags of the frozen equivalence clauses
             // must have been cleared again at the end of the round.
-            assert!(!unsafe { (*c).gate });
+            assert!(!unsafe { (*c).gate() });
             let mut literals = unsafe { (*c).lits().to_vec() };
             literals.sort_unstable();
             live.push(literals);
@@ -1298,7 +1298,7 @@ mod tests {
             internal.decompose();
             println!("unsat {}", if internal.unsat { 1 } else { 0 });
             for &c in internal.clauses.clone().iter() {
-                if unsafe { (*c).garbage } {
+                if unsafe { (*c).garbage() } {
                     continue;
                 }
                 print!("c");

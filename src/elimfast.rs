@@ -132,14 +132,14 @@ impl Internal {
             if self.terminated_asynchronously() {
                 return false;
             }
-            assert!(!unsafe { (*c).redundant });
-            if unsafe { (*c).garbage } {
+            assert!(!unsafe { (*c).redundant() });
+            if unsafe { (*c).garbage() } {
                 continue;
             }
             for di in 0..ns_len {
                 let d = self.occs(-pivot)[di];
-                assert!(!unsafe { (*d).redundant });
-                if unsafe { (*d).garbage } {
+                assert!(!unsafe { (*d).redundant() });
+                if unsafe { (*d).garbage() } {
                     continue;
                 }
                 if self.resolve_clauses(eliminator, c, pivot, d, true) {
@@ -210,7 +210,7 @@ impl Internal {
             if self.unsat {
                 break;
             }
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
             for di in 0..ns_len {
@@ -218,7 +218,7 @@ impl Internal {
                 if self.unsat {
                     break;
                 }
-                if unsafe { (*d).garbage } {
+                if unsafe { (*d).garbage() } {
                     continue;
                 }
                 if !self.resolve_clauses(eliminator, c, pivot, d, false) {
@@ -293,7 +293,7 @@ impl Internal {
         let clauses_len = self.clauses.len();
         for ci in 0..clauses_len {
             let c = self.clauses[ci];
-            if unsafe { (*c).garbage } || !unsafe { (*c).redundant } {
+            if unsafe { (*c).garbage() } || !unsafe { (*c).redundant() } {
                 continue;
             }
             let mut clean = true;
@@ -489,7 +489,7 @@ impl Internal {
             if self.terminated_asynchronously() {
                 break;
             }
-            if unsafe { (*c).garbage } || unsafe { (*c).redundant } {
+            if unsafe { (*c).garbage() } || unsafe { (*c).redundant() } {
                 continue;
             }
             let mut satisfied = false;
@@ -566,7 +566,7 @@ impl Internal {
             if self.terminated_asynchronously() {
                 break;
             }
-            if !unsafe { (*c).garbage } && !unsafe { (*c).redundant } {
+            if !unsafe { (*c).garbage() } && !unsafe { (*c).redundant() } {
                 for &lit in clause_lits(c) {
                     if self.active(lit) {
                         self.occs(lit).push(c);
@@ -888,7 +888,7 @@ mod tests {
         internal.occs(1).push(c3);
 
         // The second clause is garbage and thus flushed from the list.
-        unsafe { (*c2).garbage = true };
+        unsafe { (*c2).set_garbage(true) };
 
         assert_eq!(internal.flush_elimfast_occs(1), 2);
         assert_eq!(internal.occs(1).len(), 2);

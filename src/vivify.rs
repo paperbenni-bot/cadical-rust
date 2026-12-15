@@ -149,7 +149,7 @@ fn vivify_flush_smaller_cmp(a: *mut Clause, b: *mut Clause) -> Ordering {
 fn vivify_create_ref(internal: &Internal, c: *mut Clause) -> VivifyRef {
     crate::LOG!(c, "creating vivify_refs of clause");
     let mut r = VivifyRef {
-        vivify: unsafe { (*c).vivify },
+        vivify: unsafe { (*c).vivify() },
         size: unsafe { (*c).size } as usize,
         count: [0; 2],
         clause: c,
@@ -223,10 +223,10 @@ impl Internal {
 
     /// ('make_irredundant' in legacy/src/clause.cpp)
     fn vivify_make_irredundant(&mut self, subsuming: *mut Clause) {
-        assert!(unsafe { (*subsuming).redundant });
-        assert!(!unsafe { (*subsuming).garbage });
+        assert!(unsafe { (*subsuming).redundant() });
+        assert!(!unsafe { (*subsuming).garbage() });
         crate::LOG!("turning redundant subsuming clause into irredundant clause");
-        unsafe { (*subsuming).redundant = false };
+        unsafe { (*subsuming).set_redundant(false) };
         if self.proof != 0 {
             let id = unsafe { (*subsuming).id };
             let proof = self.proof as *mut crate::proof::Proof;
@@ -281,7 +281,7 @@ impl Internal {
             let proof = self.proof as *mut crate::proof::Proof;
             unsafe { (*proof).otfs_strengthen_clause(c, &clause, &self.lrat_chain) };
         }
-        if !unsafe { (*c).redundant } {
+        if !unsafe { (*c).redundant() } {
             self.mark_removed(lit);
         }
         crate::LOG!(c, "strengthened");
@@ -318,26 +318,26 @@ impl Internal {
         self.stats.vivify_subsumed += 1;
         crate::LOG!(subsumed, "subsumed to be deleted");
         crate::LOG!(subsuming, "subsuming to be (un)deleted");
-        if unsafe { (*subsumed).redundant }
-            && unsafe { (*subsuming).redundant }
+        if unsafe { (*subsumed).redundant() }
+            && unsafe { (*subsuming).redundant() }
             && unsafe { (*subsumed).glue } < unsafe { (*subsuming).glue }
         {
             let glue = unsafe { (*subsumed).glue };
             self.promote_clause(subsuming, glue);
         }
-        if unsafe { (*subsumed).redundant } {
+        if unsafe { (*subsumed).redundant() } {
             self.stats.subsumed_redundant += 1;
             self.stats.vivify_subsumed_red += 1;
         } else {
             self.stats.subsumed_irredundant += 1;
             self.stats.vivify_subsumed_irr += 1;
         }
-        if unsafe { (*subsuming).garbage } {
+        if unsafe { (*subsuming).garbage() } {
             assert!(unsafe { (*subsuming).size } == 2);
             crate::LOG!(subsuming, "binary subsuming clause was already deleted, so undeleting");
             self.undelete_clause(subsuming);
         }
-        if unsafe { (*subsumed).redundant } || !unsafe { (*subsuming).redundant } {
+        if unsafe { (*subsumed).redundant() } || !unsafe { (*subsuming).redundant() } {
             self.mark_garbage(subsumed);
             return;
         }
@@ -350,9 +350,9 @@ impl Internal {
         self.stats.subsumed += 1;
         self.stats.vivify_demote += 1;
         crate::LOG!(c, "demoting");
-        assert!(!unsafe { (*c).redundant });
+        assert!(!unsafe { (*c).redundant() });
         self.mark_removed_clause(c, 0);
-        unsafe { (*c).redundant = true };
+        unsafe { (*c).set_redundant(true) };
         assert!(self.stats.clauses_now_irr > 0);
         self.stats.clauses_now_irr -= 1;
         assert!(self.stats.clauses_irredundant > 0);
@@ -367,11 +367,11 @@ impl Internal {
 
     pub fn undelete_clause(&mut self, c: *mut Clause) {
         unsafe {
-            (*c).garbage = false;
+            (*c).set_garbage(false);
             (*c).glue = 1;
         }
         self.stats.clauses_now_total += 1;
-        let (redundant, size) = unsafe { ((*c).redundant, (*c).size) };
+        let (redundant, size) = unsafe { ((*c).redundant(), (*c).size) };
         if redundant {
             self.stats.clauses_now_red += 1;
         } else {
@@ -513,7 +513,7 @@ impl Internal {
                     }
                     *ticks += 1;
                     let clause = w.clause;
-                    if unsafe { (*clause).garbage } {
+                    if unsafe { (*clause).garbage() } {
                         j -= 1;
                         continue;
                     }
@@ -693,9 +693,9 @@ impl Internal {
             if k == prev_lits.len() {
                 crate::LOG!(c, "found subsumed");
                 crate::LOG!(prev, "subsuming");
-                assert!(!unsafe { (*c).garbage });
-                assert!(!unsafe { (*prev).garbage });
-                assert!(unsafe { (*c).redundant } || !unsafe { (*prev).redundant });
+                assert!(!unsafe { (*c).garbage() });
+                assert!(!unsafe { (*prev).garbage() });
+                assert!(unsafe { (*c).redundant() } || !unsafe { (*prev).redundant() });
                 self.mark_garbage(c);
                 subsumed += 1;
                 j -= 1;
@@ -727,16 +727,16 @@ impl Internal {
     // clauses, we schedule a clause to be vivified.
 
     pub fn consider_to_vivify_clause(&self, c: *mut Clause) -> bool {
-        if unsafe { (*c).garbage } {
+        if unsafe { (*c).garbage() } {
             return false;
         }
-        if self.opts.vivifyonce >= 1 && unsafe { (*c).redundant } && unsafe { (*c).vivified } {
+        if self.opts.vivifyonce >= 1 && unsafe { (*c).redundant() } && unsafe { (*c).vivified() } {
             return false;
         }
-        if self.opts.vivifyonce >= 2 && !unsafe { (*c).redundant } && unsafe { (*c).vivified } {
+        if self.opts.vivifyonce >= 2 && !unsafe { (*c).redundant() } && unsafe { (*c).vivified() } {
             return false;
         }
-        if !unsafe { (*c).redundant } {
+        if !unsafe { (*c).redundant() } {
             return true;
         }
         // likely_to_be_kept_clause is too aggressive at removing tier-3
@@ -895,7 +895,7 @@ impl Internal {
 
         while i >= 0 {
             if !reason.is_null() {
-                *redundant = *redundant || unsafe { (*reason).redundant };
+                *redundant = *redundant || unsafe { (*reason).redundant() };
                 *subsumes = start != reason
                     && unsafe { (*reason).size } <= unsafe { (*start).size };
                 crate::LOG!(reason, "resolving on {} with", uip);
@@ -936,10 +936,10 @@ impl Internal {
                     self.analyzed.push(other);
                     self.flags_mut(other).seen = true;
                 }
-                if reason != start && unsafe { (*reason).redundant } {
+                if reason != start && unsafe { (*reason).redundant() } {
                     let new_glue = self.recompute_glue(reason);
                     self.promote_clause(reason, new_glue);
-                } else if reason != start && unsafe { (*reason).garbage } {
+                } else if reason != start && unsafe { (*reason).garbage() } {
                     self.undelete_clause(reason);
                 }
                 if *subsumes {
@@ -1009,10 +1009,10 @@ impl Internal {
         } else {
             reason = if !conflict.is_null() { conflict } else { candidate };
             assert!(!reason.is_null());
-            assert!(!unsafe { (*reason).garbage } || unsafe { (*reason).size } == 2);
+            assert!(!unsafe { (*reason).garbage() } || unsafe { (*reason).size } == 2);
             self.vivify_mark2_clause(candidate);
             subsumes = candidate != reason;
-            *redundant = unsafe { (*reason).redundant };
+            *redundant = unsafe { (*reason).redundant() };
             crate::LOG!(reason, "resolving with");
             if self.lrat {
                 let id = unsafe { (*reason).id };
@@ -1045,10 +1045,10 @@ impl Internal {
                 self.analyzed.push(lit);
                 self.flags_mut(lit).seen = true;
             }
-            if reason != candidate && unsafe { (*reason).redundant } {
+            if reason != candidate && unsafe { (*reason).redundant() } {
                 let new_glue = self.recompute_glue(reason);
                 self.promote_clause(reason, new_glue);
-            } else if reason != candidate && unsafe { (*reason).garbage } {
+            } else if reason != candidate && unsafe { (*reason).garbage() } {
                 self.undelete_clause(reason);
             }
             if subsumes {
@@ -1253,10 +1253,10 @@ impl Internal {
         assert!(self.ignore.is_null());
 
         unsafe {
-            (*c).vivify = false;
-            (*c).vivified = true;
+            (*c).set_vivify(false);
+            (*c).set_vivified(true);
         }
-        assert!(!unsafe { (*c).garbage });
+        assert!(!unsafe { (*c).garbage() });
 
         vivifier.ticks += 1;
 
@@ -1431,13 +1431,13 @@ impl Internal {
             self.vivify_strengthen(c, &mut vivifier.ticks);
             found_units = false;
             res = true;
-        } else if subsume != 0 && unsafe { (*c).redundant } {
+        } else if subsume != 0 && unsafe { (*c).redundant() } {
             crate::LOG!(c, "vivification implied");
             self.mark_garbage(c);
             self.stats.vivify_implied += 1;
             res = true;
         } else if (!self.conflict.is_null() || subsume != 0)
-            && !unsafe { (*c).redundant }
+            && !unsafe { (*c).redundant() }
             && !redundant
         {
             if self.opts.vivifydemote != 0 {
@@ -1454,7 +1454,7 @@ impl Internal {
             }
         } else if subsume != 0 {
             crate::LOG!(c, "no vivification instantiation with implied literal {}", subsume);
-            assert!(!unsafe { (*c).redundant });
+            assert!(!unsafe { (*c).redundant() });
             assert!(redundant);
             res = false;
             self.stats.vivify_implied += 1;
@@ -1524,7 +1524,7 @@ impl Internal {
                 tag
             );
             for &c in schedule.iter() {
-                unsafe { (*c).vivify = true };
+                unsafe { (*c).set_vivify(true) };
             }
         }
         let max = self.opts.vivifyschedmax.max(0) as usize;
@@ -1532,12 +1532,12 @@ impl Internal {
             if prioritized != 0 {
                 let mut partitioned: Vec<*mut Clause> = Vec::with_capacity(schedule.len());
                 for &c in schedule.iter() {
-                    if unsafe { (*c).vivify } {
+                    if unsafe { (*c).vivify() } {
                         partitioned.push(c);
                     }
                 }
                 for &c in schedule.iter() {
-                    if !unsafe { (*c).vivify } {
+                    if !unsafe { (*c).vivify() } {
                         partitioned.push(c);
                     }
                 }
@@ -1580,24 +1580,24 @@ impl Internal {
                 *self.noccs(lit) += score;
             }
             crate::LOG!(c, "putting clause in candidates");
-            if !unsafe { (*c).redundant } {
+            if !unsafe { (*c).redundant() } {
                 vivifier.schedule_irred().push(c);
-                if unsafe { (*c).vivify } {
+                if unsafe { (*c).vivify() } {
                     prioritized_irred += 1;
                 }
             } else if unsafe { (*c).glue } <= tier1 {
                 vivifier.schedule_tier1().push(c);
-                if unsafe { (*c).vivify } {
+                if unsafe { (*c).vivify() } {
                     prioritized_tier1 += 1;
                 }
             } else if unsafe { (*c).glue } <= tier2 {
                 vivifier.schedule_tier2().push(c);
-                if unsafe { (*c).vivify } {
+                if unsafe { (*c).vivify() } {
                     prioritized_tier2 += 1;
                 }
             } else {
                 vivifier.schedule_tier3().push(c);
-                if unsafe { (*c).vivify } {
+                if unsafe { (*c).vivify() } {
                     prioritized_tier3 += 1;
                 }
             }
@@ -1728,12 +1728,12 @@ impl Internal {
             let sched = std::mem::take(&mut vivifier.schedules[sched_idx]);
             let mut partitioned: Vec<*mut Clause> = Vec::with_capacity(sched.len());
             for &c in sched.iter() {
-                if !unsafe { (*c).vivify } {
+                if !unsafe { (*c).vivify() } {
                     partitioned.push(c);
                 }
             }
             for &c in sched.iter() {
-                if unsafe { (*c).vivify } {
+                if unsafe { (*c).vivify() } {
                     partitioned.push(c);
                 }
             }
@@ -1777,7 +1777,7 @@ impl Internal {
             let c = vivifier.schedules[sched_idx].pop().unwrap();
             let res = self.vivify_clause(vivifier, c);
             if res
-                && !unsafe { (*c).garbage }
+                && !unsafe { (*c).garbage() }
                 && unsafe { (*c).size } > 2
                 && retry < self.opts.vivifyretry
             {
@@ -1795,11 +1795,11 @@ impl Internal {
         if !self.unsat {
             let still_need = vivifier.schedules[sched_idx].len() as i64;
             if !vivifier.schedules[sched_idx].is_empty()
-                && !unsafe { (*(*vivifier.schedules[sched_idx].last().unwrap())).vivify }
+                && !unsafe { (*(*vivifier.schedules[sched_idx].last().unwrap())).vivify() }
             {
                 let sched = std::mem::take(&mut vivifier.schedules[sched_idx]);
                 for &c in sched.iter() {
-                    unsafe { (*c).vivify = true };
+                    unsafe { (*c).set_vivify(true) };
                 }
                 vivifier.schedules[sched_idx] = sched;
             }
@@ -2197,8 +2197,8 @@ mod tests {
         internal.flush_vivification_schedule(&mut schedule, &mut ticks);
         assert_eq!(schedule.len(), 1);
         assert_eq!(schedule[0], a);
-        assert!(!unsafe { (*a).garbage });
-        assert!(unsafe { (*b).garbage });
+        assert!(!unsafe { (*a).garbage() });
+        assert!(unsafe { (*b).garbage() });
         assert_eq!(internal.stats.vivify_subsumed, 1);
         assert_eq!(internal.stats.vivify_flushed, 1);
         assert!(ticks > 0);
@@ -2217,9 +2217,9 @@ mod tests {
         internal.init_noccs();
         let mut vivifier = Vivifier::new(VivifyMode::Tier1);
         assert!(internal.vivify_clause(&mut vivifier, c));
-        assert!(unsafe { (*c).garbage });
-        assert!(unsafe { (*c).vivified });
-        assert!(!unsafe { (*c).vivify });
+        assert!(unsafe { (*c).garbage() });
+        assert!(unsafe { (*c).vivified() });
+        assert!(!unsafe { (*c).vivify() });
         assert_eq!(internal.stats.vivify_checks, 1);
         assert_eq!(internal.stats.vivify_strength, 1);
         assert_eq!(internal.stats.vivify_strength_tier1, 1);
@@ -2248,8 +2248,8 @@ mod tests {
         internal.init_noccs();
         let mut vivifier = Vivifier::new(VivifyMode::Irredundant);
         assert!(!internal.vivify_clause(&mut vivifier, c));
-        assert!(unsafe { (*c).garbage });
-        assert!(!unsafe { (*bin).garbage });
+        assert!(unsafe { (*c).garbage() });
+        assert!(!unsafe { (*bin).garbage() });
         assert_eq!(internal.stats.vivify_subsumed, 1);
         assert_eq!(internal.stats.vivify_subsumed_irr, 1);
         assert_eq!(internal.stats.subsumed_irredundant, 1);
@@ -2274,7 +2274,7 @@ mod tests {
         internal.var_mut(3).level = 0;
         let mut vivifier = Vivifier::new(VivifyMode::Tier1);
         assert!(!internal.vivify_clause(&mut vivifier, c));
-        assert!(!unsafe { (*c).garbage });
+        assert!(!unsafe { (*c).garbage() });
         assert_eq!(internal.stats.vivify_checks, 0);
         drop_clauses(&mut internal);
     }
@@ -2286,7 +2286,7 @@ mod tests {
         add_clause(&mut internal, false, 0, vec![1, 4]);
         add_clause(&mut internal, false, 0, vec![2, -4]);
         assert!(internal.vivify());
-        assert!(unsafe { (*c).garbage });
+        assert!(unsafe { (*c).garbage() });
         assert_eq!(internal.stats.vivifications, 1);
         assert_eq!(internal.stats.vivify_checks, 1);
         assert_eq!(internal.stats.vivify_strength_irr, 1);
@@ -2304,13 +2304,13 @@ mod tests {
         let mut internal = new_internal(3);
         let c = add_clause(&mut internal, false, 0, vec![1, 2, 3]);
         assert!(internal.consider_to_vivify_clause(c));
-        unsafe { (*c).vivified = true };
+        unsafe { (*c).set_vivified(true) };
         internal.opts.vivifyonce = 1;
         // vivifyonce=1 only skips redundant clauses.
         assert!(internal.consider_to_vivify_clause(c));
         internal.opts.vivifyonce = 2;
         assert!(!internal.consider_to_vivify_clause(c));
-        unsafe { (*c).garbage = true };
+        unsafe { (*c).set_garbage(true) };
         assert!(!internal.consider_to_vivify_clause(c));
         drop_clauses(&mut internal);
     }

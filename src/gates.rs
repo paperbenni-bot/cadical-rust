@@ -49,7 +49,7 @@ impl Internal {
         c: *mut Clause,
         first: i32,
     ) -> i32 {
-        assert!(!unsafe { (*c).garbage });
+        assert!(!unsafe { (*c).garbage() });
         let mut second: i32 = 0;
         let lits = unsafe { (*c).lits().to_vec() };
         for &lit in lits.iter() {
@@ -91,7 +91,7 @@ impl Internal {
     // need a copy from above that does not care about garbage
 
     pub fn second_literal_in_binary_clause_lrat(&mut self, c: *mut Clause, first: i32) -> i32 {
-        if unsafe { (*c).garbage } {
+        if unsafe { (*c).garbage() } {
             return 0;
         }
         let mut second: i32 = 0;
@@ -168,7 +168,7 @@ impl Internal {
 
         let os = self.occs(first).clone();
         for &c in os.iter() {
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
             let second = self.second_literal_in_binary_clause(eliminator, c, first);
@@ -273,7 +273,7 @@ impl Internal {
         if !self.unsat && self.val(pivot) == 0 {
             let os = self.occs(-pivot).clone();
             for &c in os.iter() {
-                if unsafe { (*c).garbage } {
+                if unsafe { (*c).garbage() } {
                     continue;
                 }
 
@@ -339,14 +339,14 @@ impl Internal {
                 self.stats.eliminate_gates += 1;
 
                 crate::LOG!(c, "first gate clause");
-                assert!(!unsafe { (*c).gate });
-                unsafe { (*c).gate = true };
+                assert!(!unsafe { (*c).gate() });
+                unsafe { (*c).set_gate(true) };
                 eliminator.gates.push(c);
 
                 let mut d: *mut Clause = std::ptr::null_mut();
                 let ps = self.occs(pivot).clone();
                 for &e in ps.iter() {
-                    if unsafe { (*e).garbage } {
+                    if unsafe { (*e).garbage() } {
                         continue;
                     }
                     let other = self.second_literal_in_binary_clause(eliminator, e, pivot);
@@ -358,8 +358,8 @@ impl Internal {
                 assert!(!d.is_null());
 
                 crate::LOG!(d, "second gate clause");
-                assert!(!unsafe { (*d).gate });
-                unsafe { (*d).gate = true };
+                assert!(!unsafe { (*d).gate() });
+                unsafe { (*d).set_gate(true) };
                 eliminator.gates.push(d);
                 eliminator.gatetype = GateType::Equi as i32;
 
@@ -397,7 +397,7 @@ impl Internal {
         if !self.unsat && self.val(pivot) == 0 {
             let os = self.occs(-pivot).clone();
             for &c in os.iter() {
-                if unsafe { (*c).garbage } {
+                if unsafe { (*c).garbage() } {
                     continue;
                 }
                 if unsafe { (*c).size } < 3 {
@@ -449,8 +449,8 @@ impl Internal {
                 self.stats.eliminate_gates += 1;
                 eliminator.gatetype = GateType::And as i32;
 
-                assert!(!unsafe { (*c).gate });
-                unsafe { (*c).gate = true };
+                assert!(!unsafe { (*c).gate() });
+                unsafe { (*c).set_gate(true) };
                 eliminator.gates.push(c);
                 for &lit in clits.iter() {
                     if lit == -pivot {
@@ -470,7 +470,7 @@ impl Internal {
                 let mut count: u32 = 0;
                 let ps = self.occs(pivot).clone();
                 for &d in ps.iter() {
-                    if unsafe { (*d).garbage } {
+                    if unsafe { (*d).garbage() } {
                         continue;
                     }
                     let other = self.second_literal_in_binary_clause(eliminator, d, pivot);
@@ -482,8 +482,8 @@ impl Internal {
                         continue;
                     }
                     crate::LOG!(d, "AND gate binary side clause");
-                    assert!(!unsafe { (*d).gate });
-                    unsafe { (*d).gate = true };
+                    assert!(!unsafe { (*d).gate() });
+                    unsafe { (*d).set_gate(true) };
                     eliminator.gates.push(d);
                     count += 1;
                 }
@@ -507,7 +507,7 @@ impl Internal {
         b: &mut i32,
         c: &mut i32,
     ) -> bool {
-        if unsafe { (*d).garbage } {
+        if unsafe { (*d).garbage() } {
             return false;
         }
         if unsafe { (*d).size } < 3 {
@@ -539,7 +539,7 @@ impl Internal {
     // This function checks whether 'd' exists as ternary clause.
 
     pub fn match_ternary_clause(&mut self, d: *mut Clause, a: i32, b: i32, c: i32) -> bool {
-        if unsafe { (*d).garbage } {
+        if unsafe { (*d).garbage() } {
             return false;
         }
         let mut found = 0;
@@ -647,14 +647,14 @@ impl Internal {
                 crate::LOG!(d1, "3rd if-then-else");
                 crate::LOG!(d2, "4th if-then-else");
                 crate::LOG!("found ITE gate {} == ({} ? {} : {})", pivot, -bi, -ci, -cj);
-                assert!(!unsafe { (*di).gate });
-                assert!(!unsafe { (*dj).gate });
-                assert!(!unsafe { (*d1).gate });
-                assert!(!unsafe { (*d2).gate });
-                unsafe { (*di).gate = true };
-                unsafe { (*dj).gate = true };
-                unsafe { (*d1).gate = true };
-                unsafe { (*d2).gate = true };
+                assert!(!unsafe { (*di).gate() });
+                assert!(!unsafe { (*dj).gate() });
+                assert!(!unsafe { (*d1).gate() });
+                assert!(!unsafe { (*d2).gate() });
+                unsafe { (*di).set_gate(true) };
+                unsafe { (*dj).set_gate(true) };
+                unsafe { (*d1).set_gate(true) };
+                unsafe { (*d2).set_gate(true) };
                 eliminator.gates.push(di);
                 eliminator.gates.push(dj);
                 eliminator.gates.push(d1);
@@ -672,7 +672,7 @@ impl Internal {
     // Find and extract clause.
 
     pub fn get_clause(&mut self, c: *mut Clause, l: &mut Vec<i32>) -> bool {
-        if unsafe { (*c).garbage } {
+        if unsafe { (*c).garbage() } {
             return false;
         }
         l.clear();
@@ -694,7 +694,7 @@ impl Internal {
     // Check whether 'c' contains only the literals in 'l'.
 
     pub fn is_clause(&mut self, c: *mut Clause, lits: &Vec<i32>) -> bool {
-        if unsafe { (*c).garbage } {
+        if unsafe { (*c).garbage() } {
             return false;
         }
         let size = lits.len() as i32;
@@ -834,10 +834,10 @@ impl Internal {
             let mut j = 0usize;
             for i in 0..eliminator.gates.len() {
                 let e = eliminator.gates[i];
-                if unsafe { (*e).gate } {
+                if unsafe { (*e).gate() } {
                     continue;
                 }
-                unsafe { (*e).gate = true };
+                unsafe { (*e).set_gate(true) };
                 crate::LOG!(e, "contributing");
                 eliminator.gates[j] = e;
                 j += 1;
@@ -881,8 +881,8 @@ impl Internal {
         crate::LOG!("unmarking {} gate clauses", eliminator.gates.len());
         let gates = eliminator.gates.clone();
         for &c in gates.iter() {
-            assert!(unsafe { (*c).gate });
-            unsafe { (*c).gate = false };
+            assert!(unsafe { (*c).gate() });
+            unsafe { (*c).set_gate(false) };
         }
         eliminator.gates.clear();
         eliminator.definition_unit = 0;
@@ -974,7 +974,7 @@ mod tests {
         assert_eq!(internal.second_literal_in_binary_clause_lrat(binary, 1), 2);
 
         // Garbage clauses are ignored.
-        unsafe { (*binary).garbage = true };
+        unsafe { (*binary).set_garbage(true) };
         assert_eq!(internal.second_literal_in_binary_clause_lrat(binary, 1), 0);
 
         unsafe { crate::clause::Clause::free_alloc(binary) };
@@ -1041,16 +1041,16 @@ mod tests {
 
         internal.find_equivalence(&mut eliminator, 1);
         assert_eq!(eliminator.gates.len(), 2);
-        assert!(unsafe { (*c1).gate });
-        assert!(unsafe { (*c2).gate });
+        assert!(unsafe { (*c1).gate() });
+        assert!(unsafe { (*c2).gate() });
         assert_eq!(internal.stats.eliminate_equivalence, 1);
         assert_eq!(internal.stats.eliminate_gates, 1);
         assert_eq!(eliminator.gatetype, GateType::Equi as i32);
 
         internal.unmark_gate_clauses(&mut eliminator);
         assert!(eliminator.gates.is_empty());
-        assert!(!unsafe { (*c1).gate });
-        assert!(!unsafe { (*c2).gate });
+        assert!(!unsafe { (*c1).gate() });
+        assert!(!unsafe { (*c2).gate() });
 
         unsafe {
             crate::clause::Clause::free_alloc(c1);
@@ -1074,9 +1074,9 @@ mod tests {
 
         internal.find_and_gate(&mut eliminator, 1);
         assert_eq!(eliminator.gates.len(), 3);
-        assert!(unsafe { (*c1).gate });
-        assert!(unsafe { (*c2).gate });
-        assert!(unsafe { (*c3).gate });
+        assert!(unsafe { (*c1).gate() });
+        assert!(unsafe { (*c2).gate() });
+        assert!(unsafe { (*c3).gate() });
         assert_eq!(internal.stats.eliminate_and, 1);
         assert_eq!(internal.stats.eliminate_gates, 1);
         assert_eq!(eliminator.gatetype, GateType::And as i32);
@@ -1202,7 +1202,7 @@ mod tests {
         assert_eq!(internal.stats.eliminate_gates, 1);
         assert_eq!(eliminator.gatetype, GateType::Xor as i32);
         for &c in [c1, c2, c3, c4].iter() {
-            assert!(unsafe { (*c).gate });
+            assert!(unsafe { (*c).gate() });
         }
 
         unsafe {
@@ -1234,7 +1234,7 @@ mod tests {
         assert_eq!(internal.stats.eliminate_gates, 1);
         assert_eq!(eliminator.gatetype, GateType::Ite as i32);
         for &c in [di, dj, d1, d2].iter() {
-            assert!(unsafe { (*c).gate });
+            assert!(unsafe { (*c).gate() });
         }
 
         unsafe {

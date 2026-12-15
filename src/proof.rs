@@ -258,7 +258,7 @@ impl Proof {
         }
         unsafe {
             self.clause_id = (*c).id;
-            self.redundant = (*c).redundant;
+            self.redundant = (*c).redundant();
         }
         self.notify_add_derived_clause();
     }
@@ -289,7 +289,7 @@ impl Proof {
         }
         unsafe {
             self.clause_id = (*c).id;
-            self.redundant = (*c).redundant;
+            self.redundant = (*c).redundant();
         }
         self.witness = w;
         self.notify_add_derived_clause();
@@ -372,7 +372,7 @@ impl Proof {
         }
         unsafe {
             self.clause_id = (*c).id;
-            self.redundant = (*c).redundant;
+            self.redundant = (*c).redundant();
         }
         self.notify_delete_clause();
     }
@@ -503,7 +503,7 @@ impl Proof {
                 self.add_literal(internal_lit);
             }
             self.proof_chain.push((*c).id);
-            self.redundant = (*c).redundant;
+            self.redundant = (*c).redundant();
             new_id = (*self.internal).clause_id + 1;
             (*self.internal).clause_id = new_id;
             self.clause_id = new_id;
@@ -518,7 +518,7 @@ impl Proof {
                 self.add_literal(lits[i]);
             }
             self.clause_id = (*c).id;
-            self.redundant = (*c).redundant;
+            self.redundant = (*c).redundant();
         }
         self.notify_delete_clause();
         unsafe {
@@ -544,7 +544,7 @@ impl Proof {
             (*self.internal).clause_id = new_id;
         }
         self.clause_id = new_id;
-        self.redundant = unsafe { (*c).redundant };
+        self.redundant = unsafe { (*c).redundant() };
         for &cid in chain {
             self.proof_chain.push(cid);
         }
@@ -558,7 +558,7 @@ impl Proof {
                 self.add_literal(lits[i]);
             }
             self.clause_id = (*c).id;
-            self.redundant = (*c).redundant;
+            self.redundant = (*c).redundant();
         }
         self.notify_delete_clause();
         unsafe {
@@ -580,13 +580,13 @@ impl Proof {
             (*self.internal).clause_id = new_id;
         }
         self.clause_id = new_id;
-        self.redundant = unsafe { (*c).redundant };
+        self.redundant = unsafe { (*c).redundant() };
         for &cid in chain {
             self.proof_chain.push(cid);
         }
         self.notify_add_derived_clause();
         let c_id = unsafe { (*c).id };
-        let c_red = unsafe { (*c).redundant };
+        let c_red = unsafe { (*c).redundant() };
         self.delete_clause(c_id, c_red, old);
         unsafe {
             (*c).id = new_id;

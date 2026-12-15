@@ -106,7 +106,7 @@ impl crate::internal::Internal {
         let clauses = self.clauses.clone();
 
         for &c in clauses.iter() {
-            if unsafe { (*c).garbage } || unsafe { (*c).size } > 2 {
+            if unsafe { (*c).garbage() } || unsafe { (*c).size } > 2 {
                 continue;
             }
             self.watch_clause(c);
@@ -131,10 +131,10 @@ impl crate::internal::Internal {
         // First connect binary clauses.
         //
         for &c in clauses.iter() {
-            if irredundant_only && unsafe { (*c).redundant } {
+            if irredundant_only && unsafe { (*c).redundant() } {
                 continue;
             }
-            if unsafe { (*c).garbage } || unsafe { (*c).size } > 2 {
+            if unsafe { (*c).garbage() } || unsafe { (*c).size } > 2 {
                 continue;
             }
             self.watch_clause(c);
@@ -143,10 +143,10 @@ impl crate::internal::Internal {
         // Then connect non-binary clauses.
         //
         for &c in clauses.iter() {
-            if irredundant_only && unsafe { (*c).redundant } {
+            if irredundant_only && unsafe { (*c).redundant() } {
                 continue;
             }
-            if unsafe { (*c).garbage } || unsafe { (*c).size } == 2 {
+            if unsafe { (*c).garbage() } || unsafe { (*c).size } == 2 {
                 continue;
             }
             self.watch_clause(c);

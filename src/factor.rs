@@ -352,7 +352,7 @@ impl Internal {
                 return;
             }
             let (garbage, redundant, size) =
-                unsafe { ((*c).garbage, (*c).redundant, (*c).size) };
+                unsafe { ((*c).garbage(), (*c).redundant(), (*c).size) };
             if garbage {
                 continue;
             }
@@ -553,8 +553,8 @@ impl Internal {
 
     pub fn clear_flauses(&mut self, flauses: &mut Vec<*mut Clause>) {
         for &c in flauses.iter () {
-            assert! (unsafe { (*c).swept });
-            unsafe { (*c).swept = false };
+            assert! (unsafe { (*c).swept() });
+            unsafe { (*c).set_swept(false) };
         }
         flauses.clear ();
     }
@@ -603,7 +603,7 @@ impl Internal {
         let occs_first = self.occs (first_factor).clone ();
         for &c in occs_first.iter () {
             ticks += 1;
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 continue;
             }
             if unsafe { (*c).size } < 3 {
@@ -628,7 +628,7 @@ impl Internal {
             let occs_neg_first = self.occs (-first_factor).clone ();
             for &d in occs_neg_first.iter () {
                 ticks += 1;
-                if unsafe { (*d).garbage } {
+                if unsafe { (*d).garbage() } {
                     continue;
                 }
                 if unsafe { (*d).size } != c_size {
@@ -813,7 +813,7 @@ impl Internal {
             } else {
                 continue;
             };
-            if unsafe { (*c).swept } || unsafe { (*d).swept } {
+            if unsafe { (*c).swept() } || unsafe { (*d).swept() } {
                 crate::LOG!("factor decrement matches due to duplicate clause");
                 assert! (matches > 0);
                 matches -= 1;
@@ -823,8 +823,8 @@ impl Internal {
             // (stored in 'matches' as 0/1, as upstream).
             unsafe {
                 (*res).matches.push (parity as usize);
-                (*c).swept = true;
-                (*d).swept = true;
+                (*c).set_swept(true);
+                (*d).set_swept(true);
             }
             kept_qlauses.push (c);
             kept_qlauses.push (d);
@@ -836,8 +836,8 @@ impl Internal {
             (*res).third = best_third;
         }
         for &c in unsafe { (*res).qlauses.iter () } {
-            assert! (unsafe { (*c).swept });
-            unsafe { (*c).swept = false };
+            assert! (unsafe { (*c).swept() });
+            unsafe { (*c).set_swept(false) };
         }
         assert_eq! (unsafe { (*res).qlauses.len () }, 2 * matches);
         *reduction_ptr = matches as i32 - 4;
@@ -929,7 +929,7 @@ impl Internal {
         let mut ticks =
             1 + self.cache_lines_of (last_clauses.len (), std::mem::size_of::<*mut Clause> ());
         for &c in last_clauses.iter () {
-            assert! (!unsafe { (*c).swept });
+            assert! (!unsafe { (*c).swept() });
             let mut min_lit = 0;
             let mut factors = 0;
             let mut min_size = 0;
@@ -963,7 +963,7 @@ impl Internal {
                         continue;
                     }
                     ticks += 1;
-                    if unsafe { (*d).swept } {
+                    if unsafe { (*d).swept() } {
                         continue;
                     }
                     if unsafe { (*d).size } != c_size {
@@ -996,7 +996,7 @@ impl Internal {
                     assert! (!self.getfact (next, NOUNTED));
                     self.markfact (next, NOUNTED);
                     factoring.nounted.push (next);
-                    unsafe { (*d).swept = true };
+                    unsafe { (*d).set_swept(true) };
                     factoring.flauses.push (d);
                     let idx = self.vlit (next);
                     if factoring.count[idx] == 0 {
@@ -1101,7 +1101,7 @@ impl Internal {
             1 + self.cache_lines_of (last_clauses.len (), std::mem::size_of::<*mut Clause> ());
         let mut i = 0;
         for &c in last_clauses.iter () {
-            assert! (!unsafe { (*c).swept });
+            assert! (!unsafe { (*c).swept() });
             let mut min_lit = 0;
             let mut factors = 0;
             let mut min_size = 0;
@@ -1134,7 +1134,7 @@ impl Internal {
                         continue;
                     }
                     ticks += 1;
-                    if unsafe { (*d).swept } {
+                    if unsafe { (*d).swept() } {
                         continue;
                     }
                     if unsafe { (*d).size } != c_size {
@@ -1155,7 +1155,7 @@ impl Internal {
                         (*next_quotient).matches.push (i);
                     }
                     factoring.flauses.push (d);
-                    unsafe { (*d).swept = true };
+                    unsafe { (*d).set_swept(true) };
                     break;
                 }
             }
@@ -1676,7 +1676,7 @@ impl Internal {
             self.eagerly_remove_from_occurences (c);
             self.mark_garbage (c);
             self.stats.factor_removed_lits += unsafe { (*c).size } as i64;
-            if unsafe { (*c).redundant } {
+            if unsafe { (*c).redundant() } {
                 self.stats.factor_removed_red += 1;
             } else {
                 self.stats.factor_removed_irr += 1;

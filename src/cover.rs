@@ -90,10 +90,10 @@ fn cover_mark_ext(map: &mut Vec<bool>, elit: i32) {
 ///
 /// Not yet tried and larger clauses are tried first.
 fn clause_covered_or_smaller(a: &Clause, b: &Clause) -> bool {
-    if a.covered && !b.covered {
+    if a.covered() && !b.covered() {
         return true;
     }
-    if !a.covered && b.covered {
+    if !a.covered() && b.covered() {
         return false;
     }
     a.size < b.size
@@ -271,7 +271,7 @@ impl Internal {
                 continue;
             }
 
-            if unsafe { (*w.clause).garbage } {
+            if unsafe { (*w.clause).garbage() } {
                 j -= 1;
             } else if w.binary() {
                 if b < 0 {
@@ -432,7 +432,7 @@ impl Internal {
 
         while idx < os.len() {
             let c = os[idx];
-            if unsafe { (*c).garbage } {
+            if unsafe { (*c).garbage() } {
                 idx += 1;
                 continue;
             }
@@ -591,7 +591,7 @@ impl Internal {
 
     pub fn cover_clause(&mut self, c: *mut Clause, coveror: &mut Coveror) -> bool {
         self.require_mode(Mode::Cover);
-        assert!(!unsafe { (*c).garbage });
+        assert!(!unsafe { (*c).garbage() });
 
         crate::LOG!(c, "trying covered clauses elimination on");
         let mut satisfied = false;
@@ -779,11 +779,11 @@ impl Internal {
         let mut untried: i64 = 0;
 
         for c in self.clauses.clone() {
-            assert!(!unsafe { (*c).frozen });
-            if unsafe { (*c).garbage } {
+            assert!(!unsafe { (*c).frozen() });
+            if unsafe { (*c).garbage() } {
                 continue;
             }
-            if unsafe { (*c).redundant } {
+            if unsafe { (*c).redundant() } {
                 continue;
             }
             let mut satisfied = false;
@@ -801,7 +801,7 @@ impl Internal {
                 continue;
             }
             if allfrozen {
-                unsafe { (*c).frozen = true };
+                unsafe { (*c).set_frozen(true) };
                 continue;
             }
             for &lit in unsafe { (*c).lits().iter() } {
@@ -813,7 +813,7 @@ impl Internal {
             if unsafe { (*c).size } > self.opts.covermaxclslim {
                 continue;
             }
-            if unsafe { (*c).covered } {
+            if unsafe { (*c).covered() } {
                 continue;
             }
             schedule.push(c);
@@ -828,14 +828,14 @@ impl Internal {
             );
 
             for c in self.clauses.clone() {
-                if unsafe { (*c).garbage } {
+                if unsafe { (*c).garbage() } {
                     continue;
                 }
-                if unsafe { (*c).redundant } {
+                if unsafe { (*c).redundant() } {
                     continue;
                 }
-                if unsafe { (*c).frozen } {
-                    unsafe { (*c).frozen = false };
+                if unsafe { (*c).frozen() } {
+                    unsafe { (*c).set_frozen(false) };
                     continue;
                 }
                 if unsafe { (*c).size } < self.opts.coverminclslim {
@@ -844,22 +844,22 @@ impl Internal {
                 if unsafe { (*c).size } > self.opts.covermaxclslim {
                     continue;
                 }
-                assert!(unsafe { (*c).covered });
-                unsafe { (*c).covered = false };
+                assert!(unsafe { (*c).covered() });
+                unsafe { (*c).set_covered(false) };
                 schedule.push(c);
             }
         } else {
             // Mix of tried and not tried clauses ....
 
             for c in self.clauses.clone() {
-                if unsafe { (*c).garbage } {
+                if unsafe { (*c).garbage() } {
                     continue;
                 }
-                if unsafe { (*c).redundant } {
+                if unsafe { (*c).redundant() } {
                     continue;
                 }
-                if unsafe { (*c).frozen } {
-                    unsafe { (*c).frozen = false };
+                if unsafe { (*c).frozen() } {
+                    unsafe { (*c).set_frozen(false) };
                     continue;
                 }
                 if unsafe { (*c).size } < self.opts.coverminclslim {
@@ -868,7 +868,7 @@ impl Internal {
                 if unsafe { (*c).size } > self.opts.covermaxclslim {
                     continue;
                 }
-                if !unsafe { (*c).covered } {
+                if !unsafe { (*c).covered() } {
                     continue;
                 }
                 schedule.push(c);
@@ -920,7 +920,7 @@ impl Internal {
             && self.stats.propagations_cover < limit
         {
             let c = schedule.pop().unwrap();
-            unsafe { (*c).covered = true };
+            unsafe { (*c).set_covered(true) };
             if self.cover_clause(c, &mut coveror) {
                 covered += 1;
             }
@@ -1122,7 +1122,7 @@ mod tests {
             for lit in unsafe { (*c).lits().to_vec() } {
                 print!(" {}", lit);
             }
-            println!("{}", if unsafe { (*c).garbage } { " GARBAGE" } else { "" });
+            println!("{}", if unsafe { (*c).garbage() } { " GARBAGE" } else { "" });
         }
     }
 }
