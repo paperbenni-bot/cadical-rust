@@ -88,7 +88,12 @@ pub fn erase_vector<T>(v: &mut Vec<T>) {
 }
 
 pub fn shrink_vector<T>(v: &mut Vec<T>) {
-    if v.capacity() > v.len() {
+    // Deliberate deviation from C++ (which shrinks eagerly): only
+    // shrink when it reclaims a substantial amount, to avoid realloc
+    // thrash in GC loops.  RSS retention is the only trade-off.
+    let len = v.len();
+    let capacity = v.capacity();
+    if capacity > len.saturating_mul(2) && capacity - len > 64 {
         v.shrink_to_fit();
     }
 }

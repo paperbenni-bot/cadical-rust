@@ -6,7 +6,13 @@ use crate::internal::Internal;
 pub type Occs = Vec<*mut Clause>;
 
 pub fn shrink_occs(os: &mut Occs) {
-    if os.capacity() > os.len() {
+    // Same gating as 'util::shrink_vector' (see there): shrink only
+    // when 'capacity > 2 * len && capacity - len > 64', unlike C++
+    // which shrinks eagerly.  Avoids realloc thrash in GC loops;
+    // RSS retention is the only trade-off.
+    let len = os.len();
+    let capacity = os.capacity();
+    if capacity > len.saturating_mul(2) && capacity - len > 64 {
         os.shrink_to_fit();
     }
 }

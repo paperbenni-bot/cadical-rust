@@ -77,12 +77,18 @@ impl Clause {
     pub fn bytes(size: usize) -> usize {
         // Memory sanitizer insists 8 byte aligned.
         assert!(size > 1);
-        let header_bytes = std::mem::size_of::<Clause>();
-        let actual_literal_bytes = size * std::mem::size_of::<i32>();
-        let mut combined_bytes = header_bytes + actual_literal_bytes;
-        // no faked flexible array member in this port
-        let aligned_bytes = align(combined_bytes, std::mem::align_of::<*const ClausePlaceholder>());
-        aligned_bytes
+        // C++-equivalent accounting: the C++ 'Clause' header is 24 bytes
+        // (8-byte id/copy union, bitfields, glue/size/pos) with literals
+        // in a flexible array member behind it, aligned to 8.  This is
+        // deliberately decoupled from 'size_of::<Clause>()' (~80 in the
+        // Rust port, where literals live in a separate 'Vec'): it is the
+        // measure used for 'garbage_bytes'/'collected' statistics (added
+        // in 'mark_garbage', subtracted in 'delete_clause', both via
+        // this function) and for the arena 'moved_bytes' scheduling
+        // totals in 'copy_non_garbage_clauses', for parity with C++.
+        // It is *not* the physical arena slot size in the Rust port;
+        // see 'copy_clause' in 'collect.rs'.
+        align(24 + size * std::mem::size_of::<i32>(), 8)
     }
 
     pub fn bytes_instance(&self) -> usize {
@@ -105,9 +111,6 @@ impl Clause {
         self.size == 2
     }
 }
-
-// Placeholder for pointer alignment type.
-struct ClausePlaceholder;
 
 // Helpers mirroring C++ functors.
 pub fn clause_smaller_size(a: &Clause, b: &Clause) -> bool {
@@ -185,10 +188,17 @@ impl Internal {
     /// ('mark_added (Clause *)' in C++)
     pub fn mark_added_clause(&mut self, c: *mut Clause) {
         let (size, redundant) = unsafe { ((*c).size, (*c).redundant) };
-        let lits = unsafe { (*c).literals.clone() };
+        // Snapshot ptr+len instead of cloning the literals 'Vec':
+        // 'mark_added_literal' only marks variables, it does not mutate
+        // (or reallocate) this clause's literals.
+        let (lits_ptr, lits_len) = unsafe {
+            let lits = &(*c).literals;
+            (lits.as_ptr(), lits.len())
+        };
         crate::LOG!(c, "marking added");
         assert!(self.likely_to_be_kept_clause(c));
-        for lit in lits {
+        for i in 0..lits_len {
+            let lit = unsafe { *lits_ptr.add(i) };
             self.mark_added_literal(lit, size, redundant);
         }
     }
@@ -510,7 +520,9 @@ impl Internal {
     /// space is swapped); only the owned literal buffer is released here,
     /// which in C++ is part of the clause memory itself.  If the clause is
     /// not in the arena its memory is reclaimed immediately
-    /// ('deallocate_clause' in C++).
+    /// ('deallocate_clause' in C++).  After 'copy_clause' has stolen the
+    /// literals 'Vec' into the arena copy, the source slot holds an empty
+    /// 'Vec', so dropping it here frees no literal buffer (no double free).
     pub fn deallocate_clause(&mut self, c: *mut Clause) {
         crate::LOG!(c, "deallocate pointer {:p}", c);
         if self.arena.contains(c as *const std::ffi::c_void) {
@@ -524,6 +536,9 @@ impl Internal {
     /// statistics accordingly ('delete_clause' in C++).
     pub fn delete_clause(&mut self, c: *mut Clause) {
         crate::LOG!(c, "delete pointer {:p}", c);
+        // Same 'Clause::bytes(size)' measure 'mark_garbage' added to
+        // 'garbage_bytes' (clause size does not change while garbage),
+        // so the assertion/subtraction below stays consistent.
         let bytes = unsafe { (*c).bytes_instance() } as i64;
         self.stats.collected += bytes;
         if unsafe { (*c).garbage } {

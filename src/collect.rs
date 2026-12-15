@@ -2,7 +2,15 @@
 
 use crate::clause::Clause;
 use crate::internal::Internal;
-use crate::watch::{Watch, Watches};
+use crate::watch::Watches;
+
+/// Physical arena slot for one clause in the Rust port: a whole
+/// 'Clause' header ('size_of::<Clause>()', aligned), literals being
+/// in the stolen heap 'Vec'.  Distinct from the C++ accounting
+/// measure 'Clause::bytes(size)' used for statistics totals.
+fn arena_clause_slot_bytes() -> usize {
+    crate::util::align(std::mem::size_of::<Clause>(), std::mem::align_of::<Clause>())
+}
 
 impl Internal {
     /// Returns the positive number '1' ( > 0) if the given clause is root
@@ -328,29 +336,31 @@ impl Internal {
     pub fn copy_clause(&mut self, c: *mut Clause) {
         crate::LOG!(c, "moving");
         assert!(!unsafe { (*c).moved });
-        let bytes = unsafe { (*c).bytes_instance() };
-        let q = self.arena.copy(c as *const u8, bytes);
+        // Physical arena slot: a whole Rust 'Clause' header (80 bytes,
+        // including the 'literals' Vec header).  This is deliberately
+        // *not* 'Clause::bytes(size)' (the C++ accounting measure,
+        // 32 bytes for a binary clause): literals live in the stolen
+        // heap 'Vec', not inline, so the header alone needs
+        // 'size_of::<Clause>()'.  Copying only that much also avoids
+        // reading past the source 'Box<Clause>' allocation, which the
+        // old 'bytes_instance()' byte copy did for small clauses.
+        // 'copy_non_garbage_clauses' sizes the arena with this stride.
+        let slot_bytes = arena_clause_slot_bytes();
         unsafe {
-            // The C++ clause keeps its literals inline behind the clause
-            // header, so a plain byte copy is enough there.  The Rust
-            // 'Clause' instead owns a heap allocated 'literals' vector whose
-            // buffer would be aliased (and later freed through the original
-            // clause) by a plain byte copy.  Repair the copied header with a
-            // deep copy of the literals (the stale vector header read from
-            // 'q' is overwritten without dropping it).
+            // Steal (move) the header -- including the literals 'Vec'
+            // buffer -- out of the source slot, then leave an empty
+            // 'Vec' behind so 'deallocate_clause' dropping the source
+            // frees an empty vec instead of double-freeing the buffer
+            // now owned by the arena copy.
+            let header: Clause = std::ptr::read(c);
+            std::ptr::write(&mut (*c).literals, Vec::new());
+            let q = self.arena.alloc_bytes(slot_bytes);
             let dst = q as *mut Clause;
-            let mut tmp: Clause = std::ptr::read(dst);
-            std::ptr::write(&mut tmp.literals, (*c).literals.clone());
-            std::ptr::write(dst, tmp);
+            crate::LOG!("copied clause[{}] from {:p} to {:p}", header.id, c, dst);
+            std::ptr::write(dst, header);
             (*c).copy = dst as usize;
             (*c).moved = true;
         }
-        crate::LOG!(
-            "copied clause[{}] from {:p} to {:p}",
-            unsafe { (*c).id },
-            c,
-            unsafe { (*c).copy } as *mut Clause
-        );
     }
 
     /// This is the moving garbage collector
@@ -360,6 +370,11 @@ impl Internal {
         let mut collected_bytes = 0usize;
         let mut moved_clauses = 0usize;
         let mut moved_bytes = 0usize;
+        // Physical arena bytes to prepare (see 'arena_clause_slot_bytes'):
+        // tracked separately from the C++-accounting 'moved_bytes' above,
+        // which is smaller than one Rust header for small clauses and
+        // would under-allocate the arena if used for 'prepare'.
+        let mut moved_arena_bytes = 0usize;
 
         // First determine 'moved_bytes' and 'collected_bytes'.
         //
@@ -368,6 +383,7 @@ impl Internal {
             let c = self.clauses[i];
             if !unsafe { (*c).collect() } {
                 moved_bytes += unsafe { (*c).bytes_instance() };
+                moved_arena_bytes += arena_clause_slot_bytes();
                 moved_clauses += 1;
             } else {
                 collected_bytes += unsafe { (*c).bytes_instance() };
@@ -383,10 +399,13 @@ impl Internal {
             crate::util::percent(moved_bytes as f64, (collected_bytes + moved_bytes) as f64),
             moved_clauses
         );
+        let _ = moved_bytes; // consumed by 'PHASE!' above when enabled
 
-        // Prepare 'to' space of size 'moved_bytes'.
+        // Prepare 'to' space: physically, one arena slot per survivor
+        // ('moved_arena_bytes'); 'moved_bytes' remains the C++-accounting
+        // total reported above.
         //
-        self.arena.prepare(moved_bytes);
+        self.arena.prepare(moved_arena_bytes);
 
         // Keep clauses in arena in the same order.
         //
@@ -428,9 +447,16 @@ impl Internal {
             for sign in [-1i32, 1i32] {
                 for idx in 1..=self.max_var {
                     let lit = sign * self.likely_phase(idx);
-                    let ws: Vec<Watch> = self.watches(lit).clone();
-                    for w in &ws {
-                        let wc = w.clause;
+                    // Snapshot-length index loop instead of cloning the
+                    // watch list: 'copy_clause' does not mutate watch
+                    // lists (it only steals literals and sets
+                    // moved/copy; watches are flushed to the copies by
+                    // 'flush_all_occs_and_watches' after all copying),
+                    // and the watch entry is copied out before the call
+                    // so no borrow is held across it.
+                    let ws_len = self.watches(lit).len();
+                    for i in 0..ws_len {
+                        let wc = self.watches(lit)[i].clause;
                         if !unsafe { (*wc).moved } && !unsafe { (*wc).collect() } {
                             self.copy_clause(wc);
                         }
@@ -451,9 +477,13 @@ impl Internal {
                 let mut idx = self.queue.last;
                 while idx != 0 {
                     let lit = sign * self.likely_phase(idx);
-                    let ws: Vec<Watch> = self.watches(lit).clone();
-                    for w in &ws {
-                        let wc = w.clause;
+                    // Snapshot-length index loop (see arenatype 2 above):
+                    // 'copy_clause' does not mutate watch lists, watches
+                    // are flushed after all copying, and no borrow of
+                    // the watch list is held across 'copy_clause'.
+                    let ws_len = self.watches(lit).len();
+                    for i in 0..ws_len {
+                        let wc = self.watches(lit)[i].clause;
                         if !unsafe { (*wc).moved } && !unsafe { (*wc).collect() } {
                             self.copy_clause(wc);
                         }

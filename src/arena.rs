@@ -46,33 +46,65 @@ impl Arena {
     }
 
     pub fn prepare(&mut self, bytes: usize) {
-        // allocate 'to' space
-        let mut v = vec![0u8; bytes];
-        let ptr = v.as_mut_ptr();
+        // Allocate 'to' space without zero-filling: every slot handed
+        // out by 'alloc_bytes'/'copy' is fully overwritten (a whole
+        // 'Clause' header by 'copy_clause') before it is ever read.
+        // 'MaybeUninit<u8>' slots may hold uninitialized bytes, so
+        // 'set_len' here does not claim initialized 'u8's.  'to_end'
+        // is based on the allocation's actual capacity (which
+        // 'reserve_exact' makes at least 'bytes'), so the 'from_end'-
+        // based length used to reconstruct/free the buffer in
+        // 'swap'/'Drop' always matches the allocation capacity.
+        let mut v: Vec<std::mem::MaybeUninit<u8>> = Vec::new();
+        v.reserve_exact(bytes);
+        let capacity = v.capacity();
+        unsafe { v.set_len(capacity) };
+        let ptr = v.as_mut_ptr() as *mut u8;
         std::mem::forget(v);
         self.to_start = ptr;
         self.to_top = ptr;
-        self.to_end = unsafe { ptr.add(bytes) };
+        self.to_end = unsafe { ptr.add(capacity) };
     }
 
-    pub fn copy(&mut self, p: *const u8, bytes: usize) -> *mut u8 {
+    /// Reserve 'bytes' in 'to' space and return its start, without
+    /// copying into it.  The caller must fully initialize the slot
+    /// (e.g. by 'ptr::write' of a whole 'Clause') before reading it.
+    pub fn alloc_bytes(&mut self, bytes: usize) -> *mut u8 {
         let res = self.to_top;
         unsafe {
-            std::ptr::copy_nonoverlapping(p, res, bytes);
             self.to_top = res.add(bytes);
             assert!(self.to_top <= self.to_end);
         }
         res
     }
 
-    pub fn swap(&mut self) {
-        // delete from space
-        if !self.from_start.is_null() {
-            let len = unsafe { self.from_end.offset_from(self.from_start) as usize };
+    #[allow(dead_code)] // kept for parity with the C++ arena API
+    pub fn copy(&mut self, p: *const u8, bytes: usize) -> *mut u8 {
+        let res = self.alloc_bytes(bytes);
+        unsafe {
+            std::ptr::copy_nonoverlapping(p, res, bytes);
+        }
+        res
+    }
+
+    fn free_buffer(start: *mut u8, end: *mut u8) {
+        if !start.is_null() {
+            // 'end - start' is the allocation capacity recorded by
+            // 'prepare' (see above), matching the 'Vec' to reconstruct.
+            let len = unsafe { end.offset_from(start) as usize };
             unsafe {
-                let _ = Vec::from_raw_parts(self.from_start, len, len);
+                drop(Vec::<std::mem::MaybeUninit<u8>>::from_raw_parts(
+                    start as *mut std::mem::MaybeUninit<u8>,
+                    len,
+                    len,
+                ));
             }
         }
+    }
+
+    pub fn swap(&mut self) {
+        // delete from space
+        Self::free_buffer(self.from_start, self.from_end);
         // from = to
         self.from_start = self.to_start;
         self.from_top = self.to_top;
@@ -86,24 +118,11 @@ impl Arena {
 
 impl Drop for Arena {
     fn drop(&mut self) {
-        for ptr in [self.from_start, self.to_start] {
-            if !ptr.is_null() {
-                // best effort: cannot know exact capacity for to if partially used? from allocated full; to allocated full. Use end-start.
-            }
-        }
-        // Free from
-        if !self.from_start.is_null() {
-            let len = unsafe { self.from_end.offset_from(self.from_start) as usize };
-            unsafe {
-                let _ = Vec::from_raw_parts(self.from_start, len, len);
-            }
-        }
-        if !self.to_start.is_null() {
-            let len = unsafe { self.to_end.offset_from(self.to_start) as usize };
-            unsafe {
-                let _ = Vec::from_raw_parts(self.to_start, len, len);
-            }
-        }
+        // Both spaces keep 'end - start == allocation capacity' from
+        // 'prepare' (moved verbatim by 'swap'), regardless of how much
+        // of the space was actually handed out via 'alloc_bytes'/'copy'.
+        Self::free_buffer(self.from_start, self.from_end);
+        Self::free_buffer(self.to_start, self.to_end);
     }
 }
 
