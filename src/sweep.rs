@@ -1,9 +1,10 @@
 // Ported from legacy/src/sweep.cpp and legacy/src/sweep.hpp
 //
-// The 'sweeping' phase uses the external 'kitten' SAT solver as a
-// sub-solver (see 'legacy/src/kitten.h' and the 'kitten' module in
-// 'src/kitten.rs').  The 'kitten' solver is compiled and linked into the
-// final binary by 'build.rs'.
+// The 'sweeping' phase uses the external 'citten' SAT solver as a
+// sub-solver (see 'legacy/src/citten.h' and the 'kitten' module in
+// 'src/kitten.rs'; upstream renamed 'kitten' to 'citten' in post-3.1.0).
+// The 'citten' solver is compiled and linked into the final binary by
+// 'build.rs'.
 
 use crate::clause::Clause;
 use crate::internal::Internal;
@@ -29,7 +30,6 @@ pub struct SweepProofClause {
 
 #[derive(Clone, Default)]
 pub struct SweepBlockedClause {
-    pub blit: i32,
     pub id: i64,
     pub literals: Vec<i32>,
 }
@@ -53,14 +53,10 @@ pub struct Sweeper {
     pub prev: Vec<i32>,
     pub first: i32,
     pub last: i32,
-    pub blit: i32,
     pub encoded: u32,
     pub save: u32,
     pub vars: Vec<i32>,
     pub clauses: Vec<*mut Clause>,
-    pub blocked_clauses: Vec<SweepBlockedClause>,
-    pub flush_blocked_clauses: bool,
-    pub blockable: Vec<i32>,
     pub clause: Vec<i32>,
     pub propagate: Vec<i32>,
     pub backbone: Vec<i32>,
@@ -109,14 +105,10 @@ impl Sweeper {
             prev: Vec::new(),
             first: 0,
             last: 0,
-            blit: 0,
             encoded: 0,
             save: 0,
             vars: Vec::new(),
             clauses: Vec::new(),
-            blocked_clauses: Vec::new(),
-            flush_blocked_clauses: false,
-            blockable: Vec::new(),
             clause: Vec::new(),
             propagate: Vec::new(),
             backbone: Vec::new(),
@@ -253,14 +245,19 @@ impl Internal {
 
     /// Solve the current environment of the sub-solver
     /// ('sweep_solve' in 'legacy/src/sweep.cpp').
+    ///
+    /// NOTE: upstream post-3.1.0 renamed the per-result counters to
+    /// 'sweep_solved_sat' / 'sweep_solved_unsat' / 'sweep_solved_to'; the
+    /// Rust 'Stats' struct still uses the old names ('sweep_sat' /
+    /// 'sweep_unsat', with no timeout counter yet), so the timeout case
+    /// cannot be counted here for now.
     pub fn sweep_solve(&mut self) -> i32 {
         unsafe { kit::kitten_randomize_phases(self.citten()) };
         self.stats.sweep_solved += 1;
         let res = unsafe { kit::kitten_solve(self.citten()) };
         if res == 10 {
             self.stats.sweep_sat += 1;
-        }
-        if res == 20 {
+        } else if res == 20 {
             self.stats.sweep_unsat += 1;
         }
         res
@@ -272,32 +269,81 @@ impl Internal {
         unsafe { kit::kitten_flip_signed_literal(self.citten(), lit) }
     }
 
-    /// Flip the given literal in the sub-solver and compute a prime
-    /// implicant ('sweep_flip_and_implicant' in 'legacy/src/sweep.cpp').
-    pub fn sweep_flip_and_implicant(&mut self, lit: i32) -> i32 {
-        unsafe { kit::kitten_flip_and_implicant_for_signed_literal(self.citten(), lit) }
+    /// Check that the occurrence counters agree with the occurrence lists
+    /// ('sweep_check_counts' in 'legacy/src/sweep.cpp'; the literal
+    /// 'except' and its negation are skipped).
+    ///
+    /// Upstream this check is compiled out under 'NDEBUG'; here it only
+    /// runs in debug builds.  It is also skipped when the occurrence
+    /// tables have not been initialized (which cannot happen while
+    /// sweeping, but keeps unit tests that never entered dense mode safe).
+    pub fn sweep_check_counts(&mut self, except: i32) {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        if self.otab.is_empty() || self.ntab.is_empty() {
+            return;
+        }
+        for idx in 1..=self.max_var {
+            for lit in [-idx, idx] {
+                if lit == except || lit == -except {
+                    continue;
+                }
+                if self.flags(lit).substituted() {
+                    continue;
+                }
+                if !self.active(lit) {
+                    continue;
+                }
+                let vidx = self.vlit(lit) as usize;
+                if vidx >= self.otab.len() || vidx >= self.ntab.len() {
+                    continue;
+                }
+                let occs = self.occs(lit).clone();
+                let mut count = 0usize;
+                for c in occs.iter() {
+                    if self.can_sweep_clause(*c) {
+                        count += 1;
+                    }
+                }
+                assert_eq!(
+                    count as i64,
+                    self.noccs_of(lit),
+                    "sweep occurrence count mismatch for literal {}",
+                    lit
+                );
+            }
+        }
     }
 
-    /// Set the tick limit of the sub-solver ('sweep_set_kitten_ticks_limit' in
+    /// Set the tick limit of the sub-solver ('sweep_set_citten_ticks_limit' in
     /// 'legacy/src/sweep.cpp').
-    pub fn sweep_set_kitten_ticks_limit(&mut self, sweeper: &mut Sweeper) {
+    pub fn sweep_set_citten_ticks_limit(&mut self, sweeper: &mut Sweeper) {
         let mut remaining = 0u64;
         let current = sweeper.current_ticks;
         if current < sweeper.limit_ticks {
             remaining = sweeper.limit_ticks - current;
         }
+        crate::LOG!("'citten_ticks' remaining {}", remaining);
         unsafe { kit::kitten_set_ticks_limit(self.citten(), remaining) };
     }
 
     /// Update the occurrence counters after a clause was removed
     /// ('sweep_update_noccs' in 'legacy/src/sweep.cpp').
+    ///
+    /// Upstream post-3.1.0 this decrements the counters of exactly the
+    /// clauses that 'can_sweep_clause' (previously only irredundant
+    /// clauses were counted, which missed redundant binary clauses), and
+    /// callers must therefore call it *before* 'mark_garbage'.
     pub fn sweep_update_noccs(&mut self, c: *mut Clause) {
-        if unsafe { (*c).redundant } {
+        if !self.can_sweep_clause(c) {
             return;
         }
         let lits = unsafe { (*c).literals.clone() };
         for lit in lits {
-            *self.noccs(lit) -= 1;
+            let n = self.noccs(lit);
+            debug_assert!(*n != 0);
+            *n -= 1;
         }
     }
 
@@ -381,6 +427,13 @@ impl Internal {
     pub fn sweep_sparse_mode(&mut self) {
         self.reset_occs();
         self.reset_noccs();
+        // Upstream post-3.1.0 added 'reset_watches' here (its assert that
+        // the table is non-empty was commented out upstream at the same
+        // time; 'src/watch.rs' still asserts, so guard the call -- erasing
+        // an already-empty table is a no-op either way).
+        if self.watching() {
+            self.reset_watches();
+        }
         self.init_watches();
         self.connect_watches(false);
     }
@@ -426,8 +479,8 @@ impl Internal {
                     }
                 }
                 if satisfied != 0 {
-                    self.mark_garbage(*c);
                     self.sweep_update_noccs(*c);
+                    self.mark_garbage(*c);
                 } else if unit == 0 {
                     self.conflict = *c;
                     self.learn_empty_clause();
@@ -455,20 +508,20 @@ impl Internal {
                 if unsafe { (**c).garbage } {
                     continue;
                 }
-                self.mark_garbage(*c);
                 self.sweep_update_noccs(*c);
+                self.mark_garbage(*c);
             }
         }
         sweeper.propagate.clear();
     }
 
     /// Whether the tick limit of the sub-solver has been hit
-    /// ('kitten_ticks_limit_hit' in 'legacy/src/sweep.cpp').
-    pub fn kitten_ticks_limit_hit(&mut self, sweeper: &mut Sweeper, when: &str) -> bool {
+    /// ('citten_ticks_limit_hit' in 'legacy/src/sweep.cpp').
+    pub fn citten_ticks_limit_hit(&mut self, sweeper: &mut Sweeper, when: &str) -> bool {
         let _ = when;
         let current = unsafe { kit::kitten_current_ticks(self.citten()) } + sweeper.current_ticks;
         if current >= sweeper.limit_ticks {
-            crate::LOG!("'kitten_ticks' limit hit during {}", when);
+            crate::LOG!("'citten_ticks' limit hit during {}", when);
             return true;
         }
         false
@@ -494,6 +547,8 @@ impl Internal {
 
         sweeper.first = 0;
         sweeper.last = 0;
+        sweeper.save = 0;
+        sweeper.limit_ticks = 0;
 
         // Initialize with the cost of building the full occurrence list.
         sweeper.current_ticks = 2 * self.clauses.len() as u64;
@@ -560,8 +615,16 @@ impl Internal {
         sweeper.core[0].clear();
         sweeper.core[1].clear();
 
-        unsafe { kit::kitten_release(self.citten()) };
-        self.cittent = 0;
+        // Upstream post-3.1.0 guards both the 'reprs' array and the
+        // sub-solver pointer here (the 'Sweeper' destructor now calls
+        // 'release_sweeper'); in Rust 'reprs' is a 'Vec', so only the
+        // sub-solver guard is needed.  (Upstream also adds the ticks to
+        // the new total 'stats.ticks' counter, which the Rust 'Stats'
+        // struct does not have yet.)
+        if self.cittent != 0 {
+            unsafe { kit::kitten_release(self.citten()) };
+            self.cittent = 0;
+        }
 
         self.stats.ticks.sweep += sweeper.current_ticks as i64;
 
@@ -588,7 +651,7 @@ impl Internal {
         sweeper.partition.clear();
         sweeper.encoded = 0;
 
-        self.sweep_set_kitten_ticks_limit(sweeper);
+        self.sweep_set_citten_ticks_limit(sweeper);
     }
 
     /// The representative of the given literal ('sweep_repr' in
@@ -665,8 +728,8 @@ impl Internal {
         for lit in lits.iter() {
             let tmp = self.val(*lit);
             if tmp > 0 {
-                self.mark_garbage(c);
                 self.sweep_update_noccs(c);
+                self.mark_garbage(c);
                 sweeper.clause.clear();
                 return;
             }
@@ -1035,7 +1098,7 @@ impl Internal {
             if self.terminated_asynchronously() {
                 break;
             }
-            if self.kitten_ticks_limit_hit(sweeper, "backbone flipping") {
+            if self.citten_ticks_limit_hit(sweeper, "backbone flipping") {
                 break;
             }
             if refine {
@@ -1066,8 +1129,8 @@ impl Internal {
     }
 
     /// Try to determine whether the given literal is implied
-    /// ('sweep_backbone_candidate' in 'legacy/src/sweep.cpp').
-    pub fn sweep_backbone_candidate(&mut self, sweeper: &mut Sweeper, lit: i32) -> bool {
+    /// ('sweep_bb_candidate' in 'legacy/src/sweep.cpp').
+    pub fn sweep_bb_candidate(&mut self, sweeper: &mut Sweeper, lit: i32) -> bool {
         let value = unsafe { kit::kitten_fixed_signed(self.citten(), lit) };
         if value != 0 {
             self.stats.sweep_fixed_backbone += 1;
@@ -1142,7 +1205,7 @@ impl Internal {
             }
         }
 
-        // TODO: external->push_binary_clause_on_extension_stack (id, lit, other);
+        // TODO: external->push_binary_clause_on_extension (id, lit, other);
         // The Rust port does not have the 'External' solver state yet.
 
         // TODO: tracer->notify_equivalence (elit, -eother);
@@ -1342,8 +1405,8 @@ impl Internal {
 
             if satisfied {
                 self.clause.clear();
-                self.mark_garbage(c);
                 self.sweep_update_noccs(c);
+                self.mark_garbage(c);
                 continue;
             }
 
@@ -1365,8 +1428,8 @@ impl Internal {
                 self.clause.clear();
                 self.assign_unit(unit);
                 sweeper.propagate.push(unit);
-                self.mark_garbage(c);
                 self.sweep_update_noccs(c);
+                self.mark_garbage(c);
                 self.stats.sweep_units += 1;
                 break;
             }
@@ -1410,6 +1473,17 @@ impl Internal {
 
             if !repr_already_watched {
                 self.occs(repr).push(c);
+            }
+            // Upstream post-3.1.0 counting fix: a redundant binary clause
+            // that shrank ('flushed') is counted under *all* its literals;
+            // otherwise the representative is only counted if the clause
+            // can still be swept.
+            if flushed > 0 && unsafe { (*c).size } == 2 && unsafe { (*c).redundant } {
+                let new_lits = unsafe { (*c).literals.clone() };
+                for l in new_lits.iter() {
+                    *self.noccs(*l) += 1;
+                }
+            } else if !repr_already_watched && self.can_sweep_clause(c) {
                 *self.noccs(repr) += 1;
             }
 
@@ -1428,6 +1502,9 @@ impl Internal {
         ns.truncate(q);
 
         *self.occs(lit) = ns;
+
+        // Holds and useful for debugging, but expansive:
+        // self.sweep_check_counts(lit);
     }
 
     /// Substitute the newly found equivalences ('sweep_substitute_new_equivalences'
@@ -1441,7 +1518,10 @@ impl Internal {
 
         let binaries = sweeper.binaries.clone();
 
-        for sb in binaries.iter() {
+        // Upstream post-3.1.0 iterates by index so that the previous
+        // binary of a pair ('*(it - 1)') is available when 'count == 2'.
+        for i in 0..binaries.len() {
+            let sb = binaries[i].clone();
             count += 1;
             let lit = sb.lit;
             let other = sb.other;
@@ -1485,11 +1565,38 @@ impl Internal {
                     debug_assert!(self.val(lit) > 0);
                 }
             }
+            // Propagating the values is not required here and we could let
+            // the propagator do it later for us, but this makes counting
+            // more precise (and actually makes the checking for the counts
+            // much easier, since we have to deal with leftovers
+            // otherwise...).  New in upstream post-3.1.0.
+            else if count == 2 && self.val(lit) > 0 && self.val(other) == 0 {
+                let sbo = binaries[i - 1].clone();
+                if self.lrat {
+                    let oid = self.unit_id(lit);
+                    self.lrat_chain.push(oid);
+                    self.lrat_chain.push(sbo.id);
+                }
+                self.assign_unit(-other);
+            } else if count == 2 && self.val(lit) == 0 && self.val(other) > 0 {
+                let sbo = binaries[i - 1].clone();
+                if self.lrat {
+                    let oid = self.unit_id(other);
+                    self.lrat_chain.push(oid);
+                    self.lrat_chain.push(sbo.id);
+                }
+                self.assign_unit(-lit);
+            }
 
             self.lrat_chain.clear();
-            self.delete_sweep_binary(sb);
 
             if count == 2 {
+                // Upstream post-3.1.0 deletes both binaries of the pair
+                // here (previously the current binary was deleted on
+                // every iteration).
+                let sbo = binaries[i - 1].clone();
+                self.delete_sweep_binary(&sb);
+                self.delete_sweep_binary(&sbo);
                 if self.val(lit) == 0 && self.val(other) == 0 {
                     let idx = if lit.abs() < other.abs() {
                         other.abs()
@@ -1602,7 +1709,7 @@ impl Internal {
                         sweeper.partition[q] = lit;
                         q += 1;
                         continue;
-                    } else if self.kitten_ticks_limit_hit(sweeper, "partition flipping") {
+                    } else if self.citten_ticks_limit_hit(sweeper, "partition flipping") {
                         sweeper.partition[q] = lit;
                         q += 1;
                         limit_hit = true;
@@ -1635,7 +1742,7 @@ impl Internal {
             if self.terminated_asynchronously() {
                 break;
             }
-            if self.kitten_ticks_limit_hit(sweeper, "partition flipping") {
+            if self.citten_ticks_limit_hit(sweeper, "partition flipping") {
                 break;
             }
             if refine {
@@ -1923,6 +2030,14 @@ impl Internal {
         self.stats.sweep_depth += depth as i64;
         self.stats.sweep_clauses += sweeper.encoded as i64;
         self.stats.sweep_environment += sweeper.vars.len() as i64;
+        crate::VERBOSE!(
+            4,
+            "sweeping variable {} environment of {} variables {} clauses depth {}",
+            self.externalize(idx),
+            sweeper.vars.len(),
+            sweeper.encoded,
+            depth
+        );
 
         // The C++ version uses a 'goto DONE' here which we emulate with the
         // 'done' label below.
@@ -1941,7 +2056,7 @@ impl Internal {
                     }
                     if self.unsat
                         || self.terminated_asynchronously()
-                        || self.kitten_ticks_limit_hit(sweeper, "backbone refinement")
+                        || self.citten_ticks_limit_hit(sweeper, "backbone refinement")
                     {
                         limit_reached = true;
                         done = true;
@@ -1949,7 +2064,7 @@ impl Internal {
                     }
                     self.flip_backbone_literals(sweeper);
                     if self.terminated_asynchronously()
-                        || self.kitten_ticks_limit_hit(sweeper, "backbone refinement")
+                        || self.citten_ticks_limit_hit(sweeper, "backbone refinement")
                     {
                         limit_reached = true;
                         done = true;
@@ -1962,7 +2077,7 @@ impl Internal {
                     if !self.active(lit) {
                         continue;
                     }
-                    if self.sweep_backbone_candidate(sweeper, lit) {
+                    if self.sweep_bb_candidate(sweeper, lit) {
                         success = true;
                     }
                 }
@@ -1975,14 +2090,14 @@ impl Internal {
                         }
                         if self.unsat
                             || self.terminated_asynchronously()
-                            || self.kitten_ticks_limit_hit(sweeper, "partition refinement")
+                            || self.citten_ticks_limit_hit(sweeper, "partition refinement")
                         {
                             limit_reached = true;
                             break;
                         }
                         self.flip_partition_literals(sweeper);
                         if self.terminated_asynchronously()
-                            || self.kitten_ticks_limit_hit(sweeper, "backbone refinement")
+                            || self.citten_ticks_limit_hit(sweeper, "backbone refinement")
                         {
                             limit_reached = true;
                             break;
@@ -2272,7 +2387,7 @@ impl Internal {
         } else {
             sweeper.limit_ticks = (tickslimit - self.stats.ticks.sweep) as u64;
         }
-        self.sweep_set_kitten_ticks_limit(&mut sweeper);
+        self.sweep_set_citten_ticks_limit(&mut sweeper);
 
         let scheduled = self.schedule_sweeping(&mut sweeper);
 
@@ -2286,7 +2401,7 @@ impl Internal {
             if self.terminated_asynchronously() {
                 break;
             }
-            if self.kitten_ticks_limit_hit(&mut sweeper, "sweeping loop") {
+            if self.citten_ticks_limit_hit(&mut sweeper, "sweeping loop") {
                 break;
             }
             let idx = self.next_scheduled(&mut sweeper);
@@ -2295,8 +2410,9 @@ impl Internal {
             }
             self.flags_mut(idx).sweep = false;
             let res = self.sweep_variable(&mut sweeper, idx);
+            self.sweep_check_counts(0);
             crate::VERBOSE!(
-                3,
+                4,
                 "swept[{}] external variable {} {}",
                 swept,
                 self.externalize(idx),
@@ -2334,6 +2450,9 @@ impl Internal {
 
         let eliminated = equivalences + units;
         self.report('=', if eliminated == 0 { 1 } else { 0 });
+        // Upstream post-3.1.0 additionally sets 'new_binary_since_dedup'
+        // here when something was eliminated; the Rust 'Internal' struct
+        // does not have that field yet.
 
         if crate::util::relative(eliminated as f64, swept as f64) < 0.001 {
             self.delaying_sweep.bumpreasons.bump_delay();
@@ -2604,16 +2723,73 @@ mod tests {
         assert_eq!(internal.noccs_of(2), 0);
         assert_eq!(internal.noccs_of(3), 0);
 
-        // Redundant clauses do not contribute to the counters.
+        // Redundant binary clauses can be swept and do contribute to the
+        // counters (upstream post-3.1.0 'can_sweep_clause' semantics).
         let r = add_clause(&mut internal, true, vec![1, 2]);
         *internal.noccs(1) += 1;
+        *internal.noccs(2) += 1;
         internal.sweep_update_noccs(r);
+        assert_eq!(internal.noccs_of(1), 0);
+        assert_eq!(internal.noccs_of(2), 0);
+
+        // Redundant non-binary clauses cannot be swept: no decrement.
+        let t = add_clause(&mut internal, true, vec![1, 2, 3]);
+        *internal.noccs(1) += 1;
+        *internal.noccs(2) += 1;
+        *internal.noccs(3) += 1;
+        internal.sweep_update_noccs(t);
         assert_eq!(internal.noccs_of(1), 1);
+        assert_eq!(internal.noccs_of(2), 1);
+        assert_eq!(internal.noccs_of(3), 1);
+
+        // Garbage clauses cannot be swept either: no decrement.
+        let g = add_clause(&mut internal, false, vec![1, 2]);
+        unsafe { (*g).garbage = true };
+        internal.sweep_update_noccs(g);
+        assert_eq!(internal.noccs_of(1), 1);
+        assert_eq!(internal.noccs_of(2), 1);
         internal.reset_noccs();
 
         unsafe {
             drop(Box::from_raw(c));
             drop(Box::from_raw(r));
+            drop(Box::from_raw(t));
+            drop(Box::from_raw(g));
+        }
+    }
+
+    #[test]
+    fn test_sweep_check_counts_passes_in_dense_mode() {
+        let mut internal = new_internal(3);
+        let c = add_clause(&mut internal, false, vec![1, 2, 3]);
+        let mut sweeper = new_sweeper(&mut internal);
+
+        // Counts built by dense mode agree with the occurrence lists.
+        internal.sweep_check_counts(0);
+        internal.sweep_check_counts(1);
+
+        internal.release_sweeper(&mut sweeper);
+        unsafe {
+            drop(Box::from_raw(c));
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_sweep_check_counts_detects_mismatch() {
+        let mut internal = new_internal(3);
+        let c = add_clause(&mut internal, false, vec![1, 2, 3]);
+        let mut sweeper = new_sweeper(&mut internal);
+
+        *internal.noccs(1) += 1;
+        // Skipping literal '1' (and '-1') hides the mismatch...
+        internal.sweep_check_counts(1);
+        // ...but checking all literals detects it.
+        internal.sweep_check_counts(0);
+
+        internal.release_sweeper(&mut sweeper);
+        unsafe {
+            drop(Box::from_raw(c));
         }
     }
 

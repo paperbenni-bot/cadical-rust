@@ -7,10 +7,11 @@
 # crate from the sources (without the C++ build script) and runs the tests
 # there.
 #
-# The 'kitten' sub-solver (used by the sweeping phase) is a C library which is
-# compiled by the main 'build.rs'.  Since the temporary crate has no build
-# script we compile 'legacy/src/kitten.c' here as well, so that the tests can
-# exercise the sweeping code paths.
+# The 'citten' sub-solver (used by the sweeping phase; 'kitten' before the
+# upstream post-3.1.0 rename) is a C library which is compiled by the main
+# 'build.rs'.  Since the temporary crate has no build script we compile
+# 'legacy/src/citten.c' here as well, so that the tests can exercise the
+# sweeping code paths.
 set -e
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -41,17 +42,23 @@ with open(lib, 'w') as f:
 os.remove(main)
 EOF
 
-# Build the 'kitten' C library used by the sweeping phase.
+# Build the 'citten' C library used by the sweeping phase.
 cat > "$WORK/build.rs" <<'EOF'
 use std::process::Command;
 
 fn main () {
     let root = std::env::var ("CADICAL_ROOT").expect ("CADICAL_ROOT not set");
     let out = std::env::var ("OUT_DIR").unwrap ();
-    let obj = format!("{}/kitten.o", out);
-    let lib = format!("{}/libkitten.a", out);
-    let source = format!("{}/legacy/src/kitten.c", root);
+    let obj = format!("{}/citten.o", out);
+    // 'citten.c' references the external 'citten_error' handler, which
+    // upstream provides in 'citterr.cpp' (the old 'kitten.c' was
+    // self-contained), so compile that too and link the C++ runtime.
+    let errobj = format!("{}/citterr.o", out);
+    let lib = format!("{}/libcitten.a", out);
+    let source = format!("{}/legacy/src/citten.c", root);
+    let errsource = format!("{}/legacy/src/citterr.cpp", root);
     println!("cargo:rerun-if-changed={}", source);
+    println!("cargo:rerun-if-changed={}", errsource);
     let status = Command::new ("cc")
         .args (["-c", "-O2", "-DNDEBUG", "-I"])
         .arg (format!("{}/legacy/src", root))
@@ -61,15 +68,26 @@ fn main () {
         .status ()
         .expect ("failed to run the C compiler");
     assert! (status.success ());
+    let status = Command::new ("c++")
+        .args (["-c", "-O2", "-DNDEBUG", "-I"])
+        .arg (format!("{}/legacy/src", root))
+        .arg (&errsource)
+        .arg ("-o")
+        .arg (&errobj)
+        .status ()
+        .expect ("failed to run the C++ compiler");
+    assert! (status.success ());
     let status = Command::new ("ar")
         .args (["rcs"])
         .arg (&lib)
         .arg (&obj)
+        .arg (&errobj)
         .status ()
         .expect ("failed to run 'ar'");
     assert! (status.success ());
     println!("cargo:rustc-link-search=native={}", out);
-    println!("cargo:rustc-link-lib=static=kitten");
+    println!("cargo:rustc-link-lib=static=citten");
+    println!("cargo:rustc-link-lib=stdc++");
 }
 EOF
 
