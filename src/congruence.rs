@@ -59,21 +59,70 @@
 //    ('prove_from_pool', a bounded saturation prover) or through
 //    single regular resolution chains ('ResSim'); if a derivation
 //    cannot be produced within the bounds the merge/unit is
-//    skipped in LRAT mode instead of being learned without a
-//    proof (sound, only weaker).  This differs from upstream's
-//    mechanism (which rewrites gates eagerly in place and builds
-//    the chains from the eagerly rewritten reason clauses) but
-//    produces chains in the same format: the stored chain is the
-//    reverse of the resolution sequence (main clause last).
-//    Pure DRAT mode ('proof' without LRAT/FRAT) still skips the
-//    technique, as upstream's DRAT proof-chain production
-//    ('check_and_add_to_proof_chain' intermediates) is only
-//    partially ported.  Still stubbed: the eager-rewriting merge
+//    skipped instead of being learned without a proof (sound,
+//    only weaker).  This differs from upstream's mechanism
+//    (which rewrites gates eagerly in place and builds the
+//    chains from the eagerly rewritten reason clauses) but
+//    produces chains in the same format: the stored chain is
+//    the reverse of the resolution sequence (main clause last).
+//
+//  * Pure DRAT proof production: when a proof is traced without
+//    LRAT/FRAT ('drat_mode': 'proof != 0 && !lrat && !frat'),
+//    congruence runs with exactly the same simulation-verified
+//    derivations (and the same 'ResSim'/'prove_from_pool'
+//    bounds and skip-on-failure behavior) as in LRAT mode
+//    ('sim_mode' below), and every clause the closure learns
+//    is streamed to the DRAT tracer through 'Proof' in an
+//    order a RAT checker can validate: temporary clauses
+//    (saturation intermediates, compressed representative
+//    hops, temporary equivalences) via
+//    'Proof::add_derived_clause_literals' in
+//    'new_tmp_clause_lits' when they are created, learned
+//    binaries via 'add_binary_clause', learned units via
+//    'Internal::assign_unit'/'learn_unit_clause' (from
+//    'learn_congruence_unit' with its chain in
+//    'Internal::lrat_chain'), and the empty clause via
+//    'Internal::learn_empty_clause'.  Each such clause is a
+//    (regular) resolution consequence of clauses already
+//    emitted (original/database clauses, earlier emitted
+//    binaries/units and not-yet-deleted temporary clauses),
+//    hence RUP for a DRAT checker; a single regular
+//    resolution chain is RUP w.r.t. the clauses it resolves
+//    with, and saturation intermediates are emitted before
+//    the clauses derived from them.  Temporary clauses are
+//    deleted through 'Proof::delete_clause' in
+//    'reset_closure' (at the end of the round, or at the
+//    start of 'forward_subsume_matching_clauses', after
+//    their last use here, as upstream 'reset_closure'
+//    deletes 'extra_clauses' through the proof whenever
+//    'lrat || proof').  Root-level unit antecedents need no
+//    stored id in DRAT mode ('learn_unit_clause' only stores
+//    unit ids for LRAT/FRAT): 'unit_clause_id' then returns
+//    a synthetic negative id encoding the unit literal
+//    (decoded by 'antecedent_lits'); it only ever appears in
+//    internal chains, which DRAT tracers ignore, and the
+//    unit clause itself was already emitted (as an original
+//    clause or a derived unit) before use.  Stats in DRAT
+//    mode therefore match LRAT mode (same derivations and
+//    bounds), and may differ from upstream DRAT mode where
+//    upstream's unbounded DRAT-only producers (below) learn
+//    a unit/binary that our bounded simulation cannot
+//    derive; such merges/units are skipped in DRAT mode
+//    exactly as in LRAT mode (sound weakening).
+//    Still stubbed (precisely): the eager-rewriting merge
 //    chain producers tied to upstream's in-place rewriting
-//    ('produce_lrat_for_and_merge', 'produce_lrat_chain_for_xor_
-//    merge', the ITE merge/unit chain producers and friends;
-//    superseded here by the simulation-verified derivations) and
-//    the debug-only 'check_*_implied' verifiers.
+//    ('produce_lrat_for_and_merge',
+//    'produce_lrat_chain_for_xor_merge',
+//    'add_xor_shrinking_proof_chain', the ITE merge/unit
+//    chain producers, 'add_ite_turned_and_binary_clauses'
+//    and friends; superseded here by the
+//    simulation-verified derivations, which need no
+//    supporting binary clauses because every intermediate
+//    resolvent is itself emitted as a temporary clause),
+//    upstream's 'check_and_add_to_proof_chain'/'chain'
+//    intermediate-clause flow (ported as helpers, unused by
+//    the semantic evaluator), and the debug-only
+//    'check_*_implied' verifiers.
 //
 //  * 'forward_subsume_matching_clauses' is ported faithfully
 //    (with garbage guards where upstream relies on assertions).
@@ -747,6 +796,55 @@ impl Closure {
         unsafe { (*internal_ptr).lrat || (*internal_ptr).frat }
     }
 
+    // Pure DRAT proof mode (this port): a proof is traced
+    // ('proof != 0') without LRAT/FRAT antecedent ids.  This is
+    // the mode upstream 'congruence.cpp' also runs in, adding
+    // temporary clauses to the proof and deleting them through
+    // 'proof->add_derived_clause'/'proof->delete_clause'
+    // (e.g. in 'new_tmp_clause', 'check_and_add_to_proof_chain'
+    // and 'reset_closure').
+    pub fn drat_mode(&self) -> bool {
+        let internal_ptr = self.internal;
+        unsafe {
+            (*internal_ptr).proof != 0 && !(*internal_ptr).lrat && !(*internal_ptr).frat
+        }
+    }
+
+    // Simulation-verified derivation mode: LRAT/FRAT (chains
+    // checked by id) or pure DRAT (the same resolution
+    // derivations emitted as RUP additions to the DRAT
+    // checker; see the file header).  All derivation sites
+    // that are gated on 'lrat_mode' for proof production use
+    // this predicate instead, with the same bounds and the
+    // same skip-on-failure behavior in both cases.  A few
+    // LRAT-only bookkeeping sites (eager representatives,
+    // mu2/mu4 reasons, 'push_lrat_unit') deliberately keep
+    // testing 'lrat_mode'/'lrat' directly, as upstream.
+    pub fn sim_mode(&self) -> bool {
+        self.lrat_mode() || self.drat_mode()
+    }
+
+    // Synthetic DRAT unit-clause id encoding a root-level unit
+    // literal (negative, hence disjoint from all real clause
+    // ids, which are positive).  Only used in 'drat_mode',
+    // where 'learn_unit_clause' does not store real unit ids.
+    pub fn drat_unit_id(lit: i32) -> i64 {
+        let var = lit.unsigned_abs() as i64;
+        -(2 * var + if lit < 0 { 1 } else { 0 })
+    }
+
+    pub fn drat_unit_lit(id: i64) -> Option<i32> {
+        if id >= 0 {
+            return None;
+        }
+        let code = -id;
+        let var = (code / 2) as i32;
+        if var <= 0 {
+            return None;
+        }
+        Some(if code % 2 == 1 { -var } else { var })
+    }
+
     pub fn representative_id_val(&self, lit: i32) -> i64 {
         let idx = self.vlit(lit);
         if idx < self.representant_id.len() {
@@ -771,6 +869,13 @@ impl Closure {
     pub fn antecedent_lits(&self, id: i64) -> Vec<i32> {
         if id == 0 {
             return Vec::new();
+        }
+        // Synthetic DRAT unit ids (see 'drat_unit_id').
+        if id < 0 {
+            return match Self::drat_unit_lit(id) {
+                Some(lit) => vec![lit],
+                None => Vec::new(),
+            };
         }
         for &c in self.extra_clauses.iter() {
             if !c.is_null() && unsafe { (*c).id } == id {
@@ -807,8 +912,14 @@ impl Closure {
 
     // Id of the root-level unit clause for a true literal (0 if
     // there is none, e.g. in tests that assign without tracking).
+    // In pure DRAT mode 'learn_unit_clause' does not store real
+    // unit ids (it only does so for LRAT/FRAT), so a synthetic
+    // negative id encoding 'lit' is returned instead (see
+    // 'drat_unit_id'); the unit clause itself is already in
+    // the DRAT checker's clause set, and DRAT tracers ignore
+    // the chain ids such derivations carry.
     pub fn unit_clause_id(&self, lit: i32) -> i64 {
-        if !self.lrat_mode() {
+        if !self.sim_mode() {
             return 0;
         }
         let internal_ptr = self.internal;
@@ -817,10 +928,15 @@ impl Closure {
             return 0;
         }
         let idx = internal.vlit(lit);
-        if idx < internal.unit_clauses_idx.len() {
+        let stored = if idx < internal.unit_clauses_idx.len() {
             internal.unit_clauses_idx[idx]
         } else {
             0
+        };
+        if stored != 0 || self.lrat_mode() {
+            stored
+        } else {
+            Self::drat_unit_id(lit)
         }
     }
 
@@ -1296,7 +1412,7 @@ impl Closure {
             if update_eager {
                 *self.eager_representative(lit) = res;
             }
-            if self.lrat_mode() {
+            if self.sim_mode() {
                 debug_assert!(self.lrat_chain.is_empty());
                 self.produce_representative_lrat(lit);
                 if let Some(equiv) = self.add_tmp_binary_clause(-lit, res) {
@@ -1317,7 +1433,7 @@ impl Closure {
         } else if path_length == 2 {
             if update_eager {
                 *self.eager_representative(lit) = res;
-                if self.lrat_mode() {
+                if self.sim_mode() {
                     let idx = self.vlit(lit);
                     if idx < self.eager_representative_id.len() {
                         self.eager_representative_id[idx] = self.representative_id_val(lit);
@@ -1350,8 +1466,9 @@ impl Closure {
 
     pub fn find_eager_representative_and_compress(&mut self, lit: i32) -> i32 {
         if !self.lrat_mode() {
-            // Without LRAT the C++ code delegates to the lazy
-            // representative.
+            // Without LRAT (including pure DRAT mode) the C++
+            // code delegates to the lazy representative; the
+            // semantic evaluator only relies on lazy ids.
             return self.find_representative(lit);
         }
         // LRAT version of the C++ code: compress paths of length
@@ -1411,7 +1528,7 @@ impl Closure {
     // compression in LRAT mode, the original no-proofs compression
     // otherwise (private helper of this port).
     pub fn map_rep(&mut self, lit: i32) -> i32 {
-        if self.lrat_mode() {
+        if self.sim_mode() {
             self.find_representative_and_compress(lit, false)
         } else {
             self.find_representative_and_compress_no_proofs(lit)
@@ -1540,6 +1657,14 @@ impl Closure {
     // Initialization ('init_closure')
 
     pub fn init_closure(&mut self) {
+        // Representative-id tables are needed by the
+        // simulation-verified derivations in LRAT mode (as
+        // upstream) and equally in pure DRAT mode (the ids
+        // are internal bookkeeping there; the corresponding
+        // temporary/binary clauses are emitted to the DRAT
+        // checker).  FRAT-only mode keeps the previous
+        // allocation behavior.
+        let drat_alloc = self.drat_mode();
         let internal_ptr = self.internal;
         let internal = unsafe { &mut *internal_ptr };
         let max_var = internal.max_var;
@@ -1547,7 +1672,7 @@ impl Closure {
         let need = 2 * max_var as usize + 3;
         self.representant.resize(need, 0);
         self.eager_representant.resize(need, 0);
-        if internal.lrat {
+        if internal.lrat || drat_alloc {
             self.eager_representative_id.resize(need, 0);
             self.representant_id.resize(need, 0);
             self.lazy_propagated_idx.resize(max_var as usize + 1, 0);
@@ -1749,7 +1874,7 @@ impl Closure {
                 continue;
             }
             if !self.find_binary(l, k) {
-                if self.lrat_mode() {
+                if self.sim_mode() {
                     // Resolve the ternary clause with the binary
                     // clause that triggered the strengthening.
                     let mut done = false;
@@ -1841,35 +1966,45 @@ impl Closure {
         }
         let key = binary_key(internal, a, b);
         if self.binary_set.contains(&key) {
-            if self.lrat_mode() {
+            if self.sim_mode() {
                 internal.lrat_chain.clear();
             }
             return None;
         }
         debug_assert!(internal.clause.is_empty());
-        // In LRAT mode the caller must have placed the derivation
-        // chain in 'internal.lrat_chain' (as upstream); take it so
-        // it cannot leak into a later clause.
-        let lrat_chain_local: Vec<i64> = if self.lrat_mode() {
-            debug_assert!(!internal.lrat_chain.is_empty());
+        // In simulation-verified derivation mode (LRAT/FRAT,
+        // and pure DRAT) the caller must have placed the
+        // derivation chain in 'internal.lrat_chain' (as
+        // upstream); take it so it cannot leak into a later
+        // clause.  In pure DRAT mode a binary without a
+        // verified derivation chain is not emitted/learned
+        // at all (the documented sound-skip); the LRAT/FRAT
+        // path keeps its previous assertion exactly.
+        let lrat_chain_local: Vec<i64> = if self.sim_mode() {
             std::mem::take(&mut internal.lrat_chain)
         } else {
             Vec::new()
         };
+        if self.lrat_mode() {
+            debug_assert!(!lrat_chain_local.is_empty());
+        }
+        if self.drat_mode() && lrat_chain_local.is_empty() {
+            return None;
+        }
         internal.clause.push(a);
         internal.clause.push(b);
         crate::LOG!("learning binary clause {} {}", a, b);
         let res = internal.new_clause(false, 2);
         if internal.proof != 0 {
             let proof = internal.proof as *mut crate::proof::Proof;
-            let chain = if self.lrat_mode() {
+            let chain = if self.sim_mode() {
                 lrat_chain_local.clone()
             } else {
                 internal.lrat_chain.clone()
             };
             unsafe { (*proof).add_derived_clause_clause(res, &chain) };
         }
-        if self.lrat_mode() {
+        if self.sim_mode() {
             self.record_lrat(&[a, b], &lrat_chain_local);
         }
         internal.clause.clear();
@@ -2026,7 +2161,7 @@ impl Closure {
         let _ = rhs_vec;
         if let Some(h) = self.find_and_lits(&rhs_sorted, None) {
             let h_lhs = self.gates[h].lhs;
-            let merged = if self.lrat_mode() {
+            let merged = if self.sim_mode() {
                 let mut pool = self.gate_pool(h);
                 if !base_clause.is_null() {
                     pool.push((
@@ -2602,7 +2737,7 @@ impl Closure {
         let _ = rhs_snapshot;
         if let Some(h) = self.find_xor_lits(&rhs_sorted, None) {
             let h_lhs = self.gates[h].lhs;
-            let merged = if self.lrat_mode() {
+            let merged = if self.sim_mode() {
                 let mut pool = self.gate_pool(h);
                 for p in glauses.iter() {
                     if !p.clause.is_null() {
@@ -2951,7 +3086,7 @@ impl Closure {
         }
         if else_lit == then_lit {
             crate::LOG!("found trivial ITE gate");
-            let merged = if self.lrat_mode() {
+            let merged = if self.sim_mode() {
                 let pool: Vec<(i64, Vec<i32>)> = clauses
                     .iter()
                     .filter(|p| !p.clause.is_null())
@@ -2988,7 +3123,7 @@ impl Closure {
         self.check_ite_gate_implied_gate(&g.rhs.clone(), lhs);
         if let Some(h_idx) = h {
             let h_lhs = self.gates[h_idx].lhs;
-            let merged = if self.lrat_mode() {
+            let merged = if self.sim_mode() {
                 let mut pool = self.gate_pool(h_idx);
                 for p in g.pos_lhs_ids.iter() {
                     if !p.clause.is_null() {
@@ -3413,7 +3548,16 @@ impl Closure {
         crate::LOG!("adding unit {}", lit);
         internal.stats.congruence_units += 1;
         if v < 0 {
-            if self.lrat_mode() {
+            if self.drat_mode() && self.lrat_chain.is_empty() {
+                // Defensive (unreachable on the derivation
+                // paths, which always set a chain first): never
+                // emit an empty DRAT clause without a verified
+                // derivation of 'lit' (sound skip, as below).
+                internal.stats.congruence_units -= 1;
+                self.lrat_chain.clear();
+                return false;
+            }
+            if self.sim_mode() {
                 // Upstream: empty-clause chain is the unit clause
                 // for '-lit' followed by the chain deriving 'lit'.
                 let uid = self.unit_clause_id(-lit);
@@ -3427,7 +3571,7 @@ impl Closure {
             internal.learn_empty_clause();
             return false;
         }
-        if self.lrat_mode() {
+        if self.sim_mode() {
             if self.lrat_chain.is_empty() {
                 // No derivation available: do not learn the unit
                 // without a proof (sound skip; undo the count).
@@ -3466,7 +3610,7 @@ impl Closure {
         if v > 0 {
             return false;
         }
-        if self.lrat_mode() {
+        if self.sim_mode() {
             // Build (and simulate) the derivation from the gate
             // currently being evaluated; skip if none is found.
             let gate_idx = match self.lrat_ctx_gate {
@@ -3958,7 +4102,7 @@ impl Closure {
         let internal_ptr = self.internal;
         debug_assert!(!unsafe { (*internal_ptr).unsat });
         crate::LOG!("merging literals {} and {}", lit, other);
-        if self.lrat_mode() {
+        if self.sim_mode() {
             // Derive the equivalence from the gate currently being
             // evaluated (set by 'evaluate_gate'); without such a
             // gate there is no proof available here.
@@ -4006,7 +4150,7 @@ impl Closure {
             // literal merge.
             crate::LOG!("merging special AND case with both side < 0 (fallback)");
         }
-        if self.lrat_mode() {
+        if self.sim_mode() {
             let mut pool = self.gate_pool(g_idx);
             let pool_h = self.gate_pool(h_idx);
             pool.extend(pool_h);
@@ -4045,7 +4189,7 @@ impl Closure {
             crate::LOG!("already merged {} and {}", lit, other);
             return false;
         }
-        if self.lrat_mode() {
+        if self.sim_mode() {
             return self.merge_from_clauses_lrat(lit, other, c1, c2, repr_lit, repr_other);
         }
         if unsafe { (*internal_ptr).val(lit) } != 0 || unsafe { (*internal_ptr).val(other) } != 0 {
@@ -4123,7 +4267,7 @@ impl Closure {
                         let other = w.blit;
                         if self.marked_val(-other) != 0 {
                             crate::LOG!(w.clause, "binary clauses give unit {}", lit);
-                            if self.lrat_mode() {
+                            if self.sim_mode() {
                                 // Resolve the two binary clauses
                                 // '(lit other)' and '(lit -other)'.
                                 let c_other = self.marked_mu1(-other).clause;
@@ -4435,7 +4579,7 @@ impl Closure {
         if vars.contains(&eff.abs()) {
             if vars.len() == 1 && eff < 0 {
                 // '-x = x' is unsatisfiable.
-                if self.lrat_mode() {
+                if self.sim_mode() {
                     let gate_idx = match self.lrat_ctx_gate {
                         Some(g) => g,
                         None => return false,
@@ -4542,7 +4686,7 @@ impl Closure {
             internal.stats.congruence_units + internal.stats.congruent
         };
         let saved_ctx = self.lrat_ctx_gate;
-        if self.lrat_mode() {
+        if self.sim_mode() {
             self.lrat_ctx_gate = Some(gate_idx);
         }
         let changed_by_kind = match tag {
@@ -4657,7 +4801,7 @@ impl Closure {
             match seen.get(&key).copied() {
                 Some((existing_lhs, existing_idx)) => {
                     if existing_lhs != key_lhs {
-                        let merged = if self.lrat_mode() {
+                        let merged = if self.sim_mode() {
                             let mut pool = self.gate_pool(gate_idx);
                             let pool_h = self.gate_pool(existing_idx);
                             pool.extend(pool_h);
@@ -4857,7 +5001,7 @@ impl Closure {
                 // extending the ctx gate pool in
                 // 'learn_unit_if_new' via a synthetic context.
                 let saved_ctx = self.lrat_ctx_gate;
-                if self.lrat_mode() {
+                if self.sim_mode() {
                     self.lrat_ctx_gate = Some(gate_idx);
                     if let Some(chain) = self.prove_dummy_and_unit(c, gate_idx, -glhs) {
                         self.lrat_chain = chain;
@@ -5087,7 +5231,7 @@ impl Closure {
         self.lrat_ctx_gate = None;
         // Temporary LRAT clauses are deleted through the proof
         // and freed here (they were only created in LRAT mode).
-        if self.lrat_mode() || !self.extra_clauses.is_empty() {
+        if self.sim_mode() || !self.extra_clauses.is_empty() {
             let internal_ptr = self.internal;
             let proof_nonzero = unsafe { (*internal_ptr).proof != 0 };
             let extras = std::mem::take(&mut self.extra_clauses);
@@ -5160,16 +5304,17 @@ impl Internal {
             );
             return false;
         }
-        // LRAT (and FRAT) proof production is ported (see the file
-        // header): congruence runs and every learned unit/binary
-        // is accompanied by a simulation-verified LRAT chain.
-        // Pure DRAT mode (proof tracing without LRAT/FRAT) still
-        // skips the technique, as upstream's DRAT-only proof-chain
-        // production is only partially ported.
-        if self.proof != 0 && !self.lrat && !self.frat {
-            crate::LOG!("skipping congruence in DRAT-only proof mode (not ported yet)");
-            return false;
-        }
+        // Proof production is ported for LRAT/FRAT and for pure
+        // DRAT mode (see the file header): congruence runs in
+        // all proof modes, as upstream.  In LRAT/FRAT mode every
+        // learned unit/binary is accompanied by a
+        // simulation-verified LRAT chain; in pure DRAT mode the
+        // same verified resolution derivations are streamed to
+        // the DRAT tracer as RUP additions (temporary clauses
+        // included, deleted through the proof in
+        // 'Closure::reset_closure'), and merges/units whose
+        // derivation cannot be produced within the same bounds
+        // are skipped exactly as in LRAT mode.
         // 'congruencebinary' is already doing it (and more actually).
         if self.opts.congruencebinaries == 0 {
             if remove_units_before_run {
@@ -5294,7 +5439,7 @@ impl Closure {
     // representative hop ids along the path from 'lit' to its root
     // into 'self.lrat_chain' (in path order).
     pub fn produce_representative_lrat(&mut self, lit: i32) {
-        if !self.lrat_mode() {
+        if !self.sim_mode() {
             return;
         }
         debug_assert!(self.lrat_chain.is_empty());
@@ -5339,7 +5484,7 @@ impl Closure {
     // Compresses first (as upstream callers guarantee); 0 if there
     // is no such clause (in particular when 'lit' is a root).
     pub fn find_representative_lrat(&mut self, lit: i32) -> i64 {
-        if !self.lrat_mode() {
+        if !self.sim_mode() {
             return 0;
         }
         self.find_representative_and_compress(lit, false);
@@ -6474,7 +6619,7 @@ impl Closure {
                 q2 += 1;
                 let else_lit = not_cond_pair.second;
                 let mut clauses: Vec<LitClausePair> = Vec::new();
-                if self.lrat_mode() {
+                if self.sim_mode() {
                     debug_assert!(!p.first_clause.is_null() && !p.second_clause.is_null());
                     debug_assert!(!not_cond_pair.first_clause.is_null()
                         && !not_cond_pair.second_clause.is_null());
@@ -6599,6 +6744,173 @@ mod tests {
             internal.proof = 0;
             unsafe { drop(Box::from_raw(proof)) };
         }
+    }
+
+    // 'Internal' with pure DRAT proof tracing enabled (no
+    // LRAT/FRAT, as in 'solver.rs' when only a DRAT tracer is
+    // connected); call 'attach_proof_drat' once it is in its
+    // final location.  Mirrors 'new_internal_lrat'.
+    fn new_internal_drat(max_var: i32) -> Internal {
+        let mut internal = new_internal(max_var);
+        internal.lrat = false;
+        internal.frat = false;
+        internal.unit_clauses_idx = vec![0; 2 * (max_var as usize + 1)];
+        internal.i2e = (0..=max_var).collect();
+        internal
+    }
+
+    fn drat_test_path(tag: &str) -> String {
+        std::env::temp_dir()
+            .join(format!(
+                "cadical-congruence-drat-{}-{}.drat",
+                std::process::id(),
+                tag
+            ))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    // Attach a 'Proof' with a real DRAT tracer writing text
+    // DRAT to 'path' (returned tracer pointer must be passed
+    // to 'close_and_read_drat'/'drop_proof_and_tracer').
+    fn attach_proof_drat(internal: &mut Internal, path: &str) -> usize {
+        let file = Box::into_raw(
+            Box::new(
+                crate::tracer::ProofOutput::new_path(path)
+                    .expect("create DRAT test file"),
+            ),
+        );
+        let tracer = crate::tracer::AnyTracer::Drat(Box::new(
+            crate::drattracer::DratTracer::new(internal as *mut Internal, file, false),
+        ));
+        let tracer_ptr = Box::into_raw(Box::new(tracer)) as usize;
+        let proof =
+            Box::into_raw(Box::new(crate::proof::Proof::new(
+                internal as *mut Internal,
+            )));
+        internal.proof = proof as usize;
+        unsafe { (*proof).connect(tracer_ptr) };
+        tracer_ptr
+    }
+
+    fn close_and_read_drat(tracer_ptr: usize, path: &str) -> Vec<String> {
+        unsafe {
+            (*(tracer_ptr as *mut crate::tracer::AnyTracer)).close(false);
+        }
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let _ = std::fs::remove_file(path);
+        text.lines().map(|s| s.to_string()).collect()
+    }
+
+    fn drop_proof_and_tracer(internal: &mut Internal, tracer_ptr: usize) {
+        if internal.proof != 0 {
+            let proof = internal.proof as *mut crate::proof::Proof;
+            internal.proof = 0;
+            unsafe {
+                drop(Box::from_raw(proof));
+                drop(Box::from_raw(tracer_ptr as *mut crate::tracer::AnyTracer));
+            }
+        }
+    }
+
+    // In-test DRAT (RUP) checker: seed with the original
+    // clauses, then validate every emitted addition line by
+    // unit propagation (RUP) and apply deletion lines.
+    // Returns the number of addition lines.
+    fn assert_drat_proof_rup(originals: &[Vec<i32>], lines: &[String]) -> usize {
+        fn is_rup(clauses: &[Vec<i32>], clause: &[i32]) -> bool {
+            let mut assign: HashMap<i32, i8> = HashMap::new();
+            for &lit in clause {
+                assign.insert(
+                    lit.unsigned_abs() as i32,
+                    if lit > 0 { -1 } else { 1 },
+                );
+            }
+            loop {
+                let mut changed = false;
+                for c in clauses {
+                    let mut unassigned: Vec<i32> = Vec::new();
+                    let mut all_false = true;
+                    let mut satisfied = false;
+                    for &lit in c {
+                        let v = assign
+                            .get(&(lit.unsigned_abs() as i32))
+                            .copied()
+                            .unwrap_or(0);
+                        let lv = if lit > 0 { v } else { -v };
+                        if lv > 0 {
+                            satisfied = true;
+                            all_false = false;
+                            break;
+                        } else if lv == 0 {
+                            all_false = false;
+                            unassigned.push(lit);
+                        }
+                    }
+                    if satisfied {
+                        continue;
+                    }
+                    if all_false {
+                        return true;
+                    }
+                    if unassigned.len() == 1 {
+                        let lit = unassigned[0];
+                        assign.insert(
+                            lit.unsigned_abs() as i32,
+                            if lit > 0 { 1 } else { -1 },
+                        );
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    return false;
+                }
+            }
+        }
+        fn same_clause(a: &[i32], b: &[i32]) -> bool {
+            let mut sa = a.to_vec();
+            let mut sb = b.to_vec();
+            sa.sort_unstable();
+            sb.sort_unstable();
+            sa == sb
+        }
+        let mut clauses: Vec<Vec<i32>> = originals.to_vec();
+        let mut additions = 0usize;
+        for line in lines {
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            if toks.is_empty() {
+                continue;
+            }
+            let (deletion, first) = if toks[0] == "d" {
+                (true, 1)
+            } else {
+                (false, 0)
+            };
+            assert!(toks.len() > first, "malformed DRAT line {:?}", line);
+            let mut lits: Vec<i32> = Vec::new();
+            for t in &toks[first..] {
+                let v: i32 = t.parse().expect("DRAT literal");
+                if v == 0 {
+                    break;
+                }
+                lits.push(v);
+            }
+            if deletion {
+                if let Some(pos) = clauses.iter().position(|c| same_clause(c, &lits)) {
+                    clauses.remove(pos);
+                }
+            } else {
+                assert!(
+                    is_rup(&clauses, &lits),
+                    "DRAT addition {:?} is not RUP wrt current checker set {:?}",
+                    lits,
+                    clauses
+                );
+                clauses.push(lits);
+                additions += 1;
+            }
+        }
+        additions
     }
 
     // Drive a 'Closure' directly (mirroring 'Internal::extract_gates')
@@ -6938,6 +7250,164 @@ mod tests {
         assert!(unsafe { (*subsumed).garbage });
         assert!(!internal.unsat);
 
+        drop_clauses(&internal);
+    }
+
+    /*--------------------------------------------------------------------*/
+    // Pure DRAT mode tests: 'extract_gates' must run ('proof' set,
+    // LRAT/FRAT off), with the same stats as the LRAT tests, and
+    // every emitted DRAT line must be RUP-justified in order.
+
+    #[test]
+    fn test_extract_gates_drat_and_gate_merges_rup() {
+        let mut internal = new_internal_drat(4);
+        let path = drat_test_path("and");
+        let tracer_ptr = attach_proof_drat(&mut internal, &path);
+        // Same AND-gate formula as the LRAT test.
+        let originals: Vec<Vec<i32>> = vec![
+            vec![1, 2],
+            vec![1, 3],
+            vec![-1, -2, -3],
+            vec![4, 2],
+            vec![4, 3],
+            vec![-4, -2, -3],
+        ];
+        for c in originals.iter() {
+            add_clause(&mut internal, c.clone());
+        }
+        let max_id_before = internal.clause_id;
+
+        assert!(internal.extract_gates(true));
+        assert_eq!(internal.stats.congruence_rounds, 1);
+        assert_eq!(internal.stats.congruence_gates_and, 2);
+        assert_eq!(internal.stats.congruence_gates, 1);
+        assert_eq!(internal.stats.congruence_ands, 1);
+        assert_eq!(internal.stats.congruent, 1);
+        assert!(!internal.unsat);
+        assert!(internal.clause_id > max_id_before);
+
+        let lines = close_and_read_drat(tracer_ptr, &path);
+        let additions = assert_drat_proof_rup(&originals, &lines);
+        // At least the learned equivalence binaries were emitted.
+        assert!(additions >= 2, "expected DRAT additions, got {:?}", lines);
+
+        drop_proof_and_tracer(&mut internal, tracer_ptr);
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_extract_gates_drat_xor_and_ite_run() {
+        // XOR formula in pure DRAT mode: same stats as without
+        // proof tracing / in LRAT mode; emitted lines (if any)
+        // are RUP-valid.
+        let mut internal = new_internal_drat(3);
+        let path = drat_test_path("xor");
+        let tracer_ptr = attach_proof_drat(&mut internal, &path);
+        let originals: Vec<Vec<i32>> = vec![
+            vec![1, 2, 3],
+            vec![-1, -2, 3],
+            vec![-1, 2, -3],
+            vec![1, -2, -3],
+        ];
+        for c in originals.iter() {
+            add_clause(&mut internal, c.clone());
+        }
+        assert!(!internal.extract_gates(true));
+        assert_eq!(internal.stats.congruence_rounds, 1);
+        assert_eq!(internal.stats.congruence_gates_xor, 3);
+        assert_eq!(internal.stats.congruent, 0);
+        assert!(!internal.unsat);
+        let lines = close_and_read_drat(tracer_ptr, &path);
+        assert_drat_proof_rup(&originals, &lines);
+        drop_proof_and_tracer(&mut internal, tracer_ptr);
+        drop_clauses(&internal);
+
+        // ITE formula in pure DRAT mode.
+        let mut internal = new_internal_drat(4);
+        let path = drat_test_path("ite");
+        let tracer_ptr = attach_proof_drat(&mut internal, &path);
+        let originals: Vec<Vec<i32>> = vec![
+            vec![1, 2, 3],
+            vec![1, -2, 4],
+            vec![-1, 2, -3],
+            vec![-1, -2, -4],
+        ];
+        for c in originals.iter() {
+            add_clause(&mut internal, c.clone());
+        }
+        assert!(!internal.extract_gates(true));
+        assert_eq!(internal.stats.congruence_rounds, 1);
+        assert_eq!(internal.stats.congruence_gates_ite, 1);
+        assert_eq!(internal.stats.congruent, 0);
+        assert!(!internal.unsat);
+        let lines = close_and_read_drat(tracer_ptr, &path);
+        assert_drat_proof_rup(&originals, &lines);
+        drop_proof_and_tracer(&mut internal, tracer_ptr);
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_extract_gates_drat_chains_verify() {
+        // Recorded derivations in pure DRAT mode (Proof attached,
+        // LRAT/FRAT off) verify by re-simulation exactly as the
+        // LRAT chains do (synthetic DRAT unit ids decode in
+        // 'antecedent_lits').
+        let mut internal = new_internal_drat(4);
+        attach_proof(&mut internal);
+        add_clause(&mut internal, vec![1, 2]);
+        add_clause(&mut internal, vec![1, 3]);
+        add_clause(&mut internal, vec![-1, -2, -3]);
+        add_clause(&mut internal, vec![4, 2]);
+        add_clause(&mut internal, vec![4, 3]);
+        add_clause(&mut internal, vec![-4, -2, -3]);
+
+        let log = run_closure_recorded(&mut internal);
+        assert_eq!(internal.stats.congruent, 1);
+        assert!(!internal.unsat);
+        verify_lrat_log(&log);
+        assert!(log.iter().any(|(target, _, _)| target.len() == 2));
+
+        drop_proof(&mut internal);
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_extract_gates_drat_xor_shrink_unit_rup() {
+        // XOR gate plus binaries forcing '1' and '-2'; congruence
+        // learns those units (and '-3' follows) in pure DRAT
+        // mode, streaming RUP-valid unit additions.
+        let mut internal = new_internal_drat(3);
+        let path = drat_test_path("xorshrink");
+        let tracer_ptr = attach_proof_drat(&mut internal, &path);
+        let originals: Vec<Vec<i32>> = vec![
+            vec![1, 2, 3],
+            vec![-1, -2, 3],
+            vec![-1, 2, -3],
+            vec![1, -2, -3],
+            vec![1, 2],
+            vec![1, -2],
+            vec![-2, 3],
+            vec![-2, -3],
+        ];
+        for c in originals.iter() {
+            add_clause(&mut internal, c.clone());
+        }
+
+        assert!(!internal.extract_gates(true));
+        assert_eq!(internal.stats.congruence_rounds, 1);
+        assert_eq!(internal.val(1), 1);
+        assert_eq!(internal.val(-2), 1);
+        assert_eq!(internal.val(3), -1);
+        assert!(!internal.unsat);
+
+        let lines = close_and_read_drat(tracer_ptr, &path);
+        let additions = assert_drat_proof_rup(&originals, &lines);
+        assert!(additions >= 2, "expected DRAT unit additions, got {:?}", lines);
+        // The learned units '1' and '-2' were streamed.
+        assert!(lines.iter().any(|l| l.trim() == "1 0"), "lines {:?}", lines);
+        assert!(lines.iter().any(|l| l.trim() == "-2 0"), "lines {:?}", lines);
+
+        drop_proof_and_tracer(&mut internal, tracer_ptr);
         drop_clauses(&internal);
     }
 }
