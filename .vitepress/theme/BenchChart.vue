@@ -93,11 +93,16 @@ onUnmounted(() => {
 <template>
   <figure>
     <div ref="chartRef" style="width: 100%; height: 420px" />
-    <figcaption>
+    <figcaption v-if="pending > 0">
       Wall time per instance (lower is better). Grey “Rust optimized”
       bars are missing (pending) for {{ pending }} of
       {{ data.instances.length }} instances until the post-optimization
       re-benchmark completes for them.
+    </figcaption>
+    <figcaption v-else>
+      Wall time per instance (lower is better), from
+      <code>bench/results-final.csv</code> (202 instances; chart shows
+      the slowest baseline instances).
     </figcaption>
   </figure>
 </template>

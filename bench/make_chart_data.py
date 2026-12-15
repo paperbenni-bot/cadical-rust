@@ -27,7 +27,9 @@ out = os.path.join(ROOT, ".vitepress", "theme", "bench-data.json")
 def canon(name):
     # Baseline pigeonholes are php{pigeons}_{holes}.cnf; the generated
     # suite names them php{holes}.cnf. Canonical key: php{holes}.
+    # Instance columns may be absolute paths (final.csv) or basenames.
     import re
+    name = os.path.basename(name)
     m = re.match(r"php\d+_(\d+)\.cnf$", name)
     if m:
         return f"php{m.group(1)}.cnf"
