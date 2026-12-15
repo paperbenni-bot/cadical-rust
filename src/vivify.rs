@@ -113,11 +113,16 @@ fn vivify_schedule_index(tier: VivifyMode) -> usize {
 /// `_S_threshold = 16`, depth limit `2 * lg(n)`, heapsort fallback via
 /// `__partial_sort(first, last, last)` on depth exhaustion), as used by
 /// upstream `MSORT` for ranges of at most `opts.radixsortlim` elements
-/// (legacy/src/radix.hpp: `if (N <= LIMIT) sort(FIRST, LAST, LESS)`).
+/// (legacy/src/radix.hpp: `if (N <= LIMIT) sort(FIRST, LAST, LESS)`)
+/// and directly by the `vivify_better_watch` sorts in
+/// `vivify_strengthen`/`vivify_sort_watched` (legacy/src/vivify.cpp:501
+/// and :544).
 /// The unstable permutation of equal elements produced here is
 /// observable in vivification: the order in which equal-rank candidate
 /// clauses are popped from the schedule (and decision reuse between
-/// consecutive candidates) depends on it, so a stable sort diverges.
+/// consecutive candidates) depends on it, so a stable sort diverges;
+/// likewise tied literals (equal val category and trail position) in a
+/// strengthened clause get a different watch order under a stable sort.
 fn vivify_cpp_std_sort<T, F>(data: &mut [T], less: &F)
 where
     T: Clone,
@@ -893,6 +898,8 @@ impl Internal {
 
     pub fn flush_vivification_schedule(&mut self, schedule: &mut Vec<*mut Clause>, ticks: &mut i64) {
         *ticks += 1 + 3 * self.cache_lines_of(schedule.len(), std::mem::size_of::<*mut Clause>());
+        // Upstream uses `stable_sort` here (legacy/src/vivify.cpp:384),
+        // matching Rust's stable `sort_by` (identical clauses tie).
         schedule.sort_by(|&a, &b| vivify_flush_smaller_cmp(a, b));
         let mut prev: *mut Clause = std::ptr::null_mut();
         let mut subsumed: i64 = 0;
@@ -989,16 +996,6 @@ impl Internal {
         self.var(a).trail > self.var(b).trail
     }
 
-    fn vivify_cmp_better_watch(&self, a: i32, b: i32) -> Ordering {
-        if self.vivify_better_watch(a, b) {
-            Ordering::Less
-        } else if self.vivify_better_watch(b, a) {
-            Ordering::Greater
-        } else {
-            Ordering::Equal
-        }
-    }
-
     // Common code to actually strengthen a candidate clause.  The
     // resulting strengthened clause is communicated through the global
     // 'clause'.
@@ -1019,7 +1016,15 @@ impl Internal {
             }
         } else {
             let mut clause = std::mem::take(&mut self.clause);
-            clause.sort_by(|&a, &b| self.vivify_cmp_better_watch(a, b));
+            // Upstream `vivify_strengthen` uses unstable `std::sort`
+            // with `vivify_better_watch` here (legacy/src/vivify.cpp:501).
+            // Ties (equal trail positions, e.g. stale values of
+            // unassigned variables in the same val category) are
+            // permuted by libstdc++ introsort for >16 literals, so a
+            // stable sort would produce a different watch order.
+            vivify_cpp_std_sort(&mut clause, &|a: &i32, b: &i32| {
+                self.vivify_better_watch(*a, *b)
+            });
             self.clause = clause;
 
             let mut new_level = self.level;
@@ -1066,9 +1071,13 @@ impl Internal {
     // Actually we don't do it, and instead simply backtrack back enough.
 
     pub fn vivify_sort_watched(&mut self, c: *mut Clause) {
-        unsafe {
-            (*c).lits_mut().sort_by(|&a, &b| self.vivify_cmp_better_watch(a, b));
-        }
+        // Upstream `vivify_sort_watched` uses unstable `std::sort`
+        // with `vivify_better_watch` here (legacy/src/vivify.cpp:544);
+        // see `vivify_strengthen` for why the stable sort diverges.
+        let lits = unsafe { (*c).lits_mut() };
+        vivify_cpp_std_sort(lits, &|a: &i32, b: &i32| {
+            self.vivify_better_watch(*a, *b)
+        });
 
         let mut new_level = self.level;
 
@@ -1512,6 +1521,11 @@ impl Internal {
             return false;
         }
 
+        // Upstream uses unstable `std::sort` with
+        // `vivify_more_noccs_kissat` here (legacy/src/vivify.cpp:932),
+        // but that comparator is a total order on distinct literals
+        // (larger noccs first, then smaller vlit), so the sorted
+        // result is unique and this stable sort matches it exactly.
         sorted.sort_by(|&a, &b| self.vivify_cmp_more_noccs_kissat(a, b));
         debug_assert!(sorted.windows(2).all(|w| self.vivify_more_noccs(w[0], w[1]) || !self.vivify_more_noccs(w[1], w[0])));
 
@@ -1866,6 +1880,12 @@ impl Internal {
                 for si in 0..sched_len {
                     let c = sched[si];
                     unsafe {
+                        // Upstream uses unstable `std::sort` with
+                        // `vivify_more_noccs` here (legacy/src/vivify.cpp:1444),
+                        // but that comparator is a total order on distinct
+                        // literals (larger noccs first, then positive before
+                        // its negation, then smaller abs), so the stable
+                        // sort gives the identical result.
                         (*c).lits_mut().sort_by(|&a, &b| self.vivify_cmp_more_noccs(a, b));
                     }
                 }
@@ -2621,6 +2641,67 @@ mod tests {
         let mut v: Vec<(u64, u64)> = (0..100u64).map(|i| (42, i)).collect();
         vivify_cpp_std_sort(&mut v, &|a: &(u64, u64), b: &(u64, u64)| a.0 < b.0);
         assert!(v.iter().all(|p| p.0 == 42) && v.len() == 100);
+    }
+
+    #[test]
+    fn test_cpp_std_sort_matches_libstdcxx_better_watch() {
+        // Pin the unstable tie permutation of libstdc++ `std::sort`
+        // for the `vivify_better_watch` comparator shape used by
+        // `vivify_strengthen`/`vivify_sort_watched` (cat 0 = val >= 0,
+        // cat 1 = val < 0; within a category, larger trail first).
+        // The expected orders below were produced by g++ 13.3
+        // `std::sort` on these exact inputs.  A stable sort would
+        // instead preserve input order within the tie groups (for
+        // the all-equal case, the identity permutation), changing
+        // the watch order of strengthened clauses with >16 literals.
+        #[derive(Clone)]
+        struct Elem {
+            id: i64,
+            cat: i64,
+            trail: i64,
+        }
+        fn better(a: &Elem, b: &Elem) -> bool {
+            if a.cat != b.cat {
+                return a.cat < b.cat;
+            }
+            a.trail > b.trail
+        }
+        // Tie-heavy case, n = 20 (> 16, so introsort partitioning
+        // permutes the tied elements).
+        let input1: [(i64, i64, i64); 20] = [
+            (0, 0, 2), (1, 0, 0), (2, 0, 13), (3, 0, 8), (4, 0, 3), (5, 0, 0),
+            (6, 0, 8), (7, 0, 3), (8, 0, 5), (9, 0, 8), (10, 1, 0), (11, 0, 21),
+            (12, 1, 8), (13, 0, 5), (14, 0, 2), (15, 0, 0), (16, 0, 2), (17, 0, 5),
+            (18, 0, 5), (19, 0, 0),
+        ];
+        let mut v: Vec<Elem> = input1
+            .iter()
+            .map(|&(id, cat, trail)| Elem { id, cat, trail })
+            .collect();
+        vivify_cpp_std_sort(&mut v, &|a: &Elem, b: &Elem| better(a, b));
+        let order: Vec<i64> = v.iter().map(|e| e.id).collect();
+        assert_eq!(
+            order,
+            vec![11, 2, 3, 6, 9, 8, 18, 17, 13, 4, 7, 0, 14, 16, 1, 19, 15, 5, 12, 10]
+        );
+        // All-equal keys, n = 33: every element ties, so the result
+        // is purely libstdc++ introsort's unstable permutation.
+        let mut v: Vec<Elem> = (0..33)
+            .map(|id| Elem {
+                id,
+                cat: 0,
+                trail: 7,
+            })
+            .collect();
+        vivify_cpp_std_sort(&mut v, &|a: &Elem, b: &Elem| better(a, b));
+        let order: Vec<i64> = v.iter().map(|e| e.id).collect();
+        assert_eq!(
+            order,
+            vec![
+                25, 17, 18, 19, 20, 21, 22, 23, 24, 16, 26, 27, 28, 29, 30, 31, 32, 0, 15,
+                14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1
+            ]
+        );
     }
 
     /*--------------------------------------------------------------------*/

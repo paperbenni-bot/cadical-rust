@@ -251,7 +251,9 @@ impl Clause {
     /// for the literals 'Vec', plus a clone of the caller's buffer).
     pub fn new_alloc(id: i64, redundant: bool, glue: i32, literals: &[i32]) -> *mut Clause {
         let size = literals.len() as i32;
-        let glue = if glue > size { size } else { glue };
+        // Upstream 'new_clause' (legacy/src/clause.cpp:85): glue >= size
+        // is capped to size - 1.
+        let glue = if glue >= size { size - 1 } else { glue };
         let cap = size;
         let layout =
             std::alloc::Layout::from_size_align(Self::alloc_bytes_for_cap(cap as usize), 8)
@@ -466,7 +468,7 @@ impl Internal {
     pub fn new_clause_with_id(&mut self, red: bool, glue: i32, new_id: i64) -> *mut Clause {
         let size = self.clause.len() as i32;
         assert!(size >= 2);
-        let glue = if glue > size { size } else { glue };
+        let glue = if glue >= size { size - 1 } else { glue };
 
         let id = if new_id != 0 {
             new_id

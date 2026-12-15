@@ -947,9 +947,12 @@ mod tests {
         let mut internal = new_internal(3);
         internal.init_noccs();
 
-        // The variable '1' occurs in both phases and thus has a much higher
-        // elimination score than the variable '2' which only occurs
-        // positively.
+        // Upstream 'compute_elim_score' (legacy/src/elim.cpp:24-27)
+        // computes 'neg = noccs (-not_lit)' with 'not_lit = -alit', so
+        // neg == pos.  Hence variable '1' (pos 1) scores 1*1 + (1+1) = 3
+        // and variable '2' (pos 2, no negative occurrences) scores
+        // 2*2 + (2+2) = 8 under the upstream (buggy) formula replicated
+        // in 'elim_score'.
         *internal.noccs(1) = 1;
         *internal.noccs(-1) = 1;
         *internal.noccs(2) = 2;
@@ -962,10 +965,10 @@ mod tests {
         // comparator of 'elim.cpp'.  As this comparator is inverted with
         // respect to the elimination score, the variable with the *lowest*
         // score is popped first.
-        assert_eq!(eliminator.schedule.front(), 2);
-        assert_eq!(eliminator.schedule.pop_front(), 2);
         assert_eq!(eliminator.schedule.front(), 1);
         assert_eq!(eliminator.schedule.pop_front(), 1);
+        assert_eq!(eliminator.schedule.front(), 2);
+        assert_eq!(eliminator.schedule.pop_front(), 2);
         assert!(eliminator.schedule.empty());
     }
 

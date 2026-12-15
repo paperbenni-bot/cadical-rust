@@ -44,7 +44,10 @@ fn elim_score(internal: *mut Internal, lit: u32) -> f64 {
             return 0.0;
         }
         let pos = *ntab.add(2 * vidx) as f64;
-        let neg = *ntab.add(2 * vidx + 1) as f64;
+        // Upstream 'compute_elim_score' (legacy/src/elim.cpp:24-27) sets
+        // 'neg = noccs (-not_lit)' with 'not_lit = -alit', i.e. neg == pos;
+        // replicate that (buggy) score: it determines elim schedule order.
+        let neg = pos;
         if pos == 0.0 {
             return -neg;
         }
@@ -225,7 +228,8 @@ impl Internal {
         assert!(1 <= lit);
         assert!(lit <= self.max_var as u32);
         let pos = self.noccs_of(lit as i32) as f64;
-        let neg = self.noccs_of(-(lit as i32)) as f64;
+        // Upstream bug emulation (see 'elim_score' above).
+        let neg = pos;
         if pos == 0.0 {
             return -neg;
         }
@@ -1573,15 +1577,15 @@ mod tests {
         // Default weights are 'elimsum == elimprod == 1'.
         *internal.noccs(1) = 2;
         *internal.noccs(-1) = 3;
-        // prod + sum = 2*3 + (2+3) = 11.
-        assert_eq!(internal.compute_elim_score(1), 11.0);
-        // Pure occurrences give the negated count of the other phase.
+        // Upstream score uses neg == pos (see 'elim_score'): 2*2 + (2+2) = 8.
+        assert_eq!(internal.compute_elim_score(1), 8.0);
+        // Pure positive count of zero gives -neg == -pos == 0.
         *internal.noccs(2) = 0;
         *internal.noccs(-2) = 4;
-        assert_eq!(internal.compute_elim_score(2), -4.0);
+        assert_eq!(internal.compute_elim_score(2), 0.0);
         *internal.noccs(3) = 5;
         *internal.noccs(-3) = 0;
-        assert_eq!(internal.compute_elim_score(3), -5.0);
+        assert_eq!(internal.compute_elim_score(3), 35.0);
     }
 
     #[test]
