@@ -1398,13 +1398,13 @@ impl WalkerDDFW {
 
     pub fn occs_ref(&self, internal: &Internal, lit: i32) -> &Vec<DDFWTagged> {
         let idx = internal.vlit(lit);
-        assert!(idx < self.woccs.len());
+        debug_assert!(idx < self.woccs.len());
         &self.woccs[idx]
     }
 
     pub fn critical_sat_weight_ref(&self, internal: &Internal, lit: i32) -> f64 {
         let idx = internal.vidx(lit) as usize;
-        assert!(idx < self.var_weights.len());
+        debug_assert!(idx < self.var_weights.len());
         self.var_weights[idx].1
     }
 
@@ -1416,7 +1416,7 @@ impl WalkerDDFW {
 
     pub fn critical_unsat_weight_ref(&self, internal: &Internal, lit: i32) -> f64 {
         let idx = internal.vidx(lit) as usize;
-        assert!(idx < self.var_weights.len());
+        debug_assert!(idx < self.var_weights.len());
         self.var_weights[idx].0
     }
 
@@ -1428,7 +1428,7 @@ impl WalkerDDFW {
 
     pub fn uvar_count_ref(&self, internal: &Internal, lit: i32) -> u32 {
         let idx = internal.vidx(lit) as usize;
-        assert!(idx < self.noccs_vars_in_broken.len());
+        debug_assert!(idx < self.noccs_vars_in_broken.len());
         self.noccs_vars_in_broken[idx]
     }
 
@@ -1444,7 +1444,7 @@ impl WalkerDDFW {
     }
 
     pub fn clause_info_ref(&self, pos: PositionType) -> &DDFWCounter {
-        assert!((pos as usize) < self.weight_clause_info.len());
+        debug_assert!((pos as usize) < self.weight_clause_info.len());
         &self.weight_clause_info[pos as usize]
     }
 
@@ -1629,17 +1629,23 @@ impl WalkerDDFW {
     }
 
     pub fn make_clauses_along_occurrences(&mut self, internal: &mut Internal, lit: i32) {
-        // Snapshot-length index loop over `woccs[lit]`: `make_clause`
-        // rewrites counters/broken/weights but never pushes to or
-        // pops from any `woccs` list.
-        let occs_len = self.occs_ref(internal, lit).len();
+        // Resolve the occurrence list once (bounded ptr+len snapshot)
+        // and iterate it raw: `make_clause` rewrites
+        // counters/broken/weights but never pushes to or pops from
+        // any `woccs` list, and `woccs` itself never resizes here, so
+        // the snapshot stays valid across the `&mut self` calls and
+        // yields exactly the same elements in the same order.
+        let widx = internal.vlit(lit);
+        debug_assert!(widx < self.woccs.len());
+        let occs_ptr = self.woccs[widx].as_ptr();
+        let occs_len = self.woccs[widx].len();
         crate::LOG!("making clauses with {} along {} occurrences", lit, occs_len);
         assert!(internal.val(lit) > 0);
         let mut made = 0usize;
         self.ticks += 1 + internal.cache_lines_of(occs_len, std::mem::size_of::<*mut Clause>());
 
         for oi in 0..occs_len {
-            let c = self.occs_ref(internal, lit)[oi];
+            let c = unsafe { *occs_ptr.add(oi) };
             self.make_clause(internal, c, lit);
             made += 1;
         }
@@ -1660,16 +1666,22 @@ impl WalkerDDFW {
         crate::LOG!("breaking clauses on {}", lit);
         // Finally add all new unsatisfied (broken) clauses.
 
-        // Snapshot-length index loop over `woccs[lit]`: the body
-        // rewrites counters/weights and pushes to `broken` /
-        // `vars_in_broken`, never to any `woccs` list.
-        let ws_len = self.occs_ref(internal, lit).len();
+        // Resolve the occurrence list once (bounded ptr+len
+        // snapshot) and iterate it raw: the body rewrites
+        // counters/weights and pushes to `broken` / `vars_in_broken`,
+        // never to any `woccs` list, and `woccs` itself never
+        // resizes here, so the snapshot stays valid and yields
+        // exactly the same elements in the same order.
+        let widx = internal.vlit(lit);
+        debug_assert!(widx < self.woccs.len());
+        let occs_ptr = self.woccs[widx].as_ptr();
+        let ws_len = self.woccs[widx].len();
         self.ticks += 1 + internal.cache_lines_of(ws_len, std::mem::size_of::<*mut Clause>());
 
         crate::LOG!("trying to break {} clauses", ws_len);
 
         for wi in 0..ws_len {
-            let w = self.occs_ref(internal, lit)[wi];
+            let w = unsafe { *occs_ptr.add(wi) };
             let pos = w.counter_pos;
             assert!((pos as usize) < self.weight_clause_info.len());
             let old_critical = self.clause_info_ref(pos).critical_var;
@@ -1756,16 +1768,24 @@ impl WalkerDDFW {
             self.ticks += 1;
             clause_lits(c.clause)
         };
+        // Bounded snapshot of the clause counters: this scan only
+        // reads them (and bumps `ticks`, a separate field), so the
+        // allocation is stable for the whole scan.  Each literal's
+        // occurrence list is likewise resolved once (ptr+len) before
+        // its inner loop instead of re-deriving it per occurrence;
+        // nothing here pushes to any `woccs` list.
+        let info_ptr = self.weight_clause_info.as_ptr();
+        let info_len = self.weight_clause_info.len();
         for &lit in lits {
-            self.ticks += 1 + internal.cache_lines_of(
-                self.occs_ref(internal, lit).len(),
-                std::mem::size_of::<*mut Clause>(),
-            );
-            let occs_len = self.occs_ref(internal, lit).len();
+            let widx = internal.vlit(lit);
+            debug_assert!(widx < self.woccs.len());
+            let occs_ptr = self.woccs[widx].as_ptr();
+            let occs_len = self.woccs[widx].len();
+            self.ticks += 1 + internal.cache_lines_of(occs_len, std::mem::size_of::<*mut Clause>());
             for oi in 0..occs_len {
-                let tag = self.occs_ref(internal, lit)[oi];
-                assert!((tag.counter_pos as usize) < self.weight_clause_info.len());
-                let neighbor = *self.clause_info_ref(tag.counter_pos);
+                let tag = unsafe { *occs_ptr.add(oi) };
+                debug_assert!((tag.counter_pos as usize) < info_len);
+                let neighbor = unsafe { *info_ptr.add(tag.counter_pos as usize) };
                 if !neighbor.satisfied() {
                     continue;
                 }

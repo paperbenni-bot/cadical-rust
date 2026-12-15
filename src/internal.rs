@@ -618,18 +618,19 @@ impl Internal {
 
     /// ('mark' in C++)
     pub fn mark_lit(&mut self, lit: i32) {
-        assert!(self.marked_lit(lit) == 0);
+        // Single index derivation and direct 'marks' access; the
+        // pre-mark invariant is one load (debug only, mirroring the
+        // upstream C++ 'assert' under 'NDEBUG').
         let idx = self.vidx(lit) as usize;
+        debug_assert!(self.marks[idx] == 0);
         self.marks[idx] = crate::util::sign(lit) as i8;
-        assert!(self.marked_lit(lit) > 0);
-        assert!(self.marked_lit(-lit) < 0);
     }
 
     /// ('unmark' in C++)
     pub fn unmark_lit(&mut self, lit: i32) {
         let idx = self.vidx(lit) as usize;
         self.marks[idx] = 0;
-        assert!(self.marked_lit(lit) == 0);
+        debug_assert!(self.marks[idx] == 0);
     }
 
     // Marking of individual literals as 'subsumption' or 'ternary'

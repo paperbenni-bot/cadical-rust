@@ -60,6 +60,7 @@ impl ScoreSmaller {
         self.internal = internal;
     }
 
+    #[inline]
     fn owner(&self) -> *mut Internal {
         if !self.internal.is_null() {
             return self.internal;
@@ -67,6 +68,9 @@ impl ScoreSmaller {
         // Address of this functor == address of the 'less' field of
         // the enclosing heap == 'Internal' + offset_of(scores) +
         // offset_of(Heap::less) + offset_of(ScoreSmaller::internal).
+        // All three offsets depend only on the types, so they are
+        // compile-time constants ('offset_of!' is a const expression):
+        // the only runtime arithmetic left is the one subtraction.
         let slot = self as *const ScoreSmaller as usize;
         let offset = std::mem::offset_of!(Internal, scores)
             + Heap::<ScoreSmaller>::less_offset()
@@ -88,14 +92,29 @@ impl Less for ScoreSmaller {
         debug_assert!(1 <= b);
         debug_assert!(b as usize <= unsafe { (*internal).max_var } as usize);
         let stab = unsafe { &(*internal).stab };
-        // In the solver flow 'stab' is sized by 'enlarge' before any
-        // variable is pushed, so these reads are in bounds (as upstream
-        // asserts).  The '.get' guard only keeps minimally constructed
-        // 'Internal' fixtures with an empty 'stab' (e.g. some unit
-        // tests) tie-breaking on the index instead of panicking,
-        // mirroring the out-of-range guard in 'elim_score' (elim.rs).
-        let s = stab.get(a as usize).copied().unwrap_or(0.0);
-        let t = stab.get(b as usize).copied().unwrap_or(0.0);
+        let au = a as usize;
+        let bu = b as usize;
+        // In the solver flow 'stab' is sized to 'vsize > max_var' by
+        // 'resize_var_tables' (internal.rs, called from 'enlarge' /
+        // 'reserve_vars') before any variable is pushed to this heap,
+        // and only grown (never shrunk) afterwards, so both indices
+        // are in bounds.  Caching the slice pointer/len in the
+        // comparator instead would go stale on that resize (and on
+        // 'Internal' moves), so the header is reloaded per compare.
+        // The single combined branch below is predictable (always
+        // taken in the solver flow) and keeps the old per-element
+        // fallback for minimally constructed fixtures with an empty
+        // or short 'stab' (e.g. the probe.rs test fixture, whose
+        // backtracking still pushes variables onto this heap): those
+        // tie-break on the index with a 0.0 score, as before.
+        let (s, t) = if au.max(bu) < stab.len() {
+            unsafe { (*stab.get_unchecked(au), *stab.get_unchecked(bu)) }
+        } else {
+            (
+                stab.get(au).copied().unwrap_or(0.0),
+                stab.get(bu).copied().unwrap_or(0.0),
+            )
+        };
         if s < t {
             return true;
         }

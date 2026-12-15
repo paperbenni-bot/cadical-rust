@@ -4,6 +4,26 @@ use crate::clause::Clause;
 use crate::internal::{Internal, Mode};
 use crate::watch::Watch;
 
+/// `__builtin_prefetch (ptr, 0, 1)` hint (upstream propagate.cpp:158):
+/// bring the cache line containing `ptr` in for writing.  Pure hint,
+/// no architectural effect; a no-op off x86_64.  The asm is not marked
+/// `pure`, so the compiler cannot drop or merge it; no memory clobber
+/// is needed since a prefetch neither reads nor writes memory
+/// architecturally (and never faults).
+#[inline(always)]
+fn prefetch_t0(ptr: usize) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!(
+            "prefetcht0 [{ptr}]",
+            ptr = in(reg) ptr,
+            options(nostack),
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = ptr;
+}
+
 impl Internal {
     // If chronological backtracking is used the actual assignment level
     // might be lower than the current decision level. In this case the
@@ -95,10 +115,12 @@ impl Internal {
         // 'flags'/'var_mut' on every access) in this hot path.
         let idx = self.vidx(lit);
         let iu = idx as usize;
-        assert!(!self.ftab[iu].unused());
+        // In-function asserts mirror upstream C++ 'assert's, which
+        // vanish under 'NDEBUG'; hence 'debug_assert!' in this hot path.
+        debug_assert!(!self.ftab[iu].unused());
         let from_external = reason == self.external_reason;
-        assert!(self.val(idx) == 0);
-        assert!(
+        debug_assert!(self.val(idx) == 0);
+        debug_assert!(
             !self.ftab[iu].eliminated()
                 || reason == self.decision_reason
                 || reason == self.external_reason
@@ -141,13 +163,13 @@ impl Internal {
             v.trail = trail_size;
             v.reason = reason as usize;
         }
-        assert!((self.num_assigned as i64) < self.max_var as i64);
-        assert!(self.num_assigned == self.trail.len());
+        debug_assert!((self.num_assigned as i64) < self.max_var as i64);
+        debug_assert!(self.num_assigned == self.trail.len());
         self.num_assigned += 1;
         if lit_level == 0 && !from_external {
             self.learn_unit_clause(lit); // increases 'stats.fixed'
         }
-        assert!(lit_level != 0 || !from_external);
+        debug_assert!(lit_level != 0 || !from_external);
         let tmp = crate::util::sign(lit) as i8;
         self.set_val(idx, tmp);
         debug_assert!(self.val(lit) > 0); // Just a bit paranoid but useful.
@@ -164,9 +186,18 @@ impl Internal {
             }
         }
 
-        // The C++ version prefetches the first watch of '-lit' here, which
-        // is a pure performance hint without semantic effect and thus
-        // omitted in this port.
+        // Restore the upstream first-watch prefetch
+        // (legacy/src/propagate.cpp:154-160): 'propagate' is about to
+        // scan 'watches (-lit)', so hint its first entry into cache.
+        // (Next-clause pipelining in the watch loop was trialed and
+        // reverted: +8% php9 / +3% rand3 spot medians.)
+        if self.watching() {
+            if let Some(ws) = self.wtab.get(self.vlit(-lit)) {
+                if !ws.is_empty() {
+                    prefetch_t0(ws.as_ptr() as usize);
+                }
+            }
+        }
 
         self.lrat_chain.clear();
     }
