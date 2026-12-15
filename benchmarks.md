@@ -107,6 +107,23 @@ now *faster* than C++ in this run (single attempt, treat with
 care). Raw data: `bench/results-optimized.csv`; the bar chart
 above is regenerated from it by `bench/make_chart_data.py`.
 
+### Second optimization round
+
+A further round (fat LTO, propagate raw-pointer watch loop,
+sort-scratch reuse, preprocessing clone elimination, congruence
+custom hash tables) was re-benchmarked on the slow subset plus
+the hardest random instances. Verdicts again agree everywhere
+(0 mismatches). On the nontrivial subset (C++ ≥ 0.1 s, n = 8)
+the geomean improved from 1.220× to **1.059×** vs C++; the
+second round alone is a 1.13× geomean speedup over the first
+optimized build, with the largest instances consistently
+~1.15× faster (php10_9: 5.574 s → 4.822 s, ratio vs C++ now
+1.03×; rand3_n250_s1: 25.961 s → 22.555 s, ratio 1.35×).
+prime4294967297 improved further to 0.81× of C++ time.
+Remaining outliers: the generated adder add128 (3.34×, small
+absolute times) and rand3_n250_s1/s6 (~1.35×). Raw data:
+`bench/results-optimized2.csv`; the chart above uses it.
+
 ## Data
 
 - Baseline raw timings: `bench/results-baseline-testcnf-php.csv`

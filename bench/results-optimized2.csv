@@ -1,0 +1,12 @@
+instance,family,rust_time_s,cpp_time_s,rust_rc,cpp_rc
+php7.cnf,pigeonhole,0.064,0.064,20,20
+php8.cnf,pigeonhole,0.515,0.465,20,20
+php9.cnf,pigeonhole,4.822,4.672,20,20
+prime65537.cnf,testcnf,0.114,0.114,20,20
+prime4294967297.cnf,testcnf,2.168,2.669,20,20
+add64.cnf,testcnf,0.064,0.032,20,20
+add128.cnf,testcnf,0.114,0.114,20,20
+rand3_n250_s1.cnf,rand3-sat,22.555,16.693,20,20
+rand3_n250_s8.cnf,rand3-sat,5.223,5.624,20,20
+rand3_n250_s6.cnf,rand3-sat,7.276,5.373,20,20
+add128.cnf,adder,0.214,0.064,20,20
