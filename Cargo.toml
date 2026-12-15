@@ -3,6 +3,14 @@ name = "cadical"
 version = "3.1.0"
 edition = "2021"
 
+[lib]
+name = "cadical"
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "cadical"
+path = "src/main.rs"
+
 [profile.release]
 opt-level = 3
 lto = false

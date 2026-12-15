@@ -1,49 +1,19 @@
 #!/bin/sh
 # Run the Rust unit tests of the port.
 #
-# The crate is a binary crate (with a Rust 'main'), and 'cargo test' on a
-# binary crate works, but converting it to a library crate in a temporary
-# directory keeps the test harness independent of the binary entry point
-# (and of the working directory layout).  The 'citten' sub-solver is now
-# ported to Rust (src/kitten.rs), so no C/C++ compilation is needed here.
+# The crate now has a library target (src/lib.rs, with src/main.rs as a
+# thin binary over it), so plain 'cargo test' runs the full suite
+# (library and binary test harnesses) in place; no temporary
+# main.rs-to-lib.rs conversion is needed.  The 'kitten' sub-solver is
+# ported to Rust (src/kitten.rs), so no C/C++ compilation is needed.
+#
+# 'CADICAL_ROOT' is preserved/set to the repository root for the
+# mobical tests, which locate regression traces under
+# '$CADICAL_ROOT/test/trace/'.  Extra arguments are passed through to
+# 'cargo test' (e.g. './scripts/test-rust.sh --lib <name-filter>').
 set -e
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-WORK=${TMPDIR:-/tmp}/cadical-rust-tests
+cd "$ROOT"
 
-rm -rf "$WORK"
-mkdir -p "$WORK"
-cp -r "$ROOT/src" "$WORK/src"
-
-# Turn the binary crate into a library crate so that the Rust test harness
-# is used instead of the binary 'main'.
-python3 - "$WORK" <<'EOF'
-import os
-import sys
-
-work = sys.argv[1]
-main = os.path.join(work, 'src', 'main.rs')
-lib = os.path.join(work, 'src', 'lib.rs')
-
-with open(main) as f:
-    source = f.read()
-
-with open(lib, 'w') as f:
-    f.write(source)
-
-os.remove(main)
-EOF
-
-cat > "$WORK/Cargo.toml" <<'EOF'
-[package]
-name = "cadical"
-version = "3.1.0"
-edition = "2021"
-
-[lib]
-name = "cadical"
-path = "src/lib.rs"
-EOF
-
-cd "$WORK"
-CADICAL_ROOT="$ROOT" cargo test --lib "$@"
+CADICAL_ROOT="${CADICAL_ROOT:-$ROOT}" cargo test "$@"
