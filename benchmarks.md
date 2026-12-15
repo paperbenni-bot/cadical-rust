@@ -7,7 +7,7 @@ with identical verdicts on all 202 instances.** This page shows
 the final numbers first; the “before” measurements are kept as a
 compact record of how the gap was closed.
 
-![Baseline scatter plot: Rust time vs C++ time per instance](/benchmarks/baseline-scatter.svg)
+<BenchChart />
 
 ## Results (final, after optimization)
 
@@ -38,13 +38,11 @@ alternating runs, 60 s timeout, verdicts must agree:
 
 ### Per-instance times
 
-Grouped bars per instance: C++ upstream (blue), Rust faithful
-port before optimization (red), and Rust optimized (grey), for
-the slowest baseline instances. Data joined from
-`bench/results-baseline-testcnf-php.csv` and
+The bar chart at the top of this page shows, for the slowest
+baseline instances: C++ upstream (blue), Rust faithful port
+before optimization (red), and Rust optimized (grey). Data
+joined from `bench/results-baseline-testcnf-php.csv` and
 `bench/results-final.csv` by `bench/make_chart_data.py`.
-
-<BenchChart />
 
 ## How we got there
 
