@@ -14,7 +14,7 @@ use crate::phases::Phases;
 use crate::profile::Profiles;
 use crate::queue::{Link, Links, Queue};
 use crate::reap::Reap;
-use crate::score::ScoreSchedule;
+use crate::score::{ScoreSchedule, ScoreSmaller};
 use crate::stats::Stats;
 use crate::var::Var;
 use crate::watch::{Watch, Watches};
@@ -390,54 +390,69 @@ impl Internal {
     // accessors and small utilities (also used in the hot propagation
     // loops).
 
+    // The hot literal/variable accessors below are 'inline' in C++
+    // ('internal.hpp') and called from the tight propagation and
+    // conflict-analysis loops.  'inline (always)' mirrors that, and
+    // their internal 'assert's are 'debug_assert!' here to mirror
+    // upstream '-DNDEBUG' release builds (asserts at API boundaries
+    // elsewhere are unchanged).
+
     /// Unsigned literal (abs) with checks ('vidx' in C++).
+    #[inline(always)]
     pub fn vidx(&self, lit: i32) -> i32 {
-        assert!(lit != 0);
-        assert!(lit != i32::MIN);
+        debug_assert!(lit != 0);
+        debug_assert!(lit != i32::MIN);
         let idx = lit.abs();
-        assert!(idx <= self.max_var);
+        debug_assert!(idx <= self.max_var);
         idx
     }
 
     /// Unsigned version with LSB denoting sign.  This is used in indexing
     /// arrays by literals ('vlit' in C++).
+    #[inline(always)]
     pub fn vlit(&self, lit: i32) -> usize {
         ((lit < 0) as usize) + 2 * self.vidx(lit) as usize
     }
 
     /// Get the value of an internal literal: -1=false, 0=unassigned, 1=true.
+    #[inline(always)]
     pub fn val(&self, lit: i32) -> i8 {
-        assert!(-self.max_var <= lit);
-        assert!(lit != 0);
-        assert!(lit <= self.max_var);
+        debug_assert!(-self.max_var <= lit);
+        debug_assert!(lit != 0);
+        debug_assert!(lit <= self.max_var);
         unsafe { *self.vals.offset(lit as isize) }
     }
 
     /// Set the value of a literal and its negation ('set_val' in C++).
+    #[inline(always)]
     pub fn set_val(&mut self, lit: i32, val: i8) {
-        assert!((-1..=1).contains(&val));
-        assert!(-self.max_var <= lit);
-        assert!(lit != 0);
-        assert!(lit <= self.max_var);
+        debug_assert!((-1..=1).contains(&val));
+        debug_assert!(-self.max_var <= lit);
+        debug_assert!(lit != 0);
+        debug_assert!(lit <= self.max_var);
         unsafe {
             *self.vals.offset(lit as isize) = val;
             *self.vals.offset((-lit) as isize) = -val;
         }
     }
 
+    #[inline(always)]
     pub fn var(&self, lit: i32) -> &Var {
         &self.vtab[self.vidx(lit) as usize]
     }
 
+    #[inline(always)]
     pub fn var_mut(&mut self, lit: i32) -> &mut Var {
         let idx = self.vidx(lit) as usize;
         &mut self.vtab[idx]
     }
 
+    #[inline(always)]
     pub fn flags(&self, lit: i32) -> &Flags {
         &self.ftab[self.vidx(lit) as usize]
     }
 
+    #[inline(always)]
     pub fn flags_mut(&mut self, lit: i32) -> &mut Flags {
         let idx = self.vidx(lit) as usize;
         &mut self.ftab[idx]
@@ -532,6 +547,7 @@ impl Internal {
     }
 
     /// Number of cache lines for a number of bytes ('cache_lines' in C++).
+    #[inline(always)]
     pub fn cache_lines(&self, bytes: usize) -> i64 {
         ((bytes + 127) / 128) as i64
     }
@@ -542,27 +558,32 @@ impl Internal {
     }
 
     /// The 'link' of a variable in the VMTF queue ('link' in C++).
+    #[inline(always)]
     pub fn link(&self, lit: i32) -> &Link {
         &self.links[self.vidx(lit) as usize]
     }
 
+    #[inline(always)]
     pub fn link_mut(&mut self, lit: i32) -> &mut Link {
         let idx = self.vidx(lit) as usize;
         &mut self.links[idx]
     }
 
     /// Last time the variable was bumped ('bumped' in C++).
+    #[inline(always)]
     pub fn bumped(&self, lit: i32) -> i64 {
         self.btab[self.vidx(lit) as usize]
     }
 
     /// The EVSIDS score of a variable ('score' in C++).
+    #[inline(always)]
     pub fn score(&self, lit: i32) -> f64 {
         self.stab[self.vidx(lit) as usize]
     }
 
     /// Set the EVSIDS score of a variable (the 'score (idx) = ...' lvalue
     /// use in C++).
+    #[inline(always)]
     pub fn set_score(&mut self, lit: i32, s: f64) {
         let idx = self.vidx(lit) as usize;
         self.stab[idx] = s;
@@ -1333,10 +1354,6 @@ impl Internal {
     }
 }
 
-fn score_less(_a: u32, _b: u32) -> bool {
-    false
-}
-
 impl Default for Internal {
     fn default() -> Self {
         Internal {
@@ -1400,7 +1417,11 @@ impl Default for Internal {
             queue: Queue::default(),
             links: Links::default(),
             score_inc: 1.0,
-            scores: ScoreSchedule::new(score_less),
+            // 'scores (score_smaller (this))' upstream; see
+            // 'ScoreSmaller::embedded' in score.rs for why the
+            // comparator recovers the owning 'Internal' from its own
+            // embedded address instead of storing 'this' here.
+            scores: ScoreSchedule::new(ScoreSmaller::embedded()),
             stab: Vec::new(),
             vtab: Vec::new(),
             parents: Vec::new(),

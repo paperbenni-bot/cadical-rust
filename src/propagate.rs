@@ -90,12 +90,16 @@ impl Internal {
             self.require_mode(Mode::Search);
         }
 
-        assert!(!self.flags(lit).unused());
+        // Compute the variable index once and read the flag/variable
+        // tables directly (instead of re-deriving it through
+        // 'flags'/'var_mut' on every access) in this hot path.
         let idx = self.vidx(lit);
+        let iu = idx as usize;
+        assert!(!self.ftab[iu].unused());
         let from_external = reason == self.external_reason;
         assert!(self.val(idx) == 0);
         assert!(
-            !self.flags(idx).eliminated()
+            !self.ftab[iu].eliminated()
                 || reason == self.decision_reason
                 || reason == self.external_reason
         );
@@ -132,7 +136,7 @@ impl Internal {
 
         let trail_size = self.trail.len() as i32;
         {
-            let v = self.var_mut(idx);
+            let v = &mut self.vtab[iu];
             v.level = lit_level;
             v.trail = trail_size;
             v.reason = reason as usize;
@@ -149,7 +153,7 @@ impl Internal {
         debug_assert!(self.val(lit) > 0); // Just a bit paranoid but useful.
         debug_assert!(self.val(-lit) < 0); // Ditto.
         if !self.searching_lucky_phases {
-            self.phases.saved[idx as usize] = tmp; // phase saving during search
+            self.phases.saved[iu] = tmp; // phase saving during search
         }
         self.trail.push(lit);
         if crate::logging::LOGGING {

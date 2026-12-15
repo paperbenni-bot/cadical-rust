@@ -114,8 +114,11 @@ impl Internal {
 
     pub fn bump_variable_score(&mut self, lit: i32) {
         assert!(self.opts.bump != 0);
+        // Cache the index once and read 'stab' directly instead of
+        // re-deriving it through 'score'/'set_score' on each access.
         let idx = self.vidx(lit);
-        let mut old_score = self.score(idx);
+        let iu = idx as usize;
+        let mut old_score = self.stab[iu];
         assert!(!Self::evsids_limit_hit(old_score));
         let mut new_score = old_score + self.score_inc;
         if Self::evsids_limit_hit(new_score) {
@@ -125,13 +128,13 @@ impl Internal {
                 idx
             );
             self.rescale_variable_scores();
-            old_score = self.score(idx);
+            old_score = self.stab[iu];
             assert!(!Self::evsids_limit_hit(old_score));
             new_score = old_score + self.score_inc;
         }
         assert!(!Self::evsids_limit_hit(new_score));
         crate::LOG!("new {} score of {}", new_score, idx);
-        self.set_score(idx, new_score);
+        self.stab[iu] = new_score;
         let hidx = idx as u32;
         if self.scores.contains(hidx) {
             self.scores.update(hidx);

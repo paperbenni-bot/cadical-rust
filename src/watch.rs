@@ -26,6 +26,7 @@ impl Watch {
         Watch { clause: std::ptr::null_mut(), blit: 0, size: 0 }
     }
 
+    #[inline(always)]
     pub fn binary(&self) -> bool {
         self.size == 2
     }
