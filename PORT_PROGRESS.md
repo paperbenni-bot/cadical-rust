@@ -18,12 +18,23 @@
 ## Notes
 - Use `unsafe`/raw pointers where needed to mirror C++.
 - Track compile errors per module.
+- C++ reference synced to upstream master `e4d9bd93` (post-3.1.0; previously
+  3.0.1-era `c6073042`) in `legacy/src` (commit `7eb18053`), with `build.rs`
+  switched from `kitten.c` to `citten.c`. Incorporating the 3.1.0 C++ changes
+  into already-ported Rust modules is in progress, module by module (old C++
+  for diffs: `git show c6073042:src/<file>`). Structural upstream changes:
+  `kitten.{c,h}` renamed to `citten.{c,h}` (+`citterr.cpp`, prime-implicant
+  API removed), `external_propagate.cpp` renamed to `extprop.cpp`,
+  `walk_full_occs.cpp` deleted and merged into `walk.cpp`, new modules
+  `ddfw.cpp`, `exttoint.{cpp,hpp}`, `ipasir2.{cpp,h}`, `hash.hpp`,
+  `hashmap.hpp`, `mstats.hpp`, `statistics.hpp`.
 - Run the Rust unit tests with `scripts/test-rust.sh` (the crate itself is a
   binary which links the legacy C++ `main` through `build.rs`, so plain
   `cargo test` would run the C++ command line interface instead of the Rust
   test harness).
 
 ## Implemented (non-stubbed) implementations
+- [x] backbone (backbone.cpp): `backbone_lrat_for_units`, `backbone_propagate`/`backbone_propagate2`, `schedule_backbone_cands`, `keep_backbone_candidates`, `backbone_analyze`, `backbone_unit_reassign`/`backbone_unit_assign`, `backbone_assign_any`/`backbone_assign`/`backbone_decision`, `compute_backbone_round`, `compute_backbone`, `binary_clauses_backbone`; unit tests added
 - [x] assume (assume.cpp): `assume`, `assume_analyze_literal`, `assume_analyze_reason`, `failing` (failing assumption analysis with unit/clashing/minimum-level cases and LRAT chains), `failed`, `conclude_unsat`, `reset_concluded`, `reset_assumptions`, `sort_and_reuse_assumptions`
 - [x] constrain (constrain.cpp): `constrain` (duplicate/falsified literal removal, tautology and satisfaction detection, freezing of constraint literals), `failed_constraint`, `reset_constraint`; plus `freeze`/`melt`/`frozen` (from internal.hpp)
 - [x] backward (backward.cpp): `elim_backward_clause` (subsumption, unit detection, LRAT chains, strengthening) and `elim_backward_clauses`; the shared `Eliminator` of 'elim.hpp' is now defined once in `elim.rs` (with `enqueue`/`dequeue` from 'backward.cpp')
