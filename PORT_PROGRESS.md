@@ -20,6 +20,18 @@
 ## Notes
 - Use `unsafe`/raw pointers where needed to mirror C++.
 - Track compile errors per module.
+- **Adversarial optimization loop** (cadence): Breaker (find inputs/areas
+  where Rust ≫ C++) → Optimizer (fix the diagnosed subsystem, oracle =
+  C++ binary: verdicts, unit suite, mobical traces, proof validation,
+  differential re-benchmark) → Breaker again on the new binary.
+  Every ~3 iterations, insert a **maintainability/consolidation agent**
+  instead of an optimizer turn: deduplicate private helper copies into
+  canonical homes, remove stale TODO/deviation comments, dead-code and
+  warning triage, mechanical cleanups — no behavior changes. Commit and
+  push after every verified batch (`scripts/test-rust.sh` green).
+  Current cycle: Breaker 1 done (walk trajectory divergence +
+  elim-round spike); Optimizer 1 in progress; clause_lits consolidation
+  cleanup in progress (counts as the pre-cycle-3 cleanup).
 - C++ reference synced to upstream master `e4d9bd93` (post-3.1.0; previously
   3.0.1-era `c6073042`) in `legacy/src` (commit `7eb18053`), with `build.rs`
   switched from `kitten.c` to `citten.c`. Incorporating the 3.1.0 C++ changes
