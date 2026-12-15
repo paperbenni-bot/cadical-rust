@@ -3,21 +3,23 @@
 // Deviation (documented in src/proof.rs): 'report_status' for an
 // UNSAT result replays the clauses currently in the internal clause
 // database (in clause-id order) plus the root-level units, then
-// the empty clause.  This compensates for proof calls that are
-// still TODO stubs in modules outside the proof-tracing scope
-// ('analyze.rs' learned/empty/unit clauses, 'clause.rs'
-// 'new_learned_redundant_clause', 'elim.rs' resolvents, ...):
-// those learned clauses exist in the database but are never
-// streamed through 'Proof'.  The replay emits only clauses that
-// are actually present in the database (externalized; clauses
-// with an unmapped extension variable are skipped).  Emission
-// order is chosen greedily (a pending clause that is RAT/RUP
-// w.r.t. the simulated checker set first, bounded to small
-// instances, falling back to id order), because neither pure id
-// order nor units-first works in general.  It is not a guarantee
-// for instances whose learned clauses were garbage-collected or
-// strengthened in place without a streamed proof call; see the
-// summary in src/solver.rs.
+// the empty clause, for clauses not already streamed through
+// 'Proof' (the streamed set is mirrored in
+// 'Proof::tracked_clauses').  This compensates for any remaining
+// proof calls that are still missing in modules outside the
+// proof-tracing scope: those learned clauses exist in the database
+// but are never streamed through 'Proof'.  Clauses already
+// streamed (and a streamed empty clause, which completes the
+// proof) are not emitted again.  The replay emits only clauses
+// that are actually present in the database (externalized;
+// clauses with an unmapped extension variable are skipped).
+// Emission order is chosen greedily (a pending clause that is
+// RAT/RUP w.r.t. the simulated checker set first, bounded to
+// small instances, falling back to id order), because neither
+// pure id order nor units-first works in general.  It is not a
+// guarantee for instances whose learned clauses were
+// garbage-collected or strengthened in place without a streamed
+// proof call; see the summary in src/solver.rs.
 
 use crate::internal::Internal;
 use crate::tracer::{proof_message, proof_print_enabled, ProofOutput};
@@ -115,6 +117,13 @@ pub struct DratTracer {
     pub binary: bool,
     pub added: u64,
     pub deleted: u64,
+    /// Whether the empty clause has already been emitted.  DRAT
+    /// has no status/terminator line after the empty clause, so
+    /// events streamed after it (e.g. the delete-external call
+    /// following a shortened empty original clause in
+    /// 'solver_add_new_original_clause') are suppressed instead
+    /// of producing trailing lines after the empty clause.
+    pub emitted_empty: bool,
 }
 
 impl DratTracer {
@@ -125,6 +134,7 @@ impl DratTracer {
             binary,
             added: 0,
             deleted: 0,
+            emitted_empty: false,
         }
     }
 
@@ -189,6 +199,9 @@ impl DratTracer {
             }
             out.put_str("0\n");
         }
+        if clause.is_empty() {
+            self.emitted_empty = true;
+        }
     }
 
     fn drat_delete_clause(&mut self, clause: &[i32]) {
@@ -219,7 +232,7 @@ impl DratTracer {
     }
 
     pub fn add_derived_clause(&mut self, _id: i64, clause: &[i32]) {
-        if self.closed() {
+        if self.closed() || self.emitted_empty {
             return;
         }
         self.drat_add_clause(clause);
@@ -227,7 +240,7 @@ impl DratTracer {
     }
 
     pub fn delete_clause(&mut self, _id: i64, clause: &[i32]) {
-        if self.closed() {
+        if self.closed() || self.emitted_empty {
             return;
         }
         self.drat_delete_clause(clause);
@@ -235,12 +248,14 @@ impl DratTracer {
     }
 
     /// Replay fallback (see the header comment): emit every clause
-    /// currently in the internal database in id order, then every
-    /// root-level fixed unit, then the empty clause.  Only for an
-    /// UNSAT status; a SAT/UNKNOWN status writes nothing (as in
+    /// currently in the internal database that was not already
+    /// streamed through 'Proof' (in id order, greedily ordered),
+    /// then every root-level fixed unit not already streamed, then
+    /// the empty clause unless it was already streamed.  Only for
+    /// an UNSAT status; a SAT/UNKNOWN status writes nothing (as in
     /// upstream, where DRAT has no status line).
     pub fn report_status(&mut self, status: i32, _id: i64) {
-        if self.closed() {
+        if self.closed() || self.emitted_empty {
             return;
         }
         if status != 20 {
@@ -329,15 +344,11 @@ impl DratTracer {
                 pending.push(u);
             }
         }
-        // Greedy ordering: repeatedly emit a pending clause that
-        // is RAT/RUP w.r.t. the simulated checker set (the clause
-        // set tracked from the streamed proof events in
-        // 'Proof::tracked_clauses', which mirrors the set a DRAT
-        // checker holds at this point).  Neither pure id order
-        // nor units-first works in general: a learned clause may
-        // need an earlier learned unit, and a learned unit may
-        // need an earlier learned clause.  Bounded to small
-        // instances; larger ones fall back to id order.
+        // The clause set tracked from the streamed proof events in
+        // 'Proof::tracked_clauses' mirrors the set a DRAT checker
+        // holds at this point.  Clauses already streamed must not
+        // be emitted again, and if the empty clause was already
+        // streamed the proof is complete and nothing is emitted.
         let mut simulated: Vec<Vec<i32>> = unsafe {
             let internal = &*self.internal;
             if internal.proof != 0 {
@@ -348,6 +359,34 @@ impl DratTracer {
                 Vec::new()
             }
         };
+        if simulated.iter().any(|c| c.is_empty()) {
+            return;
+        }
+        {
+            let mut already = simulated.clone();
+            let mut filtered: Vec<Vec<i32>> = Vec::new();
+            for clause in pending.into_iter() {
+                let mut sorted = clause.clone();
+                sorted.sort_unstable();
+                if let Some(pos) = already.iter().position(|c| {
+                    let mut s = c.clone();
+                    s.sort_unstable();
+                    s == sorted
+                }) {
+                    already.remove(pos);
+                } else {
+                    filtered.push(clause);
+                }
+            }
+            pending = filtered;
+        }
+        // Greedy ordering: repeatedly emit a pending clause that
+        // is RAT/RUP w.r.t. the simulated checker set.  Neither
+        // pure id order nor units-first works in general: a
+        // learned clause may need an earlier learned unit, and a
+        // learned unit may need an earlier learned clause.
+        // Bounded to small instances; larger ones fall back to
+        // id order.
         const MAX_GREEDY: usize = 2000;
         if pending.len() <= MAX_GREEDY && simulated.len() <= MAX_GREEDY {
             loop {

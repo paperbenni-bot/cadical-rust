@@ -64,7 +64,8 @@ impl Internal {
             if self.opts.check != 0 && self.is_external_forgettable(id) {
                 self.mark_garbage_external_forgettable(id);
             }
-            // TODO: proof->flush_clause (c);
+            let proof = self.proof as *mut crate::proof::Proof;
+            unsafe { (*proof).flush_clause(c) };
         }
         let mut j = 0usize;
         for i in 0..size {

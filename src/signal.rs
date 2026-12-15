@@ -117,8 +117,12 @@ impl Signal {
         if !ALARM_SET.load(Ordering::SeqCst) {
             return;
         }
+        // As upstream ('Signal::reset_alarm' in signal.cpp): reinstall
+        // the handler rather than resetting to SIG_DFL.  The alarm
+        // timer is intentionally not cancelled; the handler checks
+        // 'ALARM_TIME' (now -1) and returns harmlessly if it fires.
         unsafe {
-            signal(SIGALRM, 0);
+            signal(SIGALRM, catch_signal as *const () as usize);
         }
         CAUGHT_ALARM.store(false, Ordering::SeqCst);
         ALARM_SET.store(false, Ordering::SeqCst);

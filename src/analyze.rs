@@ -17,7 +17,9 @@ impl Internal {
         self.clause_id += 1;
         let id = self.clause_id;
         if self.proof != 0 {
-            // TODO: proof->add_derived_empty_clause (id, lrat_chain);
+            let proof = self.proof as *mut crate::proof::Proof;
+            let chain = self.lrat_chain.clone();
+            unsafe { (*proof).add_derived_empty_clause(id, &chain) };
         }
         self.unsat = true;
         self.conflict_id = id;
@@ -43,7 +45,9 @@ impl Internal {
             *self.unit_clauses(uidx) = id;
         }
         if self.proof != 0 {
-            // TODO: proof->add_derived_unit_clause (id, lit, lrat_chain);
+            let proof = self.proof as *mut crate::proof::Proof;
+            let chain = self.lrat_chain.clone();
+            unsafe { (*proof).add_derived_unit_clause(id, lit, &chain) };
         }
         self.mark_fixed(lit);
     }
@@ -1054,7 +1058,9 @@ impl Internal {
         crate::LOG!("turning redundant subsuming clause into irredundant clause");
         unsafe { (*subsuming).redundant = false };
         if self.proof != 0 {
-            // TODO: proof->strengthen (subsuming->id);
+            let proof = self.proof as *mut crate::proof::Proof;
+            let id = unsafe { (*subsuming).id };
+            unsafe { (*proof).strengthen(id) };
         }
         self.mark_garbage(subsumed);
         self.stats.clauses_now_irr += 1;
@@ -1076,7 +1082,9 @@ impl Internal {
         assert!(unsafe { (*c).size } > 2);
         self.shrink_clause(c, new_size);
         if self.proof != 0 {
-            // TODO: proof->otfs_strengthen_clause (c, old, mini_chain);
+            let proof = self.proof as *mut crate::proof::Proof;
+            let chain = self.mini_chain.clone();
+            unsafe { (*proof).otfs_strengthen_clause(c, old, &chain) };
         }
         if !unsafe { (*c).redundant } {
             self.mark_removed(lit);
@@ -1089,7 +1097,6 @@ impl Internal {
         }
         // TODO(post-3.1.0): upstream sets 'new_binary_since_dedup = true'
         // when 'c->size == 2' here.  Blocked on that field in 'internal.rs'.
-        let _ = old;
     }
 
     /*------------------------------------------------------------------*/

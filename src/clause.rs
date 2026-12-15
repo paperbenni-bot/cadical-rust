@@ -195,13 +195,59 @@ impl Internal {
 
     /// Allocate a new clause with the literals of the global 'clause'
     /// ('new_clause' in C++).
+    ///
+    /// Upstream 'new_clause(red, glue, new_id)' uses the explicit
+    /// 'new_id' when it is non-zero and otherwise allocates
+    /// '++clause_id'.  The only upstream explicit-id caller is
+    /// 'add_new_original_clause' (ported in 'solver.rs' as
+    /// 'solver_add_new_original_clause'), which pre-allocates the
+    /// clause id itself (a reserved original id, or '++clause_id'
+    /// for a shortened clause, whose proof line has already been
+    /// emitted with that id) and then calls this two-argument form.
+    /// To keep proof ids and internal clause ids in sync for that
+    /// caller without changing its call site, a call made while an
+    /// original clause is being added (the 'original' buffer is
+    /// still populated and not yet cleared by the caller) reuses
+    /// the pre-allocated id instead of incrementing again:
+    /// 'clause_id' itself when the clause was shortened (the
+    /// caller already incremented it to the new id, detectable as
+    /// 'original' being longer than the filtered 'clause'), the
+    /// reserved 'original_id' for a non-shortened clause in the
+    /// reserved range, and 'clause_id' for a non-shortened clause
+    /// whose id came from '++clause_id' in 'add_original_lit'.
+    /// All derived-clause callers run with an empty 'original'
+    /// buffer and keep the upstream fresh-id semantics.  (The
+    /// restored-clause path through 'finish_added_clause_with_id'
+    /// passes its old id only via the proof call in 'restore.rs',
+    /// which 'Internal' does not retain, so a non-shortened
+    /// restored clause gets 'clause_id' here instead of its old
+    /// id; see the gap note in 'solver.rs'.)
     pub fn new_clause(&mut self, red: bool, glue: i32) -> *mut Clause {
+        let explicit_id = if self.original.is_empty() {
+            0
+        } else if self.original.len() > self.clause.len() {
+            self.clause_id
+        } else if self.original_id < self.reserved_ids {
+            self.original_id
+        } else {
+            self.clause_id
+        };
+        self.new_clause_with_id(red, glue, explicit_id)
+    }
+
+    /// ('new_clause' in C++ with an explicit 'new_id'; zero means
+    /// allocate '++clause_id'.)
+    pub fn new_clause_with_id(&mut self, red: bool, glue: i32, new_id: i64) -> *mut Clause {
         let size = self.clause.len() as i32;
         assert!(size >= 2);
         let glue = if glue > size { size } else { glue };
 
-        self.clause_id += 1;
-        let id = self.clause_id;
+        let id = if new_id != 0 {
+            new_id
+        } else {
+            self.clause_id += 1;
+            self.clause_id
+        };
 
         let c = Box::new(Clause::new(id, red, glue, self.clause.clone()));
         let ptr = Box::into_raw(c);
@@ -226,6 +272,28 @@ impl Internal {
         }
 
         ptr
+    }
+
+    /// Makes a redundant clause irredundant and update the statistics
+    /// ('make_irredundant' in legacy/src/clause.cpp).
+    pub fn make_irredundant(&mut self, subsuming: *mut Clause) {
+        assert!(unsafe { (*subsuming).redundant });
+        assert!(!unsafe { (*subsuming).garbage });
+        crate::LOG!("turning redundant subsuming clause into irredundant clause");
+        unsafe { (*subsuming).redundant = false };
+        if self.proof != 0 {
+            let proof = self.proof as *mut crate::proof::Proof;
+            let id = unsafe { (*subsuming).id };
+            unsafe { (*proof).strengthen(id) };
+        }
+        self.stats.clauses_now_irr += 1;
+        self.stats.clauses_irredundant += 1;
+        self.stats.irredundant_literals += unsafe { (*subsuming).size } as i64;
+        assert!(self.stats.clauses_now_red > 0);
+        self.stats.clauses_now_red -= 1;
+        assert!(self.stats.clauses_redundant > 0);
+        self.stats.clauses_redundant -= 1;
+        // ... and keep 'stats.clauses'.
     }
 
     /// Add a new clause with same glue and redundancy as 'orig' but literals
@@ -268,7 +336,9 @@ impl Internal {
         }
         let res = self.new_clause(true, glue);
         if self.proof != 0 {
-            // TODO: proof->add_derived_clause (res, lrat_chain);
+            let proof = self.proof as *mut crate::proof::Proof;
+            let chain = self.lrat_chain.clone();
+            unsafe { (*proof).add_derived_clause_clause(res, &chain) };
         }
         assert!(self.watching());
         self.watch_clause(res);
@@ -409,7 +479,8 @@ impl Internal {
         //
         if self.proof != 0 && (size != 2 || !self.watching()) {
             unsafe { (*c).flushed = true };
-            // TODO: proof->delete_clause (c);
+            let proof = self.proof as *mut crate::proof::Proof;
+            unsafe { (*proof).delete_clause_ptr(c) };
         }
 
         // Because of the internal model checking, external forgettable
@@ -484,9 +555,261 @@ impl Internal {
             // proof file.
             //
             if self.proof != 0 && unsafe { (*c).size == 2 && !(*c).flushed } {
-                // TODO: self.proof.delete_clause (c);
+                let proof = self.proof as *mut crate::proof::Proof;
+                unsafe { (*proof).delete_clause_ptr(c) };
             }
         }
         self.deallocate_clause(c);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::solver::Solver;
+    use std::collections::{HashMap, HashSet};
+
+    // Unit-propagation (RUP) check of 'clause' against the live
+    // clause set: negating 'clause' must propagate to a conflict.
+    fn rup(live: &HashMap<i64, Vec<i32>>, clause: &[i32]) -> bool {
+        // 'assign' maps a variable to the truth value of its
+        // positive literal.
+        let mut assign: HashMap<i32, bool> = HashMap::new();
+        for &lit in clause {
+            assign.insert(lit.unsigned_abs() as i32, lit < 0);
+        }
+        loop {
+            let mut changed = false;
+            for c in live.values() {
+                let mut satisfied = false;
+                let mut unassigned: Vec<i32> = Vec::new();
+                for &lit in c {
+                    match assign.get(&(lit.unsigned_abs() as i32)) {
+                        Some(&v) => {
+                            if v == (lit > 0) {
+                                satisfied = true;
+                                break;
+                            }
+                        }
+                        None => unassigned.push(lit),
+                    }
+                }
+                if satisfied {
+                    continue;
+                }
+                if unassigned.is_empty() {
+                    return true;
+                }
+                if unassigned.len() == 1 {
+                    let lit = unassigned[0];
+                    assign.insert(lit.unsigned_abs() as i32, lit > 0);
+                    changed = true;
+                }
+            }
+            if !changed {
+                return false;
+            }
+        }
+    }
+
+    // RAT check (fallback for blocked clauses): some literal of
+    // 'clause' such that every resolvent with a live clause
+    // containing its negation is RUP (or tautological).
+    fn rat(live: &HashMap<i64, Vec<i32>>, clause: &[i32]) -> bool {
+        for &pivot in clause {
+            let mut ok = true;
+            for d in live.values() {
+                if !d.contains(&-pivot) {
+                    continue;
+                }
+                let mut resolvent: Vec<i32> = clause
+                    .iter()
+                    .copied()
+                    .filter(|&l| l != pivot)
+                    .collect();
+                for &l in d.iter().filter(|&&l| l != -pivot) {
+                    if !resolvent.contains(&l) {
+                        resolvent.push(l);
+                    }
+                }
+                if resolvent.iter().any(|&l| resolvent.contains(&-l)) {
+                    continue;
+                }
+                if !rup(live, &resolvent) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Fully check a plain-text LRAT proof against 'cnf' (original
+    // clauses implicitly numbered 1..=cnf.len() in order, as in the
+    // DIMACS/reserved-ids assignment): every derived clause must
+    // be RUP or RAT w.r.t. the live clauses, every chain id must
+    // reference an earlier clause, and exactly one empty clause
+    // must be derived.
+    fn check_lrat(cnf: &[Vec<i32>], text: &str) {
+        let mut clauses: HashMap<i64, Vec<i32>> = HashMap::new();
+        let mut live: HashSet<i64> = HashSet::new();
+        for (i, c) in cnf.iter().enumerate() {
+            clauses.insert(i as i64 + 1, c.clone());
+            live.insert(i as i64 + 1);
+        }
+        let mut derived = 0usize;
+        let mut empty = 0usize;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            if toks.len() > 1 && toks[1] == "d" {
+                for t in &toks[2..] {
+                    let id: i64 = t.parse().unwrap();
+                    if id == 0 {
+                        break;
+                    }
+                    live.remove(&id);
+                }
+                continue;
+            }
+            if toks[0] == "d" {
+                for t in &toks[1..] {
+                    let id: i64 = t.parse().unwrap();
+                    if id == 0 {
+                        break;
+                    }
+                    live.remove(&id);
+                }
+                continue;
+            }
+            let nums: Vec<i64> = toks
+                .iter()
+                .map(|t| t.parse::<i64>().expect("bad LRAT token"))
+                .collect();
+            let id = nums[0];
+            assert!(id > 0, "non-positive LRAT id: {}", line);
+            assert!(
+                !clauses.contains_key(&id),
+                "duplicate LRAT id: {}\nfull proof:\n{}",
+                line,
+                text
+            );
+            let z = nums[1..]
+                .iter()
+                .position(|&v| v == 0)
+                .expect("LRAT line lacks clause terminator")
+                + 1;
+            let clause: Vec<i32> = nums[1..z].iter().map(|&v| v as i32).collect();
+            let clause = clause.as_slice();
+            assert_eq!(nums.last(), Some(&0), "LRAT line lacks final 0: {}", line);
+            let chain = if nums.len() > z + 1 {
+                &nums[z + 1..nums.len() - 1]
+            } else {
+                &[]
+            };
+            for &ch in chain {
+                assert!(
+                    clauses.contains_key(&ch.abs()),
+                    "LRAT chain id {} unknown: {}",
+                    ch,
+                    line
+                );
+            }
+            let live_clauses: HashMap<i64, Vec<i32>> = live
+                .iter()
+                .map(|&cid| (cid, clauses[&cid].clone()))
+                .collect();
+            assert!(
+                rup(&live_clauses, clause) || rat(&live_clauses, clause),
+                "LRAT clause {} {:?} not RUP/RAT (chain {:?})",
+                id,
+                clause,
+                chain
+            );
+            if clause.is_empty() {
+                empty += 1;
+            }
+            clauses.insert(id, clause.to_vec());
+            live.insert(id);
+            derived += 1;
+        }
+        assert!(derived > 1, "LRAT proof not streamed ({} lines): {:?}", derived, text);
+        assert_eq!(empty, 1, "expected exactly one empty clause: {:?}", text);
+    }
+
+    fn php32_cnf() -> Vec<Vec<i32>> {
+        let var = |p: i32, h: i32| p * 2 + h + 1;
+        let mut cnf = Vec::new();
+        for p in 0..3 {
+            cnf.push((0..2).map(|h| var(p, h)).collect());
+        }
+        for h in 0..2 {
+            for p in 0..3 {
+                for q in (p + 1)..3 {
+                    cnf.push(vec![-var(p, h), -var(q, h)]);
+                }
+            }
+        }
+        cnf
+    }
+
+    fn solve_with_lrat(cnf: &[Vec<i32>], tag: &str, reserve: bool) -> String {
+        let mut path = std::env::temp_dir();
+        path.push(format!("cadical-clause-test-{}-{}.lrat", tag, std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let path_str = path.to_str().unwrap().to_string();
+        let mut solver = Solver::new();
+        assert!(solver.set("binary", 0));
+        assert!(solver.set("lrat", 1));
+        assert!(solver.trace_proof(&path_str));
+        if reserve {
+            solver.reserve_ids(cnf.len() as i64);
+        }
+        for clause in cnf {
+            solver.clause(clause);
+        }
+        assert_eq!(solver.solve(), 20);
+        solver.close_proof_trace(false);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        text
+    }
+
+    #[test]
+    fn test_lrat_proof_validates_on_php32() {
+        // Regression test for the streamed LRAT proof calls in
+        // 'analyze.rs' (learned unit/empty clauses) and
+        // 'clause.rs' ('new_learned_redundant_clause'): before
+        // them, PHP(3,2) produced only the final empty line with
+        // an empty chain, which does not check.
+        let cnf = php32_cnf();
+        let text = solve_with_lrat(&cnf, "php32", false);
+        check_lrat(&cnf, &text);
+    }
+
+    #[test]
+    fn test_lrat_proof_validates_on_php32_with_reserved_ids() {
+        // Same, with DIMACS-style reserved original ids
+        // ('reserve_ids'): internal original clause ids must be
+        // exactly the reserved ids 1..=N for LRAT chains to
+        // reference the right clauses.
+        let cnf = php32_cnf();
+        let text = solve_with_lrat(&cnf, "php32-reserved", true);
+        check_lrat(&cnf, &text);
+    }
+
+    #[test]
+    fn test_lrat_proof_validates_on_units_conflict() {
+        // With reserved ids (the DIMACS path): original unit
+        // clauses keep ids 2 and 3 even though propagating the
+        // first unit already learns the derived unit '[2]'.
+        let cnf = vec![vec![1, 2], vec![-1], vec![-2]];
+        let text = solve_with_lrat(&cnf, "units", true);
+        check_lrat(&cnf, &text);
     }
 }

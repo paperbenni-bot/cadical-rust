@@ -233,9 +233,12 @@ impl Internal {
     // ('new_resolved_irredundant_clause' in C++).
 
     fn elimfast_new_resolved_irredundant_clause(&mut self) -> *mut Clause {
-        // TODO: proof->add_derived_clause (clause_id + 1, false, clause,
-        // lrat_chain) as in the C++ version.
         let res = self.new_clause(false, 0);
+        if self.proof != 0 {
+            let proof = self.proof as *mut crate::proof::Proof;
+            let chain = self.lrat_chain.clone();
+            unsafe { (*proof).add_derived_clause_clause(res, &chain) };
+        }
         assert!(!self.watching());
         res
     }

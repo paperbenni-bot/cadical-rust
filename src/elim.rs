@@ -163,12 +163,14 @@ impl Internal {
 
     /// Add a resolved clause during resolution, e.g., bounded variable
     /// elimination, but do not connect its occurrences here
-    /// ('new_resolved_irredundant_clause' in C++).  The proof tracing call
-    /// of the C++ version is not ported yet.
+    /// ('new_resolved_irredundant_clause' in C++).
     fn elim_new_resolved_irredundant_clause(&mut self) -> *mut Clause {
-        // TODO: proof->add_derived_clause (clause_id + 1, false, clause,
-        // lrat_chain) as in the C++ version.
         let res = self.new_clause(false, 0);
+        if self.proof != 0 {
+            let proof = self.proof as *mut crate::proof::Proof;
+            let chain = self.lrat_chain.clone();
+            unsafe { (*proof).add_derived_clause_clause(res, &chain) };
+        }
         assert!(!self.watching());
         res
     }

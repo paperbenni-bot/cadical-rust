@@ -356,7 +356,15 @@ impl Internal {
                 crate::LOG!(prev, "subsuming");
                 debug_assert!(!unsafe { (*c).garbage });
                 debug_assert!(!unsafe { (*prev).garbage });
-                debug_assert!(unsafe { (*c).redundant } || !unsafe { (*prev).redundant });
+                // Defensive code that upstream does not manage to
+                // trigger with an assertion (identical clauses are
+                // redundant/irredundant in the same way), kept for
+                // faithfulness: an irredundant clause subsumed by a
+                // redundant identical clause makes the latter
+                // irredundant first ('make_irredundant' in C++).
+                if !unsafe { (*c).redundant } && unsafe { (*prev).redundant } {
+                    self.make_irredundant(prev);
+                }
                 self.mark_garbage(c);
                 self.delete_clause(c);
                 subsumed += 1;
