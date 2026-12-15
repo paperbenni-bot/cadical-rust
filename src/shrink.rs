@@ -471,19 +471,26 @@ impl Internal {
         // backtracking, since trail order might in this case not respect
         // level order.
         {
-            let mut pairs: Vec<(u64, i32)> = Vec::with_capacity(self.clause.len());
+            // Pair specialization (rank already in '.0').  Reuse
+            // the 'sort_pairs' scratch buffer (see 'bump_variables'
+            // in 'analyze.rs'): ranks are snapshotted from
+            // 'self.clause'/'vtab' into the taken-out pairs, sorted
+            // detached from 'self', written back to 'self.clause',
+            // and the cleared buffer is restored (capacity retained)
+            // before any further shrinking/minimizing work below.
+            let mut pairs = std::mem::take(&mut self.sort_pairs);
+            pairs.clear();
             for &lit in &self.clause {
                 let v = self.var(lit);
                 let rank = !(((v.level as u64) << 32) | (v.trail as u64));
                 pairs.push((rank, lit));
             }
-            // Pair specialization (rank already in '.0'); the pairs
-            // vec stays a local alloc as there is no sort scratch
-            // field on 'Internal' ('internal.rs' out of scope here).
             crate::radix::msort_pairs(self.opts.radixsortlim as usize, &mut pairs);
             for (i, &(_, l)) in pairs.iter().enumerate() {
                 self.clause[i] = l;
             }
+            pairs.clear();
+            self.sort_pairs = pairs;
         }
 
         let mut total_shrunken = 0usize;

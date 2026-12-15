@@ -271,6 +271,16 @@ pub struct Internal {
     pub sign_marked: Vec<i32>,
     pub minimized: Vec<i32>,
     pub shrinkable: Vec<i32>,
+    /// Reusable '(rank, literal)' scratch buffer for the per-conflict
+    /// sorts in 'analyze.rs' ('new_driving_clause', 'bump_variables'),
+    /// 'minimize.rs' ('minimize_sort_clause') and 'shrink.rs'
+    /// ('shrink_and_minimize_clause').  Taken out with 'mem::take'
+    /// while in use (so ranks can be snapshotted from 'self' and the
+    /// sorted literals written back), then cleared and restored, so
+    /// its capacity is retained across conflicts.  The sites are
+    /// never nested (each restores the buffer before any call that
+    /// could sort again), so a single buffer suffices.
+    pub sort_pairs: Vec<(u64, i32)>,
     pub reap: Reap,
     pub factorcheckdone: bool,
     pub sweep_schedule: Vec<i32>,
@@ -1476,6 +1486,7 @@ impl Default for Internal {
             sign_marked: Vec::new(),
             minimized: Vec::new(),
             shrinkable: Vec::new(),
+            sort_pairs: Vec::new(),
             reap: Reap::default(),
             factorcheckdone: false,
             sweep_schedule: Vec::new(),

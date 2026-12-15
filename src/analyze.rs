@@ -190,22 +190,28 @@ impl Internal {
             // experimented with focusing on variables of the last decision
             // level, but results were mixed.
 
-            let bumped: Vec<i64> = self.analyzed.iter().map(|&l| self.bumped(l)).collect();
-            let mut pairs: Vec<(u64, i32)> = self
-                .analyzed
-                .iter()
-                .zip(bumped.iter())
-                .map(|(&l, &b)| (b as u64, l))
-                .collect();
             // Pair specialization: rank is already in '.0'; the
             // stable radix sort keeps the relative order of bumped
-            // timestamps that tie.  (No reusable sort scratch field
-            // exists on 'Internal', and 'internal.rs' is out of
-            // scope here, so the pairs vec remains a local alloc.)
+            // timestamps that tie.  Reuse the 'sort_pairs' scratch
+            // buffer (taken out so 'analyzed'/'btab' can be read
+            // through 'self' while filling it, and the sorted
+            // literals written back); capacity is retained across
+            // conflicts.  Building the pairs directly eliminates
+            // the separate 'bumped' collect: nothing mutates
+            // 'btab' or 'analyzed' while building, so the ranks
+            // snapshotted here are exactly those of the two-pass
+            // version.
+            let mut pairs = std::mem::take(&mut self.sort_pairs);
+            pairs.clear();
+            for &l in &self.analyzed {
+                pairs.push((self.bumped(l) as u64, l));
+            }
             crate::radix::msort_pairs(self.opts.radixsortlim as usize, &mut pairs);
             for (i, &(_, l)) in pairs.iter().enumerate() {
                 self.analyzed[i] = l;
             }
+            pairs.clear();
+            self.sort_pairs = pairs;
         }
 
         for i in 0..self.analyzed.len() {
@@ -617,7 +623,13 @@ impl Internal {
             // order) with the hope to hit the recursion limit less
             // frequently.  Thus sorting effort is doubled here.
             //
-            let mut pairs: Vec<(u64, i32)> = Vec::with_capacity(size);
+            // Reuse the 'sort_pairs' scratch buffer (see
+            // 'bump_variables'): ranks are snapshotted from
+            // 'self.clause'/'vtab' into the taken-out pairs, sorted
+            // detached from 'self', written back to 'self.clause',
+            // and the cleared buffer is restored (capacity retained).
+            let mut pairs = std::mem::take(&mut self.sort_pairs);
+            pairs.clear();
             for &lit in &self.clause {
                 let v = self.var(lit);
                 let rank = !(((v.level as u64) << 32) | (v.trail as u64));
@@ -627,6 +639,8 @@ impl Internal {
             for (i, &(_, l)) in pairs.iter().enumerate() {
                 self.clause[i] = l;
             }
+            pairs.clear();
+            self.sort_pairs = pairs;
 
             *jump = self.var(self.clause[1]).level;
             *driving_level = self.var(self.clause[0]).level;

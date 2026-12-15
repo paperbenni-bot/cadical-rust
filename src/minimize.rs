@@ -96,19 +96,25 @@ impl Internal {
     // The 'minimize_trail_positive_rank' / 'minimize_trail_smaller' functors
     // of the C++ version are represented as '(rank, literal)' pairs.
     pub fn minimize_sort_clause(&mut self) {
-        let mut pairs: Vec<(u64, i32)> = Vec::with_capacity(self.clause.len());
+        // Pair specialization (rank already in '.0').  Reuse the
+        // 'sort_pairs' scratch buffer (see 'bump_variables' in
+        // 'analyze.rs'): ranks are snapshotted from
+        // 'self.clause'/'vtab' into the taken-out pairs, sorted
+        // detached from 'self', written back to 'self.clause', and
+        // the cleared buffer is restored (capacity retained).
+        let mut pairs = std::mem::take(&mut self.sort_pairs);
+        pairs.clear();
         for &lit in &self.clause {
             assert!(self.val(lit) != 0);
             let trail = self.var(lit).trail;
             pairs.push((trail as u64, lit));
         }
-        // Pair specialization (rank already in '.0'); the pairs vec
-        // stays a local alloc as there is no sort scratch field on
-        // 'Internal' ('internal.rs' is out of scope here).
         crate::radix::msort_pairs(self.opts.radixsortlim as usize, &mut pairs);
         for (i, &(_, l)) in pairs.iter().enumerate() {
             self.clause[i] = l;
         }
+        pairs.clear();
+        self.sort_pairs = pairs;
     }
 
     pub fn minimize_clause(&mut self) {
