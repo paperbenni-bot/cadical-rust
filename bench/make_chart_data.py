@@ -24,15 +24,30 @@ baseline = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "bench", "re
 optimized = sys.argv[2] if len(sys.argv) > 2 else None
 out = os.path.join(ROOT, ".vitepress", "theme", "bench-data.json")
 
+def canon(name):
+    # Baseline pigeonholes are php{pigeons}_{holes}.cnf; the generated
+    # suite names them php{holes}.cnf. Canonical key: php{holes}.
+    import re
+    m = re.match(r"php\d+_(\d+)\.cnf$", name)
+    if m:
+        return f"php{m.group(1)}.cnf"
+    return name
+
 def read_times(path, col):
     rows = {}
     with open(path, newline="") as f:
         for row in csv.DictReader(f):
             v = row.get(col, "")
             try:
-                rows[row["instance"]] = float(v) if v not in ("", None) else None
+                t = float(v) if v not in ("", None) else None
             except ValueError:
-                rows[row["instance"]] = None
+                t = None
+            key = canon(row["instance"])
+            # Prefer the repo testcnf row when family duplicates exist
+            # (bench adders share basenames with repo add64/add128).
+            if key in rows and row.get("family") != "testcnf":
+                continue
+            rows[key] = t
     return rows
 
 cpp = read_times(baseline, "cpp_time_s")
