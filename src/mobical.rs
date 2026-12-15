@@ -95,11 +95,39 @@
 //    safe if no other mobical fork is in flight.
 //  * The external propagator machinery ('MockPropagator' and
 //    'ReplayPropagator', 'connect'/'observe'/'lemma'/'force'/'decide',
-//    the 'cb_*'/'notify_*' callbacks, 'force_backtrack', ...) is NOT
-//    ported because the Rust 'Solver' API has no
-//    'connect_external_propagator' (see solver.rs header).  Such calls
-//    are parsed, classified, generated and shrunk as in C++, but their
-//    execution is a counted no-op ('caught').
+//    the 'cb_*'/'notify_*' callbacks, 'force_backtrack', ...) IS
+//    ported on top of 'Solver::connect_external_propagator' (see the
+//    propagator section below 'execute_one' helpers): mock-mode
+//    'lemma'/'force'/'decide' calls feed a 'MockPropagator' connected
+//    (together with a fixed-assignment listener sharing its state) by
+//    'connect' and dropped by 'disconnect', which propagates,
+//    decides, adds external clauses and forces backtracks during
+//    search exactly as upstream; replay mode
+//    ('--do-not-mock-propagator') connects a 'ReplayPropagator' that
+//    replays the recorded 'cb_*'/'notify_*' actions between
+//    'connect' and 'disconnect'/'reset', executing intervening
+//    recorded calls when its callback advances past them, as
+//    upstream.  Deviations: (a) the propagators keep a raw
+//    '*mut Solver' (and, for replay, raw pointers to the per
+//    execution extend-map / tracked-clause / mobical / trace state)
+//    to make the re-entrant solver calls upstream performs from
+//    callbacks, which the Rust trait signatures do not pass in;
+//    state is shared through 'Rc<RefCell<_>>' and never borrowed
+//    across a solver call, so re-entrant callbacks see the same
+//    intermediate state as in C++.  (b) Upstream 'fatal' exits in
+//    'ReplayPropagator' become panics (a trace execution failure).
+//    (c) A still-connected propagator at 'reset' is dropped with
+//    the solver and the per-execution handles are cleared, so a
+//    later 'connect' creates a fresh propagator where upstream
+//    would report the stale global pointer as 'caught'.
+//    (d) 'is_witness'/'current_val' have no 'Solver' counterparts
+//    and are read from the merged 'Internal' fields upstream
+//    'External' uses.  (e) Upstream debug-only assertions are
+//    'debug_assert!' here.  (f) A 'cb_*'/'notify_*' call reached by
+//    the main loop unconsumed is a no-op (upstream re-pushes it
+//    with 'delay == false' and asserts in debug builds).
+//    Propagator objects are created per trace execution (inside
+//    the forked child for 'fork_and_execute'), never shared.
 //  * 'MOBICAL_MEMORY' malloc hooks / leak tracking and
 //    'MOBICAL_TERMINATE' terminator fuzzing are not ported; the
 //    'max_alloc'/'leak_alloc'/'terminate' calls and the corresponding
@@ -285,10 +313,12 @@ const DEFAULT_SPACE_LIMIT: i64 = 1024;
 
 use crate::config::Config;
 use crate::random::Random;
-use crate::solver::{Solver, State};
+use crate::solver::{ExternalPropagator, FixedAssignmentListener, Solver, State};
 use crate::terminal::Terminal;
 use crate::util::{is_color_option, is_no_color_option, parse_int_str, percent};
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -2325,6 +2355,9 @@ impl Trace {
         let mut tracked_clauses: Vec<Vec<i32>> = Vec::new();
         let mut current_clause: Vec<i32> = Vec::new();
         let mut first_process = true;
+        // Per-execution propagator handles (created inside this
+        // execution, hence inside the forked child when forking).
+        let mut prop_state = PropExecState::default();
 
         for i in 0..self.calls.len() {
             if mob.interrupted {
@@ -2334,7 +2367,10 @@ impl Trace {
             // execution mutates `self.calls[i].res`, so work on an
             // owned copy and write the result back.
             let mut call = self.calls[i].clone();
-            if call.executed && !(call.during_type() || call.always_type() || mob.donot.catching) {
+            // Upstream ('Trace::execute'): already executed calls
+            // (e.g. consumed by the replay propagator during a
+            // 'solve') are skipped.
+            if call.executed {
                 continue;
             }
             if call.typ == CallType::Set && mob.mopts.get_fixed(&call.name) {
@@ -2342,6 +2378,12 @@ impl Trace {
                 self.calls[i] = call;
                 continue;
             }
+            // 'execute_one' sets 'executed' on entry; mirror it in
+            // the trace vector first so a replay propagator
+            // advancing during this call (e.g. a 'solve') sees the
+            // call as already executed, as with the shared C++
+            // 'Call' objects.
+            self.calls[i].executed = true;
             let res = execute_one(
                 &mut call,
                 &mut solver,
@@ -2349,6 +2391,7 @@ impl Trace {
                 mob,
                 &mut tracked_clauses,
                 &mut current_clause,
+                &mut prop_state,
             );
             let executed_flag = call.executed;
             let _ = executed_flag;
@@ -2356,6 +2399,34 @@ impl Trace {
             if let Err(msg) = res {
                 mob.failure_message = Some(msg);
                 return 1;
+            }
+            if call.typ == CallType::Connect && mob.donot.mock_propagator {
+                // Upstream ('Trace::execute'): queue every following
+                // call up to 'reset' (and, unless '--do-not-catch',
+                // up to but excluding 'disconnect') as a replay
+                // action; the main loop still executes them in
+                // order unless the replay propagator consumes or
+                // executes them first during a 'solve'.
+                if let Some(rp) = prop_state.replay.clone() {
+                    {
+                        let mut inner = rp.borrow_mut();
+                        if let Some(ctx) = inner.ctx.as_mut() {
+                            ctx.trace = &mut self.calls as *mut Vec<Call>;
+                        }
+                    }
+                    let mut actions = Vec::new();
+                    for j in (i + 1)..self.calls.len() {
+                        let t = self.calls[j].typ;
+                        if t == CallType::Reset {
+                            break;
+                        }
+                        if t == CallType::Disconnect && !mob.donot.catching {
+                            break;
+                        }
+                        actions.push(j);
+                    }
+                    rp.borrow_mut().actions = actions;
+                }
             }
             if mob.summary != 0 && call.typ == CallType::Reset {
                 // Statistics of the finished solver were already
@@ -3199,6 +3270,1001 @@ fn check_model_after_solve(
     Ok(())
 }
 
+/*------------------------------------------------------------------------*/
+// External propagators ('MockPropagator' / 'ReplayPropagator' in
+// legacy/src/mobical.cpp).  The state lives in an
+// 'Rc<RefCell<_>>' shared between the boxed trait object owned by
+// the solver and the per-execution handle kept by the executor
+// (so 'lemma'/'force'/'decide'/'observe' calls can feed it and
+// 'connect'/'disconnect' can drop it).  The propagator also keeps
+// a raw '*mut Solver': upstream callbacks call solver methods
+// ('observed', 'add_observed_var', 'force_unassign', ...) which
+// the Rust trait signatures do not pass in.  No state borrow is
+// ever held across a solver call, because such a call can
+// re-enter a propagator callback (e.g. 'add_observed_var' on a
+// fixed variable notifies immediately, backtracking notifies
+// 'notify_backtrack').
+
+/// Lemma types ('enum LemmaType' in C++).
+pub const LEMMA_LAZY: i32 = 0;
+pub const LEMMA_PROPAGATING: i32 = 1;
+pub const LEMMA_OBSERVING: i32 = 2;
+pub const LEMMA_EAGER: i32 = 3;
+
+/// Mock force types ('enum MockForceType' in C++).
+pub const MF_NOTIFY_ASSIGNMENT: i32 = 0;
+pub const MF_NOTIFY_NEW_DECISION_LEVEL: i32 = 1;
+pub const MF_NOTIFY_BACKTRACK: i32 = 2;
+pub const MF_CB_DECIDE: i32 = 3;
+pub const MF_CB_PROPAGATE: i32 = 4;
+pub const MF_CB_CHECK_FOUND_MODEL: i32 = 5;
+pub const MF_CB_HAS_EXTERNAL_CLAUSE: i32 = 6;
+pub const MF_CB_ADD_EXTERNAL_CLAUSE_LIT: i32 = 7;
+pub const MF_CB_ADD_REASON_CLAUSE_LIT: i32 = 8;
+
+#[derive(Default)]
+struct PropExecState {
+    mock: Option<Rc<RefCell<MockInner>>>,
+    replay: Option<Rc<RefCell<ReplayInner>>>,
+}
+
+/// Whether 'elit' is marked in the internal 'witness' map
+/// ('External::marked' on the merged 'Internal').
+fn ext_marked(witness: &[bool], elit: i32) -> bool {
+    let a = elit.unsigned_abs() as usize;
+    if a == 0 {
+        return false;
+    }
+    let u = 2 * (a - 1) + (elit < 0) as usize;
+    u < witness.len() && witness[u]
+}
+
+/// 'External::is_witness' (no 'Solver' counterpart in this port):
+/// marked in 'witness' under either sign, bounded by 'ext_max_var'.
+fn ext_is_witness(solver: &Solver, elit: i32) -> bool {
+    if elit == 0 || elit == i32::MIN {
+        return false;
+    }
+    let internal = unsafe { &*solver.internal };
+    let eidx = elit.unsigned_abs() as i32;
+    eidx <= internal.ext_max_var
+        && (ext_marked(&internal.witness, elit) || ext_marked(&internal.witness, -elit))
+}
+
+/// 'External::current_val' (no 'Solver' counterpart): value of the
+/// internalized literal, 0 if there is no mapping yet (upstream
+/// internalizes first, which also yields 0 for a fresh variable).
+fn ext_current_val(solver: &Solver, elit: i32) -> i8 {
+    if elit == 0 || elit == i32::MIN {
+        return 0;
+    }
+    let internal = unsafe { &*solver.internal };
+    let eidx = elit.unsigned_abs() as usize;
+    if eidx == 0 || eidx >= internal.e2i.len() {
+        return 0;
+    }
+    let iu = internal.e2i[eidx];
+    if iu == 0 {
+        0
+    } else {
+        internal.val(if elit < 0 { -iu } else { iu })
+    }
+}
+
+fn solver_level(solver: &Solver) -> i32 {
+    unsafe { (*solver.internal).level }
+}
+
+fn solver_forced_backt_allowed(solver: &Solver) -> bool {
+    unsafe { (*solver.internal).forced_backt_allowed }
+}
+
+fn solver_force_no_backtrack(solver: &Solver) -> bool {
+    unsafe { (*solver.internal).force_no_backtrack }
+}
+
+/*------------------------------------------------------------------------*/
+// 'MockPropagator' ('class MockPropagator' in C++).
+
+struct ExternalLemma {
+    id: usize,
+    add_count: usize,
+    size: usize,
+    next: usize,
+    delay: i32,
+    typ: i32,
+    forgettable: bool,
+    #[allow(dead_code)]
+    tainting: bool,
+    propagation_reason: bool,
+    literals: Vec<i32>,
+}
+
+impl ExternalLemma {
+    fn next_lit(&mut self) -> i32 {
+        if self.next < self.size {
+            let lit = self.literals[self.next];
+            self.next += 1;
+            lit
+        } else {
+            self.next = 0;
+            0
+        }
+    }
+}
+
+struct MockInner {
+    donot_catching: bool,
+    lemma_per_cb: usize,
+    level: usize,
+    external_lemmas: Vec<Option<ExternalLemma>>,
+    external_decide: Vec<(i32, i64)>,
+    external_forces: HashMap<i32, Vec<(i32, i64)>>,
+    reason_map: HashMap<i32, usize>,
+    level_map: HashMap<i32, usize>,
+    observed_map: HashMap<i32, bool>,
+    value_map: HashMap<i32, i8>,
+    unnotified_propagations: Vec<i32>,
+    unassigned_reasons: HashSet<i32>,
+    add_lemma_idx: usize,
+    external_decide_idx: usize,
+    must_add_clause: bool,
+    must_add_idx: usize,
+    observed_trail: Vec<Vec<i32>>,
+    added_lemma_count: usize,
+    nof_clauses: usize,
+    nof_decide: usize,
+    clause: Vec<i32>,
+    observed_fixed: Vec<i32>,
+}
+
+impl MockInner {
+    fn new(donot_catching: bool) -> MockInner {
+        MockInner {
+            donot_catching,
+            lemma_per_cb: 2,
+            level: 0,
+            external_lemmas: vec![None],
+            external_decide: Vec::new(),
+            external_forces: HashMap::new(),
+            reason_map: HashMap::new(),
+            level_map: HashMap::new(),
+            observed_map: HashMap::new(),
+            value_map: HashMap::new(),
+            unnotified_propagations: Vec::new(),
+            unassigned_reasons: HashSet::new(),
+            add_lemma_idx: 1,
+            external_decide_idx: 0,
+            must_add_clause: false,
+            must_add_idx: 0,
+            observed_trail: vec![Vec::new()],
+            added_lemma_count: 0,
+            nof_clauses: 0,
+            nof_decide: 0,
+            clause: Vec::new(),
+            observed_fixed: Vec::new(),
+        }
+    }
+
+    fn reason_of(&self, lit: i32) -> usize {
+        self.reason_map.get(&lit).copied().unwrap_or(0)
+    }
+
+    fn remove_reason(&mut self, lit: i32) {
+        let reason_id = self.reason_of(lit);
+        if reason_id == 0 {
+            return;
+        }
+        debug_assert!(reason_id < self.external_lemmas.len());
+        if let Some(Some(lemma)) = self.external_lemmas.get_mut(reason_id) {
+            lemma.propagation_reason = false;
+            lemma.forgettable = true;
+        }
+        self.reason_map.insert(lit, 0);
+    }
+
+    fn add_reason(&mut self, lit: i32, lemma_id: usize) {
+        if self.reason_of(lit) != 0 {
+            self.remove_reason(lit);
+        }
+        debug_assert!(self.reason_of(lit) == 0);
+        if let Some(Some(lemma)) = self.external_lemmas.get_mut(lemma_id) {
+            lemma.propagation_reason = true;
+        }
+        self.reason_map.insert(lit, lemma_id);
+        self.unnotified_propagations.push(lit);
+    }
+
+    fn add_new_lemma(&mut self, forgettable: bool, typ: i32, delay: i32) -> usize {
+        let literals = self.clause.clone();
+        let id = self.external_lemmas.len();
+        self.external_lemmas.push(Some(ExternalLemma {
+            id,
+            add_count: 0,
+            size: literals.len(),
+            next: 0,
+            delay,
+            typ,
+            forgettable,
+            tainting: true,
+            propagation_reason: false,
+            literals,
+        }));
+        id
+    }
+
+    fn push_decide_lit(&mut self, lit: i32, delay: i32) {
+        debug_assert!(lit != i32::MIN);
+        self.nof_decide += 1;
+        self.external_decide.push((lit, delay as i64));
+    }
+
+    fn push_force(&mut self, lit: i32, typ: i32, delay: i32) {
+        self.external_forces.entry(typ).or_default().push((lit, delay as i64));
+    }
+
+    fn push_lemma_lit(&mut self, lit: i32, typ: i32, delay: i32) {
+        if lit != 0 {
+            self.clause.push(lit);
+        } else {
+            self.nof_clauses += 1;
+            self.add_new_lemma(true, typ, delay);
+            self.clause.clear();
+        }
+    }
+}
+
+type MockShared = Rc<RefCell<MockInner>>;
+
+fn mock_add_observed(shared: &MockShared, solver: &mut Solver, lit: i32) -> bool {
+    if lit == 0 || lit == i32::MIN {
+        return false;
+    }
+    {
+        let inner = shared.borrow();
+        if inner.observed_map.get(&(lit.unsigned_abs() as i32)).copied().unwrap_or(false) {
+            return false;
+        }
+        debug_assert!(inner.donot_catching || inner.value_map.get(&lit).copied().unwrap_or(0) == 0);
+    }
+    if ext_is_witness(solver, lit) {
+        return false;
+    }
+    {
+        let inner = shared.borrow();
+        debug_assert!(inner.donot_catching || !solver.observed(lit));
+    }
+    solver.add_observed_var(lit);
+    shared.borrow_mut().observed_map.insert(lit.unsigned_abs() as i32, true);
+    true
+}
+
+fn mock_remove_observed(shared: &MockShared, solver: &mut Solver, lit: i32) {
+    let abs = lit.unsigned_abs() as i32;
+    {
+        let mut inner = shared.borrow_mut();
+        if !inner.observed_map.get(&abs).copied().unwrap_or(false) {
+            return;
+        }
+        inner.observed_map.remove(&abs);
+        if let Some(pos) = inner.observed_fixed.iter().position(|&x| x == lit) {
+            inner.observed_fixed.remove(pos);
+        }
+        let v = inner.value_map.get(&lit).copied().unwrap_or(0);
+        if v != 0 {
+            let unit = lit * v as i32;
+            let lvl = inner.level_map.get(&lit).copied().unwrap_or(0);
+            debug_assert!(inner.observed_trail.len() > lvl);
+            if lvl < inner.observed_trail.len() {
+                let pos = inner.observed_trail[lvl].iter().position(|&x| x == unit);
+                debug_assert!(pos.is_some());
+                if let Some(pos) = pos {
+                    inner.observed_trail[lvl].remove(pos);
+                }
+            }
+            inner.value_map.insert(lit, 0);
+            inner.value_map.insert(-lit, 0);
+            inner.remove_reason(lit);
+        }
+    }
+    debug_assert!({
+        let dc = shared.borrow().donot_catching;
+        dc || lit == 0 || lit == i32::MIN || solver.observed(lit)
+    });
+    solver.remove_observed_var(lit);
+}
+
+fn mock_reset_observed(shared: &MockShared, solver: &mut Solver) {
+    // Upstream calls the solver first (which may backtrack and
+    // re-notify), then clears the propagator-side maps.
+    solver.reset_observed_vars();
+    let mut inner = shared.borrow_mut();
+    let keys: Vec<i32> = inner
+        .observed_map
+        .iter()
+        .filter(|(_, v)| **v)
+        .map(|(k, _)| *k)
+        .collect();
+    for k in keys {
+        inner.value_map.insert(k, 0);
+        inner.value_map.insert(-k, 0);
+        inner.remove_reason(k);
+    }
+    inner.observed_map.clear();
+    for t in inner.observed_trail.iter_mut() {
+        t.clear();
+    }
+    inner.observed_fixed.clear();
+}
+
+fn mock_check_trail(shared: &MockShared, solver: &Solver) {
+    // Upstream body is debug-only ('#ifndef NDEBUG').
+    #[cfg(debug_assertions)]
+    {
+        let pairs: Vec<(i32, i8, i8)> = {
+            let inner = shared.borrow();
+            inner
+                .observed_map
+                .iter()
+                .filter(|(_, v)| **v)
+                .map(|(k, _)| {
+                    (
+                        *k,
+                        inner.value_map.get(k).copied().unwrap_or(0),
+                        inner.value_map.get(&-*k).copied().unwrap_or(0),
+                    )
+                })
+                .collect()
+        };
+        for (lit, vp, vn) in pairs {
+            debug_assert_eq!(vp, ext_current_val(solver, lit));
+            debug_assert_eq!(vn, ext_current_val(solver, -lit));
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = (shared, solver);
+    }
+}
+
+fn mock_notify_fixed(shared: &MockShared, lit: i32) {
+    let mut inner = shared.borrow_mut();
+    debug_assert!(!inner.observed_fixed.contains(&lit));
+    inner.observed_fixed.push(lit);
+}
+
+fn mock_collect_prev_fixed(shared: &MockShared, solver: &mut Solver) {
+    // Upstream body is debug-only ('#ifndef NDEBUG').
+    #[cfg(debug_assertions)]
+    {
+        let mut fixed: Vec<i32> = Vec::new();
+        unsafe { (*solver.internal).get_all_fixed_literals(&mut fixed) };
+        for lit in fixed {
+            mock_notify_fixed(shared, lit);
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = (shared, solver);
+    }
+}
+
+fn mock_get_force(shared: &MockShared, solver: &mut Solver, typ: i32) -> bool {
+    let lit = {
+        let mut inner = shared.borrow_mut();
+        let v = match inner.external_forces.get_mut(&typ) {
+            Some(v) if !v.is_empty() => v,
+            _ => return false,
+        };
+        if v.last().unwrap().1 != 0 {
+            v.last_mut().unwrap().1 -= 1;
+            return false;
+        }
+        v.pop().unwrap().0
+    };
+    if typ == MF_CB_ADD_REASON_CLAUSE_LIT
+        || typ == MF_NOTIFY_ASSIGNMENT
+        || typ == MF_NOTIFY_BACKTRACK
+        || typ == MF_NOTIFY_NEW_DECISION_LEVEL
+    {
+        return false;
+    }
+    if lit == 0 || lit == i32::MIN {
+        return false;
+    }
+    if !solver.observed(lit) && ext_is_witness(solver, lit) {
+        return false;
+    }
+    if !mock_add_observed(shared, solver, lit) {
+        return false;
+    }
+    if typ != MF_CB_DECIDE && typ != MF_CB_CHECK_FOUND_MODEL {
+        return true;
+    }
+    if ext_current_val(solver, lit) != 0 {
+        solver.force_unassign(lit);
+    }
+    true
+}
+
+fn mock_cb_check_found_model(shared: &MockShared, solver: &mut Solver) -> bool {
+    mock_check_trail(shared, solver);
+    if mock_get_force(shared, solver, MF_CB_CHECK_FOUND_MODEL) {
+        return false;
+    }
+    let n = shared.borrow().external_lemmas.len();
+    for idx in 1..n {
+        let (typ, literals, id) = {
+            let inner = shared.borrow();
+            match inner.external_lemmas.get(idx).and_then(|o| o.as_ref()) {
+                None => continue,
+                Some(l) => (l.typ, l.literals.clone(), l.id),
+            }
+        };
+        let mut satisfied = false;
+        let mut unobserved = 0i32;
+        let mut level = 0usize;
+        for &lit in &literals {
+            if lit == 0 {
+                continue;
+            }
+            if !solver.observed(lit) {
+                unobserved = lit;
+                continue;
+            }
+            let tmp = ext_current_val(solver, lit);
+            if tmp > 0 {
+                satisfied = true;
+                break;
+            }
+            let lm = shared.borrow().level_map.get(&lit).copied().unwrap_or(0);
+            if lm > level {
+                level = lm;
+            }
+            debug_assert!(tmp < 0);
+        }
+        if unobserved != 0 && typ == LEMMA_OBSERVING && mock_add_observed(shared, solver, unobserved) {
+            return false;
+        }
+        if unobserved != 0 {
+            continue;
+        }
+        if !satisfied && typ == LEMMA_PROPAGATING && level != 0 {
+            solver.force_backtrack(level as i32 - 1);
+            return false;
+        }
+        if !satisfied {
+            debug_assert!({
+                let inner = shared.borrow();
+                match inner.external_lemmas.get(idx).and_then(|o| o.as_ref()) {
+                    Some(l) => l.add_count == 0 || l.forgettable,
+                    None => true,
+                }
+            });
+            let mut inner = shared.borrow_mut();
+            inner.must_add_clause = true;
+            inner.must_add_idx = id;
+            return false;
+        }
+    }
+    true
+}
+
+fn mock_cb_has_external_clause(shared: &MockShared, solver: &mut Solver, forgettable: &mut bool) -> bool {
+    mock_get_force(shared, solver, MF_CB_HAS_EXTERNAL_CLAUSE);
+    *forgettable = false;
+    if shared.borrow().external_lemmas.len() == 1 {
+        return false;
+    }
+    debug_assert!(shared.borrow().external_lemmas.len() > 1);
+    {
+        let mut inner = shared.borrow_mut();
+        if inner.must_add_clause {
+            inner.must_add_clause = false;
+            inner.add_lemma_idx = inner.must_add_idx;
+            let idx = inner.add_lemma_idx;
+            *forgettable = inner.external_lemmas[idx].as_ref().unwrap().forgettable;
+            inner.added_lemma_count += 1;
+            return true;
+        }
+        if inner.added_lemma_count > inner.lemma_per_cb {
+            inner.added_lemma_count = 0;
+            return false;
+        }
+        while inner.add_lemma_idx < inner.external_lemmas.len() {
+            let idx = inner.add_lemma_idx;
+            let take = match inner.external_lemmas.get_mut(idx).and_then(|o| o.as_mut()) {
+                Some(lemma) => {
+                    debug_assert!(lemma.id == idx);
+                    if lemma.add_count == 0
+                        && !lemma.propagation_reason
+                        && lemma.typ != LEMMA_PROPAGATING
+                        && lemma.typ != LEMMA_LAZY
+                    {
+                        let old_delay = lemma.delay;
+                        lemma.delay -= 1;
+                        if old_delay == 0 {
+                            lemma.delay = 0;
+                            *forgettable = lemma.forgettable;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                None => {
+                    debug_assert!(false, "null lemma");
+                    false
+                }
+            };
+            if take {
+                inner.added_lemma_count += 1;
+                return true;
+            }
+            inner.add_lemma_idx += 1;
+        }
+        if inner.add_lemma_idx >= inner.external_lemmas.len() {
+            inner.add_lemma_idx = 1;
+        }
+    }
+    false
+}
+
+fn mock_cb_add_external_clause_lit(shared: &MockShared, solver: &mut Solver) -> i32 {
+    mock_get_force(shared, solver, MF_CB_ADD_EXTERNAL_CLAUSE_LIT);
+    let (idx, typ) = {
+        let inner = shared.borrow();
+        let idx = inner.add_lemma_idx;
+        let typ = inner.external_lemmas[idx].as_ref().unwrap().typ;
+        (idx, typ)
+    };
+    loop {
+        let lit = {
+            let mut inner = shared.borrow_mut();
+            inner.external_lemmas[idx].as_mut().unwrap().next_lit()
+        };
+        if lit == 0 {
+            shared.borrow_mut().external_lemmas[idx].as_mut().unwrap().add_count += 1;
+            return 0;
+        }
+        if solver.observed(lit) {
+            return lit;
+        }
+        if typ == LEMMA_OBSERVING && mock_add_observed(shared, solver, lit) {
+            debug_assert!(solver.observed(lit));
+            return lit;
+        }
+        // Not observed (and not observing): skip this literal.
+    }
+}
+
+fn mock_cb_decide(shared: &MockShared, solver: &mut Solver) -> i32 {
+    mock_check_trail(shared, solver);
+    if mock_get_force(shared, solver, MF_CB_DECIDE) {
+        return 0;
+    }
+    {
+        let mut inner = shared.borrow_mut();
+        if !inner.unassigned_reasons.is_empty() {
+            let pending: Vec<i32> = inner.unassigned_reasons.iter().copied().collect();
+            for lit in pending {
+                inner.remove_reason(lit);
+            }
+            inner.unassigned_reasons.clear();
+        }
+        if inner.external_decide.len() <= inner.external_decide_idx {
+            return 0;
+        }
+        let pos = inner.external_decide_idx;
+        if inner.external_decide[pos].1 != 0 {
+            inner.external_decide[pos].1 -= 1;
+            return 0;
+        }
+        inner.external_decide_idx += 1;
+    }
+    let lit = shared.borrow().external_decide[shared.borrow().external_decide_idx - 1].0;
+    if lit == 0 || lit == i32::MIN {
+        return 0;
+    }
+    if !solver.observed(lit) {
+        if mock_add_observed(shared, solver, lit) {
+            if ext_current_val(solver, lit) != 0 {
+                return 0;
+            }
+            return lit;
+        }
+        return 0;
+    }
+    if ext_current_val(solver, lit) < 0 {
+        if solver.force_unassign(lit) {
+            return lit;
+        }
+        return 0;
+    }
+    debug_assert!(ext_current_val(solver, lit) >= 0);
+    if ext_current_val(solver, lit) > 0 {
+        return 0;
+    }
+    lit
+}
+
+fn mock_cb_propagate(shared: &MockShared, solver: &mut Solver) -> i32 {
+    mock_check_trail(shared, solver);
+    if mock_get_force(shared, solver, MF_CB_PROPAGATE) {
+        return 0;
+    }
+    let n = shared.borrow().external_lemmas.len();
+    if n <= 1 {
+        return 0;
+    }
+    for idx in 1..n {
+        let (typ, is_reason, literals) = {
+            let inner = shared.borrow();
+            match inner.external_lemmas.get(idx).and_then(|o| o.as_ref()) {
+                None => continue,
+                Some(l) => (l.typ, l.propagation_reason, l.literals.clone()),
+            }
+        };
+        if typ != LEMMA_PROPAGATING || is_reason {
+            continue;
+        }
+        let mut propagate: i32 = 0;
+        let mut clash = false;
+        let mut max_lit: i32 = 0;
+        for &lit in &literals {
+            if lit == 0 {
+                continue;
+            }
+            if !solver.observed(lit) {
+                clash = true;
+                break;
+            }
+            let tmp = ext_current_val(solver, lit);
+            if tmp > 0 {
+                clash = true;
+                break;
+            } else if tmp < 0 {
+                let lvl = shared.borrow().level_map.get(&(lit.unsigned_abs() as i32)).copied().unwrap_or(0);
+                let max_lvl = if max_lit == 0 {
+                    0
+                } else {
+                    shared.borrow().level_map.get(&(max_lit.unsigned_abs() as i32)).copied().unwrap_or(0)
+                };
+                if max_lit == 0 || lvl > max_lvl {
+                    max_lit = lit;
+                }
+                continue;
+            } else if propagate != 0 {
+                clash = true;
+                break;
+            }
+            propagate = lit;
+        }
+        if clash {
+            continue;
+        }
+        if propagate == 0 {
+            propagate = max_lit;
+        }
+        if propagate == 0 {
+            continue;
+        }
+        {
+            let mut inner = shared.borrow_mut();
+            let lemma = inner.external_lemmas[idx].as_mut().unwrap();
+            if lemma.delay != 0 {
+                lemma.delay -= 1;
+                continue;
+            }
+            inner.add_reason(propagate, idx);
+        }
+        return propagate;
+    }
+    0
+}
+
+fn mock_cb_add_reason_clause_lit(shared: &MockShared, solver: &mut Solver, plit: i32) -> i32 {
+    if mock_get_force(shared, solver, MF_CB_ADD_REASON_CLAUSE_LIT) {
+        debug_assert!(false, "force in cb_add_reason_clause_lit");
+    }
+    let reason_id = shared.borrow().reason_of(plit);
+    debug_assert!(reason_id != 0);
+    if reason_id == 0 {
+        return 0;
+    }
+    debug_assert!({
+        let inner = shared.borrow();
+        inner
+            .external_lemmas
+            .get(reason_id)
+            .and_then(|o| o.as_ref())
+            .map(|l| l.typ == LEMMA_PROPAGATING)
+            .unwrap_or(false)
+    });
+    loop {
+        let lit = {
+            let mut inner = shared.borrow_mut();
+            inner.external_lemmas[reason_id].as_mut().unwrap().next_lit()
+        };
+        debug_assert!(lit == 0 || solver.observed(lit) || solver.fixed(lit) != 0);
+        if lit != 0 && !solver.observed(lit) {
+            continue;
+        }
+        if lit == 0 {
+            let mut inner = shared.borrow_mut();
+            inner.external_lemmas[reason_id].as_mut().unwrap().add_count += 1;
+            inner.remove_reason(plit);
+        }
+        return lit;
+    }
+}
+
+fn mock_notify_assignment(shared: &MockShared, solver: &mut Solver, lits: &[i32]) {
+    {
+        let mut inner = shared.borrow_mut();
+        for &lit in lits {
+            if let Some(back) = inner.observed_trail.last_mut() {
+                back.push(lit);
+            }
+            let lvl = inner.level;
+            inner.level_map.insert(lit.unsigned_abs() as i32, lvl);
+            inner.value_map.insert(lit, 1);
+            inner.value_map.insert(-lit, -1);
+            inner.unassigned_reasons.remove(&lit);
+        }
+        inner.unnotified_propagations.clear();
+    }
+    for &lit in lits {
+        debug_assert!(ext_current_val(solver, lit) > 0);
+    }
+    mock_get_force(shared, solver, MF_NOTIFY_ASSIGNMENT);
+}
+
+fn mock_notify_new_decision_level(shared: &MockShared, solver: &mut Solver) {
+    {
+        let mut inner = shared.borrow_mut();
+        inner.level += 1;
+        inner.observed_trail.push(Vec::new());
+        debug_assert!(inner.level == inner.observed_trail.len() - 1);
+    }
+    mock_get_force(shared, solver, MF_NOTIFY_NEW_DECISION_LEVEL);
+}
+
+fn mock_notify_backtrack(shared: &MockShared, solver: &mut Solver, new_level: usize) {
+    {
+        let mut inner = shared.borrow_mut();
+        debug_assert!(inner.observed_trail.len() > 1 || new_level == 0);
+        debug_assert!(inner.observed_trail.len() == 1 || inner.observed_trail.len() >= new_level + 1);
+        while inner.observed_trail.len() > new_level + 1 {
+            let back = inner.observed_trail.last().unwrap().clone();
+            for lit in back {
+                inner.value_map.insert(lit, 0);
+                inner.value_map.insert(-lit, 0);
+                if inner.reason_of(lit) != 0 {
+                    inner.unassigned_reasons.insert(lit);
+                }
+            }
+            inner.observed_trail.pop();
+        }
+        inner.level = new_level;
+        let unnotified = std::mem::take(&mut inner.unnotified_propagations);
+        for lit in unnotified {
+            inner.remove_reason(lit);
+        }
+    }
+    mock_get_force(shared, solver, MF_NOTIFY_BACKTRACK);
+}
+
+struct MockPropagator {
+    shared: MockShared,
+    solver: *mut Solver,
+}
+
+impl MockPropagator {
+    fn solver_mut(&self) -> &mut Solver {
+        unsafe { &mut *self.solver }
+    }
+}
+
+impl ExternalPropagator for MockPropagator {
+    fn notify_assignment(&mut self, lits: &[i32]) {
+        mock_notify_assignment(&self.shared, self.solver_mut(), lits);
+    }
+    fn notify_new_decision_level(&mut self) {
+        mock_notify_new_decision_level(&self.shared, self.solver_mut());
+    }
+    fn notify_backtrack(&mut self, new_level: usize) {
+        mock_notify_backtrack(&self.shared, self.solver_mut(), new_level);
+    }
+    fn cb_check_found_model(&mut self, _model: &[i32]) -> bool {
+        mock_cb_check_found_model(&self.shared, self.solver_mut())
+    }
+    fn cb_decide(&mut self) -> i32 {
+        mock_cb_decide(&self.shared, self.solver_mut())
+    }
+    fn cb_propagate(&mut self) -> i32 {
+        mock_cb_propagate(&self.shared, self.solver_mut())
+    }
+    fn cb_add_reason_clause_lit(&mut self, propagated_lit: i32) -> i32 {
+        mock_cb_add_reason_clause_lit(&self.shared, self.solver_mut(), propagated_lit)
+    }
+    fn cb_has_external_clause(&mut self, is_forgettable: &mut bool) -> bool {
+        mock_cb_has_external_clause(&self.shared, self.solver_mut(), is_forgettable)
+    }
+    fn cb_add_external_clause_lit(&mut self) -> i32 {
+        mock_cb_add_external_clause_lit(&self.shared, self.solver_mut())
+    }
+}
+
+struct MockFixedListener {
+    shared: MockShared,
+}
+
+impl FixedAssignmentListener for MockFixedListener {
+    fn notify_fixed_assignment(&mut self, lit: i32) {
+        mock_notify_fixed(&self.shared, lit);
+    }
+}
+
+/*------------------------------------------------------------------------*/
+// 'ReplayPropagator' ('class ReplayPropagator' in C++).  The
+// executor queues the trace indices between 'connect' and
+// 'disconnect'/'reset' as actions; each callback advances to the
+// next action of its own type, executing (with the full
+// 'execute_one') any intervening not-yet-executed calls exactly
+// as upstream 'c->execute(solver, extendmap)' does, and answers
+// from the matched call.  Upstream 'fatal(...)' mismatches are
+// panics here (deviation (b) in the header).
+
+#[derive(Clone, Copy)]
+struct ReplayCtx {
+    solver_opt: *mut Option<Solver>,
+    map_opt: *mut Option<ExtendMap>,
+    mob: *mut Mobical,
+    tracked: *mut Vec<Vec<i32>>,
+    current: *mut Vec<i32>,
+    prop: *mut PropExecState,
+    trace: *mut Vec<Call>,
+}
+
+struct ReplayInner {
+    actions: Vec<usize>,
+    current: usize,
+    ctx: Option<ReplayCtx>,
+}
+
+fn replay_exec_intervening(ctx: ReplayCtx, idx: usize, mut call: Call) {
+    unsafe {
+        (&mut *ctx.trace)[idx].executed = true;
+    }
+    let res = unsafe {
+        execute_one(
+            &mut call,
+            &mut *ctx.solver_opt,
+            &mut *ctx.map_opt,
+            &mut *ctx.mob,
+            &mut *ctx.tracked,
+            &mut *ctx.current,
+            &mut *ctx.prop,
+        )
+    };
+    unsafe {
+        (&mut *ctx.trace)[idx] = call;
+    }
+    if let Err(msg) = res {
+        panic!("replay propagator: intervening call failed: {}", msg);
+    }
+}
+
+struct ReplayPropagator {
+    inner: Rc<RefCell<ReplayInner>>,
+}
+
+impl ReplayPropagator {
+    fn next_matching(&self, target: CallType) -> Call {
+        loop {
+            enum Step {
+                Done(Call),
+                Skip,
+                Exec(usize, Call, ReplayCtx),
+            }
+            let step = {
+                let mut inner = self.inner.borrow_mut();
+                let ctx = inner.ctx.expect("replay propagator without execution context");
+                if inner.current >= inner.actions.len() {
+                    panic!(
+                        "out of actions {} in '{}'",
+                        inner.current,
+                        target.keyword()
+                    );
+                }
+                let idx = inner.actions[inner.current];
+                inner.current += 1;
+                let call = unsafe { (&*ctx.trace)[idx].clone() };
+                if call.typ == target {
+                    unsafe {
+                        (&mut *ctx.trace)[idx].executed = true;
+                    }
+                    Step::Done(call)
+                } else if call.executed {
+                    Step::Skip
+                } else {
+                    Step::Exec(idx, call, ctx)
+                }
+            };
+            match step {
+                Step::Done(c) => return c,
+                Step::Skip => continue,
+                Step::Exec(idx, call, ctx) => replay_exec_intervening(ctx, idx, call),
+            }
+        }
+    }
+}
+
+impl ExternalPropagator for ReplayPropagator {
+    fn notify_assignment(&mut self, lits: &[i32]) {
+        let c = self.next_matching(CallType::NotifyAssignment);
+        if c.arg != 0 {
+            debug_assert!(c.val == 0);
+            if lits.len() != 1 {
+                panic!("expected single assignment, not {}", lits.len());
+            }
+            if lits[0] != c.arg {
+                panic!("expected {} does not match assignment {}", c.arg, lits[0]);
+            }
+        } else if c.val as usize != lits.len() {
+            panic!("expected {} assignments, not {}", c.val, lits.len());
+        }
+    }
+
+    fn notify_new_decision_level(&mut self) {
+        let _ = self.next_matching(CallType::NotifyLevel);
+    }
+
+    fn notify_backtrack(&mut self, new_level: usize) {
+        let c = self.next_matching(CallType::NotifyBacktrack);
+        if new_level as i64 != c.val as i64 {
+            panic!("expected backtrack level {} does not match {}", c.val, new_level);
+        }
+    }
+
+    fn cb_check_found_model(&mut self, _model: &[i32]) -> bool {
+        let c = self.next_matching(CallType::CbCheckModel);
+        c.res != 0
+    }
+
+    fn cb_decide(&mut self) -> i32 {
+        self.next_matching(CallType::CbDecide).arg
+    }
+
+    fn cb_propagate(&mut self) -> i32 {
+        self.next_matching(CallType::CbPropagate).arg
+    }
+
+    fn cb_add_reason_clause_lit(&mut self, propagated_lit: i32) -> i32 {
+        let c = self.next_matching(CallType::CbAddReason);
+        if c.arg != propagated_lit {
+            panic!(
+                "expected argument '{}' does not match 'cb_add_reason_clause_lit {}'",
+                c.arg, propagated_lit
+            );
+        }
+        c.val
+    }
+
+    fn cb_has_external_clause(&mut self, is_forgettable: &mut bool) -> bool {
+        let c = self.next_matching(CallType::CbHasClause);
+        *is_forgettable = c.val != 0;
+        c.res != 0
+    }
+
+    fn cb_add_external_clause_lit(&mut self) -> i32 {
+        self.next_matching(CallType::CbAddClause).arg
+    }
+}
+
 fn execute_one(
     call: &mut Call,
     solver_opt: &mut Option<Solver>,
@@ -3206,6 +4272,7 @@ fn execute_one(
     mob: &mut Mobical,
     tracked: &mut Vec<Vec<i32>>,
     current: &mut Vec<i32>,
+    prop: &mut PropExecState,
 ) -> Result<(), String> {
     mob.note_call_executed(call.typ);
     call.executed = true;
@@ -3245,6 +4312,11 @@ fn execute_one(
             }
             *solver_opt = None;
             *map_opt = None;
+            // A propagator still connected at 'reset' is dropped
+            // with the solver; clear the per-execution handles
+            // (deviation (c) in the header comment).
+            prop.mock = None;
+            prop.replay = None;
             tracked.clear();
             current.clear();
             return Ok(());
@@ -3252,19 +4324,12 @@ fn execute_one(
         _ => {}
     }
 
-    // Unsupported (external propagator / memory / proof-trace / dump /
-    // traverse) calls: counted no-ops, see the header comment.
+    // Unsupported (memory / proof-trace / dump / traverse) calls:
+    // counted no-ops, see the header comment.  The propagator
+    // calls are handled in the main match below.
     if matches!(
         call.typ,
-        CallType::Connect | CallType::Disconnect | CallType::Observe
-            | CallType::UnObserve | CallType::ResetObserved | CallType::IsWitness
-            | CallType::Observed | CallType::IsDecision | CallType::ForceBacktrack
-            | CallType::ForceUnassign | CallType::Lemma | CallType::Decide
-            | CallType::Force | CallType::CbDecide | CallType::CbPropagate
-            | CallType::CbHasClause | CallType::CbAddClause | CallType::CbAddReason
-            | CallType::CbCheckModel | CallType::NotifyAssignment
-            | CallType::NotifyBacktrack
-            | CallType::NotifyLevel | CallType::MaxAlloc | CallType::LeakAlloc
+        CallType::MaxAlloc | CallType::LeakAlloc
             | CallType::Terminate | CallType::TraceProof | CallType::FlushProofTrace
             | CallType::CloseProofTrace | CallType::Dump | CallType::TraverseClauses
             | CallType::TraverseConstraint | CallType::TraverseWitnessesBackward
@@ -3281,10 +4346,16 @@ fn execute_one(
         }
         return Err(format!("'{}' without 'init'", call.keyword()));
     }
+    // Raw pointers for the replay propagator context (computed
+    // before the mutable borrows below are taken).
+    let solver_opt_ptr = solver_opt as *mut Option<Solver>;
+    let map_opt_ptr = map_opt as *mut Option<ExtendMap>;
     let solver = solver_opt.as_mut().unwrap();
     let map = map_opt.as_mut().unwrap();
     let state = solver.state();
     let ready = matches!(state, State::Configuring | State::Steady | State::Satisfied | State::Unsatisfied | State::Inconclusive);
+    let valid_or_solving = ready
+        || matches!(state, State::Adding | State::AddingConstraint | State::Solving);
     let valid_lit = |lit: i32| lit != 0 && lit != i32::MIN;
 
     match call.typ {
@@ -3629,6 +4700,281 @@ fn execute_one(
             }
             let mut other = Solver::new();
             solver.copy(&mut other);
+        }
+        CallType::Connect => {
+            if catching && !ready {
+                caught(mob, call);
+                return Ok(());
+            }
+            if solver.propagator_connected() || prop.mock.is_some() || prop.replay.is_some() {
+                if catching {
+                    caught(mob, call);
+                    return Ok(());
+                }
+                return Err("can not connect more than one propagator".to_string());
+            }
+            if mob.donot.mock_propagator {
+                let ctx = ReplayCtx {
+                    solver_opt: solver_opt_ptr,
+                    map_opt: map_opt_ptr,
+                    mob: mob as *mut Mobical,
+                    tracked: tracked as *mut Vec<Vec<i32>>,
+                    current: current as *mut Vec<i32>,
+                    prop: prop as *mut PropExecState,
+                    trace: std::ptr::null_mut(),
+                };
+                let inner = Rc::new(RefCell::new(ReplayInner { actions: Vec::new(), current: 0, ctx: Some(ctx) }));
+                solver.connect_external_propagator(Box::new(ReplayPropagator { inner: inner.clone() }));
+                prop.replay = Some(inner);
+            } else {
+                let shared: MockShared = Rc::new(RefCell::new(MockInner::new(mob.donot.catching)));
+                let solver_ptr = solver as *mut Solver;
+                solver.connect_external_propagator(Box::new(MockPropagator { shared: shared.clone(), solver: solver_ptr }));
+                solver.connect_fixed_listener(Box::new(MockFixedListener { shared: shared.clone() }));
+                mock_collect_prev_fixed(&shared, solver);
+                prop.mock = Some(shared);
+            }
+        }
+        CallType::Disconnect => {
+            if catching && !ready {
+                caught(mob, call);
+                return Ok(());
+            }
+            if mob.donot.mock_propagator {
+                if solver.propagator_connected() && prop.replay.is_some() {
+                    solver.disconnect_external_propagator();
+                    prop.replay = None;
+                } else if !catching {
+                    return Err("can not disconnect propagator without a connected propagator".to_string());
+                }
+            } else if solver.propagator_connected() && prop.mock.is_some() {
+                solver.disconnect_fixed_listener();
+                solver.disconnect_external_propagator();
+                prop.mock = None;
+            } else if !catching {
+                return Err("can not disconnect propagator without a connected propagator".to_string());
+            }
+        }
+        CallType::Observe => {
+            let lit = map_arg(mob, call, solver, map, true);
+            if !valid_lit(lit) || (catching && !valid_or_solving) {
+                if catching {
+                    caught(mob, call);
+                    return Ok(());
+                }
+                return Err("invalid literal for 'observe'".to_string());
+            }
+            if mob.donot.mock_propagator {
+                if catching && !solver.propagator_connected() {
+                    caught(mob, call);
+                    return Ok(());
+                }
+                solver.add_observed_var(lit);
+            } else if solver.propagator_connected() {
+                match prop.mock.clone() {
+                    Some(shared) => {
+                        mock_add_observed(&shared, solver, lit);
+                    }
+                    None => {
+                        if catching {
+                            caught(mob, call);
+                            return Ok(());
+                        }
+                        return Err("'observe' without mock propagator".to_string());
+                    }
+                }
+            } else if catching {
+                caught(mob, call);
+                return Ok(());
+            } else {
+                return Err("can not observe variables without a connected propagator".to_string());
+            }
+        }
+        CallType::UnObserve => {
+            let lit = map_arg(mob, call, solver, map, true);
+            if !valid_lit(lit) || (catching && !valid_or_solving) {
+                if catching {
+                    caught(mob, call);
+                    return Ok(());
+                }
+                return Err("invalid literal for 'unobserve'".to_string());
+            }
+            if mob.donot.mock_propagator {
+                if catching && !solver.propagator_connected() {
+                    caught(mob, call);
+                    return Ok(());
+                }
+                solver.remove_observed_var(lit);
+            } else if solver.propagator_connected() {
+                match prop.mock.clone() {
+                    Some(shared) => {
+                        mock_remove_observed(&shared, solver, lit);
+                    }
+                    None => {
+                        if catching {
+                            caught(mob, call);
+                            return Ok(());
+                        }
+                        return Err("'unobserve' without mock propagator".to_string());
+                    }
+                }
+            } else if catching {
+                caught(mob, call);
+                return Ok(());
+            } else {
+                return Err("can not unobserve variables without a connected propagator".to_string());
+            }
+        }
+        CallType::ResetObserved => {
+            if catching && !valid_or_solving {
+                caught(mob, call);
+                return Ok(());
+            }
+            if mob.donot.mock_propagator {
+                if catching && !solver.propagator_connected() {
+                    caught(mob, call);
+                    return Ok(());
+                }
+                solver.reset_observed_vars();
+            } else if solver.propagator_connected() {
+                match prop.mock.clone() {
+                    Some(shared) => {
+                        mock_reset_observed(&shared, solver);
+                    }
+                    None => {
+                        if catching {
+                            caught(mob, call);
+                            return Ok(());
+                        }
+                        return Err("'reset_observed' without mock propagator".to_string());
+                    }
+                }
+            } else if catching {
+                caught(mob, call);
+                return Ok(());
+            } else {
+                return Err("can not reset observed variables without a connected propagator".to_string());
+            }
+        }
+        CallType::IsWitness => {
+            let lit = map_arg(mob, call, solver, map, true);
+            if !valid_lit(lit) || (catching && !valid_or_solving) {
+                if catching {
+                    caught(mob, call);
+                    return Ok(());
+                }
+                return Err("invalid literal for 'is_witness'".to_string());
+            }
+            call.res = ext_is_witness(solver, lit) as i64;
+        }
+        CallType::Observed => {
+            let lit = map_arg(mob, call, solver, map, true);
+            if !valid_lit(lit) || (catching && !valid_or_solving) {
+                if catching {
+                    caught(mob, call);
+                    return Ok(());
+                }
+                return Err("invalid literal for 'observed'".to_string());
+            }
+            call.res = solver.observed(lit) as i64;
+        }
+        CallType::IsDecision => {
+            let lit = map_arg(mob, call, solver, map, true);
+            if !valid_lit(lit) || (catching && !valid_or_solving) {
+                if catching {
+                    caught(mob, call);
+                    return Ok(());
+                }
+                return Err("invalid literal for 'is_decision'".to_string());
+            }
+            call.res = solver.is_decision(lit) as i64;
+        }
+        CallType::ForceBacktrack => {
+            // 'arg' is a decision level (not a literal, unmapped).
+            let lvl = call.arg;
+            let allowed = state == State::Solving
+                && solver.propagator_connected()
+                && lvl >= 0
+                && lvl < solver_level(solver)
+                && solver_forced_backt_allowed(solver);
+            if allowed {
+                solver.force_backtrack(lvl);
+            } else if catching {
+                caught(mob, call);
+                return Ok(());
+            } else {
+                return Err("force_backtrack not allowed in this state".to_string());
+            }
+        }
+        CallType::ForceUnassign => {
+            let lit = map_arg(mob, call, solver, map, true);
+            let allowed = state == State::Solving
+                && valid_lit(lit)
+                && solver.propagator_connected()
+                && !solver_force_no_backtrack(solver)
+                && solver.observed(lit);
+            if allowed {
+                call.res = solver.force_unassign(lit) as i64;
+            } else if catching {
+                caught(mob, call);
+                return Ok(());
+            } else {
+                return Err("force_unassign not allowed in this state".to_string());
+            }
+        }
+        CallType::Lemma => {
+            if !mob.donot.mock_propagator && solver.propagator_connected() {
+                match prop.mock.clone() {
+                    Some(shared) => {
+                        let lit = map_arg(mob, call, solver, map, false);
+                        shared.borrow_mut().push_lemma_lit(lit, call.extra, call.val);
+                    }
+                    None => caught(mob, call),
+                }
+            } else {
+                caught(mob, call);
+            }
+        }
+        CallType::Decide => {
+            if !mob.donot.mock_propagator && solver.propagator_connected() {
+                match prop.mock.clone() {
+                    Some(shared) => {
+                        let lit = map_arg(mob, call, solver, map, false);
+                        shared.borrow_mut().push_decide_lit(lit, call.val);
+                    }
+                    None => caught(mob, call),
+                }
+            } else {
+                caught(mob, call);
+            }
+        }
+        CallType::Force => {
+            if !mob.donot.mock_propagator && solver.propagator_connected() {
+                match prop.mock.clone() {
+                    Some(shared) => {
+                        let lit = map_arg(mob, call, solver, map, false);
+                        shared.borrow_mut().push_force(lit, call.extra, call.val);
+                    }
+                    None => caught(mob, call),
+                }
+            } else {
+                caught(mob, call);
+            }
+        }
+        CallType::CbDecide | CallType::CbPropagate | CallType::CbHasClause
+        | CallType::CbAddClause | CallType::CbAddReason | CallType::CbCheckModel
+        | CallType::NotifyAssignment | CallType::NotifyBacktrack | CallType::NotifyLevel => {
+            // Replay actions: queued at 'connect' and consumed by
+            // the replay propagator during search.  Reached by the
+            // main loop only when unconsumed (deviation (f)).
+            if prop.replay.is_some() && solver.propagator_connected() {
+                // nothing to do here
+            } else if catching {
+                caught(mob, call);
+                return Ok(());
+            } else {
+                return Err(format!("'{}' without replay propagator", call.keyword()));
+            }
         }
         _ => {
             // Init/Reset/unsupported handled above.
@@ -6880,6 +8226,284 @@ mod tests {
     }
 
     #[test]
+    fn test_mobical_mock_propagator_propagates_lemma() {
+        // A PROPAGATING mock lemma (-1 2) must propagate 2 under
+        // the assumption 1, against the forced phase -2 (control:
+        // without the lemma, 2 stays false and 3 satisfies the
+        // clause).
+        let with_mock = "\
+0 init
+1 configure plain
+2 set lucky 0
+3 set walk 0
+4 add -1
+5 add 2
+6 add 3
+7 add 0
+8 connect
+9 observe 1
+10 observe 2
+11 observe 3
+12 lemma -1
+13 lemma 2
+14 lemma 0 1 0
+15 phase -2
+16 assume 1
+17 solve 10
+18 val 2 0
+19 disconnect
+20 reset
+";
+        let mut mob = quiet_mobical();
+        let mut trace = parse_trace_str(with_mock, &mut mob).unwrap();
+        assert_eq!(trace.execute(&mut mob), 0, "mock trace failed: {:?}", mob.failure_message);
+        let solve = trace.calls.iter().find(|c| c.typ == CallType::Solve).unwrap();
+        assert_eq!(solve.res, 10);
+        let val = trace.calls.iter().find(|c| c.typ == CallType::Val).unwrap();
+        assert_eq!(val.res, 2, "mock propagation of 2 did not happen");
+
+        // Fork mode: the propagator must be created inside the
+        // forked child execution (per-execution state).
+        let mut mob = quiet_mobical();
+        mob.summary = 1;
+        let mut trace = parse_trace_str(with_mock, &mut mob).unwrap();
+        assert_eq!(trace.fork_and_execute(&mut mob), 0, "forked mock trace failed: {:?}", mob.failure_message);
+        assert_eq!(mob.sat_count, 1);
+
+        let control = "\
+0 init
+1 configure plain
+2 set lucky 0
+3 set walk 0
+4 add -1
+5 add 2
+6 add 3
+7 add 0
+8 phase -2
+9 assume 1
+10 solve 10
+11 val 2 0
+12 reset
+";
+        let mut mob = quiet_mobical();
+        let mut trace = parse_trace_str(control, &mut mob).unwrap();
+        assert_eq!(trace.execute(&mut mob), 0, "control trace failed: {:?}", mob.failure_message);
+        let val = trace.calls.iter().find(|c| c.typ == CallType::Val).unwrap();
+        assert_eq!(val.res, -2, "control unexpectedly propagated 2");
+    }
+
+    #[test]
+    fn test_mobical_mock_propagator_eager_lemma_unsat() {
+        // An EAGER mock lemma (-1) is added as an external clause
+        // during search and makes the unit clause (1) unsatisfiable.
+        let with_mock = "\
+0 init
+1 configure plain
+2 set lucky 0
+3 set walk 0
+4 add 1
+5 add 0
+6 connect
+7 observe 1
+8 lemma -1
+9 lemma 0 3 0
+10 solve 20
+11 disconnect
+12 reset
+";
+        let mut mob = quiet_mobical();
+        let mut trace = parse_trace_str(with_mock, &mut mob).unwrap();
+        assert_eq!(trace.execute(&mut mob), 0, "mock trace failed: {:?}", mob.failure_message);
+        let solve = trace.calls.iter().find(|c| c.typ == CallType::Solve).unwrap();
+        assert_eq!(solve.res, 20, "eager mock lemma (-1) was not added");
+
+        let control = "\
+0 init
+1 configure plain
+2 set lucky 0
+3 set walk 0
+4 add 1
+5 add 0
+6 connect
+7 observe 1
+8 solve 10
+9 disconnect
+10 reset
+";
+        let mut mob = quiet_mobical();
+        let mut trace = parse_trace_str(control, &mut mob).unwrap();
+        assert_eq!(trace.execute(&mut mob), 0, "control trace failed: {:?}", mob.failure_message);
+        let solve = trace.calls.iter().find(|c| c.typ == CallType::Solve).unwrap();
+        assert_eq!(solve.res, 10);
+    }
+
+    /// Recording propagator for the replay round-trip test: the
+    /// rule "1 true propagates 2" with reason [-1, 2] (as the toy
+    /// propagator in 'solver.rs'), logging every callback as a
+    /// trace line.
+    struct ReplayRecorder {
+        events: Rc<RefCell<Vec<String>>>,
+        trail: Vec<Vec<i32>>,
+        reason_idx: usize,
+    }
+
+    impl ReplayRecorder {
+        fn value(&self, elit: i32) -> Option<bool> {
+            for level in &self.trail {
+                for &lit in level {
+                    if lit == elit {
+                        return Some(true);
+                    }
+                    if lit == -elit {
+                        return Some(false);
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    impl ExternalPropagator for ReplayRecorder {
+        fn notify_assignment(&mut self, lits: &[i32]) {
+            if lits.len() == 1 {
+                self.events.borrow_mut().push(format!("notify_assignment {}", lits[0]));
+            } else {
+                self.events.borrow_mut().push(format!("notify_assignment_batch {}", lits.len()));
+            }
+            self.trail.last_mut().unwrap().extend_from_slice(lits);
+        }
+        fn notify_new_decision_level(&mut self) {
+            self.events.borrow_mut().push(format!("notify_new_decision_level {}", self.trail.len()));
+            self.trail.push(Vec::new());
+        }
+        fn notify_backtrack(&mut self, new_level: usize) {
+            self.events.borrow_mut().push(format!("notify_backtrack {}", new_level));
+            while self.trail.len() > new_level + 1 {
+                self.trail.pop();
+            }
+        }
+        fn cb_check_found_model(&mut self, model: &[i32]) -> bool {
+            let res = !(model.contains(&1) && !model.contains(&2));
+            self.events.borrow_mut().push(format!("cb_check_found_model {}", res as i32));
+            res
+        }
+        fn cb_decide(&mut self) -> i32 {
+            self.events.borrow_mut().push("cb_decide 0".to_string());
+            0
+        }
+        fn cb_propagate(&mut self) -> i32 {
+            let lit = if self.value(1) == Some(true) && self.value(2) != Some(true) { 2 } else { 0 };
+            self.events.borrow_mut().push(format!("cb_propagate {}", lit));
+            lit
+        }
+        fn cb_add_reason_clause_lit(&mut self, propagated_lit: i32) -> i32 {
+            let reason = [-1, 2];
+            let lit = if self.reason_idx < reason.len() {
+                let lit = reason[self.reason_idx];
+                self.reason_idx += 1;
+                lit
+            } else {
+                self.reason_idx = 0;
+                0
+            };
+            self.events.borrow_mut().push(format!("cb_add_reason_clause_lit {} {}", propagated_lit, lit));
+            lit
+        }
+        fn cb_has_external_clause(&mut self, is_forgettable: &mut bool) -> bool {
+            self.events.borrow_mut().push("cb_has_external_clause 0 0".to_string());
+            *is_forgettable = false;
+            false
+        }
+        fn cb_add_external_clause_lit(&mut self) -> i32 {
+            self.events.borrow_mut().push("cb_add_external_clause_lit 0".to_string());
+            0
+        }
+    }
+
+    #[test]
+    fn test_mobical_replay_propagator_round_trip() {
+        // Round-trip: record the interactions of a propagator
+        // driving a plain solver run as trace lines, then replay
+        // them through 'ReplayPropagator' ('--replay' settings:
+        // do-not-mock-propagator, do-not-extend-map, do-not-catch)
+        // and require the same result and full consumption of the
+        // recorded actions.
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut solver = Solver::new();
+        assert!(solver.configure("plain"));
+        assert!(solver.set("lucky", 0));
+        assert!(solver.set("walk", 0));
+        for lit in [-1, 2, 3] {
+            solver.add(lit);
+        }
+        solver.add(0);
+        solver.connect_external_propagator(Box::new(ReplayRecorder {
+            events: events.clone(),
+            trail: vec![Vec::new()],
+            reason_idx: 0,
+        }));
+        solver.add_observed_var(1);
+        solver.add_observed_var(2);
+        solver.add_observed_var(3);
+        solver.phase(-2);
+        solver.assume(1);
+        assert_eq!(solver.solve(), 10);
+        assert_eq!(solver.val(2, true), 2);
+        // Disconnecting resets the observed variables, which
+        // backtracks and notifies once more; record that too, as
+        // an API-traced run would.
+        solver.disconnect_external_propagator();
+        let recorded = events.borrow().clone();
+        assert!(
+            recorded.iter().any(|e| e == "cb_propagate 2"),
+            "recording has no external propagation: {:?}",
+            recorded
+        );
+
+        let mut lines: Vec<String> = [
+            "init", "configure plain", "set lucky 0", "set walk 0",
+            "add -1", "add 2", "add 3", "add 0",
+            "connect", "observe 1", "observe 2", "observe 3",
+            "phase -2", "assume 1", "solve 10",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        lines.extend(recorded.iter().cloned());
+        lines.push("val 2 0".to_string());
+        lines.push("disconnect".to_string());
+        lines.push("reset".to_string());
+        let text = lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| format!("{} {}", i, l))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+
+        let mut mob = quiet_mobical();
+        mob.donot.mock_propagator = true;
+        mob.donot.extend_map = true;
+        mob.donot.catching = true;
+        let mut trace = parse_trace_str(&text, &mut mob).unwrap();
+        assert_eq!(trace.execute(&mut mob), 0, "replay trace failed: {:?}\n{}", mob.failure_message, text);
+        let solve = trace.calls.iter().find(|c| c.typ == CallType::Solve).unwrap();
+        assert_eq!(solve.res, 10);
+        let val = trace.calls.iter().find(|c| c.typ == CallType::Val).unwrap();
+        assert_eq!(val.res, 2, "replayed propagation of 2 did not happen");
+        for c in &trace.calls {
+            if matches!(
+                c.typ,
+                CallType::CbDecide | CallType::CbPropagate | CallType::CbHasClause
+                    | CallType::CbAddClause | CallType::CbAddReason | CallType::CbCheckModel
+                    | CallType::NotifyAssignment | CallType::NotifyBacktrack | CallType::NotifyLevel
+            ) {
+                assert!(c.executed, "replay action '{}' not consumed", c.to_line(true));
+            }
+        }
+    }
+
+    #[test]
     fn test_mode_valid() {
         let mut m = Mobical::new();
         m.mode_bits = Mode::Random as i32;
@@ -6896,7 +8520,7 @@ mod tests {
 impl TraceGen {
     fn generate_walk_off(&mut self) {
         // helper for tests: keep generated traces small/fast by also
-        // disabling propagator generation (no-op here anyway)
+        // disabling propagator generation
         self.generate_propagator = 0;
     }
 }
