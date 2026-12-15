@@ -154,9 +154,9 @@ impl Internal {
         }
         assert!(unsafe { (*reason).size } == 2);
         self.mini_chain.push(unsafe { (*reason).id });
-        let literals = unsafe { (*reason).literals.clone() };
-        let mut other = literals[0];
-        other = if other == from { -literals[1] } else { -other };
+        let (l0, l1) = unsafe { ((&(*reason).literals)[0], (&(*reason).literals)[1]) };
+        let mut other = l0;
+        other = if other == from { -l1 } else { -other };
         if self.flags(other).seen {
             return;
         }
@@ -179,9 +179,9 @@ impl Internal {
         while !reason.is_null() {
             result.push(reason);
             assert!(unsafe { (*reason).size } == 2);
-            let literals = unsafe { (*reason).literals.clone() };
-            let mut other = literals[0];
-            other = if other == from { -literals[1] } else { -other };
+            let (l0, l1) = unsafe { ((&(*reason).literals)[0], (&(*reason).literals)[1]) };
+            let mut other = l0;
+            other = if other == from { -l1 } else { -other };
             if self.flags(other).seen {
                 break;
             }
@@ -201,14 +201,20 @@ impl Internal {
         }
         assert!(self.lrat_chain.is_empty());
         assert!(self.mini_chain.is_empty());
-        for &lit in scc.clone().iter() {
+        // Index loops: the body pushes to `analyzed`/`lrat_chain`/
+        // `mini_chain` on `self`, never to `scc` or (during the rev
+        // loop) to `mini_chain` itself.
+        let scc_len = scc.len();
+        for si in 0..scc_len {
+            let lit = scc[si];
             if self.flags(lit).seen {
                 return;
             }
             self.flags_mut(lit).seen = true;
             self.analyzed.push(lit);
             self.decompose_analyze_binary_chain(dfs, lit);
-            for &p in self.mini_chain.clone().iter().rev() {
+            for mi in (0..self.mini_chain.len()).rev() {
+                let p = self.mini_chain[mi];
                 self.lrat_chain.push(p);
             }
             self.mini_chain.clear();
@@ -224,7 +230,11 @@ impl Internal {
         assert!(self.lrat_chain.is_empty());
         assert!(self.sign_marked.is_empty());
         // build chain for each replaced literal
-        for &lit in self.clause.clone().iter() {
+        // Index loop over `self.clause`: the body pushes only to
+        // `sign_marked`/`lrat_chain`/`mini_chain`/`analyzed`.
+        let clause_len = self.clause.len();
+        for cli in 0..clause_len {
+            let lit = self.clause[cli];
             let mut other = lit;
             if self.val(other) > 0 {
                 if self.marked_decomposed(other) {
@@ -236,14 +246,21 @@ impl Internal {
                 continue;
             }
             assert!(self.mini_chain.is_empty());
-            for &p in dfs_chains[self.vlit(other)].clone().iter() {
+            // Capture the chain (index + length) *before* the loop:
+            // `other` advances along the chain inside the body, so
+            // re-deriving `vlit(other)` per iteration would switch
+            // chains. The chain Vec itself is never mutated here.
+            let chain_idx = self.vlit(other);
+            let chain_len = dfs_chains[chain_idx].len();
+            for chi in 0..chain_len {
+                let p = dfs_chains[chain_idx][chi];
                 if self.marked_decomposed(other) {
                     continue;
                 }
                 self.mark_decomposed(other);
-                let literals = unsafe { (*p).literals.clone() };
-                let mut implied = literals[0];
-                implied = if implied == other { -literals[1] } else { -implied };
+                let (l0, l1) = unsafe { ((&(*p).literals)[0], (&(*p).literals)[1]) };
+                let mut implied = l0;
+                implied = if implied == other { -l1 } else { -implied };
                 crate::LOG!("ADDED {} -> {} ({})", implied, other, unsafe { (*p).id });
                 other = implied;
                 self.mini_chain.push(unsafe { (*p).id });
@@ -259,11 +276,13 @@ impl Internal {
                 break;
             }
             if invert {
-                for &p in self.mini_chain.clone().iter().rev() {
+                for mi in (0..self.mini_chain.len()).rev() {
+                    let p = self.mini_chain[mi];
                     self.lrat_chain.push(p);
                 }
             } else {
-                for &p in self.mini_chain.clone().iter() {
+                for mi in 0..self.mini_chain.len() {
+                    let p = self.mini_chain[mi];
                     self.lrat_chain.push(p);
                 }
             }
@@ -276,7 +295,9 @@ impl Internal {
 
     pub fn clear_sign_marked_literals(&mut self) {
         crate::LOG!("clearing {} marked literals", self.sign_marked.len());
-        for &lit in self.sign_marked.clone().iter() {
+        let marked_len = self.sign_marked.len();
+        for mi in 0..marked_len {
+            let lit = self.sign_marked[mi];
             // assert (marked_signed (lit));  violated on purpose in factor
             self.unmark_decomposed(lit);
         }
@@ -352,9 +373,12 @@ impl Internal {
 
                     // Go over all implied literals, thus need to iterate over all
                     // binary watched clauses with the negation of 'parent'.
+                    // Both uses below are snapshot-length index loops
+                    // over `watches(-parent)` (re-fetching each Watch):
+                    // the post-fix scan only reads `dfs`/`active`, and
+                    // the pre-fix scan pushes only to `decomp.work`;
+                    // neither mutates the watch list.
                     //
-                    let ws = self.watches(-parent).clone();
-
                     // Two cases: Either the node has never been visited before, i.e.,
                     // it's depth first search index is zero, then perform the
                     // 'pre-fix' work before visiting it's children.  Otherwise all
@@ -372,7 +396,9 @@ impl Internal {
                         //
                         let mut new_min = unsafe { dfs_min(dfs, parent_idx) };
 
-                        for w in ws.iter() {
+                        let ws_len = self.watches(-parent).len();
+                        for wi in 0..ws_len {
+                            let w = self.watches(-parent)[wi];
                             if !w.binary() {
                                 continue;
                             }
@@ -429,8 +455,9 @@ impl Internal {
                                     to_justify.push(first);
                                 }
                                 while let Some(next) = to_justify.pop() {
-                                    let next_ws = self.watches(-next).clone();
-                                    for w in next_ws.iter() {
+                                    let next_ws_len = self.watches(-next).len();
+                                    for wi in 0..next_ws_len {
+                                        let w = self.watches(-next)[wi];
                                         if !w.binary() {
                                             continue;
                                         }
@@ -468,7 +495,8 @@ impl Internal {
                                         self.flags_mut(-parent).seen = true;
                                         self.analyzed.push(-parent);
                                         self.decompose_analyze_binary_chain(dfs, parent);
-                                        for &p in self.mini_chain.clone().iter() {
+                                        for mi in 0..self.mini_chain.len() {
+                                            let p = self.mini_chain[mi];
                                             self.lrat_chain.push(p);
                                         }
                                         self.mini_chain.clear();
@@ -552,7 +580,9 @@ impl Internal {
                         // Now traverse all the children in the binary implication
                         // graph but keep 'parent' on the stack for 'post-fix' work.
                         //
-                        for w in ws.iter() {
+                        let ws_len = self.watches(-parent).len();
+                        for wi in 0..ws_len {
+                            let w = self.watches(-parent)[wi];
                             if !w.binary() {
                                 continue;
                             }
@@ -635,14 +665,12 @@ impl Internal {
                 // the clause database.
                 if self.proof != 0 {
                     let proof = self.proof as *mut crate::proof::Proof;
-                    let clause = self.clause.clone();
-                    let chain = self.lrat_chain.clone();
                     unsafe {
                         (*proof).add_derived_clause_literals(
                             self.clause_id + 1,
                             false,
-                            &clause,
-                            &chain,
+                            &self.clause,
+                            &self.lrat_chain,
                         );
                     }
                 }
@@ -658,11 +686,9 @@ impl Internal {
                 id1 = self.clause_id;
                 if self.proof != 0 {
                     let proof = self.proof as *mut crate::proof::Proof;
-                    let clause = self.clause.clone();
-                    let chain = self.lrat_chain.clone();
                     unsafe {
-                        (*proof).add_derived_clause_literals(id1, false, &clause, &chain);
-                        (*proof).weaken_minus(id1, &clause);
+                        (*proof).add_derived_clause_literals(id1, false, &self.clause, &self.lrat_chain);
+                        (*proof).weaken_minus(id1, &self.clause);
                     }
                 }
                 if self.external != 0 {
@@ -691,14 +717,12 @@ impl Internal {
                 // a real watched gate clause.
                 if self.proof != 0 {
                     let proof = self.proof as *mut crate::proof::Proof;
-                    let clause = self.clause.clone();
-                    let chain = self.lrat_chain.clone();
                     unsafe {
                         (*proof).add_derived_clause_literals(
                             self.clause_id + 1,
                             false,
-                            &clause,
-                            &chain,
+                            &self.clause,
+                            &self.lrat_chain,
                         );
                     }
                 }
@@ -714,11 +738,9 @@ impl Internal {
                 id2 = self.clause_id;
                 if self.proof != 0 {
                     let proof = self.proof as *mut crate::proof::Proof;
-                    let clause = self.clause.clone();
-                    let chain = self.lrat_chain.clone();
                     unsafe {
-                        (*proof).add_derived_clause_literals(id2, false, &clause, &chain);
-                        (*proof).weaken_minus(id2, &clause);
+                        (*proof).add_derived_clause_literals(id2, false, &self.clause, &self.lrat_chain);
+                        (*proof).weaken_minus(id2, &self.clause);
                     }
                 }
                 if self.external != 0 {
@@ -888,10 +910,8 @@ impl Internal {
                     let id = self.clause_id;
                     let redundant = unsafe { (*c).redundant };
                     let proof = self.proof as *mut crate::proof::Proof;
-                    let clause = self.clause.clone();
-                    let chain = self.lrat_chain.clone();
                     unsafe {
-                        (*proof).add_derived_clause_literals(id, redundant, &clause, &chain);
+                        (*proof).add_derived_clause_literals(id, redundant, &self.clause, &self.lrat_chain);
                         (*proof).delete_clause_ptr(c);
                     }
                     unsafe { (*c).id = id };
@@ -957,16 +977,14 @@ impl Internal {
                 self.clause.push(other);
                 self.clause.push(-idx);
                 let proof = self.proof as *mut crate::proof::Proof;
-                let clause = self.clause.clone();
-                unsafe { (*proof).delete_clause(id1, false, &clause) };
+                unsafe { (*proof).delete_clause(id1, false, &self.clause) };
                 self.clause.clear();
 
                 self.clause.push(idx);
                 self.clause.push(-other);
                 let id2 = decompose_ids[self.vlit(idx)];
                 let proof = self.proof as *mut crate::proof::Proof;
-                let clause = self.clause.clone();
-                unsafe { (*proof).delete_clause(id2, false, &clause) };
+                unsafe { (*proof).delete_clause(id2, false, &self.clause) };
                 self.clause.clear();
             }
         }
@@ -980,7 +998,9 @@ impl Internal {
                 "now marking {} postponed garbage clauses",
                 postponed_garbage.len()
             );
-            for &c in postponed_garbage.clone().iter() {
+            let postponed_len = postponed_garbage.len();
+            for pi in 0..postponed_len {
+                let c = postponed_garbage[pi];
                 self.mark_garbage(c);
             }
         }

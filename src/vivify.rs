@@ -120,8 +120,16 @@ fn set_vivifier_mode(vivifier: &mut Vivifier, tier: VivifyMode) {
 }
 
 /// Literals of a clause, bounded by its `size` field (private helper).
-fn clause_lits(c: *mut Clause) -> Vec<i32> {
-    unsafe { (&(*c).literals)[..(*c).size as usize].to_vec() }
+/// Snapshot slice instead of a `to_vec()` copy: `size` is authoritative
+/// (`shrink_clause` truncates `literals` and sets `size` together), and
+/// the callers below only read the literals while holding `&mut self`;
+/// none of them assign to or push onto this clause's `literals` Vec
+/// while the slice is live (the strengthen path builds `kept` in a
+/// separate Vec and assigns it only after its scan loop has ended).
+fn clause_lits<'a>(c: *mut Clause) -> &'a [i32] {
+    unsafe {
+        std::slice::from_raw_parts((*c).literals.as_ptr(), (*c).size as usize)
+    }
 }
 
 /// Lexicographic comparison of two clauses ('vivify_flush_smaller').
@@ -151,7 +159,7 @@ fn vivify_create_ref(internal: &Internal, c: *mut Clause) -> VivifyRef {
     for i in 0..std::cmp::min(2, lits.len()) {
         let mut best: i32 = 0;
         let mut best_count: u64 = 0;
-        for &lit in &lits {
+        for &lit in lits {
             if best_lits[..i].contains(&lit) {
                 continue;
             }
@@ -193,7 +201,7 @@ impl Internal {
 
     /// ('mark2 (Clause *)' in legacy/src/clause.cpp)
     fn vivify_mark2_clause(&mut self, c: *mut Clause) {
-        for lit in clause_lits(c) {
+        for &lit in clause_lits(c) {
             self.vivify_mark2_lit(lit);
         }
     }
@@ -201,7 +209,7 @@ impl Internal {
     /// ('unmark (Clause *)' in legacy/src/clause.cpp): signed unmarking,
     /// which also clears the 'mark2' bits.
     fn vivify_unmark_clause(&mut self, c: *mut Clause) {
-        for lit in clause_lits(c) {
+        for &lit in clause_lits(c) {
             self.unmark_lit(lit);
         }
     }
@@ -243,10 +251,14 @@ impl Internal {
         self.stats.strengthened += 1;
         assert!(unsafe { (*c).size } > 2);
         crate::LOG!(c, "removing {} and units in", lit);
+        // `old_lits` is a borrowed slice: the scan only reads it and
+        // `fixed()` does not mutate this clause; `kept` (assigned into
+        // the clause below) and the proof `clause` copy are separate
+        // Vecs built during the scan, so no owned snapshot is needed.
         let old_lits = clause_lits(c);
         let mut clause: Vec<i32> = Vec::with_capacity(old_lits.len());
         let mut kept: Vec<i32> = Vec::with_capacity(old_lits.len());
-        for &other in &old_lits {
+        for &other in old_lits {
             clause.push(other);
             if other == lit {
                 continue;
@@ -264,8 +276,7 @@ impl Internal {
         if self.proof != 0 {
             crate::LOG!("strengthening clause with chain");
             let proof = self.proof as *mut crate::proof::Proof;
-            let chain = self.lrat_chain.clone();
-            unsafe { (*proof).otfs_strengthen_clause(c, &clause, &chain) };
+            unsafe { (*proof).otfs_strengthen_clause(c, &clause, &self.lrat_chain) };
         }
         if !unsafe { (*c).redundant } {
             self.mark_removed(lit);
@@ -284,7 +295,7 @@ impl Internal {
         let mut res = 0;
         self.stats.clause_recompute_glue += 1;
         let stamp = self.stats.clause_recompute_glue;
-        for lit in clause_lits(c) {
+        for &lit in clause_lits(c) {
             let level = self.var(lit).level;
             if self.gtab[level as usize] == stamp {
                 continue;
@@ -426,7 +437,7 @@ impl Internal {
             return; // not decision level 0
         }
         assert!(self.lrat_chain.is_empty());
-        for reason_lit in clause_lits(reason) {
+        for &reason_lit in clause_lits(reason) {
             if lit == reason_lit {
                 continue;
             }
@@ -885,7 +896,7 @@ impl Internal {
                 *subsumes = start != reason
                     && unsafe { (*reason).size } <= unsafe { (*start).size };
                 crate::LOG!(reason, "resolving on {} with", uip);
-                for other in clause_lits(reason) {
+                for &other in clause_lits(reason) {
                     let v_level = self.var(other).level;
                     if !self.vivify_marked2_lit(other) && v_level != 0 {
                         crate::LOG!("not subsuming due to lit {}", other);
@@ -1004,7 +1015,7 @@ impl Internal {
                 let id = unsafe { (*reason).id };
                 self.lrat_chain.push(id);
             }
-            for lit in clause_lits(reason) {
+            for &lit in clause_lits(reason) {
                 let v_level = self.var(lit).level;
                 assert!(self.val(lit) < 0);
                 if v_level == 0 {
@@ -1204,7 +1215,7 @@ impl Internal {
             } else {
                 stack.push((lit, reason, true));
             }
-            for other in clause_lits(reason) {
+            for &other in clause_lits(reason) {
                 if other == lit {
                     continue;
                 }
@@ -1250,7 +1261,7 @@ impl Internal {
         sorted.clear();
         let mut found_units = false;
 
-        for lit in clause_lits(c) {
+        for &lit in clause_lits(c) {
             let tmp = self.fixed(lit);
             if tmp > 0 {
                 crate::LOG!(c, "satisfied by propagated unit {}", lit);
@@ -1279,7 +1290,7 @@ impl Internal {
 
         if self.level != 0 {
             let mut forced: i32 = 0;
-            for lit in clause_lits(c) {
+            for &lit in clause_lits(c) {
                 let tmp = self.val(lit);
                 if tmp < 0 {
                     continue;
@@ -1298,8 +1309,11 @@ impl Internal {
 
             if self.level != 0 {
                 let mut l: i32 = 1;
-                let sorted_snapshot = sorted.clone();
-                for lit in sorted_snapshot {
+                // Index loop over `sorted`: the body calls `backtrack`
+                // but never mutates this local Vec.
+                let sorted_len = sorted.len();
+                for si in 0..sorted_len {
+                    let lit = sorted[si];
                     assert!(self.fixed(lit) == 0);
                     let decision = self.control[l as usize].decision;
                     if -lit == decision {
@@ -1330,8 +1344,11 @@ impl Internal {
 
         let mut subsume: i32 = 0;
 
-        let sorted_snapshot = sorted.clone();
-        for lit in sorted_snapshot {
+        // Index loop over `sorted`: `vivify_assume`/`vivify_propagate`
+        // never mutate this local Vec.
+        let sorted_len = sorted.len();
+        for si in 0..sorted_len {
+            let lit = sorted[si];
             if subsume != 0 {
                 break;
             }
@@ -1541,8 +1558,11 @@ impl Internal {
         let mut prioritized_tier1: usize = 0;
         let mut prioritized_tier2: usize = 0;
         let mut prioritized_tier3: usize = 0;
-        let clauses = self.clauses.clone();
-        for &c in clauses.iter() {
+        // Snapshot-length index loop: the body pushes onto the
+        // vivifier schedules and `noccs`, never onto `self.clauses`.
+        let clauses_len = self.clauses.len();
+        for ci in 0..clauses_len {
+            let c = self.clauses[ci];
             *ticks += 1;
             if unsafe { (*c).size } == 2 {
                 continue;
@@ -1553,7 +1573,7 @@ impl Internal {
             let size = unsafe { (*c).size };
             let shift = 12 - size;
             let score: i64 = if shift < 1 { 1 } else { 1i64 << shift };
-            for lit in clause_lits(c) {
+            for &lit in clause_lits(c) {
                 *self.noccs(lit) += score;
             }
             crate::LOG!(c, "putting clause in candidates");
@@ -1610,8 +1630,11 @@ impl Internal {
             self.clear_watches();
             for sched in vivifier.schedules.iter_mut() {
                 *ticks += 1 + self.cache_lines_of(sched.len(), std::mem::size_of::<*mut Clause>());
-                let sched_snapshot = sched.clone();
-                for &c in sched_snapshot.iter() {
+                // Index loop: sorting mutates each clause's own
+                // literals, never the schedule Vec being iterated.
+                let sched_len = sched.len();
+                for si in 0..sched_len {
+                    let c = sched[si];
                     unsafe {
                         (*c).literals.sort_by(|&a, &b| self.vivify_cmp_more_noccs(a, b));
                     }
@@ -1660,9 +1683,12 @@ impl Internal {
         if vivifier.tier != VivifyMode::Irredundant
             || self.stats.clauses_now_irr / 10 < self.stats.clauses_now_red
         {
-            let schedule_snapshot = vivifier.schedules[sched_idx].clone();
-            let mut refs: Vec<VivifyRef> = Vec::with_capacity(schedule_snapshot.len());
-            for &c in schedule_snapshot.iter() {
+            // Snapshot-length index loop: `vivify_create_ref` only
+            // reads the clause and `noccs_of`, never this schedule.
+            let schedule_len = vivifier.schedules[sched_idx].len();
+            let mut refs: Vec<VivifyRef> = Vec::with_capacity(schedule_len);
+            for si in 0..schedule_len {
+                let c = vivifier.schedules[sched_idx][si];
                 refs.push(vivify_create_ref(self, c));
             }
             let radixlim = self.opts.radixsortlim.max(0) as usize;

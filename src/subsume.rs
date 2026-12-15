@@ -66,6 +66,15 @@ pub struct ClauseSize {
     pub clause: *mut Clause,
 }
 
+/// Literals of a clause, bounded by its authoritative `size` field
+/// (`shrink_clause` truncates `literals` and sets `size` together).
+/// Borrowed snapshot slice instead of cloning the `Vec`: the scan
+/// loops below only read these literals while holding `&mut self`
+/// (strengthening/subsuming the candidate happens after the scan).
+fn clause_lits<'a>(c: *mut Clause) -> &'a [i32] {
+    unsafe { std::slice::from_raw_parts((*c).literals.as_ptr(), (*c).size as usize) }
+}
+
 impl Internal {
     /*------------------------------------------------------------------------*/
 
@@ -216,8 +225,7 @@ impl Internal {
         if self.proof != 0 {
             crate::LOG!("strengthening clause with chain");
             let proof = self.proof as *mut crate::proof::Proof;
-            let chain = self.lrat_chain.clone();
-            unsafe { (*proof).strengthen_clause(c, lit, &chain) };
+            unsafe { (*proof).strengthen_clause(c, lit, &self.lrat_chain) };
         }
         if !unsafe { (*c).redundant } {
             self.mark_removed(lit);
@@ -258,9 +266,13 @@ impl Internal {
         let mut d: *mut Clause = std::ptr::null_mut();
         let mut flipped: i32 = 0;
 
-        let literals = unsafe { (*c).literals.clone() };
+        // Bounded slice snapshot: during the scan `subsume_check`
+        // rotates the *subsuming* clause (never `c`, asserted unequal
+        // there) and the binary path only rewrites the dummy clause;
+        // `c` itself is strengthened/subsumed after the loop.
+        let literals = clause_lits(c);
 
-        for &lit in &literals {
+        for &lit in literals {
             // Only clauses which have a variable which has recently been added are
             // checked for being subsumed.  The idea is that all these newly added
             // clauses are candidates for subsuming the clause.  Then we also only
@@ -287,9 +299,13 @@ impl Internal {
                 // literal which can be removed in 'c', otherwise to 'INT_MIN' which
                 // is a non-valid literal.
 
-                let bins = self.bins(sign * lit).clone();
-
-                for bin in bins.iter() {
+                // Snapshot-length index loop, re-fetching the element
+                // each iteration: the body only rewrites the dummy
+                // clause and reads marks; it never pushes to this
+                // `bins` list (pushes elsewhere cannot reallocate it).
+                let bins_len = self.bins(sign * lit).len();
+                for bi in 0..bins_len {
+                    let bin = self.bins(sign * lit)[bi];
                     let other = bin.lit;
                     let tmp = self.marked_lit(other);
                     if tmp == 0 {
@@ -338,9 +354,12 @@ impl Internal {
                 // as above for communicating 'subsumption' or 'strengthening' to the
                 // code after the loop is used.
                 //
-                let os = self.occs(sign * lit).clone();
-
-                for &e in os.iter() {
+                // Snapshot-length index loop: `subsume_check` rotates
+                // the candidate subsuming clause's literals in place
+                // but never pushes to this `occs` list.
+                let occs_len = self.occs(sign * lit).len();
+                for oi in 0..occs_len {
+                    let e = self.occs(sign * lit)[oi];
                     if unsafe { (*e).garbage } {
                         continue; // defensive: not needed
                     }
@@ -487,8 +506,11 @@ impl Internal {
         //
         let mut left_over_from_last_subsumption_round: i64 = 0;
 
-        let clauses = self.clauses.clone();
-        for c in clauses {
+        // Snapshot-length index loop: the body only reads clauses,
+        // increments `noccs` and pushes to the local schedule.
+        let clauses_len = self.clauses.len();
+        for ci in 0..clauses_len {
+            let c = self.clauses[ci];
             if self.terminated_asynchronously() {
                 break;
             }
@@ -504,8 +526,10 @@ impl Internal {
 
             let mut fixed = false;
             let mut subsume = 0;
-            let literals = unsafe { (*c).literals.clone() };
-            for &lit in &literals {
+            // Bounded slice snapshot, reused for the `noccs` pass
+            // below: both passes only read `val`/`flags`.
+            let literals = clause_lits(c);
+            for &lit in literals {
                 if self.val(lit) != 0 {
                     fixed = true;
                 } else if self.flags(lit).subsume {
@@ -538,7 +562,7 @@ impl Internal {
                 size: unsafe { (*c).size } as usize,
                 clause: c,
             });
-            for &lit in &literals {
+            for &lit in literals {
                 *self.noccs(lit) += 1;
             }
         }
@@ -630,9 +654,13 @@ impl Internal {
             let mut subsume = true;
             let binary = unsafe { (*c).size } == 2 && !unsafe { (*c).redundant };
 
-            let literals = unsafe { (*c).literals.clone() };
+            // Bounded slice snapshot for the min-occ scan only: the
+            // clause's literals are sorted (in place, below) strictly
+            // after this loop, and the scan itself only reads
+            // flags/`bins`/`occs` lengths and `noccs_of`.
+            let literals = clause_lits(c);
 
-            for &lit in &literals {
+            for &lit in literals {
                 if !self.flags(lit).subsume {
                     subsume = false;
                 }

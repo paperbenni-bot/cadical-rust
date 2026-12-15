@@ -5,6 +5,14 @@ use crate::elim::Eliminator;
 use crate::internal::Internal;
 use std::cmp::Ordering;
 
+/// Literals of a clause, bounded by its authoritative `size` field
+/// (`shrink_clause` truncates `literals` and sets `size` together).
+/// Borrowed snapshot slice instead of cloning the `Vec`.
+#[inline]
+fn clause_lits<'a>(c: *mut Clause) -> &'a [i32] {
+    unsafe { std::slice::from_raw_parts((*c).literals.as_ptr(), (*c).size as usize) }
+}
+
 impl Internal {
     /*------------------------------------------------------------------------*/
 
@@ -77,11 +85,14 @@ impl Internal {
         assert!(!self.unsat);
         assert!(self.active(pivot));
 
-        let ps: Vec<*mut Clause> = self.occs(pivot).clone();
-        let ns: Vec<*mut Clause> = self.occs(-pivot).clone();
+        // Snapshot-length index loops (re-fetching each element):
+        // resolvents never contain the pivot, so resolving pushes
+        // only to occurrence lists of other literals.
+        let ps_len = self.occs(pivot).len();
+        let ns_len = self.occs(-pivot).len();
 
-        let pos = ps.len() as i64;
-        let neg = ns.len() as i64;
+        let pos = ps_len as i64;
+        let neg = ns_len as i64;
 
         let mut bound = self.opts.fastelimbound as i64;
 
@@ -116,7 +127,8 @@ impl Internal {
 
         let mut resolvents: i64 = 0; // Non-tautological resolvents.
 
-        for &c in ps.iter() {
+        for pi in 0..ps_len {
+            let c = self.occs(pivot)[pi];
             if self.terminated_asynchronously() {
                 return false;
             }
@@ -124,7 +136,8 @@ impl Internal {
             if unsafe { (*c).garbage } {
                 continue;
             }
-            for &d in ns.iter() {
+            for di in 0..ns_len {
+                let d = self.occs(-pivot)[di];
                 assert!(!unsafe { (*d).redundant });
                 if unsafe { (*d).garbage } {
                     continue;
@@ -187,19 +200,21 @@ impl Internal {
         assert!(self.val(pivot) == 0);
         assert!(!self.flags(pivot).eliminated());
 
-        let ps: Vec<*mut Clause> = self.occs(pivot).clone();
-        let ns: Vec<*mut Clause> = self.occs(-pivot).clone();
+        let ps_len = self.occs(pivot).len();
+        let ns_len = self.occs(-pivot).len();
 
         let mut resolvents: i64 = 0;
 
-        for &c in ps.iter() {
+        for pi in 0..ps_len {
+            let c = self.occs(pivot)[pi];
             if self.unsat {
                 break;
             }
             if unsafe { (*c).garbage } {
                 continue;
             }
-            for &d in ns.iter() {
+            for di in 0..ns_len {
+                let d = self.occs(-pivot)[di];
                 if self.unsat {
                     break;
                 }
@@ -236,8 +251,7 @@ impl Internal {
         let res = self.new_clause(false, 0);
         if self.proof != 0 {
             let proof = self.proof as *mut crate::proof::Proof;
-            let chain = self.lrat_chain.clone();
-            unsafe { (*proof).add_derived_clause_clause(res, &chain) };
+            unsafe { (*proof).add_derived_clause_clause(res, &self.lrat_chain) };
         }
         assert!(!self.watching());
         res
@@ -276,13 +290,14 @@ impl Internal {
     // port does not provide it yet.
 
     fn elimfast_mark_redundant_clauses_with_eliminated_variables_as_garbage(&mut self) {
-        let clauses = self.clauses.clone();
-        for &c in clauses.iter() {
+        let clauses_len = self.clauses.len();
+        for ci in 0..clauses_len {
+            let c = self.clauses[ci];
             if unsafe { (*c).garbage } || !unsafe { (*c).redundant } {
                 continue;
             }
             let mut clean = true;
-            for &lit in unsafe { (*c).literals.clone() }.iter() {
+            for &lit in clause_lits(c) {
                 let f = self.flags(lit);
                 if f.eliminated() {
                     clean = false;
@@ -463,9 +478,14 @@ impl Internal {
         // time mark satisfied clauses and update 'elim' flags of variables in
         // clauses with root level assigned literals (both false and true).
 
-        let clauses = self.clauses.clone();
+        // Snapshot length captured once and reused for the connect
+        // pass below, exactly as the former single clone was: neither
+        // pass adds clauses (`mark_garbage`/`mark_elim`/`noccs` and
+        // occurrence-list pushes only).
+        let clauses_len = self.clauses.len();
 
-        for &c in clauses.iter() {
+        for ci in 0..clauses_len {
+            let c = self.clauses[ci];
             if self.terminated_asynchronously() {
                 break;
             }
@@ -474,7 +494,8 @@ impl Internal {
             }
             let mut satisfied = false;
             let mut falsified = false;
-            for &lit in unsafe { (*c).literals.clone() }.iter() {
+            let lits = clause_lits(c);
+            for &lit in lits {
                 let tmp = self.val(lit);
                 if tmp > 0 {
                     satisfied = true;
@@ -487,7 +508,7 @@ impl Internal {
             if satisfied {
                 self.mark_garbage(c); // forces more precise counts
             } else {
-                for &lit in unsafe { (*c).literals.clone() }.iter() {
+                for &lit in lits {
                     if !self.active(lit) {
                         continue;
                     }
@@ -540,12 +561,13 @@ impl Internal {
 
         // Connect irredundant clauses.
 
-        for &c in clauses.iter() {
+        for ci in 0..clauses_len {
+            let c = self.clauses[ci];
             if self.terminated_asynchronously() {
                 break;
             }
             if !unsafe { (*c).garbage } && !unsafe { (*c).redundant } {
-                for &lit in unsafe { (*c).literals.clone() }.iter() {
+                for &lit in clause_lits(c) {
                     if self.active(lit) {
                         self.occs(lit).push(c);
                     }

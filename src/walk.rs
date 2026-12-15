@@ -61,6 +61,14 @@ pub struct TaggedBinary {
     pub d: *mut Clause,
 }
 
+/// Literals of a clause, bounded by its authoritative `size` field
+/// (`shrink_clause` truncates `literals` and sets `size` together).
+/// Borrowed snapshot slice instead of cloning the `Vec`.
+#[inline]
+fn clause_lits<'a>(c: *mut Clause) -> &'a [i32] {
+    unsafe { std::slice::from_raw_parts((*c).literals.as_ptr(), (*c).size as usize) }
+}
+
 fn u2i(code: u32) -> i32 {
     // Inverse of `Internal::vlit`: positive literals get even codes,
     // negative literals odd codes.
@@ -117,20 +125,20 @@ impl ClauseOrBinary {
     pub fn from_clause_internal(internal: &Internal, c: *mut Clause) -> Self {
         if unsafe { (*c).size } == 2 {
             let limit: usize = 1usize << (internal.opts.walkbinarylimit as u32);
-            let lits = unsafe { (*c).literals.clone() };
-            let lit1 = internal.vlit(lits[0]);
+            let (l0, l1) = unsafe { ((&(*c).literals)[0], (&(*c).literals)[1]) };
+            let lit1 = internal.vlit(l0);
             if lit1 < limit {
                 return ClauseOrBinary::Binary(TaggedBinary {
                     first_literal: lit1 as u32,
-                    other: lits[1],
+                    other: l1,
                     d: c,
                 });
             }
-            let lit2 = internal.vlit(lits[1]);
+            let lit2 = internal.vlit(l1);
             if lit2 < limit {
                 return ClauseOrBinary::Binary(TaggedBinary {
                     first_literal: lit2 as u32,
-                    other: lits[0],
+                    other: l0,
                     d: c,
                 });
             }
@@ -628,8 +636,14 @@ impl Internal {
     }
 
     pub fn walk_pick_lit_clause(&mut self, walker: &mut Walker, c: *mut Clause) -> i32 {
-        let lits = unsafe { (*c).literals.clone() };
-        self.walk_pick_lit_from_lits(walker, &lits, true)
+        // Bounded slice passed straight to the helper taking `&[i32]`.
+        // Safe against `walk_break_value`'s in-place literal moves:
+        // the picked clause is a broken (unsatisfied, unwatched)
+        // clause, and it contains none of the literals `-lit` whose
+        // watch lists `walk_break_value` scans and permutes, so its
+        // literals cannot be touched during the pick.
+        let lits = clause_lits(c);
+        self.walk_pick_lit_from_lits(walker, lits, true)
     }
 
     pub fn walk_pick_lit_binary(&mut self, walker: &mut Walker, c: TaggedBinary) -> i32 {
@@ -914,9 +928,11 @@ impl Internal {
             crate::LOG!("no assumptions so assigning all variables to decision phase");
         } else {
             crate::LOG!("assigning assumptions to their forced phase first");
-            let propagated_trail = self.trail.clone();
-
-            for lit in propagated_trail {
+            // Index loop over `self.trail`: the body only sets
+            // values/levels, never pushes to the trail.
+            let trail_len = self.trail.len();
+            for tri in 0..trail_len {
+                let lit = self.trail[tri];
                 let tmp0 = self.val(lit);
                 if tmp0 > 0 {
                     continue;
@@ -972,8 +988,12 @@ impl Internal {
 
             let mut size_sum = 0.0f64;
             let mut n = 0i64;
-            let clauses = self.clauses.clone();
-            for &c in clauses.iter() {
+            // Snapshot-length index loop: the body permutes each
+            // clause's own literals in place and pushes watches /
+            // broken entries, but never adds to `self.clauses`.
+            let clauses_len = self.clauses.len();
+            for ci in 0..clauses_len {
+                let c = self.clauses[ci];
                 if unsafe { (*c).garbage } {
                     continue;
                 }
@@ -1266,10 +1286,10 @@ impl DDFWCounter {
         assert!(!d.is_null());
         if unsafe { (*d).size } == 2 {
             self.binary = true;
-            let lits = unsafe { (*d).literals.clone() };
+            let (l0, l1) = unsafe { ((&(*d).literals)[0], (&(*d).literals)[1]) };
             self.binary_clause = DDFWCompactBinary {
-                lit: lits[0],
-                other: lits[1],
+                lit: l0,
+                other: l1,
             };
         } else {
             self.binary = false;
@@ -1438,8 +1458,8 @@ impl WalkerDDFW {
     pub fn connect_clause_all(&mut self, internal: &Internal, clause: *mut Clause, pos: PositionType) {
         assert!((pos as usize) < self.weight_clause_info.len());
         assert!(self.clause_info_ref(pos).binary || self.clause_info_ref(pos).clause == clause);
-        let lits = unsafe { (*clause).literals.clone() };
-        for lit in lits {
+        // Slice scan: `connect_clause` pushes only to `woccs` lists.
+        for &lit in clause_lits(clause) {
             self.connect_clause(internal, lit, clause, pos);
         }
     }
@@ -1587,29 +1607,39 @@ impl WalkerDDFW {
 
         self.ticks += 1;
         let counter = *self.clause_info_ref(t.counter_pos);
-        let lits: Vec<i32> = if counter.binary {
-            vec![counter.binary_clause.lit, counter.binary_clause.other]
+        // Iterate the two binary literals, or a bounded slice of the
+        // clause, in place of the former temporary Vec: `remove_uvar`
+        // only rewrites walker bookkeeping, never clause literals.
+        if counter.binary {
+            for l in [counter.binary_clause.lit, counter.binary_clause.other] {
+                let idx = internal.vidx(l);
+                self.remove_uvar(internal, idx);
+                *self.critical_unsat_weight_mut(internal, l) -= counter.weight;
+            }
         } else {
             self.ticks += 1;
-            unsafe { (*counter.clause).literals.clone() }
-        };
-        for l in lits {
-            let idx = internal.vidx(l);
-            self.remove_uvar(internal, idx);
-            *self.critical_unsat_weight_mut(internal, l) -= counter.weight;
+            for &l in clause_lits(counter.clause) {
+                let idx = internal.vidx(l);
+                self.remove_uvar(internal, idx);
+                *self.critical_unsat_weight_mut(internal, l) -= counter.weight;
+            }
         }
         assert!(self.clause_info_ref(t.counter_pos).critical_var == internal.vidx(lit) as u32);
         *self.critical_sat_weight_mut(internal, lit) += counter.weight;
     }
 
     pub fn make_clauses_along_occurrences(&mut self, internal: &mut Internal, lit: i32) {
-        let occs = self.occs_ref(internal, lit).clone();
-        crate::LOG!("making clauses with {} along {} occurrences", lit, occs.len());
+        // Snapshot-length index loop over `woccs[lit]`: `make_clause`
+        // rewrites counters/broken/weights but never pushes to or
+        // pops from any `woccs` list.
+        let occs_len = self.occs_ref(internal, lit).len();
+        crate::LOG!("making clauses with {} along {} occurrences", lit, occs_len);
         assert!(internal.val(lit) > 0);
         let mut made = 0usize;
-        self.ticks += 1 + internal.cache_lines_of(occs.len(), std::mem::size_of::<*mut Clause>());
+        self.ticks += 1 + internal.cache_lines_of(occs_len, std::mem::size_of::<*mut Clause>());
 
-        for c in occs {
+        for oi in 0..occs_len {
+            let c = self.occs_ref(internal, lit)[oi];
             self.make_clause(internal, c, lit);
             made += 1;
         }
@@ -1630,12 +1660,16 @@ impl WalkerDDFW {
         crate::LOG!("breaking clauses on {}", lit);
         // Finally add all new unsatisfied (broken) clauses.
 
-        let ws = self.occs_ref(internal, lit).clone();
-        self.ticks += 1 + internal.cache_lines_of(ws.len(), std::mem::size_of::<*mut Clause>());
+        // Snapshot-length index loop over `woccs[lit]`: the body
+        // rewrites counters/weights and pushes to `broken` /
+        // `vars_in_broken`, never to any `woccs` list.
+        let ws_len = self.occs_ref(internal, lit).len();
+        self.ticks += 1 + internal.cache_lines_of(ws_len, std::mem::size_of::<*mut Clause>());
 
-        crate::LOG!("trying to break {} clauses", ws.len());
+        crate::LOG!("trying to break {} clauses", ws_len);
 
-        for w in ws {
+        for wi in 0..ws_len {
+            let w = self.occs_ref(internal, lit)[wi];
             let pos = w.counter_pos;
             assert!((pos as usize) < self.weight_clause_info.len());
             let old_critical = self.clause_info_ref(pos).critical_var;
@@ -1664,15 +1698,17 @@ impl WalkerDDFW {
             self.clause_info(pos).pos = new_pos;
             self.broken.push(w);
             let counter = *self.clause_info_ref(pos);
-            let lits: Vec<i32> = if counter.binary {
-                vec![counter.binary_clause.lit, counter.binary_clause.other]
+            if counter.binary {
+                for l in [counter.binary_clause.lit, counter.binary_clause.other] {
+                    self.add_uvar(internal, l);
+                    *self.critical_unsat_weight_mut(internal, l) += weight;
+                }
             } else {
                 self.ticks += 1;
-                unsafe { (*counter.clause).literals.clone() }
-            };
-            for l in lits {
-                self.add_uvar(internal, l);
-                *self.critical_unsat_weight_mut(internal, l) += weight;
+                for &l in clause_lits(counter.clause) {
+                    self.add_uvar(internal, l);
+                    *self.critical_unsat_weight_mut(internal, l) += weight;
+                }
             }
         }
         crate::LOG!("broken clauses by flipping {}", lit);
@@ -1710,19 +1746,24 @@ impl WalkerDDFW {
         crate::LOG!(c.always_clause, "searching for maximum weight neighbor of");
         let mut max_clause = Self::INVALID_POSITION;
         let mut max_weight = 0.0f64;
-        let lits: Vec<i32> = if c.binary {
-            vec![c.binary_clause.lit, c.binary_clause.other]
+        // Unified slice view (backing array for the binary case) in
+        // place of the former temporary Vec; the inner scan only
+        // reads occurrence lists and clause counters.
+        let binary_lits = [c.binary_clause.lit, c.binary_clause.other];
+        let lits: &[i32] = if c.binary {
+            &binary_lits
         } else {
             self.ticks += 1;
-            unsafe { (*c.clause).literals.clone() }
+            clause_lits(c.clause)
         };
-        for lit in lits {
+        for &lit in lits {
             self.ticks += 1 + internal.cache_lines_of(
                 self.occs_ref(internal, lit).len(),
                 std::mem::size_of::<*mut Clause>(),
             );
-            let occs = self.occs_ref(internal, lit).clone();
-            for tag in occs {
+            let occs_len = self.occs_ref(internal, lit).len();
+            for oi in 0..occs_len {
+                let tag = self.occs_ref(internal, lit)[oi];
                 assert!((tag.counter_pos as usize) < self.weight_clause_info.len());
                 let neighbor = *self.clause_info_ref(tag.counter_pos);
                 if !neighbor.satisfied() {
@@ -1786,8 +1827,12 @@ impl WalkerDDFW {
 
         internal.stats.walk_flips_transfer += 1;
         self.ticks += 1 + internal.cache_lines_of(self.broken.len(), std::mem::size_of::<DDFWTagged>());
-        let broken_snapshot = self.broken.clone();
-        for c in broken_snapshot {
+        // Snapshot-length index loop over `broken`: the body only
+        // transfers weights (counters/weights/random state) and
+        // never pushes to or pops from `broken`.
+        let broken_len = self.broken.len();
+        for bi in 0..broken_len {
+            let c = self.broken[bi];
             assert!((c.counter_pos as usize) < self.weight_clause_info.len());
             crate::LOG!(c.c, "transferring weight to");
             let robber = *self.clause_info_ref(c.counter_pos);
@@ -1866,13 +1911,14 @@ impl WalkerDDFW {
         assert!((pos as usize) < self.weight_clause_info.len());
         let w = *self.clause_info_ref(pos);
         assert!(w.count == 0);
-        let lits: Vec<i32> = if w.binary {
-            vec![w.binary_clause.lit, w.binary_clause.other]
+        let binary_lits = [w.binary_clause.lit, w.binary_clause.other];
+        let lits: &[i32] = if w.binary {
+            &binary_lits
         } else {
             self.ticks += 1;
-            unsafe { (*w.clause).literals.clone() }
+            clause_lits(w.clause)
         };
-        for lit in lits {
+        for &lit in lits {
             *self.critical_unsat_weight_mut(internal, lit) += weight_difference;
         }
     }
@@ -1912,7 +1958,7 @@ impl WalkerDDFW {
                 let mut count = 0u32;
                 let mut xor_lit = 0u32;
                 let mut satisfied = false;
-                for lit in unsafe { (*c.always_clause).literals.clone() } {
+                for &lit in clause_lits(c.always_clause) {
                     if internal.val(lit) > 0 {
                         count += 1;
                         xor_lit ^= internal.vidx(lit) as u32;
@@ -1932,7 +1978,7 @@ impl WalkerDDFW {
                     sat_weights[internal.vidx(xor_lit as i32) as usize] += c.weight;
                 }
                 if count == 0 {
-                    for lit in unsafe { (*c.always_clause).literals.clone() } {
+                    for &lit in clause_lits(c.always_clause) {
                         unsat_weights[internal.vidx(lit) as usize] += c.weight;
                     }
                 }
@@ -1972,7 +2018,7 @@ impl WalkerDDFW {
                 assert!(!t.c.is_null());
                 assert!((t.counter_pos as usize) < self.weight_clause_info.len());
                 assert!(self.clause_info_ref(t.counter_pos).always_clause == t.c);
-                for lit in unsafe { (*t.c).literals.clone() } {
+                for &lit in clause_lits(t.c) {
                     assert!(internal.val(lit) < 0);
                     count[internal.vidx(lit) as usize] += 1;
                 }
@@ -2007,7 +2053,7 @@ impl WalkerDDFW {
                 assert!(!t.c.is_null());
                 assert!((t.counter_pos as usize) < self.weight_clause_info.len());
                 assert!(self.clause_info_ref(t.counter_pos).always_clause == t.c);
-                for lit in unsafe { (*t.c).literals.clone() } {
+                for &lit in clause_lits(t.c) {
                     assert!(internal.val(lit) < 0);
                 }
             }
@@ -2044,10 +2090,12 @@ impl WalkerDDFW {
             self.vars_in_broken.len()
         };
 
+        // Index loops over both segments of `vars_in_broken`: the
+        // scan pushes only to `no_gain_literals` (a different Vec).
+        let vars_len = self.vars_in_broken.len();
         // first segment [mid, end)
-        let first_segment: Vec<i32> = self.vars_in_broken[mid..].to_vec();
-        for (offset, &idx) in first_segment.iter().enumerate() {
-            let it_pos = mid + offset;
+        for it_pos in mid..vars_len {
+            let idx = self.vars_in_broken[it_pos];
             let lit = if internal.val(idx) > 0 { -idx } else { idx };
             let flip_gain = self.critical_unsat_weight_ref(internal, lit)
                 - self.critical_sat_weight_ref(internal, lit);
@@ -2063,8 +2111,8 @@ impl WalkerDDFW {
         }
 
         // second segment [0, mid)
-        let second_segment: Vec<i32> = self.vars_in_broken[..mid].to_vec();
-        for (it_pos, &idx) in second_segment.iter().enumerate() {
+        for it_pos in 0..mid {
+            let idx = self.vars_in_broken[it_pos];
             let lit = if internal.val(idx) > 0 { -idx } else { idx };
             let flip_gain = self.critical_unsat_weight_ref(internal, lit)
                 - self.critical_sat_weight_ref(internal, lit);
@@ -2108,8 +2156,12 @@ impl WalkerDDFW {
         self.noccs_vars_in_broken = vec![0; nvars + 1];
         self.position_vars_in_broken = vec![Self::INVALID_POSITION; nvars + 1];
 
-        let clauses = internal.clauses.clone();
-        for &c in clauses.iter() {
+        // Snapshot-length index loop over `internal.clauses`: the
+        // body pushes only to walker bookkeeping (`weight_clause_info`,
+        // `woccs`, `broken`, weights), never to `internal.clauses`.
+        let clauses_len = internal.clauses.len();
+        for ci in 0..clauses_len {
+            let c = internal.clauses[ci];
             if unsafe { (*c).garbage } {
                 continue;
             }
@@ -2125,18 +2177,28 @@ impl WalkerDDFW {
             let mut satisfiable = false; // contains not only assumptions
             let mut satisfied = 0u32; // clause satisfied?
 
-            let mut lits = unsafe { (*c).literals.clone() };
+            // Move satisfied literals to the front by swapping in
+            // place through the raw literal pointer, instead of
+            // cloning the Vec, swapping in the copy and assigning it
+            // back. The reordering persists even on the failure
+            // `break` below, exactly as the former assign-back (which
+            // also preceded that check) did.
+            let lits_ptr = unsafe { (*c).literals.as_mut_ptr() };
             let size = unsafe { (*c).size };
             let mut critical = 0u32;
 
             // Move to front satisfied literals and determine whether there
             // is at least one (non-assumed) literal that can be flipped.
             for i in 0..size as usize {
-                let lit = lits[i];
+                let lit = unsafe { *lits_ptr.add(i) };
                 assert!(internal.active(lit)); // Due to garbage collection.
                 if internal.val(lit) > 0 {
                     critical ^= internal.vidx(lit) as u32;
-                    lits.swap(satisfied as usize, i);
+                    let front = unsafe { *lits_ptr.add(satisfied as usize) };
+                    unsafe {
+                        *lits_ptr.add(satisfied as usize) = lit;
+                        *lits_ptr.add(i) = front;
+                    }
                     if satisfied == 0 {
                         crate::LOG!("first satisfying literal {}", lit);
                     }
@@ -2145,9 +2207,6 @@ impl WalkerDDFW {
                     crate::LOG!("non-assumption potentially satisfying literal {}", lit);
                     satisfiable = true;
                 }
-            }
-            unsafe {
-                (*c).literals = lits;
             }
 
             if satisfied == 0 && !satisfiable {
@@ -2171,8 +2230,7 @@ impl WalkerDDFW {
                 self.clause_info(pos).pos = self.broken.len() as PositionType;
                 self.broken.push(DDFWTagged::new(c, pos));
                 self.ticks += 1;
-                let clause_lits = unsafe { (*c).literals.clone() };
-                for lit in clause_lits {
+                for &lit in clause_lits(c) {
                     *self.critical_unsat_weight_mut(internal, lit) += cw.weight;
                     self.add_uvar(internal, lit);
                 }

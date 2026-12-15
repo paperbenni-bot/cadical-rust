@@ -41,6 +41,18 @@ pub struct SweepBinary {
     pub id: i64,
 }
 
+/// Literals of a clause, bounded by its authoritative `size` field
+/// (`shrink_clause` truncates `literals` and sets `size` together).
+/// Borrowed snapshot slice instead of cloning the `Vec`: the scan
+/// loops using this only read the literals while holding `&mut self`
+/// and never assign to or push onto this clause's `literals` Vec
+/// while the slice is live (rewriting a clause's literals happens
+/// strictly after its scan loop, in `substitute_connected_clauses`).
+#[inline]
+fn clause_lits<'a>(c: *mut Clause) -> &'a [i32] {
+    unsafe { std::slice::from_raw_parts((*c).literals.as_ptr(), (*c).size as usize) }
+}
+
 pub struct Sweeper {
     pub random: Random,
     pub depths: Vec<u32>,
@@ -299,10 +311,11 @@ impl Internal {
                 if vidx >= self.otab.len() || vidx >= self.ntab.len() {
                     continue;
                 }
-                let occs = self.occs(lit).clone();
+                let occs_len = self.occs(lit).len();
                 let mut count = 0usize;
-                for c in occs.iter() {
-                    if self.can_sweep_clause(*c) {
+                for oi in 0..occs_len {
+                    let c = self.occs(lit)[oi];
+                    if self.can_sweep_clause(c) {
                         count += 1;
                     }
                 }
@@ -339,8 +352,7 @@ impl Internal {
         if !self.can_sweep_clause(c) {
             return;
         }
-        let lits = unsafe { (*c).literals.clone() };
-        for lit in lits {
+        for &lit in clause_lits(c) {
             let n = self.noccs(lit);
             debug_assert!(*n != 0);
             *n -= 1;
@@ -368,16 +380,19 @@ impl Internal {
         self.init_noccs();
 
         // Mark satisfied irredundant clauses as garbage and count the
-        // occurrences of the remaining ones.
-        let clauses = self.clauses.clone();
-        for c in clauses.iter() {
-            if !self.can_sweep_clause(*c) {
+        // occurrences of the remaining ones. Snapshot length captured
+        // once and reused for the connect pass below (as the former
+        // single clone was): neither pass adds clauses.
+        let clauses_len = self.clauses.len();
+        for ci in 0..clauses_len {
+            let c = self.clauses[ci];
+            if !self.can_sweep_clause(c) {
                 continue;
             }
-            let lits = unsafe { (**c).literals.clone() };
+            let lits = clause_lits(c);
             let mut satisfied = false;
-            for lit in lits.iter() {
-                let tmp = self.val(*lit);
+            for &lit in lits {
+                let tmp = self.val(lit);
                 if tmp <= 0 {
                     continue;
                 }
@@ -387,10 +402,10 @@ impl Internal {
                 }
             }
             if satisfied {
-                self.mark_garbage(*c);
+                self.mark_garbage(c);
             } else {
-                for lit in lits.iter() {
-                    *self.noccs(*lit) += 1;
+                for &lit in lits {
+                    *self.noccs(lit) += 1;
                 }
             }
         }
@@ -398,23 +413,24 @@ impl Internal {
         self.init_occs();
 
         // Connect the irredundant clauses to the occurrence lists.
-        for c in clauses.iter() {
+        for ci in 0..clauses_len {
+            let c = self.clauses[ci];
             if self.terminated_asynchronously() {
                 break;
             }
             unsafe {
-                if !(**c).garbage {
-                    for lit in (**c).literals.clone().iter() {
-                        if self.active(*lit) {
-                            self.occs(*lit).push(*c);
+                if !(*c).garbage {
+                    for &lit in clause_lits(c) {
+                        if self.active(lit) {
+                            self.occs(lit).push(c);
                         }
                     }
-                } else if (**c).size == 2 {
-                    if !(**c).flushed {
+                } else if (*c).size == 2 {
+                    if !(*c).flushed {
                         if self.proof != 0 {
-                            (**c).flushed = true;
+                            (*c).flushed = true;
                             let proof = self.proof as *mut crate::proof::Proof;
-                            (*proof).delete_clause_ptr(*c);
+                            (*proof).delete_clause_ptr(c);
                         }
                     }
                 }
@@ -454,40 +470,43 @@ impl Internal {
             sweeper.current_ticks +=
                 1 + self.cache_lines_of(occs_size, std::mem::size_of::<*mut Clause>()) as u64;
 
-            let ns = self.occs(-lit).clone();
-            for c in ns.iter() {
+            // Snapshot-length index loop: the body marks garbage /
+            // updates noccs / assigns units and pushes only to the
+            // sweeper's `propagate` Vec, never to `occs(-lit)`.
+            let ns_len = self.occs(-lit).len();
+            for ni in 0..ns_len {
+                let c = self.occs(-lit)[ni];
                 sweeper.current_ticks += 1;
-                if !self.can_sweep_clause(*c) {
+                if !self.can_sweep_clause(c) {
                     continue;
                 }
-                let lits = unsafe { (**c).literals.clone() };
                 let mut unit = 0i32;
                 let mut satisfied = 0i32;
-                for other in lits.iter() {
-                    let tmp = self.val(*other);
+                for &other in clause_lits(c) {
+                    let tmp = self.val(other);
                     if tmp < 0 {
                         continue;
                     }
                     if tmp > 0 {
-                        satisfied = *other;
+                        satisfied = other;
                         break;
                     }
                     if unit != 0 {
                         unit = i32::MIN;
                     } else {
-                        unit = *other;
+                        unit = other;
                     }
                 }
                 if satisfied != 0 {
-                    self.sweep_update_noccs(*c);
-                    self.mark_garbage(*c);
+                    self.sweep_update_noccs(c);
+                    self.mark_garbage(c);
                 } else if unit == 0 {
-                    self.conflict = *c;
+                    self.conflict = c;
                     self.learn_empty_clause();
                     self.conflict = std::ptr::null_mut();
                     break;
                 } else if unit != i32::MIN {
-                    self.build_chain_for_units(unit, *c, false);
+                    self.build_chain_for_units(unit, c, false);
                     self.assign_unit(unit);
                     sweeper.propagate.push(unit);
                     sweeper.current_ticks += 1;
@@ -502,14 +521,15 @@ impl Internal {
             sweeper.current_ticks +=
                 1 + self.cache_lines_of(occs_size, std::mem::size_of::<*mut Clause>()) as u64;
 
-            let ps = self.occs(lit).clone();
-            for c in ps.iter() {
+            let ps_len = self.occs(lit).len();
+            for pi in 0..ps_len {
+                let c = self.occs(lit)[pi];
                 sweeper.current_ticks += 1;
-                if unsafe { (**c).garbage } {
+                if unsafe { (*c).garbage } {
                     continue;
                 }
-                self.sweep_update_noccs(*c);
-                self.mark_garbage(*c);
+                self.sweep_update_noccs(c);
+                self.mark_garbage(c);
             }
         }
         sweeper.propagate.clear();
@@ -636,13 +656,19 @@ impl Internal {
         sweeper.current_ticks += unsafe { kit::kitten_current_ticks(self.citten()) };
         self.citten_clear_track_log_terminate();
 
-        for idx in sweeper.vars.clone().iter() {
-            sweeper.depths[*idx as usize] = 0;
+        // Index loops: the bodies write only `depths` / clause flags,
+        // never the Vecs being iterated (cleared afterwards).
+        let vars_len = sweeper.vars.len();
+        for vi in 0..vars_len {
+            let idx = sweeper.vars[vi];
+            sweeper.depths[idx as usize] = 0;
         }
         sweeper.vars.clear();
 
-        for c in sweeper.clauses.clone().iter() {
-            unsafe { (**c).swept = false };
+        let clauses_len = sweeper.clauses.len();
+        for ci in 0..clauses_len {
+            let c = sweeper.clauses[ci];
+            unsafe { (*c).swept = false };
         }
         sweeper.clauses.clear();
 
@@ -701,8 +727,13 @@ impl Internal {
     /// Add the current clause to the sub-solver ('sweep_add_clause' in
     /// 'legacy/src/sweep.cpp').
     pub fn sweep_add_clause(&mut self, sweeper: &mut Sweeper, depth: u32) {
-        for lit in sweeper.clause.clone().iter() {
-            self.add_literal_to_environment(sweeper, depth, *lit);
+        // Index loop: adding a literal pushes to `sweeper.vars` and
+        // writes `reprs`/`depths`, never to `sweeper.clause` (taken
+        // out with `mem::take` immediately below).
+        let clause_len = sweeper.clause.len();
+        for li in 0..clause_len {
+            let lit = sweeper.clause[li];
+            self.add_literal_to_environment(sweeper, depth, lit);
         }
         let id = sweeper.clauses.len() as c_uint;
         let mut lits = std::mem::take(&mut sweeper.clause);
@@ -723,9 +754,11 @@ impl Internal {
         }
         assert!(self.can_sweep_clause(c));
         assert!(sweeper.clause.is_empty());
-        let lits = unsafe { (*c).literals.clone() };
-        for lit in lits.iter() {
-            let tmp = self.val(*lit);
+        // Slice scan: pushes go to `sweeper.clause` (a different Vec);
+        // `sweep_update_noccs`/`mark_garbage` run only on the
+        // early-return path, after the scan has broken out.
+        for &lit in clause_lits(c) {
+            let tmp = self.val(lit);
             if tmp > 0 {
                 self.sweep_update_noccs(c);
                 self.mark_garbage(c);
@@ -734,11 +767,11 @@ impl Internal {
             }
             if tmp < 0 {
                 if self.lrat {
-                    sweeper.prev_units[(*lit).abs() as usize] = true;
+                    sweeper.prev_units[lit.abs() as usize] = true;
                 }
                 continue;
             }
-            sweeper.clause.push(*lit);
+            sweeper.clause.push(lit);
         }
         unsafe { (*c).swept = true };
         self.sweep_add_clause(sweeper, depth);
@@ -782,10 +815,15 @@ impl Internal {
 
             if self.lrat {
                 debug_assert_eq!(core[i].cad_id, INVALID64);
-                for cid in core[i].chain.clone().iter() {
+                // Index loops: the bodies push only to `lrat_chain` /
+                // `analyzed` on `self`; neither `core[i].chain` nor
+                // `cpc.literals` is mutated during the scans.
+                let chain_len = core[i].chain.len();
+                for chi in 0..chain_len {
+                    let cid = core[i].chain[chi];
                     let mut id = 0i64;
                     for cpc in core.iter() {
-                        if cpc.kit_id != *cid {
+                        if cpc.kit_id != cid {
                             continue;
                         }
                         if cpc.learned {
@@ -795,19 +833,20 @@ impl Internal {
                             let c = sweeper.clauses[cpc.sweep_id as usize];
                             debug_assert_eq!(cpc.cad_id, unsafe { (*c).id });
                             debug_assert!(!unsafe { (*c).garbage });
-                            for lit in cpc.literals.clone().iter() {
-                                if self.val(*lit) >= 0 {
+                            for li in 0..cpc.literals.len() {
+                                let lit = cpc.literals[li];
+                                if self.val(lit) >= 0 {
                                     continue;
                                 }
-                                if self.flags(*lit).seen {
+                                if self.flags(lit).seen {
                                     continue;
                                 }
-                                let idx = (*lit).abs() as usize;
+                                let idx = lit.abs() as usize;
                                 if sweeper.prev_units[idx] {
-                                    let uid = self.unit_id(-*lit);
+                                    let uid = self.unit_id(-lit);
                                     self.lrat_chain.push(uid);
-                                    self.analyzed.push(*lit);
-                                    self.flags_mut(*lit).seen = true;
+                                    self.analyzed.push(lit);
+                                    self.flags_mut(lit).seen = true;
                                 }
                             }
                         }
@@ -860,9 +899,14 @@ impl Internal {
                 core[i].cad_id = self.clause_id + 1;
                 self.clause_id += 1;
                 let proof = self.proof as *mut crate::proof::Proof;
-                let literals = core[i].literals.clone();
-                let chain = self.lrat_chain.clone();
-                unsafe { (*proof).add_derived_clause_literals(core[i].cad_id, true, &literals, &chain) };
+                unsafe {
+                    (*proof).add_derived_clause_literals(
+                        core[i].cad_id,
+                        true,
+                        &core[i].literals,
+                        &self.lrat_chain,
+                    )
+                };
                 self.lrat_chain.clear();
             }
         }
@@ -901,7 +945,10 @@ impl Internal {
     pub fn clear_core(&mut self, sweeper: &mut Sweeper, core_idx: usize) {
         if self.proof != 0 {
             let proof = self.proof as *mut crate::proof::Proof;
-            for pc in sweeper.core[core_idx].clone().iter() {
+            // Index loop: the proof call cannot mutate `sweeper.core`.
+            let core_len = sweeper.core[core_idx].len();
+            for pi in 0..core_len {
+                let pc = &sweeper.core[core_idx][pi];
                 if pc.learned && pc.literals.len() > 1 {
                     unsafe { (*proof).delete_clause(pc.cad_id, true, &pc.literals) };
                 }
@@ -927,11 +974,14 @@ impl Internal {
     pub fn init_backbone_and_partition(&mut self, sweeper: &mut Sweeper) {
         sweeper.backbone.clear();
         sweeper.partition.clear();
-        for idx in sweeper.vars.clone().iter() {
-            if !self.active(*idx) {
+        // Index loop: the body pushes to `backbone`/`partition`, not `vars`.
+        let vars_len = sweeper.vars.len();
+        for vi in 0..vars_len {
+            let idx = sweeper.vars[vi];
+            if !self.active(idx) {
                 continue;
             }
-            let lit = *idx;
+            let lit = idx;
             let not_lit = -lit;
             let tmp = unsafe { kit::kitten_signed_value(self.citten(), lit) };
             let candidate = if tmp < 0 { not_lit } else { lit };
@@ -952,16 +1002,20 @@ impl Internal {
     /// Refine the equivalence classes of the partition
     /// ('sweep_refine_partition' in 'legacy/src/sweep.cpp').
     pub fn sweep_refine_partition(&mut self, sweeper: &mut Sweeper) {
-        let old_partition = sweeper.partition.clone();
+        // Read `sweeper.partition` in place (snapshot length): the
+        // body only writes `reprs` via `sweep_repr` and builds the
+        // separate `new_partition`; `partition` itself is replaced
+        // only at the end, exactly as with the former clone.
+        let partition_len = sweeper.partition.len();
         let mut new_partition: Vec<i32> = Vec::new();
 
         let mut p = 0usize;
-        while p < old_partition.len() {
+        while p < partition_len {
             // Positive literals of the class.
             let mut assigned_true = 0usize;
             let mut q = p;
-            while q < old_partition.len() && old_partition[q] != 0 {
-                let other = old_partition[q];
+            while q < partition_len && sweeper.partition[q] != 0 {
+                let other = sweeper.partition[q];
                 q += 1;
                 if self.sweep_repr(sweeper, other) != other {
                     continue;
@@ -985,8 +1039,8 @@ impl Internal {
             // Negative literals of the class.
             let mut assigned_false = 0usize;
             let mut q = p;
-            while q < old_partition.len() && old_partition[q] != 0 {
-                let other = old_partition[q];
+            while q < partition_len && sweeper.partition[q] != 0 {
+                let other = sweeper.partition[q];
                 q += 1;
                 if self.sweep_repr(sweeper, other) != other {
                     continue;
@@ -1016,15 +1070,19 @@ impl Internal {
     /// Refine the backbone candidates ('sweep_refine_backbone' in
     /// 'legacy/src/sweep.cpp').
     pub fn sweep_refine_backbone(&mut self, sweeper: &mut Sweeper) {
-        let backbone = sweeper.backbone.clone();
+        // In-place compaction (`q <= p` always): reading
+        // `backbone[p]` before overwriting `backbone[q]` yields the
+        // same sequence as reading the former clone.
+        let backbone_len = sweeper.backbone.len();
         let mut q = 0usize;
-        for lit in backbone.iter() {
-            if self.val(*lit) != 0 {
+        for p in 0..backbone_len {
+            let lit = sweeper.backbone[p];
+            if self.val(lit) != 0 {
                 continue;
             }
-            let value = unsafe { kit::kitten_signed_value(self.citten(), *lit) };
+            let value = unsafe { kit::kitten_signed_value(self.citten(), lit) };
             if value > 0 {
-                sweeper.backbone[q] = *lit;
+                sweeper.backbone[q] = lit;
                 q += 1;
             }
         }
@@ -1063,14 +1121,17 @@ impl Internal {
             // The C++ version has a 'refine' flag which is never set.
             let refine = false;
 
-            let backbone = sweeper.backbone.clone();
+            // In-place compaction (`q <= p`): reading `backbone[p]`
+            // before writing `backbone[q]` is identical to reading
+            // the former clone, including the tail-copy loop below.
+            let backbone_len = sweeper.backbone.len();
             let mut q = 0usize;
             let mut p = 0usize;
             // The C++ version has a 'limit_hit' flag which is never set.
             let limit_hit = false;
 
-            while p < backbone.len() {
-                let lit = backbone[p];
+            while p < backbone_len {
+                let lit = sweeper.backbone[p];
                 p += 1;
                 self.stats.sweep_bb_flip += 1;
                 if limit_hit || self.terminated_asynchronously() {
@@ -1084,8 +1145,8 @@ impl Internal {
                 }
             }
 
-            while p < backbone.len() {
-                sweeper.backbone[q] = backbone[p];
+            while p < backbone_len {
+                sweeper.backbone[q] = sweeper.backbone[p];
                 q += 1;
                 p += 1;
             }
@@ -1168,7 +1229,7 @@ impl Internal {
 
     /// Add a binary clause to the proof ('add_sweep_binary' in
     /// 'legacy/src/sweep.cpp').
-    pub fn add_sweep_binary(&mut self, pc: SweepProofClause, lit: i32, other: i32) -> i64 {
+    pub fn add_sweep_binary(&mut self, pc: &SweepProofClause, lit: i32, other: i32) -> i64 {
         assert!(!self.unsat);
         if self.unsat {
             return 0;
@@ -1196,11 +1257,9 @@ impl Internal {
 
         if self.proof != 0 {
             let proof = self.proof as *mut crate::proof::Proof;
-            let clause = self.clause.clone();
-            let chain = self.lrat_chain.clone();
             unsafe {
-                (*proof).add_derived_clause_literals(id, false, &clause, &chain);
-                (*proof).weaken_minus(id, &clause);
+                (*proof).add_derived_clause_literals(id, false, &self.clause, &self.lrat_chain);
+                (*proof).weaken_minus(id, &self.clause);
             }
         }
 
@@ -1313,11 +1372,10 @@ impl Internal {
         if !self.lrat {
             return;
         }
-        let lits = unsafe { (*c).literals.clone() };
-        for lit in lits.iter() {
-            debug_assert!(self.val(*lit) <= 0);
-            if self.val(*lit) < 0 {
-                let uid = self.unit_id(-*lit);
+        for &lit in clause_lits(c) {
+            debug_assert!(self.val(lit) <= 0);
+            if self.val(lit) < 0 {
+                let uid = self.unit_id(-lit);
                 self.lrat_chain.push(uid);
             }
         }
@@ -1356,15 +1414,22 @@ impl Internal {
         sweeper.current_ticks +=
             1 + self.cache_lines_of(occs_size, std::mem::size_of::<*mut Clause>()) as u64;
 
-        // Work on a copy of the occurrence list of 'lit' since the list is
-        // compacted in place while iterating over it.
-        let mut ns = self.occs(lit).clone();
+        // Compact the occurrence list of 'lit' in place (`q <= p`,
+        // re-fetching each element), exactly as the C++ code and the
+        // former clone-then-compact did: writes only touch slots
+        // already read. The only push to an occurrence list in the
+        // body is `occs(repr)`, and `repr != lit` (asserted above),
+        // so the list being iterated is never appended to; the
+        // snapshot length `occs_size` bounds the iteration. No body
+        // call reads `occs(lit)` back, so in-place compaction is
+        // unobservable except for the final truncated list (identical
+        // to assigning back the compacted clone).
         let mut p = 0usize;
         let mut q = 0usize;
 
-        while p < ns.len() {
-            let c = ns[p];
-            ns[q] = c;
+        while p < occs_size {
+            let c = self.occs(lit)[p];
+            self.occs(lit)[q] = c;
             p += 1;
             q += 1;
             sweeper.current_ticks += 1;
@@ -1377,22 +1442,25 @@ impl Internal {
 
             let mut satisfied = false;
             let mut repr_already_watched = false;
-            let lits = unsafe { (*c).literals.clone() };
-            for other in lits.iter() {
-                if *other == lit {
+            // Slice scan building `self.clause` (a different Vec);
+            // this clause's literals are rewritten only far below,
+            // after the scan (and the `sweep_substitute_lrat` scan)
+            // have finished.
+            for &other in clause_lits(c) {
+                if other == lit {
                     self.clause.push(repr);
                     continue;
                 }
-                assert_ne!(*other, -lit);
-                if *other == repr {
+                assert_ne!(other, -lit);
+                if other == repr {
                     repr_already_watched = true;
                     continue;
                 }
-                if *other == not_repr {
+                if other == not_repr {
                     satisfied = true;
                     break;
                 }
-                let tmp = self.val(*other);
+                let tmp = self.val(other);
                 if tmp < 0 {
                     continue;
                 }
@@ -1400,7 +1468,7 @@ impl Internal {
                     satisfied = true;
                     break;
                 }
-                self.clause.push(*other);
+                self.clause.push(other);
             }
 
             if satisfied {
@@ -1445,10 +1513,13 @@ impl Internal {
 
             if self.proof != 0 {
                 let proof = self.proof as *mut crate::proof::Proof;
-                let clause = self.clause.clone();
-                let chain = self.lrat_chain.clone();
                 unsafe {
-                    (*proof).add_derived_clause_literals(new_id, (*c).redundant, &clause, &chain);
+                    (*proof).add_derived_clause_literals(
+                        new_id,
+                        (*c).redundant,
+                        &self.clause,
+                        &self.lrat_chain,
+                    );
                     (*proof).delete_clause_ptr(c);
                 }
             }
@@ -1456,12 +1527,13 @@ impl Internal {
             unsafe { (*c).id = new_id };
             self.lrat_chain.clear();
 
-            // Replace the literals of the clause in place.
-            let new_literals = self.clause.clone();
+            // Replace the literals of the clause in place, reading
+            // `self.clause` (a different Vec) element by element.
             unsafe {
                 let lits = &mut (*c).literals;
-                for (i, lit) in new_literals.iter().enumerate() {
-                    lits[i] = *lit;
+                for i in 0..self.clause.len() {
+                    let new_lit = self.clause[i];
+                    lits[i] = new_lit;
                 }
             }
             let flushed = unsafe { (*c).size } as usize - new_size;
@@ -1479,9 +1551,8 @@ impl Internal {
             // otherwise the representative is only counted if the clause
             // can still be swept.
             if flushed > 0 && unsafe { (*c).size } == 2 && unsafe { (*c).redundant } {
-                let new_lits = unsafe { (*c).literals.clone() };
-                for l in new_lits.iter() {
-                    *self.noccs(*l) += 1;
+                for &l in clause_lits(c) {
+                    *self.noccs(l) += 1;
                 }
             } else if !repr_already_watched && self.can_sweep_clause(c) {
                 *self.noccs(repr) += 1;
@@ -1494,14 +1565,13 @@ impl Internal {
             q -= 1;
         }
 
-        while p < ns.len() {
-            ns[q] = ns[p];
+        while p < occs_size {
+            let tail = self.occs(lit)[p];
+            self.occs(lit)[q] = tail;
             q += 1;
             p += 1;
         }
-        ns.truncate(q);
-
-        *self.occs(lit) = ns;
+        self.occs(lit).truncate(q);
 
         // Holds and useful for debugging, but expansive:
         // self.sweep_check_counts(lit);
@@ -1516,12 +1586,18 @@ impl Internal {
         let mut count = 0usize;
         debug_assert!(self.lrat_chain.is_empty());
 
-        let binaries = sweeper.binaries.clone();
+        // Snapshot-length index loop over `sweeper.binaries`: the
+        // body substitutes clauses, assigns units and deletes proof
+        // binaries, but never pushes to or clears this Vec (clearing
+        // happens after the loop; the early `learn_empty_clause`
+        // return leaves it intact, as with the former clone). The
+        // per-element `.clone()`s below copy three scalars only.
+        let binaries_len = sweeper.binaries.len();
 
         // Upstream post-3.1.0 iterates by index so that the previous
         // binary of a pair ('*(it - 1)') is available when 'count == 2'.
-        for i in 0..binaries.len() {
-            let sb = binaries[i].clone();
+        for i in 0..binaries_len {
+            let sb = sweeper.binaries[i].clone();
             count += 1;
             let lit = sb.lit;
             let other = sb.other;
@@ -1571,7 +1647,7 @@ impl Internal {
             // much easier, since we have to deal with leftovers
             // otherwise...).  New in upstream post-3.1.0.
             else if count == 2 && self.val(lit) > 0 && self.val(other) == 0 {
-                let sbo = binaries[i - 1].clone();
+                let sbo = sweeper.binaries[i - 1].clone();
                 if self.lrat {
                     let oid = self.unit_id(lit);
                     self.lrat_chain.push(oid);
@@ -1579,7 +1655,7 @@ impl Internal {
                 }
                 self.assign_unit(-other);
             } else if count == 2 && self.val(lit) == 0 && self.val(other) > 0 {
-                let sbo = binaries[i - 1].clone();
+                let sbo = sweeper.binaries[i - 1].clone();
                 if self.lrat {
                     let oid = self.unit_id(other);
                     self.lrat_chain.push(oid);
@@ -1594,7 +1670,7 @@ impl Internal {
                 // Upstream post-3.1.0 deletes both binaries of the pair
                 // here (previously the current binary was deleted on
                 // every iteration).
-                let sbo = binaries[i - 1].clone();
+                let sbo = sweeper.binaries[i - 1].clone();
                 self.delete_sweep_binary(&sb);
                 self.delete_sweep_binary(&sbo);
                 if self.val(lit) == 0 && self.val(other) == 0 {
@@ -1619,24 +1695,26 @@ impl Internal {
     pub fn sweep_remove(&mut self, sweeper: &mut Sweeper, lit: i32) {
         assert_ne!(sweeper.repr(lit), lit);
 
-        let partition = sweeper.partition.clone();
+        // Read `sweeper.partition` in place: it is replaced only by
+        // the assignment at the end, after `new_partition` is built.
+        let partition_len = sweeper.partition.len();
 
         // Find the literal in the partition.
         let mut p = 0usize;
-        while p < partition.len() && partition[p] != lit {
+        while p < partition_len && sweeper.partition[p] != lit {
             p += 1;
         }
-        assert!(p < partition.len());
+        assert!(p < partition_len);
 
         // Find the beginning of the class.
         let mut begin_class = p;
-        while begin_class > 0 && partition[begin_class - 1] != 0 {
+        while begin_class > 0 && sweeper.partition[begin_class - 1] != 0 {
             begin_class -= 1;
         }
 
         // Find the end of the class.
         let mut end_class = p;
-        while end_class < partition.len() && partition[end_class] != 0 {
+        while end_class < partition_len && sweeper.partition[end_class] != 0 {
             end_class += 1;
         }
 
@@ -1653,13 +1731,14 @@ impl Internal {
         if size == 2 {
             // Completely squash the equivalence class, i.e., keep the
             // literals before the class and drop the class itself.
-            new_partition.extend_from_slice(&partition[..begin_class]);
-            new_partition.extend_from_slice(&partition[end_class + 1..]);
+            new_partition.extend_from_slice(&sweeper.partition[..begin_class]);
+            new_partition.extend_from_slice(&sweeper.partition[end_class + 1..]);
         } else {
-            for (i, &l) in partition.iter().enumerate() {
+            for i in 0..partition_len {
                 if i == p {
                     continue;
                 }
+                let l = sweeper.partition[i];
                 new_partition.push(l);
             }
         }
@@ -1688,14 +1767,21 @@ impl Internal {
             let refine = false;
             let mut limit_hit = false;
 
-            let partition = sweeper.partition.clone();
+            // In-place compaction over a snapshot length: `dst <= src`
+            // is an invariant, so the write index `q` never exceeds
+            // the read index `p` (and the terminator write lands at
+            // most on the already-read 0 at `end_src`). Reading
+            // `partition[p]` before writing `partition[q]` therefore
+            // reproduces the former clone's sequence exactly,
+            // including classes squashed by the `size < 2` break.
+            let partition_len = sweeper.partition.len();
             let mut dst = 0usize;
             let mut src = 0usize;
 
-            while src < partition.len() {
+            while src < partition_len {
                 // Find the end of the class.
                 let mut end_src = src;
-                while end_src < partition.len() && partition[end_src] != 0 {
+                while end_src < partition_len && sweeper.partition[end_src] != 0 {
                     end_src += 1;
                 }
                 let mut size = (end_src - src) as u32;
@@ -1704,7 +1790,7 @@ impl Internal {
                 let mut q = dst;
 
                 for p in src..end_src {
-                    let lit = partition[p];
+                    let lit = sweeper.partition[p];
                     if limit_hit {
                         sweeper.partition[q] = lit;
                         q += 1;
@@ -1874,8 +1960,12 @@ impl Internal {
 
             self.stats.sweep_eq += 1;
 
-            let pc0 = sweeper.core[0].last().cloned().unwrap_or_default();
-            let pc1 = sweeper.core[1].last().cloned().unwrap_or_default();
+            // Borrow the last core clauses instead of cloning them
+            // (with their literal Vecs): `add_sweep_binary` only
+            // reads `pc`, and the empty-core default is preserved.
+            let default_pc = SweepProofClause::default();
+            let pc0 = sweeper.core[0].last().unwrap_or(&default_pc);
+            let pc1 = sweeper.core[1].last().unwrap_or(&default_pc);
 
             let (bin1, bin2) = if lit.abs() > other.abs() {
                 let id1 = self.add_sweep_binary(pc0, lit, not_other);
@@ -2005,14 +2095,16 @@ impl Internal {
                 sweeper.current_ticks +=
                     1 + self.cache_lines_of(occs_size, std::mem::size_of::<*mut Clause>()) as u64;
 
-                let ns = self.occs(lit).clone();
-
-                for c in ns.iter() {
+                // Snapshot-length index loop (`occs_size` above):
+                // `sweep_clause` marks garbage / counts noccs / adds
+                // to the sub-solver, but never pushes to `occs(lit)`.
+                for oi in 0..occs_size {
+                    let c = self.occs(lit)[oi];
                     sweeper.current_ticks += 1;
-                    if !self.can_sweep_clause(*c) {
+                    if !self.can_sweep_clause(c) {
                         continue;
                     }
-                    self.sweep_clause(sweeper, depth, *c);
+                    self.sweep_clause(sweeper, depth, c);
                     if sweeper.vars.len() >= sweeper.limit_vars as usize {
                         limit_reached = true;
                         break;
@@ -2223,19 +2315,24 @@ impl Internal {
             return rescheduled;
         }
 
-        for idx in self.sweep_schedule.clone().iter() {
-            if !self.flags(*idx).active() {
+        // Snapshot-length index loop: `schedule_inner` rewires the
+        // sweeper's linked-list schedule, never `sweep_schedule`
+        // (cleared after the loop, as before).
+        let schedule_len = self.sweep_schedule.len();
+        for si in 0..schedule_len {
+            let idx = self.sweep_schedule[si];
+            if !self.flags(idx).active() {
                 continue;
             }
-            if self.scheduled_variable(sweeper, *idx) {
+            if self.scheduled_variable(sweeper, idx) {
                 continue;
             }
             let mut occ = 0usize;
-            if !self.scheduable_variable(sweeper, *idx, &mut occ) {
-                self.flags_mut(*idx).sweep = false;
+            if !self.scheduable_variable(sweeper, idx, &mut occ) {
+                self.flags_mut(idx).sweep = false;
                 continue;
             }
-            self.schedule_inner(sweeper, *idx);
+            self.schedule_inner(sweeper, idx);
             rescheduled += 1;
         }
 
