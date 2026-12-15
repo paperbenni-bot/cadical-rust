@@ -151,16 +151,19 @@
 //    'congruenceanddummy' (and 'congruenceand') as upstream.
 //
 //  * Gates are stored in an owned 'Vec<Gate>' and referenced by index
-//    instead of heap pointers in a custom hash table; the table is a
-//    'HashMap' keyed by (gate type, right-hand side) instead of the
-//    nonce hash of the C++ code.  Eager and lazy representatives
+//    instead of heap pointers in a custom hash table; the table is
+//    the open-addressing 'GateTable' below, keyed by a cheap
+//    splitmix-style hash of (gate type, right-hand side) with the
+//    rhs compared in place against 'gates[i].rhs' (mirroring the
+//    C++ nonce hash of 'hash_lits'), so searches/inserts/removes
+//    allocate no key.  Eager and lazy representatives
 //    coincide without LRAT (as in the C++ code,
 //    'find_eager_representative_and_compress' delegates to the lazy
 //    representative when 'lrat' is off).
 
 use crate::clause::Clause;
 use crate::internal::Internal;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 
 /*------------------------------------------------------------------------*/
 
@@ -689,6 +692,365 @@ impl ResSim {
 }
 
 /*------------------------------------------------------------------------*/
+// Custom hash structures (Rank 4 of the allocation audit): these
+// replace the former SipHash 'HashMap'/'HashSet' uses with cheap
+// open-addressing tables closer to the C++ code, which hashes gate
+// literals with a nonce hash ('hash_lits' in 'congruence.cpp') and
+// compares right-hand sides in place.  Hash values need not match
+// the C++ ones, only the behavior (and the performance).
+
+// Murmur3-style finalizer, used as the last mixing step of both
+// hashes below so that correlated small literals spread over the
+// power-of-two slot index.
+fn fmix64(mut h: u64) -> u64 {
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^= h >> 33;
+    h
+}
+
+// Hash of a gate key (tag, rhs slice), in the spirit of the C++
+// 'hash_lits': a splitmix-style step per literal over the tag and
+// the length.  Pure function of the slice; allocates nothing.
+pub fn hash_gate_lits(tag: CongruenceGateType, rhs: &[i32]) -> u64 {
+    let mut h = 0x9e37_79b9_7f4a_7c15u64
+        ^ (tag as u32 as u64)
+            .wrapping_add(1)
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= (rhs.len() as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+    for &lit in rhs {
+        let mut z = (lit as i64 as u64)
+            .wrapping_add(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(h);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h = z ^ (z >> 31);
+    }
+    fmix64(h)
+}
+
+// Gate hash table ('GatesTable'/'table' in the C++ code): an
+// open-addressing table with one slot per indexed gate (so several
+// gates may share the same (tag, rhs) key, as upstream).  Each slot
+// stores the gate index, the hash of its key at insertion time and
+// a monotone sequence number.  Searches compare the candidate
+// gate's own 'rhs' slice in place and pick the matching gate with
+// the smallest sequence number, which exactly reproduces the
+// insertion order of the former 'Vec<usize>' per key (including
+// after removals and re-insertions of other gates).  Insertion and
+// removal probe by the stored hash and the gate index only, so
+// none of search/insert/remove clones a key.
+pub struct GateTable {
+    slots: Vec<GateTableSlot>,
+    occupied: usize,
+    used: usize, // occupied + tombstones
+    next_seq: u64,
+}
+
+const GATE_SLOT_EMPTY: u8 = 0;
+const GATE_SLOT_OCCUPIED: u8 = 1;
+const GATE_SLOT_DELETED: u8 = 2;
+
+#[derive(Clone, Copy)]
+struct GateTableSlot {
+    hash: u64,
+    gate: usize,
+    seq: u64,
+    state: u8,
+}
+
+impl GateTableSlot {
+    const EMPTY: GateTableSlot = GateTableSlot {
+        hash: 0,
+        gate: 0,
+        seq: 0,
+        state: GATE_SLOT_EMPTY,
+    };
+}
+
+impl GateTable {
+    pub fn new() -> Self {
+        GateTable { slots: Vec::new(), occupied: 0, used: 0, next_seq: 0 }
+    }
+
+    pub fn clear(&mut self) {
+        for slot in self.slots.iter_mut() {
+            *slot = GateTableSlot::EMPTY;
+        }
+        self.occupied = 0;
+        self.used = 0;
+    }
+
+    pub fn len(&self) -> usize {
+        self.occupied
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.occupied == 0
+    }
+
+    fn rehash(&mut self, new_cap: usize) {
+        debug_assert!(new_cap.is_power_of_two() && new_cap > 0);
+        let mut new_slots = vec![GateTableSlot::EMPTY; new_cap];
+        let mask = (new_cap - 1) as u64;
+        for slot in self.slots.iter() {
+            if slot.state != GATE_SLOT_OCCUPIED {
+                continue;
+            }
+            let mut idx = (slot.hash & mask) as usize;
+            while new_slots[idx].state == GATE_SLOT_OCCUPIED {
+                idx = (idx + 1) & (new_cap - 1);
+            }
+            new_slots[idx] = *slot;
+        }
+        self.slots = new_slots;
+        self.used = self.occupied;
+    }
+
+    fn ensure_capacity_for_insert(&mut self) {
+        if self.slots.is_empty() {
+            self.rehash(64);
+            return;
+        }
+        if (self.used + 1) * 10 > self.slots.len() * 7 {
+            // Mostly tombstones: rebuild at the same size; else grow.
+            let new_cap = if self.occupied * 2 < self.slots.len() {
+                self.slots.len()
+            } else {
+                self.slots.len() * 2
+            };
+            self.rehash(new_cap);
+        }
+    }
+
+    // Index 'gate_idx' under 'hash' (no-op if already present).
+    pub fn insert_hash(&mut self, hash: u64, gate_idx: usize) {
+        self.ensure_capacity_for_insert();
+        let mask = (self.slots.len() - 1) as u64;
+        let mut first_deleted: Option<usize> = None;
+        let mut idx = (hash & mask) as usize;
+        loop {
+            let (state, gate) = {
+                let slot = &self.slots[idx];
+                (slot.state, slot.gate)
+            };
+            if state == GATE_SLOT_OCCUPIED && gate == gate_idx {
+                return;
+            }
+            if state == GATE_SLOT_EMPTY {
+                let (target, reuse) = match first_deleted {
+                    Some(d) => (d, true),
+                    None => (idx, false),
+                };
+                self.slots[target] = GateTableSlot {
+                    hash,
+                    gate: gate_idx,
+                    seq: self.next_seq,
+                    state: GATE_SLOT_OCCUPIED,
+                };
+                self.next_seq = self.next_seq.wrapping_add(1);
+                self.occupied += 1;
+                if !reuse {
+                    self.used += 1;
+                }
+                return;
+            }
+            if state == GATE_SLOT_DELETED && first_deleted.is_none() {
+                first_deleted = Some(idx);
+            }
+            idx = (idx + 1) & (self.slots.len() - 1);
+        }
+    }
+
+    // Remove 'gate_idx' from the probe run starting at 'hash'.
+    // Returns whether a slot was removed.
+    pub fn remove_hash(&mut self, hash: u64, gate_idx: usize) -> bool {
+        if self.slots.is_empty() {
+            return false;
+        }
+        let mask = (self.slots.len() - 1) as u64;
+        let mut idx = (hash & mask) as usize;
+        loop {
+            let (state, gate) = {
+                let slot = &self.slots[idx];
+                (slot.state, slot.gate)
+            };
+            if state == GATE_SLOT_EMPTY {
+                return false;
+            }
+            if state == GATE_SLOT_OCCUPIED && gate == gate_idx {
+                self.slots[idx].state = GATE_SLOT_DELETED;
+                self.occupied -= 1;
+                return true;
+            }
+            idx = (idx + 1) & (self.slots.len() - 1);
+        }
+    }
+
+    // First gate (in insertion order) with the given key, skipping
+    // the gate 'except' and garbage gates (the 'find_gate_lits'
+    // filtering).  The rhs is compared in place against the
+    // candidate gate's own slice.
+    pub fn find_first(
+        &self,
+        gates: &[Gate],
+        hash: u64,
+        tag: CongruenceGateType,
+        rhs: &[i32],
+        except: Option<usize>,
+    ) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = (self.slots.len() - 1) as u64;
+        let mut idx = (hash & mask) as usize;
+        let mut best: Option<(u64, usize)> = None;
+        loop {
+            let slot = self.slots[idx];
+            if slot.state == GATE_SLOT_EMPTY {
+                break;
+            }
+            if slot.state == GATE_SLOT_OCCUPIED && slot.hash == hash {
+                let gi = slot.gate;
+                if Some(gi) != except && gi < gates.len() {
+                    let g = &gates[gi];
+                    if g.tag == tag && !g.garbage && g.rhs.as_slice() == rhs {
+                        if best.map_or(true, |(best_seq, _)| slot.seq < best_seq) {
+                            best = Some((slot.seq, gi));
+                        }
+                    }
+                }
+            }
+            idx = (idx + 1) & (self.slots.len() - 1);
+        }
+        best.map(|(_, gi)| gi)
+    }
+}
+
+impl Default for GateTable {
+    fn default() -> Self {
+        GateTable::new()
+    }
+}
+
+// Pack a 'binary_key' pair (already ordered by 'vlit', see
+// 'binary_key' below) into a single 'u64' set key.  Packing is a
+// bijection on pairs, so set equality is exactly the former
+// '(i32, i32)' pair equality, orientation included.
+pub fn pack_binary_key(key: (i32, i32)) -> u64 {
+    ((key.0 as u32 as u64) << 32) | (key.1 as u32 as u64)
+}
+
+// Set of binary-clause keys: a small open-addressing set of packed
+// 'u64' keys.  Inserts during closure are one-by-one (each
+// 'add_binary_clause' must be visible to the next duplicate check),
+// so a sorted 'Vec' with O(n) insertion shifts is not viable at
+// this number of binaries; this set gives the same semantics as
+// the former 'HashSet<(i32, i32)>' without SipHash or per-key
+// allocation.
+pub struct BinarySet {
+    slots: Vec<BinarySetSlot>,
+    len: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BinarySetSlot {
+    key: u64,
+    occupied: bool,
+}
+
+impl BinarySet {
+    pub fn new() -> Self {
+        BinarySet { slots: Vec::new(), len: 0 }
+    }
+
+    pub fn clear(&mut self) {
+        for slot in self.slots.iter_mut() {
+            *slot = BinarySetSlot::default();
+        }
+        self.len = 0;
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn hash_key(key: u64) -> u64 {
+        fmix64(key.wrapping_add(0x9e37_79b9_7f4a_7c15))
+    }
+
+    fn grow(&mut self, new_cap: usize) {
+        debug_assert!(new_cap.is_power_of_two() && new_cap > 0);
+        let mut new_slots = vec![BinarySetSlot::default(); new_cap];
+        let mask = (new_cap - 1) as u64;
+        for slot in self.slots.iter() {
+            if !slot.occupied {
+                continue;
+            }
+            let mut idx = (Self::hash_key(slot.key) & mask) as usize;
+            while new_slots[idx].occupied {
+                idx = (idx + 1) & (new_cap - 1);
+            }
+            new_slots[idx] = *slot;
+        }
+        self.slots = new_slots;
+    }
+
+    pub fn contains(&self, key: u64) -> bool {
+        if self.slots.is_empty() {
+            return false;
+        }
+        let mask = (self.slots.len() - 1) as u64;
+        let mut idx = (Self::hash_key(key) & mask) as usize;
+        loop {
+            let slot = self.slots[idx];
+            if !slot.occupied {
+                return false;
+            }
+            if slot.key == key {
+                return true;
+            }
+            idx = (idx + 1) & (self.slots.len() - 1);
+        }
+    }
+
+    // Returns true iff 'key' was newly inserted.
+    pub fn insert(&mut self, key: u64) -> bool {
+        if self.slots.is_empty() {
+            self.grow(64);
+        } else if (self.len + 1) * 10 > self.slots.len() * 7 {
+            let new_cap = self.slots.len() * 2;
+            self.grow(new_cap);
+        }
+        let mask = (self.slots.len() - 1) as u64;
+        let mut idx = (Self::hash_key(key) & mask) as usize;
+        loop {
+            if !self.slots[idx].occupied {
+                self.slots[idx] = BinarySetSlot { key, occupied: true };
+                self.len += 1;
+                return true;
+            }
+            if self.slots[idx].key == key {
+                return false;
+            }
+            idx = (idx + 1) & (self.slots.len() - 1);
+        }
+    }
+}
+
+impl Default for BinarySet {
+    fn default() -> Self {
+        BinarySet::new()
+    }
+}
+
+/*------------------------------------------------------------------------*/
 
 // The congruence closure state ('Closure' in 'congruence.hpp').
 // Gates are referenced by their index in `gates`; `table` maps
@@ -719,8 +1081,9 @@ pub struct Closure {
     // rhs) to all gates indexed under that key.  Upstream's table
     // can hold several gates with the same rhs (in particular the
     // gate currently being rewritten eagerly in place, excluded
-    // via 'except' in searches), hence a vector of indices here.
-    pub table: HashMap<(i32, Vec<i32>), Vec<usize>>,
+    // via 'except' in searches); 'GateTable' stores one slot per
+    // gate and reproduces the former per-key insertion order.
+    pub table: GateTable,
     pub gatetab: Vec<Vec<usize>>,
     pub garbage: Vec<usize>,
     pub condbin: [LitImplications; 2],
@@ -753,8 +1116,11 @@ pub struct Closure {
     // clauses in 'add_binary_clause'.  (Rust addition; the C++
     // code instead relies on the 'binaries'/'offsetsize' compact
     // list during 'extract_binaries' and on duplicate clauses being
-    // removed later by 'mark_duplicated_binary_clauses_as_garbage'.)
-    pub binary_set: HashSet<(i32, i32)>,
+    // removed later by 'mark_duplicated_binary_clauses_as_garbage'.
+    // Keys are 'binary_key' pairs packed into 'u64's (see
+    // 'pack_binary_key'); 'BinarySet' is the open-addressing set
+    // chosen over a sorted 'Vec' because inserts are one-by-one.)
+    pub binary_set: BinarySet,
 }
 
 pub fn binary_key(internal: &Internal, a: i32, b: i32) -> (i32, i32) {
@@ -784,7 +1150,7 @@ impl Closure {
             glargecounts: Vec::new(),
             gnew_largecounts: Vec::new(),
             gates: Vec::new(),
-            table: HashMap::new(),
+            table: GateTable::new(),
             gatetab: Vec::new(),
             garbage: Vec::new(),
             condbin: [Vec::new(), Vec::new()],
@@ -802,7 +1168,7 @@ impl Closure {
             lrat_log: Vec::new(),
             lazy_propagated_idx: Vec::new(),
             units: 0,
-            binary_set: HashSet::new(),
+            binary_set: BinarySet::new(),
         }
     }
 
@@ -1027,15 +1393,17 @@ impl Closure {
         c
     }
 
-    // Defining clauses (id, literals) of a gate.
+    // Defining clauses (id, literals) of a gate.  Deduplication is
+    // a linear scan of the pool itself: a pool holds one clause per
+    // defining clause of a single gate (arity + 1 entries, small in
+    // practice), so this avoids allocating a hash set per call.
     pub fn gate_pool(&self, gate_idx: usize) -> Vec<(i64, Vec<i32>)> {
         let mut pool: Vec<(i64, Vec<i32>)> = Vec::new();
-        let mut seen: HashSet<i64> = HashSet::new();
         let g = &self.gates[gate_idx];
         if g.neg_lhs_id.is_present() && !g.neg_lhs_id.content.clause.is_null() {
             let c = g.neg_lhs_id.content.clause;
             let id = unsafe { (*c).id };
-            if id != 0 && seen.insert(id) {
+            if id != 0 && !pool.iter().any(|&(pid, _)| pid == id) {
                 pool.push((id, unsafe { (*c).literals.clone() }));
             }
         }
@@ -1044,7 +1412,7 @@ impl Closure {
                 continue;
             }
             let id = unsafe { (*p.clause).id };
-            if id != 0 && seen.insert(id) {
+            if id != 0 && !pool.iter().any(|&(pid, _)| pid == id) {
                 pool.push((id, unsafe { (*p.clause).literals.clone() }));
             }
         }
@@ -1059,21 +1427,33 @@ impl Closure {
         pool: &mut Vec<(i64, Vec<i32>)>,
         lits: &[i32],
     ) {
-        let mut seen_ids: HashSet<i64> = pool.iter().map(|&(id, _)| id).collect();
-        let mut vars: HashSet<i32> = HashSet::new();
+        // Linear deduplication instead of per-call hash sets: pools
+        // and their variable sets are gate-local (see 'gate_pool'),
+        // hence small.  'vars' keeps first-seen order (the former
+        // 'HashSet' iteration order for the unit loop was arbitrary
+        // anyway); membership against the pool itself includes the
+        // hops/units appended below, exactly as the former
+        // 'seen_ids' set did.
+        let mut vars: Vec<i32> = Vec::new();
         for &lit in lits.iter() {
-            vars.insert(lit.abs());
+            let v = lit.abs();
+            if !vars.contains(&v) {
+                vars.push(v);
+            }
         }
         for (_, clits) in pool.iter() {
             for &lit in clits.iter() {
-                vars.insert(lit.abs());
+                let v = lit.abs();
+                if !vars.contains(&v) {
+                    vars.push(v);
+                }
             }
         }
         for &lit in lits.iter() {
             for l in [lit, -lit] {
                 if let Some(hops) = self.rep_hops(l) {
                     for (id, hop_lits) in hops {
-                        if seen_ids.insert(id) {
+                        if !pool.iter().any(|&(pid, _)| pid == id) {
                             pool.push((id, hop_lits));
                         }
                     }
@@ -1083,7 +1463,7 @@ impl Closure {
         for v in vars {
             for l in [v, -v] {
                 let id = self.unit_clause_id(l);
-                if id != 0 && seen_ids.insert(id) {
+                if id != 0 && !pool.iter().any(|&(pid, _)| pid == id) {
                     pool.push((id, vec![l]));
                 }
             }
@@ -1791,19 +2171,15 @@ impl Closure {
         if !self.gates[gate_idx].indexed {
             return false;
         }
-        let key = (self.gates[gate_idx].tag as i32, self.gates[gate_idx].rhs.clone());
-        let became_empty = {
-            match self.table.get_mut(&key) {
-                Some(indices) => {
-                    indices.retain(|&idx| idx != gate_idx);
-                    indices.is_empty()
-                }
-                None => false,
-            }
+        // Probe by the gate's current key hash and its index only;
+        // no key clone (the slot found is this gate's own slot, and
+        // a gate whose rhs changed while indexed is not found,
+        // exactly as with the former cloned-key lookup).
+        let hash = {
+            let g = &self.gates[gate_idx];
+            hash_gate_lits(g.tag, &g.rhs)
         };
-        if became_empty {
-            self.table.remove(&key);
-        }
+        self.table.remove_hash(hash, gate_idx);
         self.gates[gate_idx].indexed = false;
         true
     }
@@ -1811,11 +2187,11 @@ impl Closure {
     pub fn index_gate(&mut self, gate_idx: usize) {
         debug_assert!(!self.gates[gate_idx].indexed);
         debug_assert!(self.gates[gate_idx].arity() > 1);
-        let key = (self.gates[gate_idx].tag as i32, self.gates[gate_idx].rhs.clone());
-        let indices = self.table.entry(key).or_default();
-        if !indices.contains(&gate_idx) {
-            indices.push(gate_idx);
-        }
+        let hash = {
+            let g = &self.gates[gate_idx];
+            hash_gate_lits(g.tag, &g.rhs)
+        };
+        self.table.insert_hash(hash, gate_idx);
         self.gates[gate_idx].indexed = true;
     }
 
@@ -1834,14 +2210,14 @@ impl Closure {
         self.dummy_search_gate.tag = tag;
         self.dummy_search_gate_capacity = rhs_lits.len();
         debug_assert_eq!(self.dummy_search_gate.lhs, 0);
-        let key = (tag as i32, rhs_lits.to_vec());
-        let candidates = self.table.get(&key).cloned().unwrap_or_default();
-        for idx in candidates.iter() {
-            if Some(*idx) != except && !self.gates[*idx].garbage {
-                return Some(*idx);
-            }
-        }
-        None
+        // Zero-allocation search: hash the slice in place and let
+        // the table compare candidate rhs slices in place,
+        // returning the first (insertion order) gate that is
+        // neither 'except' nor garbage.
+        let hash = hash_gate_lits(tag, rhs_lits);
+        let table = &self.table;
+        let gates = &self.gates;
+        table.find_first(gates, hash, tag, rhs_lits, except)
     }
 
     // Reconcile the gate occurrence lists ('gatetab') of a gate
@@ -1884,8 +2260,29 @@ impl Closure {
     }
 
     pub fn find_xor_gate(&mut self, gate_idx: usize, except: Option<usize>) -> Option<usize> {
-        let rhs_lits = self.gates[gate_idx].rhs.clone();
-        self.find_gate_lits(&rhs_lits, CongruenceGateType::XorGate, except)
+        // As 'find_gate_lits' over this gate's rhs (including the
+        // dummy search gate state), but without cloning the rhs:
+        // fill the dummy by index and search the gate slice in place.
+        self.dummy_search_gate.rhs.clear();
+        let n = self.gates[gate_idx].rhs.len();
+        for i in 0..n {
+            let lit = self.gates[gate_idx].rhs[i];
+            self.dummy_search_gate.rhs.push(lit);
+        }
+        self.dummy_search_gate.tag = CongruenceGateType::XorGate;
+        self.dummy_search_gate_capacity = n;
+        debug_assert_eq!(self.dummy_search_gate.lhs, 0);
+        let hash =
+            hash_gate_lits(CongruenceGateType::XorGate, &self.gates[gate_idx].rhs);
+        let table = &self.table;
+        let gates = &self.gates;
+        table.find_first(
+            gates,
+            hash,
+            CongruenceGateType::XorGate,
+            &gates[gate_idx].rhs,
+            except,
+        )
     }
 
     /*--------------------------------------------------------------------*/
@@ -1963,16 +2360,19 @@ impl Closure {
             *n = state | 1;
         }
         // Binary clause set for duplicate avoidance in
-        // 'add_binary_clause'.
+        // 'add_binary_clause'.  Built by a single pass over the
+        // clause database reading each binary's first two literals
+        // through its slice (no clause-database or literal clones);
+        // keys are 'binary_key' pairs packed into 'u64's.
         self.binary_set.clear();
-        let clauses = internal.clauses.clone();
-        for &c in clauses.iter() {
+        for &c in internal.clauses.iter() {
             if unsafe { (*c).garbage } || unsafe { (*c).size } != 2 {
                 continue;
             }
-            let lits = unsafe { (*c).literals.clone() };
+            let lits: &[i32] = unsafe { &(*c).literals };
             if lits.len() >= 2 {
-                self.binary_set.insert(binary_key(internal, lits[0], lits[1]));
+                let key = pack_binary_key(binary_key(internal, lits[0], lits[1]));
+                self.binary_set.insert(key);
             }
         }
         // Occurrence lists and counters.  The Rust 'init_occs' /
@@ -2216,8 +2616,8 @@ impl Closure {
         if internal.unsat {
             return None;
         }
-        let key = binary_key(internal, a, b);
-        if self.binary_set.contains(&key) {
+        let key = pack_binary_key(binary_key(internal, a, b));
+        if self.binary_set.contains(key) {
             if self.sim_mode() {
                 internal.lrat_chain.clear();
             }
@@ -5110,7 +5510,17 @@ impl Closure {
     // the C++ code, applied here after representative mapping).
     pub fn merge_duplicate_gates(&mut self) -> bool {
         let mut changed = false;
-        let mut seen: HashMap<(i32, Vec<i32>), (i32, usize)> = HashMap::new();
+        // Sort-based grouping instead of a fresh hash map with a
+        // cloned rhs per round: build one entry per eligible gate
+        // (tag, normalized key rhs, normalized key lhs, gate index;
+        // the stored rhs is read by index, never cloned), sort by
+        // (tag, key rhs lexicographic, gate index), then merge
+        // each subsequent gate of a group against the group's
+        // first gate, as the former 'seen' map did.  Keys are
+        // snapshotted in this build pass; garbage and unsat are
+        // re-checked in the merge pass (a gate may have become
+        // garbage through an earlier merge of this call).
+        let mut entries: Vec<(i32, Vec<i32>, i32, usize)> = Vec::new();
         let ngates = self.gates.len();
         for gate_idx in 0..ngates {
             if unsafe { (*self.internal).unsat } {
@@ -5119,14 +5529,16 @@ impl Closure {
             if self.gates[gate_idx].garbage {
                 continue;
             }
-            let (lhs, tag, rhs_stored) = {
+            let (lhs, tag) = {
                 let g = &self.gates[gate_idx];
-                (g.lhs, g.tag, g.rhs.clone())
+                (g.lhs, g.tag)
             };
             let mapped_lhs = self.map_rep(lhs);
-            let mut mapped_rhs: Vec<i32> = Vec::with_capacity(rhs_stored.len());
-            for lit in rhs_stored.iter() {
-                mapped_rhs.push(self.map_rep(*lit));
+            let rhs_len = self.gates[gate_idx].rhs.len();
+            let mut mapped_rhs: Vec<i32> = Vec::with_capacity(rhs_len);
+            for i in 0..rhs_len {
+                let lit = self.gates[gate_idx].rhs[i];
+                mapped_rhs.push(self.map_rep(lit));
             }
             let (key_lhs, key_rhs): (i32, Vec<i32>) = match tag {
                 CongruenceGateType::AndGate => {
@@ -5146,30 +5558,50 @@ impl Closure {
                     if mapped_rhs.len() != 3 {
                         continue;
                     }
-                    (mapped_lhs, mapped_rhs.clone())
+                    (mapped_lhs, mapped_rhs)
                 }
             };
-            let key = (tag as i32, key_rhs);
-            match seen.get(&key).copied() {
-                Some((existing_lhs, existing_idx)) => {
-                    if existing_lhs != key_lhs {
-                        let merged = if self.sim_mode() {
-                            let mut pool = self.gate_pool(gate_idx);
-                            let pool_h = self.gate_pool(existing_idx);
-                            pool.extend(pool_h);
-                            self.merge_from_pool(key_lhs, existing_lhs, &pool)
-                        } else {
-                            self.merge_literals(key_lhs, existing_lhs)
-                        };
-                        if merged {
-                            changed = true;
-                        }
+            entries.push((tag as i32, key_rhs, key_lhs, gate_idx));
+        }
+        entries.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        let mut i = 0usize;
+        while i < entries.len() {
+            let mut j = i + 1;
+            while j < entries.len() && entries[j].0 == entries[i].0 && entries[j].1 == entries[i].1
+            {
+                j += 1;
+            }
+            let (existing_lhs, existing_idx) = (entries[i].2, entries[i].3);
+            for k in (i + 1)..j {
+                if unsafe { (*self.internal).unsat } {
+                    break;
+                }
+                let (key_lhs, gate_idx) = (entries[k].2, entries[k].3);
+                if self.gates[gate_idx].garbage {
+                    continue;
+                }
+                if existing_lhs != key_lhs {
+                    let merged = if self.sim_mode() {
+                        let mut pool = self.gate_pool(gate_idx);
+                        let pool_h = self.gate_pool(existing_idx);
+                        pool.extend(pool_h);
+                        self.merge_from_pool(key_lhs, existing_lhs, &pool)
+                    } else {
+                        self.merge_literals(key_lhs, existing_lhs)
+                    };
+                    if merged {
+                        changed = true;
                     }
                 }
-                None => {
-                    seen.insert(key, (key_lhs, gate_idx));
-                }
             }
+            if unsafe { (*self.internal).unsat } {
+                break;
+            }
+            i = j;
         }
         changed
     }
@@ -9182,6 +9614,7 @@ mod tests {
     use super::*;
     use crate::flags::Flags;
     use crate::var::Var;
+    use std::collections::HashMap;
 
     /// Minimal 'Internal' setup sufficient for 'extract_gates' (all
     /// variables active, watches initialized), modeled on the test
