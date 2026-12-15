@@ -11,7 +11,7 @@
 - [x] core (internal + solver API implemented incl. `Internal::solve`; external layer merged into `Internal`; checker/proof/tracer implemented as APIs but proof tracing from the CLI is not wired yet)
 - [x] search (propagate, decide, analyze, backtrack, minimize, shrink, restart, reduce, rephase updated to post-3.1.0 upstream)
 - [x] preprocess (elim, elimfast, subsume, vivify, probe, decompose, cover, instantiate, ternary, transred, deduplicate, factor, gates, block, condition, lookahead, backbone, lucky, sweep(+citten), walk+ddfw, congruence gate extraction — congruence LRAT/proof production still stubbed)
-- [x] apps (cadical CLI ported in `cadical.rs`; real Rust `main` not yet wired — binary still uses the C++ `main` via build.rs; mobical port in progress; ipasir2 ported)
+- [x] apps (cadical CLI ported in `cadical.rs`; mobical ported in `mobical.rs` incl. trace replay and delta-debugging shrinker — external propagator execution, fork-based stats/time limits, and API/proof tracing are documented no-ops; ipasir2 ported). Note: replaying `test/trace/reg*.trace` passes 74/79 — `reg0048/0052/0056/0058/0060` fail the model check (SAT model falsifies a clause), indicating model-extension bugs for those elim configs, to investigate
 - [x] tests (200+ Rust unit tests via `scripts/test-rust.sh`)
 - [ ] remaining: mobical, proof tracing wiring, Rust `main` wiring (drop C++ main from build.rs), stats/options follow-ups (imports/DECLARED eager activation), congruence LRAT
 

@@ -1,3 +1,5810 @@
-// Stub port of legacy/src/mobical.cpp (model based tester)
-#[allow(dead_code)]
-pub fn mobical_main(_args: Vec<String>) -> i32 { unimplemented!() }
+#![allow(dead_code)]
+// Ported from legacy/src/mobical.cpp (post-3.1.0 upstream): the model
+// based tester ('mobical') for the CaDiCaL solver library.
+//
+// Mobical generates random sequences ('traces') of CaDiCaL API calls,
+// executes them, and, if execution fails (assert / contract violation /
+// crash in the C++ version, a caught panic or a model-checking failure
+// here), shrinks the trace with grammar-aware delta debugging and writes
+// the reduced trace out.  It can also replay a trace given on the command
+// line (or generate one from a seed) and optionally shrink/write it.
+//
+// Faithfully ported here:
+//  * the command line interface (all '--do-not-shrink-*', '--generate-*',
+//    '--always/never-generate-*', '-L/-X/-F/-<phases>', size, replay and
+//    combination checks of 'Mobical::main'), table-driven where C++
+//    repeats one block per option;
+//  * the trace format ('Reader::parse', including its state machine
+//    CONFIG -> BEFORE -> DURING -> AFTER, implicit 'init', implicit
+//    dump/stats/options insertion and '--enforce-contracts' checks) and
+//    printing ('Trace::print');
+//  * the 'Call' hierarchy as one struct with a 'CallType' tag, including
+//    the 14-column classification table ('ALL_CALL_TYPE_CASES': basic,
+//    lit, mock, replay, observe, after, process, before, matching,
+//    config, extendmap, clausal, always, init);
+//  * 'ExtendMap' (trace-variable -> external-variable mapping);
+//  * in-process execution of traces against 'crate::solver::Solver',
+//    including the C++ 'caught' guards (a call whose contract
+//    preconditions do not hold is skipped and counted as caught unless
+//    '--do-not-catch' is given, in which case it is attempted and a
+//    solver assertion becomes a trace failure), fixed ('-F') option
+//    forcing after 'init'/'configure', and incremental solving with
+//    'add'/'assume'/'solve'/'simplify'/'propagate'/'lookahead'/'cubing';
+//  * model checking: after every satisfying 'solve'-like call the
+//    executor validates the solver model against all clauses tracked
+//    since 'init' (the 'check' option in C++ does this internally);
+//    pure DIMACS parsing / model checking / model & formula shrinking
+//    helpers ('parse_dimacs', 'check_model', 'shrink_model',
+//    'shrink_formula', 'solve_with_assumptions') are provided below;
+//  * random trace generation ('Trace::generate' and its helpers,
+//    consuming the same random draws as C++ where the Rust 'Random'
+//    API allows, e.g. a local 'pick_log64');
+//  * delta-debugging shrinking ('Trace::shrink' with segments,
+//    phases/clauses/literals/basic/propagator/options, add-options,
+//    disable, reduce-values and variable mapping).
+//
+// Documented deviations / not ported (no silent faking):
+//  * No forked child execution, shared-memory statistics or resource
+//    limits: '--time'/'--space' are parsed and recorded but not enforced
+//    (execution is in-process, i.e. effectively '--do-not-fork'), and
+//    failures are reported as exit code 1 instead of the C++ signal
+//    codes 1..6.  The C++ summary is reproduced in simplified plain
+//    form from in-process counters.
+//  * The external propagator machinery ('MockPropagator' and
+//    'ReplayPropagator', 'connect'/'observe'/'lemma'/'force'/'decide',
+//    the 'cb_*'/'notify_*' callbacks, 'force_backtrack', ...) is NOT
+//    ported because the Rust 'Solver' API has no
+//    'connect_external_propagator' (see solver.rs header).  Such calls
+//    are parsed, classified, generated and shrunk as in C++, but their
+//    execution is a counted no-op ('caught').
+//  * 'MOBICAL_MEMORY' malloc hooks / leak tracking and
+//    'MOBICAL_TERMINATE' terminator fuzzing are not ported; the
+//    'max_alloc'/'leak_alloc'/'terminate' calls and the corresponding
+//    '--no-*' switches are accepted and executed as no-ops, and no such
+//    calls are generated (as in a non-MOBICAL_MEMORY build, the random
+//    draws for them are still consumed).
+//  * API tracing ('--trace'), 'trace_proof'/'flush_proof_trace'/
+//    'close_proof_trace', 'dump', 'traverse_*', 'write_extension' have
+//    no 'Solver' counterpart (see solver.rs header) and are counted
+//    no-ops.  'read_dimacs' is implemented on top of the local DIMACS
+//    parser, 'write_dimacs' writes the clauses tracked by the executor,
+//    'read_solution' parses a solution file and checks it against the
+//    tracked clauses, and 'copy' uses 'Solver::copy'.
+//  * Model checking is always on in the executor (C++ relies on the
+//    solver's internal 'check' option for this).  Replaying
+//    test/trace/reg*.trace through this port passes 74 of 79 traces;
+//    reg0048, reg0052, reg0056, reg0058 and reg0060 currently fail the
+//    model check ('solve' returns SAT with a model falsifying a tracked
+//    clause), which indicates model-extension bugs in the Rust solver
+//    for those elimination configurations, not parser/executor errors.
+//  * Signal handling (Ctrl-C) is not ported.
+//  * 'Mobical::die' exits the process in C++; here errors are reported
+//    on stderr and 'main' returns 1 ('--help'/'--version'/'--build'
+//    still return 0), so the function is usable from tests.
+
+// Original C++ usage text (two '%d' placeholders: default time and
+// space limits), with the '#ifdef' alternatives resolved for the
+// non-EXCEPTIONS, non-NTRACING build.
+const USAGE: &str = r#"usage: mobical [ <option> ... ] [ <mode> ]
+
+where '<option>' can be one of the following:
+
+  --help    | -h    print this command line option summary and exit
+  --version         print CaDiCaL's version number and exit
+  --build           print build configuration
+
+  -v | --verbose    increase verbosity
+  -q | --quiet      be quiet (only print failing and reduced traces)
+
+  --colors          force colors for both '<stdout>' and '<stderr>'
+  --no-colors       disable colors if '<stderr>' is connected to terminal
+  --no-terminal     assume '<stderr>' is not connected to terminal
+  --no-seeds        do not print seeds in random mode
+  --no-summary      force not to print detailed summary
+  --summary         force to print detailed summary
+
+  -<n>              specify the number of solving phases explicitly
+  --time <seconds>  set time limit per trace (none=0, default=%d)
+  --space <MB>      set space limit (none=0, default=%d)
+  --no-bad-alloc    switch off failing memory allocations, monitor for crashes
+  --no-leak-alloc   switch off tracking of memory allocations, monitor for memory leaks
+  --no-terminator   switch off generation of termination requests, monitor for crashes
+
+  --do-not-ignore-resource-limits consider out-of-time or memory as error
+
+  --tiny            generate tiny formulas only
+  --small           generate small formulas only
+  --medium          generate medium sized formulas only
+  --big             generate big formulas only
+  --violate         generate contract violations (implies '--do-not-shrink-contracts')
+
+Then '<mode>' is one of these
+
+  <seed>            generate and execute trace for given 64-bit seed
+  <seed>  <output>  generate trace, shrink and write it to file
+  <input> <output>  read trace, shrink and write it to output file
+  <input>           read and replay the specified input trace
+
+In order to let the test execute '<r>' runs (starting from '<seed>') use:
+
+  -L[ ]<r>          execute '<r>' runs
+  -X[ ]<r>          execute '<r>' bugs
+
+Fix solver options independent of the (generated) trace content:
+
+  -F[ ]<option>     with '<option>' as in CaDiCaL but without '--' prefix
+
+The output trace is not shrunken if it is not failing.  However, before
+it is written it is executed, unless '--do-not-execute' is specified:
+
+  --do-not-execute  just write to '<output>' without execution
+
+In order to check memory issues or collect coverage you can force
+execution within the main process, which however also means that the
+model based tester aborts as soon a test fails
+
+  --do-not-fork     execute all tests in main process directly
+
+Enforce API contracts on parsing
+
+  -f | --enforce[-contracts]
+
+Replay and record traces more faithfully with the following options
+
+  --replay                  '--do-not-mock-propagator', '--do-not-extend-map', 
+                            and '--do-not-catch' (and --do-not-shrink-at-all)
+  --do-not-mock-propagator  replay-propagator and '--do-not-shrink-at-all'
+  --do-not-extend-map       trust variable names in trace
+  --do-not-catch            do not catch basic API contract violations
+  --trace                   trace calls to <output> instead of copying
+
+To read from '<stdin>' use '-' as '<input>' and also '-' instead of
+'<output>' to write to '<stdout>'.
+
+As the library is compiled with logging support ('-DLOGGING')
+one can force to add the 'set log 1' call to the trace with
+
+  --log | -l        force low-level logging for detailed debugging
+
+Implicitly add 'dump', 'stats' and 'options' calls to traces:
+
+  --dump    | -d    force dumping the CNF before every 'solve'
+  --stats   | -s    force printing statistics after every 'solve'
+  --options | -o    force printing options
+
+Implicitly add 'configure plain' after setting options:
+
+  --plain | -p
+
+Otherwise if no '<mode>' is specified the default is to generate random
+traces internally until the execution of a trace fails, which means it
+produces a non-zero exit code.  Then the trace is rerun and shrunken
+through delta-debugging to produce a smaller trace.  The shrunken failing
+trace is written as 'red-<seed>.trace' to the current working directory.
+
+The following options disable certain parts of the shrinking algorithm:
+
+  --do-not-shrink[-at-all]
+  --do-not-add-options[-before-shrinking]
+  --do-not-shrink-phases
+  --do-not-shrink-clauses
+  --do-not-shrink-literals
+  --do-not-shrink-basic[-calls]
+  --do-not-disable[-options]
+  --do-not-reduce[[-option]-values]
+  --do-not-shrink-variables
+  --do-not-shrink-options
+  --do-not-shrink-propagator
+
+Disable grammar-aware shrinking (can lead to contract violations):  --do-not-shrink-contracts
+
+The following options change certain parts of trace generation,
+with '<r>' between 0-1000 the probability to generate these.
+Prefixes 'always' and 'never' are shortcuts for '<r>' = 1000
+and '<r>' = 0 respectively. The last bracket is the default.
+
+  --[always-,never-]generate-options[]<r> [900]
+  --[always-,never-]generate-resize[]<r> [10]
+  --[always-,never-]generate-declare_one_more_variable[]<r> [10]
+  --[always-,never-]generate-declare_more_variables[]<r> [10]
+  --[always-,never-]generate-constraint[]<r> [50]
+  --[always-,never-]generate-assume[]<r> [850]
+  --[always-,never-]generate-values[]<r> [900]
+  --[always-,never-]generate-flipped[]<r> [500]
+  --[always-,never-]generate-frozen[]<r> [500]
+  --[always-,never-]generate-failed[]<r> [950]
+  --[always-,never-]generate-phase[]<r> [950]
+  --[always-,never-]generate-conclude[]<r> [50]
+  --[always-,never-]generate-freeze[]<r> [500]
+  --[always-,never-]generate-melt[]<r> [950]
+  --[always-,never-]generate-propagator[]<r> [100]
+  --[always-,never-]generate-forces[]<r> [900]
+  --[always-,never-]generate-implied[]<r> [500]
+  --[always-,never-]generate-violate[]<r> [950]
+
+The standard mode of using the model based tester is to start it in
+random testing mode without '<input>', '<seed>' nor '<output>' option.
+If a failing trace is found it will be shrunken and the resulting
+trace written to the current working directory.  Then the model based
+tester can be interrupted and then called again with the produced
+failing trace as single argument.
+
+This second invocation will execute the trace within the same process
+and thus can directly be investigated with a symbolic debugger such
+as 'gdb' or maybe first checked for memory issues with 'valgrind'
+or recompilation with memory checking '-fsanitize=address'.
+"#;
+
+const DEFAULT_TIME_LIMIT: i64 = 10;
+const DEFAULT_SPACE_LIMIT: i64 = 1024;
+
+use crate::config::Config;
+use crate::random::Random;
+use crate::solver::{Solver, State};
+use crate::terminal::Terminal;
+use crate::util::{is_color_option, is_no_color_option, parse_int_str, percent};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::Path;
+
+/*------------------------------------------------------------------------*/
+// Sizes and trace-generation options ('enum Size', 'struct Force',
+// 'struct TraceGen' in C++).
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Size {
+    NoSize = 0,
+    Tiny = 5,
+    Small = 10,
+    Medium = 30,
+    Big = 50,
+}
+
+impl Size {
+    fn value(self) -> i32 {
+        self as i32
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Force {
+    pub size: Size,
+    pub phases: i32,
+    pub violate: bool,
+    pub contracts: bool,
+}
+
+impl Default for Force {
+    fn default() -> Self {
+        Force { size: Size::NoSize, phases: -1, violate: false, contracts: false }
+    }
+}
+
+/// Options to disable parts of shrinking / execution ('struct DoNot').
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DoNot {
+    pub add: bool,
+    pub shrink_atall: bool,
+    pub shrink_phases: bool,
+    pub shrink_clauses: bool,
+    pub shrink_lemmas: bool,
+    pub shrink_literals: bool,
+    pub shrink_basic: bool,
+    pub shrink_options: bool,
+    pub shrink_propagator: bool,
+    pub shrink_contracts: bool,
+    pub disable: bool,
+    pub map: bool,
+    pub reduce: bool,
+    pub execute: bool,
+    pub fork: bool,
+    pub seeds: bool,
+    pub extend_map: bool,
+    pub mock_propagator: bool,
+    pub ignore_resource_limits: bool,
+    pub catching: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TraceGen {
+    pub generate_options: i32,
+    pub generate_resize: i32,
+    pub generate_declare_one_more_variable: i32,
+    pub generate_declare_more_variables: i32,
+    pub generate_constraint: i32,
+    pub generate_assume: i32,
+    pub generate_values: i32,
+    pub generate_flipped: i32,
+    pub generate_frozen: i32,
+    pub generate_failed: i32,
+    pub generate_phase: i32,
+    pub generate_conclude: i32,
+    pub generate_freeze: i32,
+    pub generate_melt: i32,
+    pub generate_propagator: i32,
+    pub generate_forces: i32,
+    pub generate_implied: i32,
+    pub generate_violate: i32,
+}
+
+impl Default for TraceGen {
+    fn default() -> Self {
+        TraceGen {
+            generate_options: 900,
+            generate_resize: 10,
+            generate_declare_one_more_variable: 10,
+            generate_declare_more_variables: 10,
+            generate_constraint: 50,
+            generate_assume: 850,
+            generate_values: 900,
+            generate_flipped: 500,
+            generate_frozen: 500,
+            generate_failed: 950,
+            generate_phase: 950,
+            generate_conclude: 50,
+            generate_freeze: 500,
+            generate_melt: 950,
+            generate_propagator: 100,
+            generate_forces: 900,
+            generate_implied: 500,
+            generate_violate: 950,
+        }
+    }
+}
+
+impl TraceGen {
+    /// Set a field by its '--generate-*' suffix (without '--generate'),
+    /// as in the '--always-generate-*' handling of 'Mobical::main'.
+    fn set_by_suffix(&mut self, suffix: &str, val: i32) -> bool {
+        match suffix {
+            "-options" => self.generate_options = val,
+            "-resize" => self.generate_resize = val,
+            "-declare-one-more-variable" => self.generate_declare_one_more_variable = val,
+            "-declare-more-variables" => self.generate_declare_more_variables = val,
+            "-constraint" => self.generate_constraint = val,
+            "-assume" => self.generate_assume = val,
+            "-values" => self.generate_values = val,
+            "-flipped" => self.generate_flipped = val,
+            "-frozen" => self.generate_frozen = val,
+            "-failed" => self.generate_failed = val,
+            "-phase" => self.generate_phase = val,
+            "-conclude" => self.generate_conclude = val,
+            "-freeze" => self.generate_freeze = val,
+            "-melt" => self.generate_melt = val,
+            "-propagator" => self.generate_propagator = val,
+            "-forces" => self.generate_forces = val,
+            "-implied" => self.generate_implied = val,
+            "-violate" => self.generate_violate = val,
+            _ => return false,
+        }
+        true
+    }
+}
+
+const GENERATE_SUFFIXES: &[&str] = &[
+    "-declare-one-more-variable",
+    "-declare-more-variables",
+    "-propagator",
+    "-constraint",
+    "-conclude",
+    "-options",
+    "-resize",
+    "-assume",
+    "-values",
+    "-flipped",
+    "-frozen",
+    "-failed",
+    "-phase",
+    "-freeze",
+    "-melt",
+    "-forces",
+    "-implied",
+    "-violate",
+];
+
+/*------------------------------------------------------------------------*/
+// Fixed solver options ('-F', class 'Mopts' in C++): a name/value list
+// forced on the solver after 'init' and after every 'configure'.
+
+#[derive(Clone, Debug, Default)]
+pub struct Mopts {
+    fixed: Vec<(String, i32)>,
+}
+
+impl Mopts {
+    pub fn set(&mut self, name: &str, val: i32) {
+        if let Some(e) = self.fixed.iter_mut().find(|(n, _)| n == name) {
+            e.1 = val;
+        } else {
+            self.fixed.push((name.to_string(), val));
+        }
+    }
+    pub fn get(&self, name: &str) -> i32 {
+        self.fixed.iter().find(|(n, _)| n == name).map(|e| e.1).unwrap_or(0)
+    }
+    pub fn get_fixed(&self, name: &str) -> bool {
+        self.fixed.iter().any(|(n, _)| n == name)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.fixed.is_empty()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &(String, i32)> {
+        self.fixed.iter()
+    }
+
+    /// Parse '(-F[ ])<name>[=<val>]' / 'no-<name>' as in C++
+    /// 'Mopts::parse_long_option'.  On success 'name'/'val' are set.
+    pub fn parse_long_option(arg: &str, name: &mut String, val: &mut i32) -> bool {
+        if arg.starts_with('-') {
+            return false;
+        }
+        let (has_no, rest) = if let Some(r) = arg.strip_prefix("no-") {
+            (true, r)
+        } else {
+            (false, arg)
+        };
+        let (n, vpart) = match rest.find('=') {
+            Some(pos) => (&rest[..pos], Some(&rest[pos + 1..])),
+            None => (rest, None),
+        };
+        if !Solver::is_valid_option(n) {
+            return false;
+        }
+        name.clear();
+        name.push_str(n);
+        match vpart {
+            None => *val = if has_no { 0 } else { 1 },
+            Some(v) => {
+                if !parse_int_str(v, val) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/*------------------------------------------------------------------------*/
+// Call types and classification ('enum CallType' + 'ALL_CALL_TYPE_CASES').
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+pub enum CallType {
+    Init = 0,
+    Reset,
+    Set,
+    Configure,
+    PrintOptions,
+    Vars,
+    Active,
+    Redundant,
+    Irredundant,
+    Resize,
+    DeclareVars,
+    Declare,
+    Phase,
+    UnPhase,
+    Add,
+    Assume,
+    Constrain,
+    ResetAssumptions,
+    Solve,
+    Simplify,
+    Lookahead,
+    Cubing,
+    Propagate,
+    Conclude,
+    Val,
+    Flip,
+    Flippable,
+    Failed,
+    Fixed,
+    Implied,
+    Freeze,
+    Frozen,
+    Melt,
+    Limit,
+    Optimize,
+    Dump,
+    Stats,
+    Connect,
+    Disconnect,
+    Observe,
+    UnObserve,
+    ResetObserved,
+    IsDecision,
+    IsWitness,
+    Observed,
+    ForceBacktrack,
+    ForceUnassign,
+    Lemma,
+    Decide,
+    Force,
+    CbDecide,
+    CbPropagate,
+    CbHasClause,
+    CbAddClause,
+    CbAddReason,
+    CbCheckModel,
+    NotifyAssignment,
+    NotifyBacktrack,
+    NotifyLevel,
+    TraceProof,
+    FlushProofTrace,
+    CloseProofTrace,
+    // MOBICAL_MEMORY / MOBICAL_TERMINATE conditional types, kept at the
+    // position the C++ preprocessor inserts them so traces containing
+    // them parse (execution is a no-op, see the header comment).
+    MaxAlloc,
+    LeakAlloc,
+    Terminate,
+    TraverseClauses,
+    TraverseConstraint,
+    TraverseWitnessesBackward,
+    TraverseWitnessesForward,
+    ReadDimacs,
+    ReadSolution,
+    WriteDimacs,
+    WriteExtension,
+    Copy,
+    InvalidType,
+}
+
+impl CallType {
+    pub const COUNT: usize = CallType::InvalidType as usize;
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Upper-case name as in 'ct_to_str'.
+    pub fn name(self) -> &'static str {
+        match self {
+            CallType::Init => "INIT",
+            CallType::Reset => "RESET",
+            CallType::Set => "SET",
+            CallType::Configure => "CONFIGURE",
+            CallType::PrintOptions => "PRINT_OPTIONS",
+            CallType::Vars => "VARS",
+            CallType::Active => "ACTIVE",
+            CallType::Redundant => "REDUNDANT",
+            CallType::Irredundant => "IRREDUNDANT",
+            CallType::Resize => "RESIZE",
+            CallType::DeclareVars => "DECLARE_VARS",
+            CallType::Declare => "DECLARE",
+            CallType::Phase => "PHASE",
+            CallType::UnPhase => "UNPHASE",
+            CallType::Add => "ADD",
+            CallType::Assume => "ASSUME",
+            CallType::Constrain => "CONSTRAIN",
+            CallType::ResetAssumptions => "RESET_ASSUMPTIONS",
+            CallType::Solve => "SOLVE",
+            CallType::Simplify => "SIMPLIFY",
+            CallType::Lookahead => "LOOKAHEAD",
+            CallType::Cubing => "CUBING",
+            CallType::Propagate => "PROPAGATE",
+            CallType::Conclude => "CONCLUDE",
+            CallType::Val => "VAL",
+            CallType::Flip => "FLIP",
+            CallType::Flippable => "FLIPPABLE",
+            CallType::Failed => "FAILED",
+            CallType::Fixed => "FIXED",
+            CallType::Implied => "IMPLIED",
+            CallType::Freeze => "FREEZE",
+            CallType::Frozen => "FROZEN",
+            CallType::Melt => "MELT",
+            CallType::Limit => "LIMIT",
+            CallType::Optimize => "OPTIMIZE",
+            CallType::Dump => "DUMP",
+            CallType::Stats => "STATS",
+            CallType::Connect => "CONNECT",
+            CallType::Disconnect => "DISCONNECT",
+            CallType::Observe => "OBSERVE",
+            CallType::UnObserve => "UNOBSERVE",
+            CallType::ResetObserved => "RESET_OBSERVED",
+            CallType::IsDecision => "IS_DECISION",
+            CallType::IsWitness => "IS_WITNESS",
+            CallType::Observed => "OBSERVED",
+            CallType::ForceBacktrack => "FORCE_BACKTRACK",
+            CallType::ForceUnassign => "FORCE_UNASSIGN",
+            CallType::Lemma => "LEMMA",
+            CallType::Decide => "DECIDE",
+            CallType::Force => "FORCE",
+            CallType::CbDecide => "CB_DECIDE",
+            CallType::CbPropagate => "CB_PROPAGATE",
+            CallType::CbHasClause => "CB_HAS_CLAUSE",
+            CallType::CbAddClause => "CB_ADD_CLAUSE",
+            CallType::CbAddReason => "CB_ADD_REASON",
+            CallType::CbCheckModel => "CB_CHECK_MODEL",
+            CallType::NotifyAssignment => "NOTIFY_ASSIGNMENT",
+            CallType::NotifyBacktrack => "NOTIFY_BACKTRACK",
+            CallType::NotifyLevel => "NOTIFY_LEVEL",
+            CallType::TraceProof => "TRACEPROOF",
+            CallType::FlushProofTrace => "FLUSHPROOFTRACE",
+            CallType::CloseProofTrace => "CLOSEPROOFTRACE",
+            CallType::MaxAlloc => "MAXALLOC",
+            CallType::LeakAlloc => "LEAKALLOC",
+            CallType::Terminate => "TERMINATE",
+            CallType::TraverseClauses => "TRAVERSE_CLAUSES",
+            CallType::TraverseConstraint => "TRAVERSE_CONSTRAINT",
+            CallType::TraverseWitnessesBackward => "TRAVERSE_WITNESSES_BACKWARD",
+            CallType::TraverseWitnessesForward => "TRAVERSE_WITNESSES_FORWARD",
+            CallType::ReadDimacs => "READ_DIMACS",
+            CallType::ReadSolution => "READ_SOLUTION",
+            CallType::WriteDimacs => "WRITE_DIMACS",
+            CallType::WriteExtension => "WRITE_EXTENSION",
+            CallType::Copy => "COPY",
+            CallType::InvalidType => "",
+        }
+    }
+
+    /// Lower-case trace keyword.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            CallType::Init => "init",
+            CallType::Reset => "reset",
+            CallType::Set => "set",
+            CallType::Configure => "configure",
+            CallType::PrintOptions => "options",
+            CallType::Vars => "vars",
+            CallType::Active => "active",
+            CallType::Redundant => "redundant",
+            CallType::Irredundant => "irredundant",
+            CallType::Resize => "resize",
+            CallType::DeclareVars => "declare_vars",
+            CallType::Declare => "declare_var",
+            CallType::Phase => "phase",
+            CallType::UnPhase => "unphase",
+            CallType::Add => "add",
+            CallType::Assume => "assume",
+            CallType::Constrain => "constrain",
+            CallType::ResetAssumptions => "reset_assumptions",
+            CallType::Solve => "solve",
+            CallType::Simplify => "simplify",
+            CallType::Lookahead => "lookahead",
+            CallType::Cubing => "generate_cubes",
+            CallType::Propagate => "propagate_assumptions",
+            CallType::Conclude => "conclude",
+            CallType::Val => "val",
+            CallType::Flip => "flip",
+            CallType::Flippable => "flippable",
+            CallType::Failed => "failed",
+            CallType::Fixed => "fixed",
+            CallType::Implied => "implied",
+            CallType::Freeze => "freeze",
+            CallType::Frozen => "frozen",
+            CallType::Melt => "melt",
+            CallType::Limit => "limit",
+            CallType::Optimize => "optimize",
+            CallType::Dump => "dump",
+            CallType::Stats => "stats",
+            CallType::Connect => "connect",
+            CallType::Disconnect => "disconnect",
+            CallType::Observe => "observe",
+            CallType::UnObserve => "unobserve",
+            CallType::ResetObserved => "reset_observed",
+            CallType::IsDecision => "is_decision",
+            CallType::IsWitness => "is_witness",
+            CallType::Observed => "observed",
+            CallType::ForceBacktrack => "force_backtrack",
+            CallType::ForceUnassign => "force_unassign",
+            CallType::Lemma => "lemma",
+            CallType::Decide => "decide",
+            CallType::Force => "force",
+            CallType::CbDecide => "cb_decide",
+            CallType::CbPropagate => "cb_propagate",
+            CallType::CbHasClause => "cb_has_external_clause",
+            CallType::CbAddClause => "cb_add_external_clause_lit",
+            CallType::CbAddReason => "cb_add_reason_clause_lit",
+            CallType::CbCheckModel => "cb_check_found_model",
+            CallType::NotifyAssignment => "notify_assignment",
+            CallType::NotifyBacktrack => "notify_backtrack",
+            CallType::NotifyLevel => "notify_new_decision_level",
+            CallType::TraceProof => "trace_proof",
+            CallType::FlushProofTrace => "flush_proof_trace",
+            CallType::CloseProofTrace => "close_proof_trace",
+            CallType::MaxAlloc => "max_alloc",
+            CallType::LeakAlloc => "leak_alloc",
+            CallType::Terminate => "terminate",
+            CallType::TraverseClauses => "traverse_clauses",
+            CallType::TraverseConstraint => "traverse_constraint",
+            CallType::TraverseWitnessesBackward => "traverse_witnesses_backward",
+            CallType::TraverseWitnessesForward => "traverse_witnesses_forward",
+            CallType::ReadDimacs => "read_dimacs",
+            CallType::ReadSolution => "read_solution",
+            CallType::WriteDimacs => "write_dimacs",
+            CallType::WriteExtension => "write_extension",
+            CallType::Copy => "copy",
+            CallType::InvalidType => "",
+        }
+    }
+
+    pub fn from_keyword(kw: &str) -> Option<CallType> {
+        const ALL: &[CallType] = &[
+            CallType::Init, CallType::Reset, CallType::Set, CallType::Configure,
+            CallType::PrintOptions, CallType::Vars, CallType::Active,
+            CallType::Redundant, CallType::Irredundant, CallType::Resize,
+            CallType::DeclareVars, CallType::Declare, CallType::Phase,
+            CallType::UnPhase, CallType::Add, CallType::Assume,
+            CallType::Constrain, CallType::ResetAssumptions, CallType::Solve,
+            CallType::Simplify, CallType::Lookahead, CallType::Cubing,
+            CallType::Propagate, CallType::Conclude, CallType::Val,
+            CallType::Flip, CallType::Flippable, CallType::Failed,
+            CallType::Fixed, CallType::Implied, CallType::Freeze,
+            CallType::Frozen, CallType::Melt, CallType::Limit,
+            CallType::Optimize, CallType::Dump, CallType::Stats,
+            CallType::Connect, CallType::Disconnect, CallType::Observe,
+            CallType::UnObserve, CallType::ResetObserved, CallType::IsDecision,
+            CallType::IsWitness, CallType::Observed, CallType::ForceBacktrack,
+            CallType::ForceUnassign, CallType::Lemma, CallType::Decide,
+            CallType::Force, CallType::CbDecide, CallType::CbPropagate,
+            CallType::CbHasClause, CallType::CbAddClause, CallType::CbAddReason,
+            CallType::CbCheckModel, CallType::NotifyAssignment,
+            CallType::NotifyBacktrack, CallType::NotifyLevel,
+            CallType::TraceProof, CallType::FlushProofTrace,
+            CallType::CloseProofTrace, CallType::MaxAlloc, CallType::LeakAlloc,
+            CallType::Terminate, CallType::TraverseClauses,
+            CallType::TraverseConstraint, CallType::TraverseWitnessesBackward,
+            CallType::TraverseWitnessesForward, CallType::ReadDimacs,
+            CallType::ReadSolution, CallType::WriteDimacs,
+            CallType::WriteExtension, CallType::Copy,
+        ];
+        ALL.iter().copied().find(|t| t.keyword() == kw)
+    }
+
+    /// The 14 classification columns of 'ALL_CALL_TYPE_CASES', in macro
+    /// order: BASIC, LIT, MOCK, REPLAY, OBSERVE, AFTER, PROCESS, BEFORE,
+    /// MATCHING, CONFIG, EXTENDMAP, CLAUSAL, ALWAYS, INIT.
+    pub fn flags(self) -> CallFlags {
+        #[rustfmt::skip]
+        let f = |basic: u8, lit: u8, mock: u8, replay: u8, observe: u8,
+                 after: u8, process: u8, before: u8, matching: u8,
+                 config: u8, extendmap: u8, clausal: u8, always: u8, init: u8|
+            CallFlags { basic: basic != 0, lit: lit != 0, mock: mock != 0, replay: replay != 0,
+                        observe: observe != 0, after: after != 0, process: process != 0,
+                        before: before != 0, matching: matching != 0, config: config != 0,
+                        extendmap: extendmap != 0, clausal: clausal != 0, always: always != 0,
+                        init: init != 0 };
+        match self {
+            CallType::Init => f(0,0,0,0,0,0,0,0,0,1,0,0,0,1),
+            CallType::Reset => f(0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+            CallType::Set => f(0,0,0,0,0,0,0,0,0,1,0,0,0,0),
+            CallType::Configure => f(1,0,0,0,0,0,0,0,0,1,0,0,0,0),
+            CallType::PrintOptions => f(1,0,0,0,0,0,0,0,0,0,0,0,1,0),
+            CallType::Vars | CallType::Active | CallType::Redundant
+            | CallType::Irredundant | CallType::Resize | CallType::Declare
+            | CallType::DeclareVars => f(1,0,0,0,0,0,0,0,0,0,0,0,1,0),
+            CallType::Phase | CallType::UnPhase => f(1,1,0,0,0,0,0,0,0,0,1,0,1,0),
+            CallType::Add => f(0,1,0,0,0,0,0,1,0,0,1,1,0,0),
+            CallType::Assume => f(1,1,0,0,0,0,0,1,0,0,1,0,0,0),
+            CallType::Constrain => f(0,1,0,0,0,0,0,1,0,0,1,1,0,0),
+            CallType::ResetAssumptions => f(1,0,0,0,0,0,0,1,0,0,0,0,0,0),
+            CallType::Solve | CallType::Simplify | CallType::Lookahead
+            | CallType::Cubing | CallType::Propagate =>
+                f(1,0,0,0,0,0,1,0,0,0,0,0,0,0),
+            CallType::Conclude => f(1,0,0,0,0,1,0,0,0,0,0,0,0,0),
+            CallType::Val | CallType::Flip | CallType::Flippable
+            | CallType::Failed => f(1,1,0,0,0,1,0,0,0,0,0,0,0,0),
+            CallType::Fixed => f(1,1,0,0,0,0,0,0,0,0,0,0,1,0),
+            CallType::Implied => f(1,0,0,0,0,1,0,0,0,0,0,0,0,0),
+            CallType::Freeze => f(1,1,0,0,0,0,0,0,0,0,1,0,1,0),
+            CallType::Frozen | CallType::Melt => f(1,1,0,0,0,0,0,0,0,0,0,0,1,0),
+            CallType::Limit | CallType::Optimize | CallType::Dump
+            | CallType::Stats => f(1,0,0,0,0,0,0,0,0,0,0,0,1,0),
+            CallType::Connect | CallType::Disconnect => f(0,0,0,0,0,0,0,1,1,0,0,0,0,0),
+            CallType::Observe | CallType::UnObserve => f(1,1,0,0,1,0,0,0,0,0,0,0,1,0),
+            CallType::ResetObserved => f(1,0,0,0,1,0,0,0,0,0,0,0,1,0),
+            CallType::IsDecision | CallType::IsWitness | CallType::Observed =>
+                f(1,0,0,0,0,0,0,0,0,0,0,0,1,0),
+            CallType::ForceBacktrack => f(1,0,0,1,0,0,0,0,0,0,0,0,0,0),
+            CallType::ForceUnassign => f(1,1,0,1,0,0,0,0,0,0,0,0,0,0),
+            CallType::Lemma => f(0,1,1,0,0,0,0,0,0,0,0,1,0,0),
+            CallType::Decide | CallType::Force => f(1,1,1,0,0,0,0,0,0,0,0,0,0,0),
+            CallType::CbDecide | CallType::CbPropagate | CallType::CbHasClause
+            | CallType::CbAddClause | CallType::CbAddReason
+            | CallType::CbCheckModel | CallType::NotifyAssignment
+            | CallType::NotifyBacktrack | CallType::NotifyLevel =>
+                f(0,0,0,1,0,0,0,0,0,0,0,0,0,0),
+            CallType::TraceProof => f(1,0,0,0,0,0,0,0,0,1,0,0,0,0),
+            CallType::FlushProofTrace | CallType::CloseProofTrace =>
+                f(1,0,0,0,0,0,0,0,0,0,0,0,0,0),
+            CallType::MaxAlloc | CallType::LeakAlloc | CallType::Terminate =>
+                f(1,0,0,0,0,0,0,0,0,1,0,0,0,1),
+            CallType::TraverseClauses | CallType::TraverseConstraint
+            | CallType::TraverseWitnessesBackward
+            | CallType::TraverseWitnessesForward | CallType::ReadDimacs
+            | CallType::ReadSolution | CallType::WriteDimacs
+            | CallType::WriteExtension | CallType::Copy =>
+                f(1,0,0,0,0,0,0,0,0,0,0,0,1,0),
+            CallType::InvalidType => f(0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CallFlags {
+    pub basic: bool,
+    pub lit: bool,
+    pub mock: bool,
+    pub replay: bool,
+    pub observe: bool,
+    pub after: bool,
+    pub process: bool,
+    pub before: bool,
+    pub matching: bool,
+    pub config: bool,
+    pub extendmap: bool,
+    pub clausal: bool,
+    pub always: bool,
+    pub init: bool,
+}
+
+/// Mock propagator force types ('enum MockForceType'; indices 0..9 in
+/// generated traces, 'LAST_MOCK_FORCE_TYPE == 9').
+pub const MOCK_FORCE_COUNT: i32 = 9;
+/// Lemma types ('enum LemmaType': LAZY, PROPAGATING, OBSERVING, EAGER).
+pub const LEMMA_COUNT: i32 = 4;
+
+/*------------------------------------------------------------------------*/
+// One API call ('struct Call' and its subclasses unified).
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Call {
+    pub typ: CallType,
+    pub res: i64,
+    /// Option name ('set'/'configure'/'limit') or file path.
+    pub name: String,
+    pub arg: i32,
+    pub val: i32,
+    pub large_val: i64,
+    pub executed: bool,
+    /// Lemma type ('lemma') or mock force type ('force').
+    pub extra: i32,
+    /// 'notify_assignment_batch' variant of a 'notify_assignment' call
+    /// (same C++ CallType, different printed keyword).
+    pub batch: bool,
+}
+
+impl Call {
+    pub fn new(typ: CallType) -> Call {
+        Call { typ, res: 0, name: String::new(), arg: 0, val: 0, large_val: 0, executed: false, extra: 0, batch: false }
+    }
+    pub fn with_arg(typ: CallType, arg: i32) -> Call {
+        let mut c = Call::new(typ);
+        c.arg = arg;
+        c
+    }
+    pub fn with_res(typ: CallType, res: i64) -> Call {
+        let mut c = Call::new(typ);
+        c.res = res;
+        c
+    }
+    pub fn with_name(typ: CallType, name: &str) -> Call {
+        let mut c = Call::new(typ);
+        c.name = name.to_string();
+        c
+    }
+    pub fn with_arg_res(typ: CallType, arg: i32, res: i64) -> Call {
+        let mut c = Call::with_arg(typ, arg);
+        c.res = res;
+        c
+    }
+    pub fn with_name_val(typ: CallType, name: &str, val: i32) -> Call {
+        let mut c = Call::with_name(typ, name);
+        c.val = val;
+        c
+    }
+
+    // Named constructors mirroring the C++ subclasses.
+    pub fn init() -> Call { Call::new(CallType::Init) }
+    pub fn reset() -> Call { Call::new(CallType::Reset) }
+    pub fn set(name: &str, val: i32) -> Call { Call::with_name_val(CallType::Set, name, val) }
+    pub fn configure(name: &str) -> Call { Call::with_name(CallType::Configure, name) }
+    pub fn add_lit(lit: i32) -> Call { Call::with_arg(CallType::Add, lit) }
+    pub fn constrain_lit(lit: i32) -> Call { Call::with_arg(CallType::Constrain, lit) }
+    pub fn assume_lit(lit: i32) -> Call { Call::with_arg(CallType::Assume, lit) }
+    pub fn solve_res(res: i64) -> Call { Call::with_res(CallType::Solve, res) }
+    pub fn simplify_call(rounds: i32, res: i64) -> Call { Call::with_arg_res(CallType::Simplify, rounds, res) }
+    pub fn val_call(lit: i32, res: i64) -> Call { Call::with_arg_res(CallType::Val, lit, res) }
+
+    pub fn keyword(&self) -> &'static str {
+        self.typ.keyword()
+    }
+
+    pub fn basic_type(&self) -> bool { self.typ.flags().basic }
+    pub fn lit_type(&self) -> bool { self.typ.flags().lit }
+    pub fn mock_type(&self) -> bool { self.typ.flags().mock }
+    pub fn replay_type(&self) -> bool { self.typ.flags().replay }
+    pub fn observe_type(&self) -> bool { self.typ.flags().observe }
+    pub fn propagator_type(&self) -> bool {
+        self.replay_type() || self.mock_type() || self.observe_type()
+    }
+    pub fn during_type(&self) -> bool { self.propagator_type() }
+    pub fn init_type(&self) -> bool { self.typ.flags().init }
+    pub fn always_type(&self) -> bool { self.typ.flags().always }
+    pub fn extendmap_type(&self) -> bool { self.typ.flags().extendmap }
+    pub fn clausal_type(&self) -> bool { self.typ.flags().clausal }
+    pub fn matching_type(&self) -> bool { self.typ.flags().matching }
+    pub fn config_type(&self) -> bool { self.always_type() || self.typ.flags().config }
+    pub fn before_type(&self) -> bool { self.always_type() || self.typ.flags().before }
+    pub fn process_type(&self) -> bool { self.typ.flags().process }
+    pub fn after_type(&self) -> bool { self.always_type() || self.typ.flags().after }
+
+    /// Clone with 'executed' reset, as a fresh copy for re-execution.
+    pub fn fresh_copy(&self) -> Call {
+        let mut c = self.clone();
+        c.executed = false;
+        c
+    }
+
+    /// Trace line for this call ('Call::print' in C++).  `replay` selects
+    /// the 'connect'/'disconnect' propagator name.
+    pub fn to_line(&self, replay: bool) -> String {
+        if self.typ == CallType::NotifyAssignment && self.batch {
+            return format!("notify_assignment_batch {}", self.val);
+        }
+        let kw = self.keyword();
+        match self.typ {
+            CallType::Set => format!("set {} {}", self.name, self.val),
+            CallType::Configure => format!("configure {}", self.name),
+            CallType::Limit => format!("limit {} {}", self.name, self.large_val),
+            CallType::Optimize | CallType::MaxAlloc | CallType::Terminate =>
+                format!("{} {}", kw, self.val),
+            CallType::Add | CallType::Constrain | CallType::Assume
+            | CallType::Phase | CallType::UnPhase | CallType::Resize
+            | CallType::DeclareVars | CallType::Observe | CallType::UnObserve
+            | CallType::IsWitness | CallType::Observed | CallType::IsDecision
+            | CallType::ForceBacktrack | CallType::ForceUnassign
+            | CallType::Freeze | CallType::Melt | CallType::CbAddClause
+            | CallType::CbPropagate | CallType::CbDecide
+            | CallType::NotifyAssignment => format!("{} {}", kw, self.arg),
+            CallType::Solve | CallType::Lookahead | CallType::Propagate =>
+                format!("{} {}", kw, self.res),
+            CallType::Simplify | CallType::Cubing =>
+                format!("{} {} {}", kw, self.arg, self.res),
+            CallType::Val | CallType::Flip | CallType::Flippable
+            | CallType::Fixed | CallType::Failed | CallType::Frozen =>
+                format!("{} {} {}", kw, self.arg, self.res),
+            CallType::Lemma => {
+                if self.arg != 0 {
+                    format!("lemma {}", self.arg)
+                } else {
+                    format!("lemma 0 {} {}", self.extra, self.val)
+                }
+            }
+            CallType::Force => format!("force {} {} {}", self.arg, self.extra, self.val),
+            CallType::Decide => format!("decide {} {}", self.arg, self.val),
+            CallType::CbHasClause => format!("{} {} {}", kw, self.res, self.val),
+            CallType::CbAddReason => format!("{} {} {}", kw, self.arg, self.val),
+            CallType::CbCheckModel => format!("{} {}", kw, self.res),
+            CallType::NotifyBacktrack | CallType::NotifyLevel =>
+                format!("{} {}", kw, self.val),
+            CallType::Connect | CallType::Disconnect => format!(
+                "{} {}",
+                kw,
+                if replay { "replay-propagator" } else { "mock-propagator" }
+            ),
+            CallType::TraceProof | CallType::ReadSolution | CallType::WriteExtension =>
+                format!("{} {}", kw, self.name),
+            CallType::ReadDimacs | CallType::WriteDimacs =>
+                format!("{} {} {}", kw, self.name, self.arg),
+            _ => kw.to_string(),
+        }
+    }
+}
+
+/*------------------------------------------------------------------------*/
+// Variable mapping ('struct ExtendMap' in C++).
+
+#[derive(Clone, Debug, Default)]
+pub struct ExtendMap {
+    pub factor_check: bool,
+    pub map: Vec<i32>,
+}
+
+impl ExtendMap {
+    pub fn new() -> ExtendMap {
+        ExtendMap { factor_check: true, map: vec![0] }
+    }
+
+    pub fn extend_map_to(&mut self, arg: i32) {
+        if self.map.is_empty() {
+            self.map.push(0);
+        }
+        if arg == 0 {
+            return;
+        }
+        let a = arg.unsigned_abs() as usize;
+        if a < self.map.len() {
+            return;
+        }
+        self.map.resize(a + 1, 0);
+    }
+
+    /// Mirror 'declare_more_variables' by `diff` without calling it.
+    pub fn extend_map_by(&mut self, solver: &mut Solver, diff: i32) {
+        debug_assert!(diff >= 0);
+        if self.map.is_empty() {
+            self.map.push(0);
+        }
+        if diff == 0 {
+            return;
+        }
+        let max_var = solver.vars();
+        self.map.reserve((max_var + diff) as usize);
+        for i in 1..=diff {
+            self.map.push(max_var + i);
+        }
+    }
+
+    pub fn map_arg(&mut self, solver: &mut Solver, arg: i32, declare_new_var: bool) -> i32 {
+        let abs_arg = arg.unsigned_abs() as i32;
+        let sign = if arg > 0 { 1 } else { -1 };
+        if abs_arg == 0 {
+            return 0;
+        }
+        let map_size = self.map.len() as i32;
+        let already = abs_arg < map_size && self.map[abs_arg as usize] != 0;
+        if already {
+            return self.map[abs_arg as usize] * sign;
+        }
+        if declare_new_var {
+            self.extend_map_to(abs_arg);
+            self.map[abs_arg as usize] = if self.factor_check {
+                solver.declare_one_more_variable()
+            } else {
+                solver.vars() + 1
+            };
+            return self.map[abs_arg as usize] * sign;
+        }
+        let max_var = solver.vars();
+        let diff = abs_arg + map_size + 1;
+        sign * (max_var + diff)
+    }
+}
+
+/*------------------------------------------------------------------------*/
+// DIMACS / model helpers (pure parts).
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DimacsFormula {
+    pub nvars: usize,
+    pub clauses: Vec<Vec<i32>>,
+}
+
+/// Parse DIMACS CNF text.  Comments ('c ...') and the trailer ('% ...')
+/// are ignored, clauses may span lines, and an optional 'p cnf' header
+/// is validated (declared variable bounds and clause count).
+pub fn parse_dimacs(text: &str) -> Result<DimacsFormula, String> {
+    let mut declared_vars: Option<usize> = None;
+    let mut declared_clauses: Option<usize> = None;
+    let mut clauses: Vec<Vec<i32>> = Vec::new();
+    let mut current: Vec<i32> = Vec::new();
+    let mut max_var = 0usize;
+    for (ln, line) in text.lines().enumerate() {
+        let mut toks = line.split_whitespace().peekable();
+        match toks.peek() {
+            None => continue,
+            Some(&"c") | Some(&"%") => continue,
+            Some(&"p") => {
+                let rest: Vec<&str> = toks.collect();
+                if rest.len() != 4 || rest[1] != "cnf" {
+                    return Err(format!("{}: invalid 'p cnf' header", ln + 1));
+                }
+                declared_vars = Some(rest[2].parse::<usize>().map_err(|_| format!("{}: invalid header variable count", ln + 1))?);
+                declared_clauses = Some(rest[3].parse::<usize>().map_err(|_| format!("{}: invalid header clause count", ln + 1))?);
+                continue;
+            }
+            _ => {}
+        }
+        for tok in line.split_whitespace() {
+            if tok == "%" {
+                break;
+            }
+            let v: i32 = tok.parse().map_err(|_| format!("{}: invalid literal '{}'", ln + 1, tok))?;
+            if v == i32::MIN {
+                return Err(format!("{}: invalid literal '{}'", ln + 1, tok));
+            }
+            if v == 0 {
+                clauses.push(std::mem::take(&mut current));
+            } else {
+                max_var = max_var.max(v.unsigned_abs() as usize);
+                current.push(v);
+            }
+        }
+    }
+    if !current.is_empty() {
+        return Err("unterminated clause at end of DIMACS input".to_string());
+    }
+    if let Some(nv) = declared_vars {
+        if max_var > nv {
+            return Err(format!("literal variable {} exceeds declared {} variables", max_var, nv));
+        }
+    }
+    if let (Some(nc), true) = (declared_clauses, declared_clauses.map_or(false, |c| c != 0)) {
+        if clauses.len() != nc {
+            return Err(format!("expected {} clauses, got {}", nc, clauses.len()));
+        }
+    }
+    Ok(DimacsFormula {
+        nvars: declared_vars.unwrap_or(max_var),
+        clauses,
+    })
+}
+
+/// Index of the first clause falsified by `assignment` (indexed by
+/// variable, element 0 unused; missing entries count as false), or
+/// `None` if the assignment satisfies every clause.
+pub fn check_model(clauses: &[Vec<i32>], assignment: &[bool]) -> Option<usize> {
+    let val = |lit: i32| -> bool {
+        let v = lit.unsigned_abs() as usize;
+        let b = assignment.get(v).copied().unwrap_or(false);
+        if lit < 0 { !b } else { b }
+    };
+    clauses.iter().position(|c| !c.iter().any(|&l| val(l)))
+}
+
+/// Whether `assignment` satisfies every clause.
+pub fn model_satisfies(clauses: &[Vec<i32>], assignment: &[bool]) -> bool {
+    check_model(clauses, assignment).is_none()
+}
+
+/// Assignment (signed literals, one per variable occurring in the
+/// clauses) obtained from a satisfying model by greedily flipping
+/// variables to false whenever all clauses stay satisfied.
+pub fn shrink_model(clauses: &[Vec<i32>], assignment: &[bool]) -> Vec<i32> {
+    let mut max_var = 0usize;
+    for c in clauses {
+        for &l in c {
+            max_var = max_var.max(l.unsigned_abs() as usize);
+        }
+    }
+    let mut a: Vec<bool> = (0..=max_var).map(|v| assignment.get(v).copied().unwrap_or(false)).collect();
+    for v in 1..=max_var {
+        if a[v] {
+            a[v] = false;
+            if !model_satisfies(clauses, &a) {
+                a[v] = true;
+            }
+        }
+    }
+    (1..=max_var).map(|v| if a[v] { v as i32 } else { -(v as i32) }).collect()
+}
+
+/// Greedily remove clauses while `predicate` keeps holding (1-minimal
+/// formula shrinking, as used by trace shrinking on clause level).
+pub fn shrink_formula<F: FnMut(&[Vec<i32>]) -> bool>(
+    clauses: &[Vec<i32>],
+    predicate: &mut F,
+) -> Vec<Vec<i32>> {
+    let mut kept: Vec<Vec<i32>> = clauses.to_vec();
+    let mut i = 0;
+    while i < kept.len() {
+        let mut trial = kept.clone();
+        trial.remove(i);
+        if predicate(&trial) {
+            kept = trial;
+        } else {
+            i += 1;
+        }
+    }
+    kept
+}
+
+/// Solve `clauses` under `assumptions` incrementally and model-check
+/// the result.  Returns `(status, model)` with status 10/20/0 and, for
+/// status 10, a signed-literal model over all variables occurring in
+/// the clauses or assumptions.
+pub fn solve_with_assumptions(clauses: &[Vec<i32>], assumptions: &[i32]) -> (i32, Vec<i32>) {
+    let mut solver = Solver::new();
+    let mut max_var = 0i32;
+    for clause in clauses {
+        for &l in clause {
+            max_var = max_var.max(l.unsigned_abs() as i32);
+        }
+        solver.clause(clause);
+    }
+    for &a in assumptions {
+        if a != 0 {
+            max_var = max_var.max(a.unsigned_abs() as i32);
+            solver.assume(a);
+        }
+    }
+    let res = solver.solve();
+    if res != 10 {
+        return (res, Vec::new());
+    }
+    let mut model = Vec::new();
+    let mut assignment = vec![false; max_var as usize + 1];
+    for v in 1..=max_var {
+        let lit = solver.val(v, true);
+        assignment[v as usize] = lit > 0;
+        model.push(lit);
+    }
+    debug_assert!(model_satisfies(clauses, &assignment));
+    (res, model)
+}
+
+/*------------------------------------------------------------------------*/
+// The trace ('class Trace' in C++): a sequence of calls plus the
+// generation state.
+
+#[derive(Clone, Debug, Default)]
+pub struct Trace {
+    pub id: i64,
+    pub seed: u64,
+    pub calls: Vec<Call>,
+    /// Parser warnings collected while reading this trace.
+    pub warnings: Vec<String>,
+    in_connection: bool,
+    observed_vars: Vec<i32>,
+}
+
+impl Trace {
+    pub fn new(id: i64, seed: u64) -> Trace {
+        Trace { id, seed, calls: Vec::new(), warnings: Vec::new(), in_connection: false, observed_vars: Vec::new() }
+    }
+
+    pub fn size(&self) -> usize {
+        self.calls.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.calls.is_empty()
+    }
+    pub fn get(&self, i: usize) -> &Call {
+        &self.calls[i]
+    }
+
+    pub fn vars(&self) -> i32 {
+        let mut res = 0i32;
+        for c in &self.calls {
+            if c.lit_type() {
+                res = res.max(c.arg.unsigned_abs() as i32);
+            }
+        }
+        res
+    }
+    pub fn clauses(&self) -> i64 {
+        self.calls.iter().filter(|c| c.clausal_type() && c.arg == 0).count() as i64
+    }
+    pub fn literals(&self) -> i64 {
+        self.calls.iter().filter(|c| c.clausal_type() && c.arg != 0).count() as i64
+    }
+    pub fn phases(&self) -> i64 {
+        let mut res = 0i64;
+        let mut last = true;
+        for c in &self.calls {
+            if last
+                && !matches!(c.typ, CallType::Val | CallType::Flip | CallType::Flippable | CallType::Failed | CallType::Frozen | CallType::Reset)
+            {
+                res += 1;
+                last = false;
+            }
+            if c.process_type() {
+                last = true;
+            }
+        }
+        res
+    }
+
+    fn push(&mut self, c: Call) {
+        self.calls.push(c);
+    }
+
+    /// 'push_back(random, call)': append and, in '--violate' mode,
+    /// append a randomly violating call afterwards.
+    fn push_rand(&mut self, random: &mut Random, mob: &Mobical, c: Call) {
+        self.calls.push(c);
+        if mob.force.violate {
+            self.generate_violating(random, mob);
+        }
+    }
+
+    pub fn first_option(&self) -> usize {
+        for (i, c) in self.calls.iter().enumerate() {
+            if c.typ == CallType::Set {
+                return i;
+            }
+        }
+        self.calls.len()
+    }
+
+    pub fn last_option(&self) -> usize {
+        let mut i = 0;
+        while i < self.calls.len() {
+            let t = self.calls[i].typ;
+            if t == CallType::Init || t == CallType::Set {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        i
+    }
+
+    fn find_option_by_prefix(&self, name: &str) -> Option<usize> {
+        let last = self.last_option();
+        let mut res: Option<usize> = None;
+        for i in self.first_option()..last {
+            let c = &self.calls[i];
+            if let Some(r) = res {
+                if self.calls[r].name.len() < c.name.len() {
+                    continue;
+                }
+            }
+            if name.starts_with(&c.name) {
+                res = Some(i);
+            }
+        }
+        res
+    }
+
+    fn find_option_by_name(&self, name: &str) -> Option<usize> {
+        let last = self.last_option();
+        let mut res = None;
+        for i in self.first_option()..last {
+            if self.calls[i].name == name {
+                res = Some(i);
+            }
+        }
+        res
+    }
+
+    /// Whether generating option `name` should be suppressed
+    /// ('Trace::ignore_option').
+    fn ignore_option(&self, name: &str, max_var: i32) -> bool {
+        if name == "checkfrozen" || name == "terminateint" {
+            return true;
+        }
+        if max_var > Size::Small.value() && name == "reduce" {
+            return true;
+        }
+        if let Some(i) = self.find_option_by_prefix(name) {
+            let c = &self.calls[i];
+            if c.name.len() < name.len() && c.val == 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn option_high_value(name: &str, def: i32, hi: i32) -> i64 {
+        match name {
+            "walkmaxeff" | "walkmineff" => def as i64,
+            "elimboundmax" | "elimboundmin" => 256,
+            _ => hi as i64,
+        }
+    }
+
+    /*-------------------------- printing --------------------------*/
+
+    /// Trace text ('Trace::print'): seed/status header comments, then
+    /// numbered calls.  `code` is 0 for ok, 1..6 for C++ failure kinds.
+    pub fn to_text(&self, code: i32, replay: bool) -> String {
+        let mut out = String::new();
+        if self.seed != 0 {
+            out.push_str(&format!("# seed: {}\n", self.seed));
+        }
+        match code {
+            1 => out.push_str("# status: exited with error or assertion thrown (1 / SIGABRT)\n"),
+            2 => out.push_str("# status: resource limit reached (2 / SIGXCPU)\n"),
+            3 => out.push_str("# status: forced bad allocation lead to crash / assertion (3 / SIGUSR1)\n"),
+            4 => out.push_str("# status: solver was destructed, but memory leaked (4 / SIGUSR2)\n"),
+            5 => out.push_str("# status: termination request lead to crash / assertion (5 / SIGTSTP)\n"),
+            6 => out.push_str("# status: unknown signal was raised (6)\n"),
+            _ => {
+                out.push_str("# ---------------------------------------------------------------\n");
+                out.push_str(&format!("# status: ok, exited with code {}\n", code));
+                out.push_str("#\n");
+                for _ in 0..20 {
+                    out.push_str("# WARNING: THIS TRACE PROBABLY HAS NOTHING TO DEBUG (SPURIOUS)\n");
+                }
+                out.push_str("#\n");
+                out.push_str("# ---------------------------------------------------------------\n");
+            }
+        }
+        for (i, c) in self.calls.iter().enumerate() {
+            out.push_str(&format!("{} {}\n", i, c.to_line(replay)));
+        }
+        out
+    }
+
+    pub fn write_path(&self, mob: &Mobical, path: &str, code: i32) -> Result<(), String> {
+        let text = self.to_text(code, mob.donot.mock_propagator);
+        if path == "-" {
+            print!("{}", text);
+            let _ = std::io::stdout().flush();
+            Ok(())
+        } else {
+            std::fs::write(path, text).map_err(|e| format!("can not write '{}': {}", path, e))
+        }
+    }
+
+    pub fn write_prefixed_seed(&self, mob: &Mobical, prefix: &str, code: i32) -> Result<String, String> {
+        let path = format!("{}-{:020}.trace", prefix, self.seed);
+        self.write_path(mob, &path, code)?;
+        Ok(path)
+    }
+
+    /*-------------------------- generation --------------------------*/
+
+    pub fn generate(&mut self, mob: &Mobical, id: i64, seed: u64) {
+        self.id = id;
+        self.seed = seed;
+        self.calls.clear();
+        self.in_connection = false;
+        self.observed_vars.clear();
+        let mut random = Random::from_seed(seed);
+
+        // Consume the MOBICAL_MEMORY / MOBICAL_TERMINATE draws of the
+        // C++ generator (no such calls are generated here, see header).
+        let _mallocall = random.pick_int(0, 2);
+        let _mallocallsize = random.pick_log(100, 1_000_000);
+        let _leakallocall = random.pick_int(0, 2);
+        let _terminatecall = random.pick_int(0, 2);
+        let _terminatecallsize = random.pick_log(10, 10_000);
+
+        self.push(Call::init());
+
+        let size = if mob.force.size != Size::NoSize {
+            mob.force.size
+        } else {
+            match random.pick_int(1, 3) {
+                1 => Size::Small,
+                2 => Size::Medium,
+                _ => Size::Big,
+            }
+        };
+
+        self.generate_options(&mut random, mob, size);
+
+        if mob.add_plain_after_options {
+            self.push(Call::configure("plain"));
+        }
+        if mob.add_print_options {
+            self.push(Call::new(CallType::PrintOptions));
+        }
+
+        let ncalls = if mob.force.phases < 0 { random.pick_int(1, 4) } else { mob.force.phases };
+        let mut maxvars = 0i32;
+
+        for _call in 0..ncalls {
+            let range = match size {
+                Size::Tiny => random.pick_int(1, Size::Tiny.value()),
+                Size::Small => random.pick_int(1, Size::Small.value()),
+                Size::Medium => random.pick_int(Size::Small.value() + 1, Size::Medium.value()),
+                _ => random.pick_int(Size::Medium.value() + 1, Size::Big.value()),
+            };
+            let uniform = if random.generate_bool() {
+                0
+            } else {
+                match size {
+                    Size::Tiny | Size::NoSize => 0,
+                    Size::Small => random.pick_int(3, 7),
+                    Size::Medium => random.pick_int(3, 4),
+                    Size::Big => random.pick_int(3, 3),
+                }
+            };
+            let ratio = match uniform {
+                4 => 9.931,
+                5 => 21.117,
+                6 => 43.37,
+                7 => 87.79,
+                _ => 4.267,
+            };
+            let nclauses = (range as f64 * ratio) as i32;
+            let minvars = random.pick_int(1, maxvars + 1);
+            maxvars = minvars + range;
+
+            for _ in 0..nclauses {
+                self.generate_queries(&mut random, mob);
+                self.generate_resize(&mut random, mob, maxvars);
+                self.generate_declare_more_variables(&mut random, mob);
+                self.generate_declare_one_more_variable(&mut random, mob);
+                self.generate_clause(&mut random, mob, minvars, maxvars, uniform);
+            }
+
+            self.generate_propagator(&mut random, mob, minvars, maxvars);
+            self.generate_lemmas(&mut random, mob);
+            self.generate_forces(&mut random, mob, minvars, maxvars);
+
+            self.generate_constraint(&mut random, mob, minvars, maxvars, uniform);
+            self.generate_assume(&mut random, mob, maxvars);
+            self.generate_melt(&mut random, mob);
+            self.generate_freeze(&mut random, mob, maxvars);
+            self.generate_limits(&mut random, mob);
+            self.generate_phase(&mut random, mob, maxvars);
+
+            self.generate_process(&mut random, mob);
+
+            self.generate_values(&mut random, mob, maxvars);
+            self.generate_implied(&mut random, mob);
+            if !self.in_connection {
+                self.generate_flipped(&mut random, mob, maxvars);
+            }
+            self.generate_failed(&mut random, mob, maxvars);
+            self.generate_conclude(&mut random, mob);
+            self.generate_frozen(&mut random, mob, maxvars);
+        }
+
+        self.push(Call::reset());
+    }
+
+    fn generate_options(&mut self, random: &mut Random, mob: &Mobical, size: Size) {
+        if random.pick_int(0, 999) >= mob.tracegen.generate_options {
+            return;
+        }
+        if random.generate_double() < 0.95 {
+            self.push_rand(random, mob, Call::set("walk", 0));
+        }
+        if random.generate_double() < 0.8 {
+            self.push_rand(random, mob, Call::set("check", 1));
+        }
+        if random.generate_double() < 0.1 {
+            let configs = Config::begin();
+            if !configs.is_empty() {
+                let pos = random.pick_int(0, configs.len() as i32 - 1) as usize;
+                self.push_rand(random, mob, Call::configure(configs[pos]));
+            }
+        }
+        let fraction = random.generate_double();
+        for o in crate::options::TABLE.iter() {
+            if o.lo == o.hi {
+                continue;
+            }
+            if matches!(o.name, "log" | "logpointer" | "verbose" | "quiet" | "check" | "walk") {
+                continue;
+            }
+            if random.generate_double() < fraction {
+                continue;
+            }
+            if self.ignore_option(o.name, size.value()) {
+                continue;
+            }
+            let hi = Self::option_high_value(o.name, o.def, o.hi);
+            let val = if (o.lo as i64) < hi {
+                if random.generate_double() < 0.05 {
+                    loop {
+                        let v = random.pick_int(o.lo, hi as i32);
+                        if v != o.def {
+                            break v;
+                        }
+                    }
+                } else {
+                    let range = hi - o.lo as i64;
+                    let mut log = 0i32;
+                    while log < 30 && (1i64 << log) < range {
+                        if random.generate_bool() {
+                            break;
+                        }
+                        log += 1;
+                    }
+                    let range = if (1i64 << log) < range { 1i64 << log } else { range };
+                    o.lo + random.pick_int(0, range as i32)
+                }
+            } else {
+                o.lo
+            };
+            self.push_rand(random, mob, Call::set(o.name, val));
+        }
+        // Consume the log/logpointer/quiet/verbose draws of the C++
+        // generator (LOGGING/QUIET conditional pushes are skipped).
+        let _ = random.generate_bool();
+        let _ = random.generate_bool();
+        let _ = random.generate_bool();
+        let _ = random.generate_bool();
+    }
+
+    fn generate_queries(&mut self, random: &mut Random, mob: &Mobical) {
+        if random.generate_double() < 0.02 {
+            self.push_rand(random, mob, Call::new(CallType::Vars));
+        }
+        if random.generate_double() < 0.02 {
+            self.push_rand(random, mob, Call::new(CallType::Active));
+        }
+        if random.generate_double() < 0.02 {
+            self.push_rand(random, mob, Call::new(CallType::Redundant));
+        }
+        if random.generate_double() < 0.02 {
+            self.push_rand(random, mob, Call::new(CallType::Irredundant));
+        }
+    }
+
+    fn generate_resize(&mut self, random: &mut Random, mob: &Mobical, max_var: i32) {
+        if random.pick_int(0, 999) >= mob.tracegen.generate_resize {
+            return;
+        }
+        let new_max_var = random.pick_int(0, (1.1 * max_var as f64) as i32);
+        self.push_rand(random, mob, Call::with_arg(CallType::Resize, new_max_var));
+    }
+
+    fn generate_declare_more_variables(&mut self, random: &mut Random, mob: &Mobical) {
+        if random.pick_int(0, 999) >= mob.tracegen.generate_declare_more_variables {
+            return;
+        }
+        let n = random.pick_int(0, 100);
+        self.push_rand(random, mob, Call::with_arg(CallType::DeclareVars, n));
+    }
+
+    fn generate_declare_one_more_variable(&mut self, random: &mut Random, mob: &Mobical) {
+        if random.pick_int(0, 999) >= mob.tracegen.generate_declare_one_more_variable {
+            return;
+        }
+        self.push_rand(random, mob, Call::new(CallType::Declare));
+    }
+
+    fn generate_implied(&mut self, random: &mut Random, mob: &Mobical) {
+        if random.pick_int(0, 999) >= mob.tracegen.generate_implied {
+            return;
+        }
+        self.push_rand(random, mob, Call::new(CallType::Implied));
+    }
+
+    fn generate_limits(&mut self, random: &mut Random, mob: &Mobical) {
+        let limit = |trace: &mut Trace, random: &mut Random, name: &str, v: i64| {
+            let mut c = Call::with_name(CallType::Limit, name);
+            c.large_val = v;
+            trace.push_rand(random, mob, c);
+        };
+        if random.generate_double() < 0.05 {
+            let v = random.pick_log(0, 100_000) as i64;
+            limit(self, random, "terminate", v);
+        }
+        if random.generate_double() < 0.05 {
+            let v = random.pick_log(0, 10_000) as i64;
+            limit(self, random, "conflicts", v);
+        }
+        if random.generate_double() < 0.05 {
+            let v = random.pick_log(0, 10_000) as i64;
+            limit(self, random, "decisions", v);
+        }
+        if random.generate_double() < 0.05 {
+            let v = pick_log64(random, 0, 2 * i32::MAX as i64);
+            limit(self, random, "ticks", v);
+        }
+        if random.generate_double() < 0.1 {
+            let v = random.pick_int(0, 10) as i64;
+            limit(self, random, "preprocessing", v);
+        }
+        if random.generate_double() < 0.05 {
+            let v = random.pick_int(0, 1) as i64;
+            limit(self, random, "localsearch", v);
+        }
+        if random.generate_double() < 0.02 {
+            let v = random.pick_int(-31, 31);
+            self.push_rand(random, mob, Call::with_name_val(CallType::Optimize, "", v));
+        }
+    }
+
+    fn generate_clause(&mut self, random: &mut Random, mob: &Mobical, minvars: i32, maxvars: i32, uniform: i32) {
+        let maxsize = maxvars - minvars + 1;
+        let size = if uniform != 0 { uniform } else { pick_size(random, maxsize) };
+        let mut clause: Vec<i32> = Vec::new();
+        for _ in 0..size {
+            let lit = pick_literal(random, minvars, maxvars, &clause);
+            self.push_rand(random, mob, Call::add_lit(lit));
+            clause.push(lit);
+        }
+        self.push_rand(random, mob, Call::add_lit(0));
+    }
+
+    fn generate_constraint(&mut self, random: &mut Random, mob: &Mobical, minvars: i32, maxvars: i32, uniform: i32) {
+        if random.pick_int(0, 999) >= mob.tracegen.generate_constraint {
+            return;
+        }
+        let maxsize = maxvars - minvars + 1;
+        let size = if uniform != 0 { uniform } else { pick_size(random, maxsize) };
+        let mut clause: Vec<i32> = Vec::new();
+        for _ in 0..size {
+            let lit = pick_literal(random, minvars, maxvars, &clause);
+            self.push_rand(random, mob, Call::constrain_lit(lit));
+            clause.push(lit);
+        }
+        self.push_rand(random, mob, Call::constrain_lit(0));
+        if random.generate_double() < 0.01 {
+            return;
+        }
+        clause.clear();
+        for _ in 0..size {
+            let lit = pick_literal(random, minvars, maxvars, &clause);
+            self.push_rand(random, mob, Call::constrain_lit(lit));
+            clause.push(lit);
+        }
+        self.push_rand(random, mob, Call::constrain_lit(0));
+    }
+
+    fn generate_propagator(&mut self, random: &mut Random, mob: &Mobical, minvars: i32, maxvars: i32) {
+        if !self.in_connection && random.pick_int(0, 999) >= mob.tracegen.generate_propagator {
+            return;
+        }
+        if !self.in_connection {
+            self.push_rand(random, mob, Call::new(CallType::Connect));
+            self.in_connection = true;
+        } else if random.generate_double() < 0.1 {
+            self.observed_vars.clear();
+            self.push_rand(random, mob, Call::new(CallType::Disconnect));
+            self.in_connection = false;
+            return;
+        } else if random.generate_double() < 0.05 {
+            self.observed_vars.clear();
+            self.push_rand(random, mob, Call::new(CallType::Disconnect));
+            self.push_rand(random, mob, Call::new(CallType::Connect));
+        } else if random.generate_double() < 0.25 {
+            let vars = std::mem::take(&mut self.observed_vars);
+            let mut kept = Vec::new();
+            for var in vars {
+                if random.generate_double() < 0.1 {
+                    self.push_rand(random, mob, Call::with_arg(CallType::UnObserve, var));
+                } else {
+                    kept.push(var);
+                }
+            }
+            self.observed_vars = kept;
+        } else if random.generate_double() < 0.05 {
+            self.push_rand(random, mob, Call::new(CallType::ResetObserved));
+        }
+        if random.generate_double() < 0.03 {
+            return;
+        }
+        let diff = maxvars - minvars;
+        for idx in minvars..=maxvars {
+            if random.generate_double() < 0.4 {
+                continue;
+            }
+            let lit = if random.generate_bool() { -idx } else { idx };
+            self.push_rand(random, mob, Call::with_arg(CallType::Observe, lit));
+            self.observed_vars.push(lit.unsigned_abs() as i32);
+        }
+        for idx in (maxvars + 1)..=(maxvars + 2 * diff) {
+            if random.generate_double() < 0.8 {
+                continue;
+            }
+            let lit = if random.generate_bool() { -idx } else { idx };
+            self.push_rand(random, mob, Call::with_arg(CallType::Observe, lit));
+            self.observed_vars.push(lit.unsigned_abs() as i32);
+        }
+    }
+
+    fn generate_forces(&mut self, random: &mut Random, mob: &Mobical, minvars: i32, maxvars: i32) {
+        if !self.in_connection || random.pick_int(0, 999) >= mob.tracegen.generate_forces {
+            return;
+        }
+        let diff = maxvars - minvars;
+        for t in 0..MOCK_FORCE_COUNT {
+            if random.generate_double() < 0.1 {
+                continue;
+            }
+            for _ in 0..diff {
+                if random.generate_double() < 0.1 {
+                    break;
+                }
+                let idx = random.pick_int(minvars, maxvars);
+                let lit = if random.generate_bool() { -idx } else { idx };
+                let delay = random.pick_int(0, 50);
+                let mut c = Call::with_arg(CallType::Force, lit);
+                c.extra = t;
+                c.val = delay;
+                self.push_rand(random, mob, c);
+            }
+        }
+    }
+
+    fn generate_lemmas(&mut self, random: &mut Random, mob: &Mobical) {
+        if !self.in_connection || self.observed_vars.is_empty() {
+            return;
+        }
+        let ovars = self.observed_vars.len() as i32;
+        if random.generate_double() >= 0.05 {
+            let n = random.pick_int(50, 170);
+            for _ in 0..n {
+                let idx = random.pick_int(0, ovars - 1) as usize;
+                let var = self.observed_vars[idx];
+                let lit = if random.generate_bool() { -var } else { var };
+                let delay = random.pick_int(0, 50);
+                let mut c = Call::with_arg(CallType::Decide, lit);
+                c.val = delay;
+                self.push_rand(random, mob, c);
+            }
+        }
+        if random.generate_double() >= 0.05 {
+            let n = random.pick_int(30, 175);
+            for _ in 0..n {
+                let mut lemmatype = 3; // EAGER
+                if random.generate_double() < 0.1 {
+                    lemmatype = 0;
+                }
+                if random.generate_double() < 0.2 {
+                    lemmatype = 2;
+                }
+                if random.generate_double() < 0.6 {
+                    lemmatype = 1;
+                }
+                let delay = random.pick_int(0, 50);
+                let count = pick_size(random, ovars);
+                let mut picked = vec![false; ovars as usize];
+                for _ in 0..count {
+                    let mut idx;
+                    loop {
+                        idx = random.pick_int(0, ovars - 1) as usize;
+                        if !picked[idx] {
+                            break;
+                        }
+                    }
+                    picked[idx] = true;
+                    let var = self.observed_vars[idx];
+                    let lit = if random.generate_bool() { -var } else { var };
+                    let mut c = Call::with_arg(CallType::Lemma, lit);
+                    c.extra = lemmatype;
+                    self.push_rand(random, mob, c);
+                }
+                if random.generate_double() < 0.1 {
+                    let idx = random.pick_int(0, ovars - 1) as usize;
+                    let var = self.observed_vars[idx];
+                    let lit = if random.generate_bool() { -var } else { var };
+                    let mut c = Call::with_arg(CallType::Lemma, lit);
+                    c.extra = lemmatype;
+                    self.push_rand(random, mob, c);
+                }
+                let mut c = Call::with_arg(CallType::Lemma, 0);
+                c.extra = lemmatype;
+                c.val = delay;
+                self.push_rand(random, mob, c);
+            }
+        }
+    }
+
+    fn generate_assume(&mut self, random: &mut Random, mob: &Mobical, vars: i32) {
+        if random.pick_int(0, 999) >= mob.tracegen.generate_assume {
+            return;
+        }
+        let count = if random.generate_bool() { 1 } else { random.pick_int(1, vars + 1) };
+        let max_vars = vars + 2;
+        let mut picked = vec![false; max_vars as usize + 1];
+        for _ in 0..count {
+            let mut idx;
+            loop {
+                idx = random.pick_int(1, max_vars) as usize;
+                if !picked[idx] {
+                    break;
+                }
+            }
+            picked[idx] = true;
+            let lit = if random.generate_bool() { -(idx as i32) } else { idx as i32 };
+            self.push_rand(random, mob, Call::assume_lit(lit));
+        }
+        if random.generate_double() < 0.01 {
+            self.push_rand(random, mob, Call::new(CallType::ResetAssumptions));
+        }
+        if random.generate_double() < 0.1 {
+            let idx = random.pick_int(1, max_vars);
+            let lit = if random.generate_bool() { -idx } else { idx };
+            self.push_rand(random, mob, Call::assume_lit(lit));
+        }
+    }
+
+    fn extra_var(&self, random: &mut Random, vars: i32) -> (i32, i32) {
+        let lo = vars + 1;
+        let hi = (((vars as f64) * 1.5) as i32 + 1).max(lo);
+        let idx = random.pick_int(lo, hi);
+        let lit = if random.generate_bool() { -idx } else { idx };
+        (idx, lit)
+    }
+
+    fn generate_values(&mut self, random: &mut Random, mob: &Mobical, vars: i32) {
+        if random.pick_int(0, 999) >= mob.tracegen.generate_values {
+            return;
+        }
+        let fraction = random.generate_double();
+        for idx in 1..=vars {
+            if fraction < random.generate_double() {
+                continue;
+            }
+            let lit = if random.generate_bool() { -idx } else { idx };
+            let strict = random.generate_bool() as i64;
+            self.push_rand(random, mob, Call::val_call(lit, strict));
+        }
+        if random.generate_double() < 0.1 {
+            let (_, lit) = self.extra_var(random, vars);
+            self.push_rand(random, mob, Call::val_call(lit, 1));
+        }
+    }
+
+    fn generate_flipped(&mut self, random: &mut Random, mob: &Mobical, vars: i32) {
+        if random.pick_int(0, 999) >= mob.tracegen.generate_flipped {
+            return;
+        }
+        let fraction = random.generate_double();
+        for idx in 1..=vars {
+            if fraction < random.generate_double() {
+                continue;
+            }
+            let lit = if random.generate_bool() { -idx } else { idx };
+            if random.generate_double() < 0.5 {
+                self.push_rand(random, mob, Call::with_arg(CallType::Flippable, lit));
+            } else {
+                self.push_rand(random, mob, Call::with_arg(CallType::Flip, lit));
+            }
+        }
+        if random.generate_double() < 0.1 {
+            let (_, lit) = self.extra_var(random, vars);
+            if random.generate_double() < 0.5 {
+                self.push_rand(random, mob, Call::with_arg(CallType::Flippable, lit));
+            } else {
+                self.push_rand(random, mob, Call::with_arg(CallType::Flip, lit));
+            }
+        }
+    }
+
+    fn generate_failed(&mut self, random: &mut Random, mob: &Mobical, vars: i32) {
+        if random.pick_int(0, 999) >= mob.tracegen.generate_failed {
+            return;
+        }
+        let fraction = random.generate_double();
+        for idx in 1..=vars {
+            if fraction < random.generate_double() {
+                continue;
+            }
+            let lit = if random.generate_bool() { -idx } else { idx };
+            self.push_rand(random, mob, Call::with_arg(CallType::Failed, lit));
+        }
+        if random.generate_double() < 0.05 {
+            let (_, lit) = self.extra_var(random, vars);
+            self.push_rand(random, mob, Call::with_arg(CallType::Failed, lit));
+        }
+    }
+
+    fn generate_conclude(&mut self, random: &mut Random, mob: &Mobical) {
+        if random.pick_int(0, 999) >= mob.tracegen.generate_conclude {
+            return;
+        }
+        self.push_rand(random, mob, Call::new(CallType::Conclude));
+    }
+
+    fn generate_frozen(&mut self, random: &mut Random, mob: &Mobical, vars: i32) {
+        if random.pick_int(0, 999) >= mob.tracegen.generate_frozen {
+            return;
+        }
+        let fraction = random.generate_double();
+        for idx in 1..=vars {
+            if fraction < random.generate_double() {
+                continue;
+            }
+            let lit = if random.generate_bool() { -idx } else { idx };
+            self.push_rand(random, mob, Call::with_arg(CallType::Frozen, lit));
+        }
+        if random.generate_double() < 0.05 {
+            let (_, lit) = self.extra_var(random, vars);
+            self.push_rand(random, mob, Call::with_arg(CallType::Frozen, lit));
+        }
+    }
+
+    fn generate_phase(&mut self, random: &mut Random, mob: &Mobical, vars: i32) {
+        if random.pick_int(0, 999) >= mob.tracegen.generate_phase {
+            return;
+        }
+        let fraction = random.generate_double();
+        for idx in 1..=vars {
+            if fraction < random.generate_double() {
+                continue;
+            }
+            let lit = if random.generate_bool() { -idx } else { idx };
+            if random.generate_double() < 0.05 {
+                self.push_rand(random, mob, Call::with_arg(CallType::UnPhase, lit));
+            } else {
+                self.push_rand(random, mob, Call::with_arg(CallType::Phase, lit));
+            }
+        }
+        if random.generate_double() < 0.05 {
+            let (_, lit) = self.extra_var(random, vars);
+            if random.generate_double() < 0.05 {
+                self.push_rand(random, mob, Call::with_arg(CallType::UnPhase, lit));
+            } else {
+                self.push_rand(random, mob, Call::with_arg(CallType::Phase, lit));
+            }
+        }
+    }
+
+    fn generate_melt(&mut self, random: &mut Random, mob: &Mobical) {
+        if random.pick_int(0, 999) >= mob.tracegen.generate_melt {
+            return;
+        }
+        let m = self.vars();
+        let mut candidates: Vec<i32> = Vec::new();
+        if mob.force.violate {
+            for i in 1..=m {
+                candidates.push(i);
+            }
+        } else {
+            let mut frozen = vec![0i64; m as usize + 1];
+            for c in &self.calls {
+                if c.typ == CallType::Melt {
+                    let idx = c.arg.unsigned_abs() as usize;
+                    if idx >= 1 && idx <= m as usize && frozen[idx] > 0 {
+                        frozen[idx] -= 1;
+                    }
+                } else if c.typ == CallType::Freeze {
+                    let idx = c.arg.unsigned_abs() as usize;
+                    if idx >= 1 && idx <= m as usize {
+                        frozen[idx] += 1;
+                    }
+                }
+            }
+            for i in 1..=m {
+                if frozen[i as usize] != 0 {
+                    candidates.push(i);
+                }
+            }
+        }
+        let fraction = random.generate_double() * 0.4;
+        for idx in candidates {
+            if random.generate_double() <= fraction {
+                continue;
+            }
+            let lit = if random.generate_bool() { -idx } else { idx };
+            self.push_rand(random, mob, Call::with_arg(CallType::Melt, lit));
+        }
+    }
+
+    fn generate_freeze(&mut self, random: &mut Random, mob: &Mobical, vars: i32) {
+        if random.pick_int(0, 999) >= mob.tracegen.generate_freeze {
+            return;
+        }
+        let fraction = random.generate_double() * 0.5;
+        for idx in 1..=vars {
+            if random.generate_double() <= fraction {
+                continue;
+            }
+            let lit = if random.generate_bool() { -idx } else { idx };
+            self.push_rand(random, mob, Call::with_arg(CallType::Freeze, lit));
+        }
+    }
+
+    fn generate_process(&mut self, random: &mut Random, mob: &Mobical) {
+        if mob.add_dump_before_solve {
+            self.push(Call::new(CallType::Dump));
+        }
+        let fraction = random.generate_double();
+        if fraction < 0.6 {
+            self.push_rand(random, mob, Call::solve_res(0));
+        } else if fraction > 0.99 {
+            let depth = random.pick_int(0, 10);
+            let min_depth = random.pick_int(0, 10);
+            self.push_rand(random, mob, Call::with_arg_res(CallType::Cubing, depth, min_depth as i64));
+        } else if fraction > 0.9 {
+            self.push_rand(random, mob, Call::with_res(CallType::Lookahead, 0));
+        } else if fraction > 0.8 {
+            self.push_rand(random, mob, Call::with_res(CallType::Propagate, 0));
+        } else {
+            let rounds = random.pick_int(0, 10);
+            self.push_rand(random, mob, Call::simplify_call(rounds, 0));
+        }
+        if mob.add_stats_after_solve {
+            self.push(Call::new(CallType::Stats));
+        }
+    }
+
+    /// '--violate' mode: append one randomly chosen (often contract
+    /// violating) call.  The fall-through structure of the C++ switch
+    /// is preserved for the cases that generate nothing themselves.
+    fn generate_violating(&mut self, random: &mut Random, mob: &Mobical) {
+        debug_assert!(mob.force.violate);
+        if random.pick_int(0, 999) >= mob.tracegen.generate_violate {
+            return;
+        }
+        let picked = random.pick_int(0, CallType::InvalidType as i32 - 1);
+        let typ = call_type_from_index(picked);
+        let small = Size::Small.value();
+        match typ {
+            // C++ fall-through: INIT / RESET generate a SET call.
+            CallType::Init | CallType::Reset | CallType::Set => {
+                let n = crate::options::TABLE.len() as i32;
+                let o = crate::options::TABLE[random.pick_int(0, n - 2) as usize];
+                let v = self.violating_option_value(random, o.name, o.def, o.lo, o.hi);
+                self.push(Call::set(o.name, v));
+            }
+            CallType::Configure => {
+                let configs = Config::begin();
+                let pos = random.pick_int(0, configs.len() as i32 - 1) as usize;
+                self.push(Call::configure(configs[pos]));
+            }
+            CallType::PrintOptions => self.push(Call::new(CallType::PrintOptions)),
+            CallType::Vars => self.push(Call::new(CallType::Vars)),
+            CallType::Active => self.push(Call::new(CallType::Active)),
+            CallType::Redundant => self.push(Call::new(CallType::Redundant)),
+            CallType::Irredundant => self.push(Call::new(CallType::Irredundant)),
+            CallType::Resize => self.push(Call::with_arg(CallType::Resize, random.pick_int(0, small))),
+            CallType::Declare => self.push(Call::new(CallType::Declare)),
+            CallType::DeclareVars => self.push(Call::with_arg(CallType::DeclareVars, random.pick_int(0, small))),
+            CallType::Phase => self.push(Call::with_arg(CallType::Phase, random.pick_int(0, small))),
+            CallType::UnPhase => self.push(Call::with_arg(CallType::UnPhase, random.pick_int(0, small))),
+            CallType::Add => self.push(Call::add_lit(random.pick_int(0, small))),
+            CallType::Assume => self.push(Call::assume_lit(random.pick_int(0, small))),
+            CallType::Constrain => self.push(Call::constrain_lit(random.pick_int(0, small))),
+            CallType::ResetAssumptions => self.push(Call::new(CallType::ResetAssumptions)),
+            CallType::Solve => self.push(Call::solve_res(0)),
+            CallType::Simplify => self.push(Call::simplify_call(random.pick_int(0, 10), 0)),
+            CallType::Lookahead => self.push(Call::with_res(CallType::Lookahead, 0)),
+            CallType::Cubing => {
+                let d = random.pick_int(0, 10);
+                let md = random.pick_int(0, 10);
+                self.push(Call::with_arg_res(CallType::Cubing, d, md as i64));
+            }
+            CallType::Propagate => self.push(Call::with_res(CallType::Propagate, 0)),
+            CallType::Val => self.push(Call::val_call(random.pick_int(0, small), 0)),
+            CallType::Flip => self.push(Call::with_arg(CallType::Flip, random.pick_int(0, small))),
+            CallType::Flippable => self.push(Call::with_arg(CallType::Flippable, random.pick_int(0, small))),
+            CallType::Failed => self.push(Call::with_arg(CallType::Failed, random.pick_int(0, small))),
+            CallType::Fixed => self.push(Call::with_arg(CallType::Fixed, random.pick_int(0, small))),
+            CallType::Implied => self.push(Call::new(CallType::Implied)),
+            CallType::Freeze => self.push(Call::with_arg(CallType::Freeze, random.pick_int(0, small))),
+            CallType::Frozen => self.push(Call::with_arg(CallType::Frozen, random.pick_int(0, small))),
+            CallType::Melt => self.push(Call::with_arg(CallType::Melt, random.pick_int(0, small))),
+            CallType::Limit => {
+                self.generate_limits(random, mob);
+            }
+            CallType::Optimize => self.push(Call::with_name_val(CallType::Optimize, "", random.pick_int(-31, 31))),
+            CallType::Dump => self.push(Call::new(CallType::Dump)),
+            CallType::Stats => self.push(Call::new(CallType::Stats)),
+            CallType::Connect => self.push(Call::new(CallType::Connect)),
+            CallType::Disconnect => self.push(Call::new(CallType::Disconnect)),
+            CallType::Observe => self.push(Call::with_arg(CallType::Observe, random.pick_int(0, small))),
+            CallType::UnObserve => self.push(Call::with_arg(CallType::UnObserve, random.pick_int(0, small))),
+            CallType::ResetObserved => self.push(Call::new(CallType::ResetObserved)),
+            CallType::IsDecision => self.push(Call::with_arg(CallType::IsDecision, random.pick_int(0, small))),
+            CallType::IsWitness => self.push(Call::with_arg(CallType::IsWitness, random.pick_int(0, small))),
+            CallType::Observed => self.push(Call::with_arg(CallType::Observed, random.pick_int(0, small))),
+            CallType::ForceBacktrack => self.push(Call::with_arg(CallType::ForceBacktrack, random.pick_int(0, small))),
+            CallType::ForceUnassign => self.push(Call::with_arg(CallType::ForceUnassign, random.pick_int(0, small))),
+            CallType::Lemma => {
+                let mut c = Call::with_arg(CallType::Lemma, random.pick_int(0, small));
+                c.extra = random.pick_int(0, LEMMA_COUNT - 1);
+                c.val = random.pick_int(0, 10);
+                self.push(c);
+            }
+            CallType::Decide => {
+                let mut c = Call::with_arg(CallType::Decide, random.pick_int(1, small));
+                c.val = random.pick_int(0, 10);
+                self.push(c);
+            }
+            CallType::Force => {
+                let mut c = Call::with_arg(CallType::Force, random.pick_int(1, small));
+                c.extra = random.pick_int(0, MOCK_FORCE_COUNT - 1);
+                c.val = random.pick_int(0, 10);
+                self.push(c);
+            }
+            // C++ fall-through: CB_*/NOTIFY_* generate CONCLUDE.
+            CallType::CbDecide | CallType::CbPropagate | CallType::CbHasClause
+            | CallType::CbAddClause | CallType::CbAddReason | CallType::CbCheckModel
+            | CallType::NotifyAssignment | CallType::NotifyBacktrack
+            | CallType::NotifyLevel => self.push(Call::new(CallType::Conclude)),
+            CallType::Conclude => self.push(Call::new(CallType::Conclude)),
+            CallType::TraceProof => self.push(Call::with_name(CallType::TraceProof, "/dev/null")),
+            CallType::FlushProofTrace => self.push(Call::new(CallType::FlushProofTrace)),
+            CallType::CloseProofTrace => self.push(Call::new(CallType::CloseProofTrace)),
+            CallType::MaxAlloc | CallType::LeakAlloc | CallType::Terminate => {
+                // C++ fall-through; not generated in this build.
+            }
+            CallType::TraverseClauses => self.push(Call::new(CallType::TraverseClauses)),
+            CallType::TraverseConstraint => self.push(Call::new(CallType::TraverseConstraint)),
+            CallType::TraverseWitnessesBackward => self.push(Call::new(CallType::TraverseWitnessesBackward)),
+            CallType::TraverseWitnessesForward => self.push(Call::new(CallType::TraverseWitnessesForward)),
+            // C++ fall-through: READ_DIMACS / READ_SOLUTION generate
+            // WRITE_DIMACS.
+            CallType::ReadDimacs | CallType::ReadSolution | CallType::WriteDimacs => {
+                let mut c = Call::with_name(CallType::WriteDimacs, "/dev/null");
+                c.arg = random.pick_int(0, small);
+                self.push(c);
+            }
+            // C++ fall-through: COPY generates WRITE_EXTENSION.
+            CallType::Copy | CallType::WriteExtension =>
+                self.push(Call::with_name(CallType::WriteExtension, "/dev/null")),
+            CallType::InvalidType => {}
+        }
+    }
+
+    fn violating_option_value(&self, random: &mut Random, name: &str, def: i32, lo: i32, hi: i32) -> i32 {
+        let hi = Self::option_high_value(name, def, hi);
+        if (lo as i64) < hi {
+            if random.generate_double() < 0.05 {
+                loop {
+                    let v = random.pick_int(lo, hi as i32);
+                    if v != def {
+                        return v;
+                    }
+                }
+            }
+            let range = hi - lo as i64;
+            let mut log = 0i32;
+            while log < 30 && (1i64 << log) < range {
+                if random.generate_bool() {
+                    break;
+                }
+                log += 1;
+            }
+            let range = if (1i64 << log) < range { 1i64 << log } else { range };
+            lo + random.pick_int(0, range as i32)
+        } else {
+            lo
+        }
+    }
+
+    /*-------------------------- execution --------------------------*/
+
+    /// Execute this trace in-process, mutating call results.  Returns
+    /// 0 on success and 1 on failure (a solver assertion/panic or a
+    /// model-checking failure, recorded in `mob.failure_message`).
+    pub fn execute(&mut self, mob: &mut Mobical) -> i32 {
+        let self_ptr = self as *mut Trace;
+        let mob_ptr = mob as *mut Mobical;
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            (*self_ptr).execute_inner(&mut *mob_ptr)
+        }));
+        match res {
+            Ok(code) => code,
+            Err(_) => {
+                mob.failure_message = Some("assertion/panic during trace execution".to_string());
+                1
+            }
+        }
+    }
+
+    /// Execute a fresh copy (the in-process analogue of
+    /// 'Trace::fork_and_execute', which runs the trace in a child).
+    pub fn fork_and_execute(&self, mob: &mut Mobical) -> i32 {
+        mob.executed_traces += 1;
+        let mut tmp = Trace {
+            id: self.id,
+            seed: self.seed,
+            calls: self.calls.iter().map(|c| c.fresh_copy()).collect(),
+            warnings: Vec::new(),
+            in_connection: false,
+            observed_vars: Vec::new(),
+        };
+        tmp.execute(mob)
+    }
+
+    fn execute_inner(&mut self, mob: &mut Mobical) -> i32 {
+        mob.failure_message = None;
+        let mut solver: Option<Solver> = None;
+        let mut extendmap: Option<ExtendMap> = None;
+        let mut tracked_clauses: Vec<Vec<i32>> = Vec::new();
+        let mut current_clause: Vec<i32> = Vec::new();
+        let mut first_process = true;
+
+        for i in 0..self.calls.len() {
+            if mob.interrupted {
+                break;
+            }
+            // Take the call out by index through a fresh clone header:
+            // execution mutates `self.calls[i].res`, so work on an
+            // owned copy and write the result back.
+            let mut call = self.calls[i].clone();
+            if call.executed && !(call.during_type() || call.always_type() || mob.donot.catching) {
+                continue;
+            }
+            if call.typ == CallType::Set && mob.mopts.get_fixed(&call.name) {
+                call.executed = true;
+                self.calls[i] = call;
+                continue;
+            }
+            let res = execute_one(
+                &mut call,
+                &mut solver,
+                &mut extendmap,
+                mob,
+                &mut tracked_clauses,
+                &mut current_clause,
+            );
+            let executed_flag = call.executed;
+            let _ = executed_flag;
+            self.calls[i] = call.clone();
+            if let Err(msg) = res {
+                mob.failure_message = Some(msg);
+                return 1;
+            }
+            if mob.summary != 0 && call.typ == CallType::Reset {
+                // Statistics of the finished solver were already
+                // collected inside execute_one before dropping it.
+                mob.executed_calls += 1;
+            }
+            if call.process_type() {
+                mob.solved_count += 1;
+                if first_process {
+                    first_process = false;
+                } else {
+                    mob.incremental_count += 1;
+                }
+                if call.res == 10 {
+                    mob.sat_count += 1;
+                }
+                if call.res == 20 {
+                    mob.unsat_count += 1;
+                }
+            }
+            if mob.verbose {
+                eprintln!("c [mobical] executing call '{}'", call.to_line(mob.donot.mock_propagator));
+            }
+        }
+        // Collect statistics for a solver that was never reset.
+        if mob.summary != 0 {
+            if let Some(s) = solver.as_ref() {
+                mob.add_statistics(s);
+            }
+        }
+        0
+    }
+
+    /*-------------------------- shrinking --------------------------*/
+
+    fn fails(&self, mob: &mut Mobical, expected: i32) -> bool {
+        self.fork_and_execute(mob) == expected
+    }
+
+    pub fn shrink(&mut self, mob: &mut Mobical, expected: i32) {
+        #[derive(PartialEq, Clone, Copy)]
+        enum Shrinking { None, Phases, Clauses, Literals, Propagator, Basic, Disable, Values }
+        mob.shrinking = true;
+        loop {
+            let current_size = self.size();
+            if current_size == 0 {
+                break;
+            }
+            self.add_options(mob, expected);
+            let mut l = Shrinking::None;
+            let mut s;
+            loop {
+                s = false;
+                if l != Shrinking::Phases && self.shrink_phases(mob, expected) {
+                    s = true;
+                    l = Shrinking::Phases;
+                }
+                if l != Shrinking::Propagator && self.shrink_propagator(mob, expected) {
+                    s = true;
+                    l = Shrinking::Propagator;
+                }
+                if l != Shrinking::Clauses && self.shrink_clauses(mob, expected) {
+                    s = true;
+                    l = Shrinking::Clauses;
+                }
+                if l != Shrinking::Literals && self.shrink_literals(mob, expected) {
+                    s = true;
+                    l = Shrinking::Literals;
+                }
+                if l != Shrinking::Basic && self.shrink_basic(mob, expected) {
+                    s = true;
+                    l = Shrinking::Basic;
+                }
+                if l != Shrinking::Disable && self.shrink_disable(mob, expected) {
+                    s = true;
+                    l = Shrinking::Disable;
+                }
+                if l != Shrinking::Values && self.reduce_values(mob, expected) {
+                    s = true;
+                    l = Shrinking::Values;
+                }
+                if !s {
+                    break;
+                }
+            }
+            self.map_variables(mob, expected);
+            self.shrink_options(mob, expected);
+            if !mob.interrupted {
+                let _ = self.fork_and_execute(mob);
+            }
+            if current_size == self.size() {
+                break;
+            }
+        }
+        mob.shrinking = false;
+    }
+
+    /// Delta debugging over `segments` ('Trace::shrink_segments').
+    /// Returns true if calls were removed.  A trial trace fails (has
+    /// exit code `expected`) iff the removal is kept.
+    fn shrink_segments(&mut self, mob: &mut Mobical, segments: &[(usize, usize)], expected: i32) -> bool {
+        let n = segments.len();
+        if n == 0 {
+            return false;
+        }
+        let mut removed = vec![false; n];
+        let mut granularity = n;
+        let mut res = false;
+        loop {
+            let mut l = 0;
+            while l < n {
+                let r = (l + granularity).min(n);
+                let saved: Vec<bool> = removed.clone();
+                let mut flipped = 0usize;
+                for x in removed.iter_mut().take(r).skip(l) {
+                    if !*x {
+                        *x = true;
+                        flipped += 1;
+                    }
+                }
+                if flipped > 0 {
+                    let mut ignore = vec![false; self.size()];
+                    for (si, &(lo, hi)) in segments.iter().enumerate() {
+                        if !removed[si] {
+                            continue;
+                        }
+                        for j in lo..hi.min(self.size()) {
+                            if mob.donot.shrink_contracts || !self.calls[j].matching_type() {
+                                ignore[j] = true;
+                            }
+                        }
+                    }
+                    let mut tmp = Trace::new(0, self.seed);
+                    tmp.calls = self
+                        .calls
+                        .iter()
+                        .zip(ignore.iter())
+                        .filter(|(_, ig)| !**ig)
+                        .map(|(c, _)| c.fresh_copy())
+                        .collect();
+                    if tmp.fails(mob, expected) {
+                        res = true;
+                    } else {
+                        removed = saved;
+                    }
+                }
+                if mob.interrupted {
+                    break;
+                }
+                l = r;
+            }
+            if mob.interrupted || granularity == 1 {
+                break;
+            }
+            granularity = (granularity + 1) / 2;
+        }
+        if res {
+            let mut ignore = vec![false; self.size()];
+            for (si, &(lo, hi)) in segments.iter().enumerate() {
+                if !removed[si] {
+                    continue;
+                }
+                for j in lo..hi.min(self.size()) {
+                    if mob.donot.shrink_contracts || !self.calls[j].matching_type() {
+                        ignore[j] = true;
+                    }
+                }
+            }
+            let mut j = 0;
+            for i in 0..self.calls.len() {
+                if !ignore[i] {
+                    let c = self.calls[i].clone();
+                    self.calls[j] = c;
+                    j += 1;
+                }
+            }
+            self.calls.truncate(j);
+        }
+        res
+    }
+
+    fn shrink_phases(&mut self, mob: &mut Mobical, expected: i32) -> bool {
+        if mob.donot.shrink_phases || mob.donot.shrink_contracts || mob.interrupted {
+            return false;
+        }
+        let mut l = 1usize;
+        while l < self.size() && self.calls[l].config_type() {
+            l += 1;
+        }
+        let mut segments: Vec<(usize, usize)> = Vec::new();
+        while l < self.size() {
+            let mut r = l;
+            while r < self.size() && self.calls[r].before_type() {
+                r += 1;
+            }
+            if r < self.size() && self.calls[r].process_type() {
+                r += 1;
+            }
+            while r < self.size() && self.calls[r].during_type() {
+                r += 1;
+            }
+            while r < self.size() && self.calls[r].after_type() {
+                r += 1;
+            }
+            if l < r {
+                segments.push((l, r));
+            } else if r < self.size() && !self.calls[r].config_type() && !self.calls[r].matching_type() {
+                segments.push((r, r + 1));
+                r += 1;
+            } else {
+                r += 1;
+            }
+            l = r;
+        }
+        self.shrink_segments(mob, &segments, expected)
+    }
+
+    fn shrink_clauses(&mut self, mob: &mut Mobical, expected: i32) -> bool {
+        if mob.donot.shrink_clauses || mob.donot.shrink_contracts || mob.interrupted {
+            return false;
+        }
+        let mut segments: Vec<(usize, usize)> = Vec::new();
+        let mut r = self.size();
+        while r > 1 {
+            let mut l = r - 1;
+            // walk back to a clausal terminator (arg == 0)
+            while l > 0 && (!self.calls[l].clausal_type() || self.calls[l].arg != 0) {
+                l -= 1;
+            }
+            if l == 0 {
+                break;
+            }
+            r = l + 1;
+            let same = self.calls[l].typ;
+            let mut k = l;
+            while k > 0 {
+                k -= 1;
+                let c = &self.calls[k];
+                if !(c.typ == same && c.arg != 0) {
+                    break;
+                }
+                l = k;
+            }
+            segments.push((l, r));
+            // continue before this clause; `r` is now l+1 in the C++
+            // loop only after the inner walk, mirror by scanning from l
+            r = l + 1;
+            if r <= 1 {
+                break;
+            }
+        }
+        self.shrink_segments(mob, &segments, expected)
+    }
+
+    fn shrink_literals(&mut self, mob: &mut Mobical, expected: i32) -> bool {
+        if mob.donot.shrink_literals || mob.donot.shrink_contracts || mob.interrupted {
+            return false;
+        }
+        let mut segments = Vec::new();
+        for l in (1..self.size()).rev() {
+            let c = &self.calls[l];
+            if c.clausal_type() && c.arg != 0 {
+                segments.push((l, l + 1));
+            }
+        }
+        self.shrink_segments(mob, &segments, expected)
+    }
+
+    fn shrink_propagator(&mut self, mob: &mut Mobical, expected: i32) -> bool {
+        if mob.donot.shrink_propagator || mob.donot.shrink_contracts || mob.interrupted {
+            return false;
+        }
+        // 1. remove all propagator-related calls
+        let connected = self.calls.iter().filter(|c| c.typ == CallType::Connect).count();
+        if connected == 0 {
+            return false;
+        }
+        let trial: Vec<Call> = self
+            .calls
+            .iter()
+            .filter(|c| !matches!(c.typ, CallType::Connect | CallType::Disconnect) && !c.propagator_type())
+            .map(|c| c.fresh_copy())
+            .collect();
+        if trial.len() < self.size() {
+            let mut tmp = Trace::new(0, self.seed);
+            tmp.calls = trial;
+            if tmp.fails(mob, expected) {
+                self.calls = tmp.calls.iter().map(|c| c.fresh_copy()).collect();
+                return true;
+            }
+        }
+        // 2. remove each (disconnect, next connect) pair
+        let mut reduced = false;
+        let disconnects = self.calls.iter().filter(|c| c.typ == CallType::Disconnect).count();
+        for d in 0..disconnects {
+            let mut out: Vec<Call> = Vec::new();
+            let mut seen_disconnect = 0usize;
+            let mut remove_next_connect = false;
+            for c in &self.calls {
+                if c.typ == CallType::Disconnect && seen_disconnect == d {
+                    seen_disconnect += 1;
+                    remove_next_connect = true;
+                    continue;
+                }
+                if c.typ == CallType::Disconnect {
+                    seen_disconnect += 1;
+                }
+                if c.typ == CallType::Connect && remove_next_connect {
+                    remove_next_connect = false;
+                    continue;
+                }
+                out.push(c.fresh_copy());
+            }
+            let mut tmp = Trace::new(0, self.seed);
+            tmp.calls = out;
+            if tmp.fails(mob, expected) {
+                self.calls = tmp.calls.iter().map(|c| c.fresh_copy()).collect();
+                reduced = true;
+            }
+            if mob.interrupted {
+                break;
+            }
+        }
+        // 3. remove each (connect, next disconnect + inside) pair
+        let connects = self.calls.iter().filter(|c| c.typ == CallType::Connect).count();
+        for ci in 0..connects {
+            let mut out: Vec<Call> = Vec::new();
+            let mut seen_connect = 0usize;
+            let mut remove_next_disconnect = false;
+            for c in &self.calls {
+                if c.typ == CallType::Connect && seen_connect == ci {
+                    seen_connect += 1;
+                    remove_next_disconnect = true;
+                    continue;
+                }
+                if c.typ == CallType::Connect {
+                    seen_connect += 1;
+                }
+                if c.typ == CallType::Disconnect && remove_next_disconnect {
+                    remove_next_disconnect = false;
+                    continue;
+                }
+                if c.propagator_type() && remove_next_disconnect {
+                    continue;
+                }
+                out.push(c.fresh_copy());
+            }
+            let mut tmp = Trace::new(0, self.seed);
+            tmp.calls = out;
+            if tmp.fails(mob, expected) {
+                self.calls = tmp.calls.iter().map(|c| c.fresh_copy()).collect();
+                reduced = true;
+            }
+            if mob.interrupted {
+                break;
+            }
+        }
+        reduced
+    }
+
+    fn shrink_basic(&mut self, mob: &mut Mobical, expected: i32) -> bool {
+        if mob.donot.shrink_basic || mob.interrupted {
+            return false;
+        }
+        let mut first_init = None;
+        for (i, c) in self.calls.iter().enumerate() {
+            if c.typ == CallType::Init {
+                first_init = Some(i);
+                break;
+            }
+        }
+        let first_init = match first_init {
+            Some(i) => i,
+            None => return false,
+        };
+        let mut segments = Vec::new();
+        for l in (1..self.size()).rev() {
+            if l == first_init {
+                continue;
+            }
+            let c = &self.calls[l];
+            if !mob.donot.shrink_contracts && !c.basic_type() {
+                continue;
+            }
+            segments.push((l, l + 1));
+        }
+        self.shrink_segments(mob, &segments, expected)
+    }
+
+    fn add_options(&mut self, mob: &mut Mobical, expected: i32) {
+        if mob.donot.add || self.is_empty() || mob.interrupted {
+            return;
+        }
+        let max_var = self.vars();
+        let mut extended: Vec<Call> = Vec::new();
+        let mut i = 0;
+        while i < self.size() {
+            let c = self.calls[i].clone();
+            extended.push(c.fresh_copy());
+            i += 1;
+            if c.typ == CallType::Init {
+                break;
+            }
+        }
+        while i < self.size() && self.calls[i].typ == CallType::Set {
+            extended.push(self.calls[i].fresh_copy());
+            i += 1;
+        }
+        let mut tmp = Trace::new(0, self.seed);
+        tmp.calls = extended.clone();
+        for o in crate::options::TABLE.iter() {
+            if self.find_option_by_name(o.name).is_some() {
+                continue;
+            }
+            if self.ignore_option(o.name, max_var) {
+                continue;
+            }
+            if tmp.ignore_option(o.name, max_var) {
+                continue;
+            }
+            extended.push(Call::set(o.name, o.def));
+            tmp.calls.push(Call::set(o.name, o.def));
+        }
+        while i < self.size() {
+            extended.push(self.calls[i].fresh_copy());
+            i += 1;
+        }
+        let mut trial = Trace::new(0, self.seed);
+        trial.calls = extended;
+        if trial.fails(mob, expected) {
+            self.calls = trial.calls.iter().map(|c| c.fresh_copy()).collect();
+        }
+    }
+
+    fn shrink_disable(&mut self, mob: &mut Mobical, expected: i32) -> bool {
+        if mob.donot.disable || mob.interrupted {
+            return false;
+        }
+        let max_var = self.vars();
+        let last = self.last_option();
+        let mut candidates: Vec<usize> = Vec::new();
+        let mut lower: Vec<i32> = Vec::new();
+        let mut saved: Vec<i32> = Vec::new();
+        for i in self.first_option()..last {
+            let c = &self.calls[i];
+            if c.typ != CallType::Set {
+                continue;
+            }
+            if self.ignore_option(&c.name, max_var) {
+                continue;
+            }
+            let o = match crate::options::Options::has(&c.name) {
+                Some(o) => o,
+                None => continue,
+            };
+            if c.val == o.lo {
+                continue;
+            }
+            candidates.push(i);
+            lower.push(o.lo);
+            saved.push(c.val);
+        }
+        if candidates.is_empty() {
+            return false;
+        }
+        let mut granularity = candidates.len();
+        let mut res = false;
+        loop {
+            let n = candidates.len();
+            let mut i = 0;
+            while i < n {
+                let mut reduce = false;
+                for j in i..(i + granularity).min(n) {
+                    let k = candidates[j];
+                    saved[j] = self.calls[k].val;
+                    let new_val = lower[j];
+                    if self.calls[k].val == new_val {
+                        continue;
+                    }
+                    self.calls[k].val = new_val;
+                    reduce = true;
+                }
+                if reduce {
+                    if self.fails(mob, expected) {
+                        res = true;
+                    } else {
+                        for j in i..(i + granularity).min(n) {
+                            let k = candidates[j];
+                            self.calls[k].val = saved[j];
+                        }
+                    }
+                }
+                if mob.interrupted {
+                    break;
+                }
+                i += granularity;
+            }
+            if mob.interrupted || granularity == 1 {
+                break;
+            }
+            granularity = (granularity + 1) / 2;
+        }
+        res
+    }
+
+    fn reduce_values(&mut self, mob: &mut Mobical, expected: i32) -> bool {
+        if mob.donot.reduce || mob.interrupted {
+            return false;
+        }
+        let mut changed = false;
+        let mut res = false;
+        loop {
+            if mob.interrupted {
+                res = false;
+                break;
+            }
+            if changed {
+                res = true;
+            }
+            changed = false;
+            for i in 0..self.size() {
+                let (lo, hi, is_limit): (i64, i64, bool) = {
+                    let c = &self.calls[i];
+                    match c.typ {
+                        CallType::Set => match crate::options::Options::has(&c.name) {
+                            Some(o) => (o.lo as i64, o.hi as i64, false),
+                            None => continue,
+                        },
+                        CallType::Limit => match c.name.as_str() {
+                            "conflicts" | "decisions" => (-1, i32::MAX as i64, true),
+                            "terminate" | "preprocessing" => (0, i32::MAX as i64, true),
+                            "localsearch" => (0, c.large_val.max(0), true),
+                            _ => continue,
+                        },
+                        CallType::Optimize => (-31, c.val as i64, false),
+                        CallType::Decide | CallType::Lemma | CallType::Force => (0, c.val as i64, false),
+                        _ => continue,
+                    }
+                };
+                let get_val = |t: &Trace, i: usize| -> i64 {
+                    if t.calls[i].typ == CallType::Limit { t.calls[i].large_val } else { t.calls[i].val as i64 }
+                };
+                let set_val = |t: &mut Trace, i: usize, v: i64| {
+                    if is_limit {
+                        t.calls[i].large_val = v;
+                    } else {
+                        t.calls[i].val = v as i32;
+                    }
+                };
+                let cur = get_val(self, i);
+                if cur == lo {
+                    continue;
+                }
+                let old_val = cur;
+                set_val(self, i, lo);
+                let mut success = self.fails(mob, expected);
+                if success {
+                    changed = true;
+                } else {
+                    set_val(self, i, old_val);
+                }
+                if mob.interrupted {
+                    break;
+                }
+                if success {
+                    continue;
+                }
+                if get_val(self, i) > hi {
+                    let old = get_val(self, i);
+                    set_val(self, i, hi);
+                    success = self.fails(mob, expected);
+                    if success {
+                        changed = true;
+                    } else {
+                        set_val(self, i, old);
+                    }
+                    if mob.interrupted || !success {
+                        continue;
+                    }
+                }
+                // binary search downwards from the current value
+                let granularity = ((old_val - lo) + 1) / 2;
+                if granularity <= 0 {
+                    continue;
+                }
+                let mut new_val = get_val(self, i) - granularity;
+                while new_val > lo {
+                    let old = get_val(self, i);
+                    set_val(self, i, new_val);
+                    if self.fails(mob, expected) {
+                        changed = true;
+                    } else {
+                        set_val(self, i, old);
+                    }
+                    if mob.interrupted {
+                        break;
+                    }
+                    new_val -= granularity;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        res
+    }
+
+    fn map_variables(&mut self, mob: &mut Mobical, expected: i32) {
+        if mob.donot.map || mob.interrupted {
+            return;
+        }
+        for with_gaps in 0..=1i32 {
+            let mut variables: Vec<i64> = Vec::new();
+            for c in &self.calls {
+                if !c.lit_type() || c.arg == 0 || c.arg == i32::MIN {
+                    continue;
+                }
+                let idx = c.arg.unsigned_abs() as usize;
+                if variables.len() <= idx {
+                    variables.resize(idx + 1, 0);
+                }
+                variables[idx] += 1;
+            }
+            let mut gaps = 0i32;
+            let mut max_idx = 0i32;
+            let mut skipped = false;
+            let mut mapping: Vec<i32> = vec![0; variables.len()];
+            for idx in 1..variables.len() {
+                if variables[idx] == 0 {
+                    if with_gaps == 1 && !skipped {
+                        max_idx += 1;
+                        skipped = true;
+                    }
+                    gaps += 1;
+                } else {
+                    max_idx += 1;
+                    mapping[idx] = max_idx;
+                    skipped = false;
+                }
+            }
+            if gaps == 0 {
+                return;
+            }
+            let mut mapped = Trace::new(0, self.seed);
+            for c in &self.calls {
+                let mut d = c.fresh_copy();
+                if c.lit_type() && c.arg != 0 && c.arg != i32::MIN {
+                    let new_lit = mapping[c.arg.unsigned_abs() as usize];
+                    d.arg = if c.arg < 0 { -new_lit } else { new_lit };
+                }
+                mapped.push(d);
+            }
+            if mapped.fails(mob, expected) {
+                self.calls = mapped.calls.iter().map(|c| c.fresh_copy()).collect();
+                // C++ sets with_gaps = 2 to exit the loop after a
+                // successful mapping in either pass.
+                break;
+            }
+            if mob.interrupted {
+                break;
+            }
+        }
+    }
+
+    fn shrink_options(&mut self, mob: &mut Mobical, expected: i32) {
+        if mob.donot.shrink_options || mob.interrupted {
+            return;
+        }
+        let mut segments = Vec::new();
+        for i in 0..self.size() {
+            if self.calls[i].typ == CallType::Set {
+                segments.push((i, i + 1));
+            }
+        }
+        let _ = self.shrink_segments(mob, &segments, expected);
+    }
+}
+
+fn call_type_from_index(i: i32) -> CallType {
+    match i {
+        0 => CallType::Init,
+        1 => CallType::Reset,
+        2 => CallType::Set,
+        3 => CallType::Configure,
+        4 => CallType::PrintOptions,
+        5 => CallType::Vars,
+        6 => CallType::Active,
+        7 => CallType::Redundant,
+        8 => CallType::Irredundant,
+        9 => CallType::Resize,
+        10 => CallType::DeclareVars,
+        11 => CallType::Declare,
+        12 => CallType::Phase,
+        13 => CallType::UnPhase,
+        14 => CallType::Add,
+        15 => CallType::Assume,
+        16 => CallType::Constrain,
+        17 => CallType::ResetAssumptions,
+        18 => CallType::Solve,
+        19 => CallType::Simplify,
+        20 => CallType::Lookahead,
+        21 => CallType::Cubing,
+        22 => CallType::Propagate,
+        23 => CallType::Conclude,
+        24 => CallType::Val,
+        25 => CallType::Flip,
+        26 => CallType::Flippable,
+        27 => CallType::Failed,
+        28 => CallType::Fixed,
+        29 => CallType::Implied,
+        30 => CallType::Freeze,
+        31 => CallType::Frozen,
+        32 => CallType::Melt,
+        33 => CallType::Limit,
+        34 => CallType::Optimize,
+        35 => CallType::Dump,
+        36 => CallType::Stats,
+        37 => CallType::Connect,
+        38 => CallType::Disconnect,
+        39 => CallType::Observe,
+        40 => CallType::UnObserve,
+        41 => CallType::ResetObserved,
+        42 => CallType::IsDecision,
+        43 => CallType::IsWitness,
+        44 => CallType::Observed,
+        45 => CallType::ForceBacktrack,
+        46 => CallType::ForceUnassign,
+        47 => CallType::Lemma,
+        48 => CallType::Decide,
+        49 => CallType::Force,
+        50 => CallType::CbDecide,
+        51 => CallType::CbPropagate,
+        52 => CallType::CbHasClause,
+        53 => CallType::CbAddClause,
+        54 => CallType::CbAddReason,
+        55 => CallType::CbCheckModel,
+        56 => CallType::NotifyAssignment,
+        57 => CallType::NotifyBacktrack,
+        58 => CallType::NotifyLevel,
+        59 => CallType::TraceProof,
+        60 => CallType::FlushProofTrace,
+        61 => CallType::CloseProofTrace,
+        62 => CallType::MaxAlloc,
+        63 => CallType::LeakAlloc,
+        64 => CallType::TraverseClauses,
+        65 => CallType::TraverseConstraint,
+        66 => CallType::TraverseWitnessesBackward,
+        67 => CallType::TraverseWitnessesForward,
+        68 => CallType::ReadDimacs,
+        69 => CallType::ReadSolution,
+        70 => CallType::WriteDimacs,
+        71 => CallType::WriteExtension,
+        72 => CallType::Copy,
+        73 => CallType::Terminate,
+        _ => CallType::InvalidType,
+    }
+}
+
+fn pick_size(random: &mut Random, vars: i32) -> i32 {
+    let prop = random.generate_double();
+    let mut res = if prop < 0.0001 {
+        0
+    } else if prop < 0.001 {
+        1
+    } else if prop < 0.01 {
+        2
+    } else if prop < 0.90 {
+        3
+    } else if prop < 0.95 {
+        4
+    } else {
+        random.pick_int(5, 20)
+    };
+    if res > vars {
+        res = vars;
+    }
+    res
+}
+
+fn pick_literal(random: &mut Random, minvars: i32, maxvars: i32, clause: &[i32]) -> i32 {
+    loop {
+        let idx = random.pick_int(minvars, maxvars);
+        let prop = random.generate_double();
+        let mut duplicated = false;
+        if prop > 0.001 {
+            for &l in clause {
+                if l.unsigned_abs() as i32 == idx {
+                    duplicated = true;
+                    break;
+                }
+            }
+            if duplicated {
+                continue;
+            }
+        }
+        return if random.generate_bool() { -idx } else { idx };
+    }
+}
+
+/// 'Random::pick_log64' from legacy/src/random.hpp (the Rust port only
+/// has the 32-bit variant).
+fn pick_log64(random: &mut Random, l: i64, r: i64) -> i64 {
+    debug_assert!(l <= r);
+    let delta = (1i128 + r as i128 - l as i128) as u64;
+    let mut log_delta: i64 = if delta == 0 { 64 } else { 0 };
+    while log_delta < 64 && ((1u64 << log_delta) < delta) {
+        log_delta += 1;
+    }
+    let log_res = random.pick_int(0, log_delta as i32);
+    let mut tmp = random.generate() as u64;
+    if log_res < 64 {
+        tmp &= if log_res == 64 { u64::MAX } else { (1u64 << (log_res as u32)) - 1 };
+    }
+    if delta != 0 {
+        tmp %= delta;
+    }
+    l + tmp as i64
+}
+
+/*------------------------------------------------------------------------*/
+// Trace execution of a single call (the 'Call::execute' methods).
+
+fn map_arg(mob: &Mobical, call: &Call, solver: &mut Solver, map: &mut ExtendMap, declare_new_var: bool) -> i32 {
+    if mob.donot.extend_map || !call.lit_type() || call.arg == i32::MIN {
+        return call.arg;
+    }
+    if call.extendmap_type() {
+        map.extend_map_to(call.arg);
+    }
+    map.map_arg(solver, call.arg, declare_new_var)
+}
+
+fn caught(mob: &mut Mobical, call: &Call) {
+    mob.call_caught[call.typ.index()] += 1;
+}
+
+fn check_model_after_solve(
+    solver: &mut Solver,
+    clauses: &[Vec<i32>],
+) -> Result<(), String> {
+    if solver.status() != 10 {
+        return Ok(());
+    }
+    for (ci, clause) in clauses.iter().enumerate() {
+        let satisfied = clause.iter().any(|&lit| solver.val(lit, true) == lit);
+        if !satisfied {
+            return Err(format!("model falsifies clause {} {:?}", ci, clause));
+        }
+    }
+    Ok(())
+}
+
+fn execute_one(
+    call: &mut Call,
+    solver_opt: &mut Option<Solver>,
+    map_opt: &mut Option<ExtendMap>,
+    mob: &mut Mobical,
+    tracked: &mut Vec<Vec<i32>>,
+    current: &mut Vec<i32>,
+) -> Result<(), String> {
+    mob.call_executed[call.typ.index()] += 1;
+    call.executed = true;
+    let catching = !mob.donot.catching;
+
+    // Calls that do not need a live solver.
+    match call.typ {
+        CallType::Init => {
+            if solver_opt.is_some() {
+                if catching {
+                    caught(mob, call);
+                    return Ok(());
+                }
+                return Err("second 'init' call".to_string());
+            }
+            *solver_opt = Some(Solver::new());
+            *map_opt = Some(ExtendMap::new());
+            tracked.clear();
+            current.clear();
+            if mob.add_set_log_to_true {
+                if let Some(s) = solver_opt.as_mut() {
+                    let _ = s.set("log", 1);
+                }
+            }
+            apply_fixed_options(
+                mob,
+                solver_opt.as_mut().unwrap(),
+                map_opt.as_mut().unwrap(),
+            );
+            return Ok(());
+        }
+        CallType::Reset => {
+            if mob.summary != 0 {
+                if let Some(s) = solver_opt.as_ref() {
+                    mob.add_statistics(s);
+                }
+            }
+            *solver_opt = None;
+            *map_opt = None;
+            tracked.clear();
+            current.clear();
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    // Unsupported (external propagator / memory / proof-trace / dump /
+    // traverse) calls: counted no-ops, see the header comment.
+    if matches!(
+        call.typ,
+        CallType::Connect | CallType::Disconnect | CallType::Observe
+            | CallType::UnObserve | CallType::ResetObserved | CallType::IsWitness
+            | CallType::Observed | CallType::IsDecision | CallType::ForceBacktrack
+            | CallType::ForceUnassign | CallType::Lemma | CallType::Decide
+            | CallType::Force | CallType::CbDecide | CallType::CbPropagate
+            | CallType::CbHasClause | CallType::CbAddClause | CallType::CbAddReason
+            | CallType::CbCheckModel | CallType::NotifyAssignment
+            | CallType::NotifyBacktrack
+            | CallType::NotifyLevel | CallType::MaxAlloc | CallType::LeakAlloc
+            | CallType::Terminate | CallType::TraceProof | CallType::FlushProofTrace
+            | CallType::CloseProofTrace | CallType::Dump | CallType::TraverseClauses
+            | CallType::TraverseConstraint | CallType::TraverseWitnessesBackward
+            | CallType::TraverseWitnessesForward | CallType::WriteExtension
+    ) {
+        caught(mob, call);
+        return Ok(());
+    }
+
+    if solver_opt.is_none() || map_opt.is_none() {
+        if catching {
+            caught(mob, call);
+            return Ok(());
+        }
+        return Err(format!("'{}' without 'init'", call.keyword()));
+    }
+    let solver = solver_opt.as_mut().unwrap();
+    let map = map_opt.as_mut().unwrap();
+    let state = solver.state();
+    let ready = matches!(state, State::Configuring | State::Steady | State::Satisfied | State::Unsatisfied | State::Inconclusive);
+    let valid_lit = |lit: i32| lit != 0 && lit != i32::MIN;
+
+    match call.typ {
+        CallType::Set => {
+            if catching && state != State::Configuring && !matches!(call.name.as_str(), "log" | "quiet" | "report" | "verbose") {
+                caught(mob, call);
+                return Ok(());
+            }
+            if !solver.set(&call.name.clone(), call.val) {
+                caught(mob, call);
+            }
+            if call.name == "factorcheck" {
+                map.factor_check = call.val != 0;
+            }
+        }
+        CallType::Configure => {
+            if catching && state != State::Configuring {
+                caught(mob, call);
+                return Ok(());
+            }
+            if !solver.configure(&call.name.clone()) {
+                caught(mob, call);
+            }
+            apply_fixed_options(mob, solver, map);
+        }
+        CallType::PrintOptions => solver.options(),
+        CallType::Limit => {
+            let ok = Solver::is_valid_limit(&call.name)
+                && call.large_val >= i32::MIN as i64
+                && call.large_val <= i32::MAX as i64;
+            if catching && !ok {
+                caught(mob, call);
+                return Ok(());
+            }
+            if ok {
+                solver.limit(&call.name.clone(), call.large_val as i32);
+            }
+        }
+        CallType::Optimize => solver.optimize(call.val),
+        CallType::Vars => call.res = solver.vars() as i64,
+        CallType::Active => call.res = solver.active() as i64,
+        CallType::Redundant => call.res = solver.redundant(),
+        CallType::Irredundant => call.res = solver.irredundant(),
+        CallType::Resize => {
+            if call.arg >= 0 {
+                map.extend_map_to(call.arg);
+                solver.resize(call.arg);
+            } else if catching {
+                caught(mob, call);
+            }
+        }
+        CallType::DeclareVars => {
+            if call.arg >= 0 {
+                if !mob.donot.extend_map {
+                    map.extend_map_by(solver, call.arg);
+                }
+                solver.declare_more_variables(call.arg);
+            } else if catching {
+                caught(mob, call);
+            }
+        }
+        CallType::Declare => {
+            if !mob.donot.extend_map {
+                map.extend_map_by(solver, 1);
+            }
+            solver.declare_one_more_variable();
+        }
+        CallType::Phase => {
+            let lit = map_arg(mob, call, solver, map, true);
+            if valid_lit(lit) || catching {
+                if valid_lit(lit) { solver.phase(lit); }
+            }
+        }
+        CallType::UnPhase => {
+            let lit = map_arg(mob, call, solver, map, false);
+            if valid_lit(lit) {
+                solver.unphase(lit);
+            }
+        }
+        CallType::Add => {
+            let lit = map_arg(mob, call, solver, map, true);
+            if lit != 0 {
+                current.push(lit);
+            } else {
+                tracked.push(std::mem::take(current));
+            }
+            if lit == i32::MIN && catching {
+                caught(mob, call);
+                return Ok(());
+            }
+            solver.add(lit);
+        }
+        CallType::Constrain => {
+            let lit = map_arg(mob, call, solver, map, true);
+            if lit == i32::MIN && catching {
+                caught(mob, call);
+                return Ok(());
+            }
+            solver.constrain(lit);
+        }
+        CallType::Assume => {
+            let lit = map_arg(mob, call, solver, map, true);
+            if !valid_lit(lit) {
+                if catching {
+                    caught(mob, call);
+                    return Ok(());
+                }
+                return Err("invalid assumption literal".to_string());
+            }
+            if catching && !ready {
+                caught(mob, call);
+                return Ok(());
+            }
+            solver.assume(lit);
+        }
+        CallType::ResetAssumptions => {
+            if catching && !ready {
+                caught(mob, call);
+                return Ok(());
+            }
+            solver.reset_assumptions();
+        }
+        CallType::Solve => {
+            if catching && !ready {
+                caught(mob, call);
+                return Ok(());
+            }
+            call.res = solver.solve() as i64;
+            check_model_after_solve(solver, tracked)?;
+        }
+        CallType::Simplify => {
+            if catching && !ready {
+                caught(mob, call);
+                return Ok(());
+            }
+            call.res = solver.simplify(call.arg) as i64;
+            check_model_after_solve(solver, tracked)?;
+        }
+        CallType::Propagate => {
+            if catching && !ready {
+                caught(mob, call);
+                return Ok(());
+            }
+            // C++ discards the result of 'propagate'.
+            let _ = solver.propagate();
+            check_model_after_solve(solver, tracked)?;
+        }
+        CallType::Implied => {
+            if catching && !matches!(state, State::Satisfied | State::Inconclusive) {
+                caught(mob, call);
+                return Ok(());
+            }
+            let mut entrailed: Vec<i32> = Vec::new();
+            solver.implied(&mut entrailed);
+        }
+        CallType::Lookahead => {
+            if catching && matches!(state, State::Satisfied | State::Unsatisfied) {
+                caught(mob, call);
+                return Ok(());
+            }
+            call.res = solver.lookahead() as i64;
+            check_model_after_solve(solver, tracked)?;
+        }
+        CallType::Cubing => {
+            if catching && matches!(state, State::Satisfied | State::Unsatisfied) {
+                caught(mob, call);
+                return Ok(());
+            }
+            // 'res' holds the min depth (C++ bug-compatible).
+            let _ = solver.generate_cubes(call.arg, call.res as i32);
+            check_model_after_solve(solver, tracked)?;
+        }
+        CallType::Val => {
+            let lit = map_arg(mob, call, solver, map, false);
+            if catching && (state != State::Satisfied || !valid_lit(lit)) {
+                caught(mob, call);
+                return Ok(());
+            }
+            call.res = solver.val(lit, true) as i64;
+        }
+        CallType::Flip => {
+            let lit = map_arg(mob, call, solver, map, false);
+            if catching && (state != State::Satisfied || !valid_lit(lit)) {
+                caught(mob, call);
+                return Ok(());
+            }
+            call.res = solver.flip(lit) as i64;
+        }
+        CallType::Flippable => {
+            let lit = map_arg(mob, call, solver, map, false);
+            if catching && (state != State::Satisfied || !valid_lit(lit)) {
+                caught(mob, call);
+                return Ok(());
+            }
+            call.res = solver.flippable(lit) as i64;
+        }
+        CallType::Failed => {
+            let lit = map_arg(mob, call, solver, map, false);
+            if catching && (state != State::Unsatisfied || !valid_lit(lit)) {
+                caught(mob, call);
+                return Ok(());
+            }
+            call.res = solver.failed(lit) as i64;
+        }
+        CallType::Fixed => {
+            let lit = map_arg(mob, call, solver, map, false);
+            if !valid_lit(lit) {
+                if catching {
+                    caught(mob, call);
+                    return Ok(());
+                }
+                return Err("invalid literal for 'fixed'".to_string());
+            }
+            call.res = solver.fixed(lit) as i64;
+        }
+        CallType::Conclude => {
+            if catching && !matches!(state, State::Satisfied | State::Unsatisfied | State::Inconclusive) {
+                caught(mob, call);
+                return Ok(());
+            }
+            solver.conclude();
+        }
+        CallType::Freeze => {
+            let lit = map_arg(mob, call, solver, map, true);
+            if catching && (!ready || !valid_lit(lit)) {
+                caught(mob, call);
+                return Ok(());
+            }
+            solver.freeze(lit);
+        }
+        CallType::Melt => {
+            let lit = map_arg(mob, call, solver, map, true);
+            if !valid_lit(lit) || (catching && !solver.frozen(lit)) {
+                caught(mob, call);
+                return Ok(());
+            }
+            solver.melt(lit);
+        }
+        CallType::Frozen => {
+            let lit = map_arg(mob, call, solver, map, false);
+            if !valid_lit(lit) {
+                if catching {
+                    caught(mob, call);
+                    return Ok(());
+                }
+                return Err("invalid literal for 'frozen'".to_string());
+            }
+            call.res = solver.frozen(lit) as i64;
+        }
+        CallType::Stats => solver.statistics(),
+        CallType::ReadDimacs => {
+            let path = call.name.clone();
+            let text = match read_text_file(&path) {
+                Ok(t) => t,
+                Err(e) => {
+                    if catching {
+                        caught(mob, call);
+                        return Ok(());
+                    }
+                    return Err(format!("'read_dimacs {}': {}", path, e));
+                }
+            };
+            let formula = match parse_dimacs(&text) {
+                Ok(f) => f,
+                Err(e) => {
+                    if catching {
+                        caught(mob, call);
+                        return Ok(());
+                    }
+                    return Err(format!("'read_dimacs {}': {}", path, e));
+                }
+            };
+            for clause in &formula.clauses {
+                for &lit in clause {
+                    if !mob.donot.extend_map {
+                        map.extend_map_to(lit);
+                    }
+                    let m = if mob.donot.extend_map { lit } else { map.map_arg(solver, lit, true) };
+                    current.push(m);
+                    solver.add(m);
+                }
+                tracked.push(std::mem::take(current));
+                solver.add(0);
+            }
+        }
+        CallType::WriteDimacs => {
+            let path = call.name.clone();
+            let mut out = String::new();
+            let nv = (solver.vars().max(call.arg)).max(0) as usize;
+            out.push_str(&format!("p cnf {} {}\n", nv, tracked.len()));
+            for clause in tracked.iter() {
+                for &l in clause {
+                    out.push_str(&format!("{} ", l));
+                }
+                out.push_str("0\n");
+            }
+            if let Err(e) = write_text_file(&path, &out) {
+                if catching {
+                    caught(mob, call);
+                    return Ok(());
+                }
+                return Err(format!("'write_dimacs {}': {}", path, e));
+            }
+        }
+        CallType::ReadSolution => {
+            let path = call.name.clone();
+            let text = match read_text_file(&path) {
+                Ok(t) => t,
+                Err(e) => {
+                    if catching {
+                        caught(mob, call);
+                        return Ok(());
+                    }
+                    return Err(format!("'read_solution {}': {}", path, e));
+                }
+            };
+            let model = parse_solution_text(&text);
+            let mut max_var = 0usize;
+            for c in tracked.iter() {
+                for &l in c {
+                    max_var = max_var.max(l.unsigned_abs() as usize);
+                }
+            }
+            let mut assignment = vec![false; max_var + 1];
+            for &l in &model {
+                let v = l.unsigned_abs() as usize;
+                if v >= assignment.len() {
+                    assignment.resize(v + 1, false);
+                }
+                assignment[v] = l > 0;
+            }
+            if !tracked.is_empty() {
+                if let Some(ci) = check_model(tracked, &assignment) {
+                    return Err(format!("solution falsifies clause {} {:?}", ci, tracked[ci]));
+                }
+            }
+        }
+        CallType::Copy => {
+            if catching && !ready {
+                caught(mob, call);
+                return Ok(());
+            }
+            let mut other = Solver::new();
+            solver.copy(&mut other);
+        }
+        _ => {
+            // Init/Reset/unsupported handled above.
+            caught(mob, call);
+        }
+    }
+    Ok(())
+}
+
+fn apply_fixed_options(mob: &mut Mobical, solver: &mut Solver, map: &mut ExtendMap) {
+    let fixed: Vec<(String, i32)> = mob.mopts.fixed.clone();
+    for (name, val) in &fixed {
+        if mob.verbose {
+            eprintln!("c [mobical] forcing option 'set {} {}'", name, val);
+        }
+        // `set` only works in the configuring state; after init /
+        // configure we are (still) there, so this cannot panic.
+        if solver.state() == State::Configuring {
+            solver.set(name, *val);
+        }
+        if name == "factorcheck" {
+            map.factor_check = *val != 0;
+        }
+    }
+}
+
+fn read_text_file(path: &str) -> Result<String, String> {
+    if path == "-" {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s).map_err(|e| e.to_string())?;
+        Ok(s)
+    } else {
+        std::fs::read_to_string(path).map_err(|e| e.to_string())
+    }
+}
+
+fn write_text_file(path: &str, text: &str) -> Result<(), String> {
+    if path == "-" {
+        print!("{}", text);
+        std::io::stdout().flush().map_err(|e| e.to_string())
+    } else {
+        std::fs::write(path, text).map_err(|e| e.to_string())
+    }
+}
+
+/// Parse a solution file (integers, optionally 'v'-prefixed lines,
+/// terminated by 0) into signed literals.
+pub fn parse_solution_text(text: &str) -> Vec<i32> {
+    let mut out = Vec::new();
+    for tok in text.split(|c: char| c.is_whitespace()) {
+        if tok.is_empty() || tok == "v" || tok == "s" {
+            continue;
+        }
+        if let Ok(v) = tok.parse::<i32>() {
+            if v == 0 {
+                break;
+            }
+            out.push(v);
+        }
+    }
+    out
+}
+
+/*------------------------------------------------------------------------*/
+// Trace reading ('class Reader' + 'Reader::parse').
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReaderState {
+    InitState,
+    Config,
+    Before,
+    During,
+    After,
+    Always,
+    ResetState,
+}
+
+fn is_valid_char(ch: char) -> bool {
+    ch == ' '
+        || ch == '-'
+        || ('a'..='z').contains(&ch)
+        || ('0'..='9').contains(&ch)
+        || matches!(ch, '_' | '/' | '.' | 'A'..='Z')
+}
+
+fn parse_i32_arg(s: &str) -> Option<i32> {
+    let mut v = 0i32;
+    if parse_int_str(s, &mut v) { Some(v) } else { None }
+}
+
+fn parse_i64_arg(s: &str) -> Option<i64> {
+    if let Ok(v) = s.parse::<i64>() {
+        Some(v)
+    } else if let Ok(v) = s.parse::<f64>() {
+        if v >= i64::MIN as f64 && v <= i64::MAX as f64 {
+            Some(v as i64)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Parse a trace from text.  Mirrors 'Reader::parse': comments and an
+/// optional leading line number are allowed, arguments are checked per
+/// keyword, the CONFIG/BEFORE/DURING/AFTER structure is enforced when
+/// `mob.force.contracts` (`-f`) is set, a missing initial 'init' is
+/// inserted, calls after 'reset' are skipped, and the mobical
+/// dump/stats/options insertions are applied.
+pub fn parse_trace_str(text: &str, mob: &mut Mobical) -> Result<Trace, String> {
+    let mut trace = Trace::new(0, 0);
+    let enforce = mob.force.contracts;
+    let mut state = ReaderState::InitState;
+    let mut adding: Option<CallType> = None;
+    let mut prev: Option<Call> = None;
+    let mut before_trigger: Option<Call> = None;
+    let mut connected = false;
+    let mut solved = 0i64;
+
+    let err = |msg: String, lineno: usize| -> String { format!("parse error: <trace>:{}: {}", lineno, msg) };
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let lineno = idx + 1;
+        // strip trailing comment (' # ...') and whole-line comments
+        let line = match raw_line.find('#') {
+            Some(0) => continue,
+            Some(pos) if pos == 0 || raw_line[..pos].ends_with(' ') => &raw_line[..pos],
+            _ => raw_line,
+        };
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        for ch in line.chars() {
+            if !is_valid_char(ch) {
+                return Err(err(format!("invalid character '{}'", ch), lineno));
+            }
+        }
+        if line.len() >= 78 {
+            return Err(err("line too large".to_string(), lineno));
+        }
+        let mut rest = line;
+        // optional leading line number
+        if rest.as_bytes()[0].is_ascii_digit() {
+            let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+            if end == rest.len() {
+                return Err(err("incomplete line with only line number".to_string(), lineno));
+            }
+            if !rest[end..].starts_with(' ') {
+                return Err(err("expected space after line number".to_string(), lineno));
+            }
+            rest = rest[end + 1..].trim_start_matches(' ');
+            if rest.is_empty() {
+                continue;
+            }
+        }
+        let mut parts = rest.split(' ');
+        let keyword = parts.next().unwrap_or("");
+        let args: Vec<&str> = parts.collect();
+        if keyword.is_empty() || !(keyword.as_bytes()[0].is_ascii_lowercase()) {
+            return Err(err("expected keyword to start with lower case letter".to_string(), lineno));
+        }
+        if args.iter().any(|a| a.is_empty()) {
+            return Err(err("empty argument (repeated space)".to_string(), lineno));
+        }
+        let first = args.first().copied();
+        let second = args.get(1).copied();
+        let third = args.get(2).copied();
+        if args.len() > 3 {
+            return Err(err(format!("unexpected space after third argument '{}'", args[3]), lineno));
+        }
+
+        let need_first = |kw: &str| -> Result<&str, String> {
+            match first {
+                Some(f) => Ok(f),
+                None => Err(err(format!("argument to '{}' missing", kw), lineno)),
+            }
+        };
+        let int_arg = |s: Option<&str>, kw: &str| -> Result<i32, String> {
+            match s {
+                Some(v) => parse_i32_arg(v).ok_or_else(|| err(format!("invalid argument '{}' to '{}'", v, kw), lineno)),
+                None => Err(err(format!("argument to '{}' missing", kw), lineno)),
+            }
+        };
+        let no_extra = |kw: &str, extra: Option<&str>| -> Result<(), String> {
+            match extra {
+                Some(e) => Err(err(format!("additional argument '{}' to '{}'", e, kw), lineno)),
+                None => Ok(()),
+            }
+        };
+        let warn_invalid_lit = |lit: i32, kw: &str, mob: &mut Mobical, trace: &mut Trace| -> Result<(), String> {
+            if lit == i32::MIN {
+                if enforce {
+                    return Err(err(format!("invalid literal '{}' as argument to '{}'", lit, kw), lineno));
+                }
+                let msg = format!("invalid literal '{}' as argument to '{}'", lit, kw);
+                mob.warning(&msg);
+                trace.warnings.push(msg);
+            }
+            Ok(())
+        };
+
+        let c: Option<Call>;
+        let mut third_argument = false;
+        match keyword {
+            "init" => {
+                no_extra("init", first)?;
+                c = Some(Call::init());
+            }
+            "set" => {
+                let name = need_first("set")?.to_string();
+                if !Solver::is_valid_option(&name) {
+                    if name == "log" {
+                        let msg = "ignoring non-existing option name 'log' (compiled without '-DLOGGING')".to_string();
+                        mob.warning(&msg);
+                        trace.warnings.push(msg);
+                    } else if enforce {
+                        return Err(err(format!("non-existing option name '{}'", name), lineno));
+                    } else {
+                        let msg = format!("non-existing option name '{}'", name);
+                        mob.warning(&msg);
+                        trace.warnings.push(msg);
+                    }
+                }
+                let v = int_arg(second, "set")?;
+                c = Some(Call::set(&name, v));
+            }
+            "configure" => {
+                let name = need_first("configure")?.to_string();
+                if !Solver::is_valid_configuration(&name) {
+                    if enforce {
+                        return Err(err(format!("non-existing configuration '{}'", name), lineno));
+                    }
+                    let msg = format!("non-existing configuration '{}'", name);
+                    mob.warning(&msg);
+                    trace.warnings.push(msg);
+                }
+                no_extra("configure", second)?;
+                c = Some(Call::configure(&name));
+            }
+            "options" => { no_extra("options", first)?; c = Some(Call::new(CallType::PrintOptions)); }
+            "limit" => {
+                let name = need_first("limit")?.to_string();
+                let v = match second {
+                    Some(s) => parse_i64_arg(s).ok_or_else(|| err(format!("invalid second argument '{}' to 'limit'", s), lineno))?,
+                    None => return Err(err("second argument to 'limit' missing".to_string(), lineno)),
+                };
+                let mut call = Call::with_name(CallType::Limit, &name);
+                call.large_val = v;
+                c = Some(call);
+            }
+            "optimize" => {
+                let v = int_arg(first, "optimize")?;
+                if !(-31..=31).contains(&v) {
+                    return Err(err(format!("invalid argument '{}' to 'optimize'", v), lineno));
+                }
+                c = Some(Call::with_name_val(CallType::Optimize, "", v));
+            }
+            "vars" => { no_extra("vars", first)?; c = Some(Call::new(CallType::Vars)); }
+            "active" => { no_extra("active", first)?; c = Some(Call::new(CallType::Active)); }
+            "redundant" => { no_extra("redundant", first)?; c = Some(Call::new(CallType::Redundant)); }
+            "irredundant" => { no_extra("irredundant", first)?; c = Some(Call::new(CallType::Irredundant)); }
+            "resize" => {
+                let v = int_arg(first, "resize")?;
+                no_extra("resize", second)?;
+                c = Some(Call::with_arg(CallType::Resize, v));
+            }
+            "declare_vars" => {
+                let v = int_arg(first, "declare_vars")?;
+                c = Some(Call::with_arg(CallType::DeclareVars, v));
+            }
+            "phase" => {
+                let v = int_arg(first, "phase")?;
+                no_extra("phase", second)?;
+                c = Some(Call::with_arg(CallType::Phase, v));
+            }
+            "unphase" => {
+                let v = int_arg(first, "unphase")?;
+                no_extra("unphase", second)?;
+                c = Some(Call::with_arg(CallType::UnPhase, v));
+            }
+            "add" => {
+                let lit = int_arg(first, "add")?;
+                no_extra("add", second)?;
+                warn_invalid_lit(lit, "add", mob, &mut trace)?;
+                adding = if lit != 0 { Some(CallType::Add) } else { None };
+                c = Some(Call::add_lit(lit));
+            }
+            "constrain" => {
+                let lit = int_arg(first, "constrain")?;
+                no_extra("constrain", second)?;
+                warn_invalid_lit(lit, "constrain", mob, &mut trace)?;
+                adding = if lit != 0 { Some(CallType::Constrain) } else { None };
+                c = Some(Call::constrain_lit(lit));
+            }
+            "connect" => c = Some(Call::new(CallType::Connect)),
+            "disconnect" => c = Some(Call::new(CallType::Disconnect)),
+            "connect_fixed_listener" | "disconnect_fixed_listener"
+            | "connect_proof_tracer" | "disconnect_proof_tracer"
+            | "connect_learner" | "disconnect_learner" => {
+                if enforce {
+                    return Err(err(format!("'{}' not supported", keyword), lineno));
+                }
+                let msg = format!("ignoring '{}'", keyword);
+                mob.warning(&msg);
+                trace.warnings.push(msg);
+                continue;
+            }
+            "connect_external_propagator" => {
+                if !mob.donot.mock_propagator {
+                    return Err(err("cannot execute 'connect_external_propagator' without '--do-not-mock-propagator'".to_string(), lineno));
+                }
+                c = Some(Call::new(CallType::Connect));
+            }
+            "disconnect_external_propagator" => {
+                if !mob.donot.mock_propagator {
+                    return Err(err("cannot execute 'disconnect_external_propagator' without '--do-not-mock-propagator'".to_string(), lineno));
+                }
+                c = Some(Call::new(CallType::Disconnect));
+            }
+            "declare_var" => {
+                no_extra("declare_var", first)?;
+                c = Some(Call::new(CallType::Declare));
+            }
+            "observed" | "is_witness" | "observe" | "unobserve" => {
+                let lit = int_arg(first, keyword)?;
+                if lit == 0 || lit == i32::MIN {
+                    if enforce {
+                        return Err(err(format!("invalid argument '{}' to '{}'", lit, keyword), lineno));
+                    }
+                    let msg = format!("invalid argument '{}' to '{}'", lit, keyword);
+                    mob.warning(&msg);
+                    trace.warnings.push(msg);
+                }
+                no_extra(keyword, second)?;
+                let typ = CallType::from_keyword(keyword).unwrap();
+                c = Some(Call::with_arg(typ, lit));
+            }
+            "lemma" => {
+                let lit = int_arg(first, "lemma")?;
+                if lit != 0 {
+                    no_extra("lemma", second)?;
+                }
+                warn_invalid_lit(lit, "lemma", mob, &mut trace)?;
+                adding = if lit != 0 { Some(CallType::Lemma) } else { None };
+                let mut tmpt = 0i32; // LAZY
+                if let Some(s) = second {
+                    let tmp = parse_i32_arg(s).ok_or_else(|| err(format!("invalid argument '{}' to 'lemma {}'", s, lit), lineno))?;
+                    if tmp < 0 || tmp >= LEMMA_COUNT {
+                        return Err(err(format!("invalid argument '{}' to 'lemma {}'", s, lit), lineno));
+                    }
+                    tmpt = tmp;
+                }
+                let mut v = 0i32;
+                if let Some(s) = third {
+                    v = parse_i32_arg(s).ok_or_else(|| err(format!("invalid argument '{}' to 'lemma'", s), lineno))?;
+                }
+                if mob.donot.mock_propagator {
+                    return Err(err("cannot execute 'lemma' with '--do-not-mock-propagator'".to_string(), lineno));
+                }
+                let mut call = Call::with_arg(CallType::Lemma, lit);
+                call.extra = tmpt;
+                call.val = v;
+                c = Some(call);
+                third_argument = true;
+            }
+            "force" => {
+                let lit = int_arg(first, "force")?;
+                warn_invalid_lit(lit, "force", mob, &mut trace)?;
+                let tmp = match second {
+                    Some(s) => parse_i32_arg(s).ok_or_else(|| err(format!("invalid second argument '{}' to 'force {}'", s, lit), lineno))?,
+                    None => return Err(err(format!("second argument to 'force {}' missing", lit), lineno)),
+                };
+                if tmp < 0 || tmp >= MOCK_FORCE_COUNT {
+                    return Err(err(format!("invalid argument '{}' to 'force {}'", tmp, lit), lineno));
+                }
+                let v = match third {
+                    Some(s) => parse_i32_arg(s).ok_or_else(|| err(format!("invalid argument '{}' to 'force {} {}'", s, lit, tmp), lineno))?,
+                    None => return Err(err(format!("third argument to 'force {} {}' missing", lit, tmp), lineno)),
+                };
+                if mob.donot.mock_propagator {
+                    return Err(err("cannot execute 'force' with '--do-not-mock-propagator'".to_string(), lineno));
+                }
+                let mut call = Call::with_arg(CallType::Force, lit);
+                call.extra = tmp;
+                call.val = v;
+                c = Some(call);
+                third_argument = true;
+            }
+            "decide" => {
+                let lit = int_arg(first, "decide")?;
+                warn_invalid_lit(lit, "decide", mob, &mut trace)?;
+                let v = int_arg(second, "decide")?;
+                if mob.donot.mock_propagator {
+                    return Err(err("cannot execute 'decide' with '--do-not-mock-propagator'".to_string(), lineno));
+                }
+                let mut call = Call::with_arg(CallType::Decide, lit);
+                call.val = v;
+                c = Some(call);
+            }
+            "notify_assignment" => {
+                let lit = int_arg(first, "notify_assignment")?;
+                warn_invalid_lit(lit, "notify_assignment", mob, &mut trace)?;
+                no_extra("notify_assignment", second)?;
+                if !mob.donot.mock_propagator {
+                    return Err(err("cannot execute 'notify_assignment' without '--do-not-mock-propagator'".to_string(), lineno));
+                }
+                c = Some(Call::with_arg(CallType::NotifyAssignment, lit));
+            }
+            "notify_assignment_batch" => {
+                let v = int_arg(first, "notify_assignment_batch")?;
+                if v <= 0 {
+                    return Err(err(format!("invalid value '{}' as argument to 'notify_assignment_batch'", v), lineno));
+                }
+                no_extra("notify_assignment_batch", second)?;
+                if !mob.donot.mock_propagator {
+                    return Err(err("cannot execute 'notify_assignment_batch' without '--do-not-mock-propagator'".to_string(), lineno));
+                }
+                let mut call = Call::new(CallType::NotifyAssignment);
+                call.batch = true;
+                call.val = v;
+                c = Some(call);
+            }
+            "notify_backtrack" => {
+                let v = int_arg(first, "notify_backtrack")?;
+                if v < 0 {
+                    return Err(err(format!("invalid level '{}' as argument to 'notify_backtrack'", v), lineno));
+                }
+                no_extra("notify_backtrack", second)?;
+                if !mob.donot.mock_propagator {
+                    return Err(err("cannot execute 'notify_backtrack' without '--do-not-mock-propagator'".to_string(), lineno));
+                }
+                let mut call = Call::new(CallType::NotifyBacktrack);
+                call.val = v;
+                c = Some(call);
+            }
+            "notify_new_decision_level" => {
+                let v = int_arg(first, "notify_new_decision_level")?;
+                if v < 0 {
+                    return Err(err(format!("invalid level '{}' as argument to 'notify_new_decision_level'", v), lineno));
+                }
+                no_extra("notify_new_decision_level", second)?;
+                if !mob.donot.mock_propagator {
+                    return Err(err("cannot execute 'notify_new_decision_level' without '--do-not-mock-propagator'".to_string(), lineno));
+                }
+                let mut call = Call::new(CallType::NotifyLevel);
+                call.val = v;
+                c = Some(call);
+            }
+            "cb_propagate" | "cb_decide" | "cb_add_external_clause_lit" => {
+                let lit = int_arg(first, keyword)?;
+                warn_invalid_lit(lit, keyword, mob, &mut trace)?;
+                no_extra(keyword, second)?;
+                if !mob.donot.mock_propagator {
+                    return Err(err(format!("cannot execute '{}' without '--do-not-mock-propagator'", keyword), lineno));
+                }
+                let typ = CallType::from_keyword(keyword).unwrap();
+                c = Some(Call::with_arg(typ, lit));
+            }
+            "is_decision" | "force_unassign" => {
+                let lit = int_arg(first, keyword)?;
+                warn_invalid_lit(lit, keyword, mob, &mut trace)?;
+                no_extra(keyword, second)?;
+                let typ = if keyword == "is_decision" { CallType::IsDecision } else { CallType::ForceUnassign };
+                c = Some(Call::with_arg(typ, lit));
+            }
+            "force_backtrack" => {
+                let lit = int_arg(first, "force_backtrack")?;
+                if lit < 0 {
+                    if enforce {
+                        return Err(err(format!("invalid literal '{}' as argument to 'force_backtrack'", lit), lineno));
+                    }
+                    let msg = format!("invalid literal '{}' as argument to 'force_backtrack'", lit);
+                    mob.warning(&msg);
+                    trace.warnings.push(msg);
+                }
+                no_extra("force_backtrack", second)?;
+                c = Some(Call::with_arg(CallType::ForceBacktrack, lit));
+            }
+            "cb_add_reason_clause_lit" => {
+                let lit = int_arg(first, "cb_add_reason_clause_lit")?;
+                warn_invalid_lit(lit, "cb_add_reason_clause_lit", mob, &mut trace)?;
+                let v = match second {
+                    Some(s) => parse_i32_arg(s).ok_or_else(|| err(format!("invalid second argument '{}' to 'cb_add_reason_clause_lit'", s), lineno))?,
+                    None => return Err(err(format!("second argument to 'cb_add_reason_clause_lit {}' missing", lit), lineno)),
+                };
+                if !mob.donot.mock_propagator {
+                    return Err(err("cannot execute 'cb_add_reason_clause_lit' without '--do-not-mock-propagator'".to_string(), lineno));
+                }
+                let mut call = Call::with_arg(CallType::CbAddReason, lit);
+                call.val = v;
+                c = Some(call);
+            }
+            "cb_has_external_clause" => {
+                let lit = int_arg(first, "cb_has_external_clause")?;
+                if lit != 0 && lit != 1 {
+                    if enforce {
+                        return Err(err(format!("invalid value '{}' as argument to 'cb_has_external_clause'", lit), lineno));
+                    }
+                    let msg = format!("invalid value '{}' as argument to 'cb_has_external_clause'", lit);
+                    mob.warning(&msg);
+                    trace.warnings.push(msg);
+                }
+                let v = int_arg(second, "cb_has_external_clause")?;
+                if !mob.donot.mock_propagator {
+                    return Err(err("cannot execute 'cb_has_external_clause' without '--do-not-mock-propagator'".to_string(), lineno));
+                }
+                let mut call = Call::with_res(CallType::CbHasClause, lit as i64);
+                call.val = v;
+                c = Some(call);
+            }
+            "cb_check_found_model" => {
+                let v = int_arg(first, "cb_check_found_model")?;
+                if v != 0 && v != 1 {
+                    if enforce {
+                        return Err(err(format!("invalid value '{}' as argument to 'cb_check_found_model'", v), lineno));
+                    }
+                    let msg = format!("invalid value '{}' as argument to 'cb_check_found_model'", v);
+                    mob.warning(&msg);
+                    trace.warnings.push(msg);
+                }
+                no_extra("cb_check_found_model", second)?;
+                if !mob.donot.mock_propagator {
+                    return Err(err("cannot execute 'cb_check_found_model' without '--do-not-mock-propagator'".to_string(), lineno));
+                }
+                c = Some(Call::with_res(CallType::CbCheckModel, v as i64));
+            }
+            "assume" => {
+                let lit = int_arg(first, "assume")?;
+                no_extra("assume", second)?;
+                if lit == 0 || lit == i32::MIN {
+                    if enforce {
+                        return Err(err(format!("invalid literal '{}' as argument to 'assume'", lit), lineno));
+                    }
+                    let msg = format!("invalid literal '{}' as argument to 'assume'", lit);
+                    mob.warning(&msg);
+                    trace.warnings.push(msg);
+                }
+                c = Some(Call::assume_lit(lit));
+            }
+            "solve" => {
+                if let Some(f) = first {
+                    let v = parse_i32_arg(f).ok_or_else(|| err(format!("invalid argument '{}' to 'solve'", f), lineno))?;
+                    if v != 0 && v != 10 && v != 20 {
+                        return Err(err(format!("invalid result argument '{}' to 'solve'", v), lineno));
+                    }
+                    c = Some(Call::solve_res(v as i64));
+                } else {
+                    c = Some(Call::solve_res(0));
+                }
+                solved += 1;
+            }
+            "simplify" => {
+                let rounds = int_arg(first, "simplify")?;
+                if rounds < 0 {
+                    return Err(err(format!("invalid argument '{}' to 'simplify'", rounds), lineno));
+                }
+                let mut res = 0i64;
+                if let Some(s) = second {
+                    let tmp = parse_i32_arg(s).ok_or_else(|| err(format!("invalid second argument '{}' to 'simplify'", s), lineno))?;
+                    if tmp != 0 && tmp != 10 && tmp != 20 {
+                        return Err(err(format!("invalid second argument '{}' to 'solve'", tmp), lineno));
+                    }
+                    res = tmp as i64;
+                }
+                c = Some(Call::simplify_call(rounds, res));
+                solved += 1;
+            }
+            "lookahead" => {
+                if let Some(f) = first {
+                    let v = parse_i32_arg(f).ok_or_else(|| err(format!("invalid argument '{}' to 'lookahead'", f), lineno))?;
+                    c = Some(Call::with_res(CallType::Lookahead, v as i64));
+                } else {
+                    c = Some(Call::with_res(CallType::Lookahead, 0));
+                }
+                solved += 1;
+            }
+            "generate_cubes" => {
+                let depth = int_arg(first, "generate_cubes")?;
+                let min_depth = int_arg(second, "generate_cubes")?;
+                c = Some(Call::with_arg_res(CallType::Cubing, depth, min_depth as i64));
+                solved += 1;
+            }
+            "val" | "flip" | "flippable" | "fixed" | "failed" => {
+                let lit = int_arg(first, keyword)?;
+                if lit == 0 || lit == i32::MIN {
+                    if enforce {
+                        return Err(err(format!("invalid literal '{}' as argument to '{}'", lit, keyword), lineno));
+                    }
+                    let msg = format!("invalid literal '{}' as argument to '{}'", lit, keyword);
+                    mob.warning(&msg);
+                    trace.warnings.push(msg);
+                }
+                let mut res_v = 0i32;
+                if let Some(s) = second {
+                    res_v = parse_i32_arg(s).ok_or_else(|| err(format!("invalid second argument '{}' to '{}'", s, keyword), lineno))?;
+                    let allowed: &[i32] = match keyword {
+                        "val" | "fixed" => &[-1, 0, 1],
+                        "failed" => &[0, -1],
+                        _ => &[0, 1],
+                    };
+                    if !allowed.contains(&res_v) {
+                        return Err(err(format!("invalid result argument '{}' to '{}'", res_v, keyword), lineno));
+                    }
+                }
+                let typ = CallType::from_keyword(keyword).unwrap();
+                c = Some(Call::with_arg_res(typ, lit, res_v as i64));
+            }
+            "conclude" => {
+                no_extra("conclude", first)?;
+                c = Some(Call::new(CallType::Conclude));
+            }
+            "freeze" | "melt" => {
+                let lit = int_arg(first, keyword)?;
+                if lit == 0 || lit == i32::MIN {
+                    if enforce {
+                        return Err(err(format!("invalid literal {} as argument to '{}'", lit, keyword), lineno));
+                    }
+                    let msg = format!("invalid literal {} as argument to '{}'", lit, keyword);
+                    mob.warning(&msg);
+                    trace.warnings.push(msg);
+                }
+                no_extra(keyword, second)?;
+                let typ = if keyword == "freeze" { CallType::Freeze } else { CallType::Melt };
+                c = Some(Call::with_arg(typ, lit));
+            }
+            "frozen" => {
+                let lit = int_arg(first, "frozen")?;
+                let mut res_v = 0i32;
+                if let Some(s) = second {
+                    res_v = parse_i32_arg(s).ok_or_else(|| err(format!("invalid second argument '{}' to 'frozen'", s), lineno))?;
+                    if res_v != 0 && res_v != 1 {
+                        return Err(err(format!("invalid result argument '{}' to 'frozen'", res_v), lineno));
+                    }
+                }
+                c = Some(Call::with_arg_res(CallType::Frozen, lit, res_v as i64));
+            }
+            "dump" => { no_extra("dump", first)?; c = Some(Call::new(CallType::Dump)); }
+            "stats" => { no_extra("stats", first)?; c = Some(Call::new(CallType::Stats)); }
+            "resource" => {
+                no_extra("resource", first)?;
+                let msg = "ignoring 'resource' call".to_string();
+                mob.warning(&msg);
+                trace.warnings.push(msg);
+                continue;
+            }
+            "reset" => { no_extra("reset", first)?; c = Some(Call::reset()); }
+            "traverse_clauses" => { no_extra("traverse_clauses", first)?; c = Some(Call::new(CallType::TraverseClauses)); }
+            "traverse_constraint" => { no_extra("traverse_constraint", first)?; c = Some(Call::new(CallType::TraverseConstraint)); }
+            "traverse_witnesses_forward" => { no_extra("traverse_witnesses_forward", first)?; c = Some(Call::new(CallType::TraverseWitnessesForward)); }
+            "traverse_witnesses_backward" => { no_extra("traverse_witnesses_backward", first)?; c = Some(Call::new(CallType::TraverseWitnessesBackward)); }
+            "write_dimacs" => {
+                let path = need_first("write_dimacs")?.to_string();
+                let v = int_arg(second, "write_dimacs")?;
+                warn_invalid_lit(v, "write_dimacs", mob, &mut trace)?;
+                let mut call = Call::with_name(CallType::WriteDimacs, &path);
+                call.arg = v;
+                c = Some(call);
+            }
+            "read_dimacs" => {
+                let path = need_first("read_dimacs")?.to_string();
+                let v = int_arg(second, "read_dimacs")?;
+                if v != 0 && v != 1 {
+                    if enforce {
+                        return Err(err(format!("non-boolean second argument '{}' to 'read_dimacs'", v), lineno));
+                    }
+                    let msg = format!("non-boolean second argument '{}' to 'read_dimacs'", v);
+                    mob.warning(&msg);
+                    trace.warnings.push(msg);
+                }
+                let mut call = Call::with_name(CallType::ReadDimacs, &path);
+                call.arg = v;
+                c = Some(call);
+            }
+            "write_extension" => {
+                let path = need_first("write_extension")?.to_string();
+                no_extra("write_extension", second)?;
+                c = Some(Call::with_name(CallType::WriteExtension, &path));
+            }
+            "read_solution" => {
+                let path = need_first("read_solution")?.to_string();
+                no_extra("read_solution", second)?;
+                c = Some(Call::with_name(CallType::ReadSolution, &path));
+            }
+            "copy" => { no_extra("copy", first)?; c = Some(Call::new(CallType::Copy)); }
+            "trace_proof" => {
+                let path = need_first("trace_proof")?.to_string();
+                no_extra("trace_proof", second)?;
+                c = Some(Call::with_name(CallType::TraceProof, &path));
+            }
+            "flush_proof_trace" => { no_extra("flush_proof_trace", first)?; c = Some(Call::new(CallType::FlushProofTrace)); }
+            "close_proof_trace" => { no_extra("close_proof_trace", first)?; c = Some(Call::new(CallType::CloseProofTrace)); }
+            "max_alloc" => {
+                let v = int_arg(first, "max_alloc")?;
+                c = Some(Call::with_name_val(CallType::MaxAlloc, "", v));
+            }
+            "leak_alloc" => c = Some(Call::new(CallType::LeakAlloc)),
+            "terminate" => {
+                let v = int_arg(first, "terminate")?;
+                c = Some(Call::with_name_val(CallType::Terminate, "", v));
+            }
+            "propagate_assumptions" => {
+                if let Some(f) = first {
+                    let v = parse_i32_arg(f).ok_or_else(|| err(format!("invalid first argument '{}' to 'propagate_assumptions'", f), lineno))?;
+                    if v != 0 && v != 10 && v != 20 {
+                        return Err(err(format!("invalid result argument '{}' to 'propagate_assumptions'", v), lineno));
+                    }
+                    c = Some(Call::with_res(CallType::Propagate, v as i64));
+                } else {
+                    c = Some(Call::with_res(CallType::Propagate, 0));
+                }
+                no_extra("propagate_assumptions", second)?;
+            }
+            "implied" => { no_extra("implied", first)?; c = Some(Call::new(CallType::Implied)); }
+            "reset_assumptions" => { no_extra("reset_assumptions", first)?; c = Some(Call::new(CallType::ResetAssumptions)); }
+            "reset_observed" => { no_extra("reset_observed", first)?; c = Some(Call::new(CallType::ResetObserved)); }
+            _ => {
+                if enforce {
+                    return Err(err(format!("invalid keyword '{}'", keyword), lineno));
+                }
+                let msg = format!("ignoring invalid keyword '{}'", keyword);
+                mob.warning(&msg);
+                trace.warnings.push(msg);
+                continue;
+            }
+        }
+        let call = match c {
+            Some(c) => c,
+            None => continue,
+        };
+        if third.is_some() && !third_argument {
+            return Err(err(format!("invalid third argument '{}' to '{}'", third.unwrap(), keyword), lineno));
+        }
+
+        // Structural checks ('Reader::parse' state machine).
+        if state == ReaderState::InitState && !call.init_type() {
+            if enforce {
+                return Err(err("first call has to be an 'init', 'max_alloc', 'leak_alloc' or 'terminate' call".to_string(), lineno));
+            }
+            let msg = "first call is not 'init', implicitly adding".to_string();
+            mob.warning(&msg);
+            trace.warnings.push(msg);
+            trace.push(Call::init());
+            state = ReaderState::Config;
+        }
+        if state == ReaderState::ResetState {
+            if enforce {
+                return Err(err(format!("'{}' after 'reset'", call.keyword()), lineno));
+            }
+            let msg = format!("skipping '{}' after 'reset'", call.keyword());
+            mob.warning(&msg);
+            trace.warnings.push(msg);
+            continue;
+        }
+        if enforce {
+            if let Some(ad) = adding {
+                if call.typ != ad && call.typ != CallType::Reset {
+                    let bad = if ad == CallType::Add {
+                        !matches!(call.typ, CallType::Resize | CallType::Vars | CallType::DeclareVars | CallType::Declare)
+                    } else if ad == CallType::Constrain {
+                        call.typ != CallType::Fixed
+                    } else {
+                        false
+                    };
+                    if bad {
+                        let ptxt = prev.as_ref().map(|p| format!("{} {}", p.keyword(), p.arg)).unwrap_or_default();
+                        return Err(err(format!("'{}' after '{}' without '{} 0'", call.keyword(), ptxt, ptxt.rsplit(' ').last().unwrap_or("")), lineno));
+                    }
+                }
+            }
+        }
+
+        let mut new_state = state;
+        match call.typ {
+            CallType::Init => {
+                if enforce && state != ReaderState::InitState {
+                    return Err(err("invalid second 'init' call".to_string(), lineno));
+                }
+                new_state = ReaderState::Config;
+            }
+            CallType::Set | CallType::Configure => {
+                if enforce && solved == 0 && state == ReaderState::Before {
+                    let bt = before_trigger.as_ref().map(|b| format!("{} {}", b.keyword(), b.arg)).unwrap_or_default();
+                    return Err(err(format!("'{}' can only be called after 'init' before '{}'", call.keyword(), bt), lineno));
+                } else if enforce && state != ReaderState::Config {
+                    return Err(err(format!("'{}' can only be called right after 'init'", call.keyword()), lineno));
+                }
+            }
+            CallType::Add | CallType::Assume => {
+                if state != ReaderState::Before {
+                    before_trigger = Some(call.clone());
+                }
+                new_state = ReaderState::Before;
+            }
+            CallType::Lemma | CallType::Force | CallType::Decide => {
+                if enforce && !connected {
+                    return Err(err(format!("'{}' can only be called after 'connect'", call.keyword()), lineno));
+                }
+            }
+            CallType::Observe | CallType::UnObserve | CallType::ResetObserved => {
+                if enforce && !connected {
+                    return Err(err(format!("'{}' can only be called after 'connect'", call.keyword()), lineno));
+                }
+                new_state = ReaderState::Always;
+            }
+            CallType::Val | CallType::Flip | CallType::Flippable | CallType::Failed | CallType::Conclude => {
+                if enforce && solved == 0 && matches!(state, ReaderState::Config | ReaderState::Before) {
+                    return Err(err(format!("'{}' can only be called after 'solve'", call.keyword()), lineno));
+                }
+                if enforce && solved > 0 && state == ReaderState::Before {
+                    let bt = before_trigger.as_ref().map(|b| format!("{} {}", b.keyword(), b.arg)).unwrap_or_default();
+                    return Err(err(format!("'{}' only valid after last 'solve' and before '{}'", call.keyword(), bt), lineno));
+                }
+                new_state = ReaderState::After;
+            }
+            CallType::Disconnect => {
+                if enforce && !connected {
+                    return Err(err("'disconnect' can only be called after 'connect'".to_string(), lineno));
+                }
+                connected = false;
+                new_state = ReaderState::Always;
+            }
+            CallType::Connect => {
+                if enforce && connected {
+                    return Err(err("call 'disconnect' before call 'connect' again".to_string(), lineno));
+                }
+                connected = true;
+                new_state = ReaderState::Always;
+            }
+            CallType::Solve | CallType::Simplify | CallType::Lookahead | CallType::Cubing | CallType::Propagate => {
+                new_state = ReaderState::During;
+            }
+            CallType::Reset => {
+                new_state = ReaderState::ResetState;
+            }
+            _ => {}
+        }
+
+        if mob.add_print_options && state == ReaderState::Config && new_state != ReaderState::Config {
+            trace.push(Call::new(CallType::PrintOptions));
+        }
+        state = new_state;
+        prev = Some(call.clone());
+        if mob.add_dump_before_solve && call.process_type() {
+            trace.push(Call::new(CallType::Dump));
+        }
+        trace.push(call.clone());
+        if mob.add_stats_after_solve && call.process_type() {
+            trace.push(Call::new(CallType::Stats));
+        }
+    }
+    if adding.is_some() && enforce {
+        let pt = prev.as_ref().map(|p| format!("{} {}", p.keyword(), p.arg)).unwrap_or_default();
+        let kw = prev.as_ref().map(|p| p.keyword()).unwrap_or("");
+        return Err(err(format!("EOF after '{}' without '{} 0'", pt, kw), text.lines().count().max(1)));
+    }
+    Ok(trace)
+}
+
+/*------------------------------------------------------------------------*/
+// The mobical application ('class Mobical').
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    None = 0,
+    Random = 1,
+    Seed = 2,
+    Input = 4,
+    Output = 8,
+}
+
+pub struct Mobical {
+    pub mode_bits: i32,
+    pub donot: DoNot,
+    pub force: Force,
+    pub mopts: Mopts,
+    pub tracegen: TraceGen,
+    pub verbose: bool,
+    pub quiet: bool,
+    pub add_print_options: bool,
+    pub add_set_log_to_true: bool,
+    pub add_dump_before_solve: bool,
+    pub add_stats_after_solve: bool,
+    pub add_plain_after_options: bool,
+    pub shrinking: bool,
+    pub running: bool,
+    pub summary: i32,
+    pub time_limit: i64,
+    pub space_limit: i64,
+    pub bad_alloc: bool,
+    pub leak_alloc: bool,
+    pub terminator: bool,
+    pub terminal: Terminal,
+    // statistics (the C++ 'Shared' struct / static Trace counters)
+    pub call_executed: Vec<i64>,
+    pub call_caught: Vec<i64>,
+    pub executed_calls: i64,
+    pub solved_count: i64,
+    pub incremental_count: i64,
+    pub sat_count: i64,
+    pub unsat_count: i64,
+    pub memout_count: i64,
+    pub timeout_count: i64,
+    pub oom_count: i64,
+    pub stats_sum: HashMap<String, i64>,
+    pub stats_count: HashMap<String, i64>,
+    pub generated_traces: i64,
+    pub executed_traces: i64,
+    pub failed_traces: i64,
+    pub ok_traces: i64,
+    pub traces: i64,
+    pub spurious: i64,
+    pub interrupted: bool,
+    pub failure_message: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+impl Mobical {
+    pub fn new() -> Mobical {
+        Mobical {
+            mode_bits: 0,
+            donot: DoNot::default(),
+            force: Force::default(),
+            mopts: Mopts::default(),
+            tracegen: TraceGen::default(),
+            verbose: false,
+            quiet: false,
+            add_print_options: false,
+            add_set_log_to_true: false,
+            add_dump_before_solve: false,
+            add_stats_after_solve: false,
+            add_plain_after_options: false,
+            shrinking: false,
+            running: false,
+            summary: -1,
+            time_limit: DEFAULT_TIME_LIMIT,
+            space_limit: DEFAULT_SPACE_LIMIT,
+            bad_alloc: true,
+            leak_alloc: true,
+            terminator: true,
+            terminal: Terminal::new(2),
+            call_executed: vec![0; CallType::COUNT],
+            call_caught: vec![0; CallType::COUNT],
+            executed_calls: 0,
+            solved_count: 0,
+            incremental_count: 0,
+            sat_count: 0,
+            unsat_count: 0,
+            memout_count: 0,
+            timeout_count: 0,
+            oom_count: 0,
+            stats_sum: HashMap::new(),
+            stats_count: HashMap::new(),
+            generated_traces: 0,
+            executed_traces: 0,
+            failed_traces: 0,
+            ok_traces: 0,
+            traces: 0,
+            spurious: 0,
+            interrupted: false,
+            failure_message: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    fn mode(&self) -> i32 {
+        self.mode_bits
+    }
+    fn has_mode(&self, m: Mode) -> bool {
+        self.mode_bits & (m as i32) != 0
+    }
+
+    pub fn check_mode_valid(&self) -> bool {
+        let m = self.mode_bits;
+        m & 15 != 0
+            && !(self.has_mode(Mode::Random) && self.has_mode(Mode::Seed))
+            && !(self.has_mode(Mode::Random) && self.has_mode(Mode::Input))
+            && !(self.has_mode(Mode::Random) && self.has_mode(Mode::Output))
+            && (!self.has_mode(Mode::Output) || self.has_mode(Mode::Seed) || self.has_mode(Mode::Input))
+            && !(self.has_mode(Mode::Seed) && self.has_mode(Mode::Input))
+    }
+
+    pub fn prefix_string(&self) -> String {
+        if self.terminal.colors() {
+            "\x1b[34mm \x1b[0m".to_string()
+        } else {
+            "m ".to_string()
+        }
+    }
+
+    fn prefix(&self) {
+        if !self.quiet {
+            eprint!("{}", self.prefix_string());
+            let _ = std::io::stderr().flush();
+        }
+    }
+
+    pub fn warning(&mut self, msg: &str) {
+        self.warnings.push(msg.to_string());
+        if !self.quiet {
+            eprintln!("mobical: warning: {}", msg);
+        }
+    }
+
+    pub fn is_unsigned_str(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+    }
+
+    /// Parse a 64-bit seed ('Mobical::parse_seed'); `None` on overflow.
+    pub fn parse_seed(s: &str) -> Option<u64> {
+        if !Mobical::is_unsigned_str(s) {
+            return None;
+        }
+        let mut res: u64 = 0;
+        for b in s.bytes() {
+            let digit = (b - b'0') as u64;
+            if res > u64::MAX / 10 {
+                return None;
+            }
+            res *= 10;
+            if u64::MAX - digit < res {
+                return None;
+            }
+            res += digit;
+        }
+        Some(res)
+    }
+
+    pub fn add_statistics(&mut self, solver: &Solver) {
+        for name in ["conflicts", "decisions", "ticks", "propagations", "clauses", "redundant", "irredundant", "fixed", "eliminated", "substituted"] {
+            let v = solver.get_statistic_value(name);
+            *self.stats_sum.entry(name.to_string()).or_insert(0) += v;
+            if v != 0 {
+                *self.stats_count.entry(name.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    fn rounded_percent(a: i64, b: i64) -> i64 {
+        (0.5 + percent(a as f64, b as f64)) as i64
+    }
+
+    pub fn hline(&self) {
+        if !self.quiet {
+            eprintln!("{}--------------------------------------------------------------------------------------------", self.prefix_string());
+        }
+    }
+
+    pub fn empty_line(&self) {
+        if !self.quiet {
+            eprintln!("{}", self.prefix_string());
+        }
+    }
+
+    pub fn summarize(&self, trace: &Trace, _bright: bool) {
+        eprint!(
+            "{:>5} {:>4} {:>5} {:>3}",
+            trace.size(),
+            trace.vars(),
+            trace.clauses(),
+            trace.phases()
+        );
+    }
+
+    pub fn print_statistics(&self) {
+        if !self.quiet {
+            self.hline();
+        }
+        let summary = self.summary == 1 || (self.summary == -1 && self.failed_traces == 0);
+        if summary && self.executed_traces > 0 {
+            eprintln!("{}--- [ summary ] -------------------------------------------------------------", self.prefix_string());
+            for name in ["conflicts", "decisions", "ticks", "propagations", "clauses", "redundant", "irredundant", "fixed", "eliminated", "substituted"] {
+                eprintln!(
+                    "{}{}: {:>15} {:>10} ({:.0}%)",
+                    self.prefix_string(),
+                    name,
+                    self.stats_sum.get(name).copied().unwrap_or(0),
+                    self.stats_count.get(name).copied().unwrap_or(0),
+                    percent(
+                        self.stats_count.get(name).copied().unwrap_or(0) as f64,
+                        self.executed_traces as f64
+                    )
+                );
+            }
+            eprintln!("{}--- [ calls ] ---------------------------------------------------------------", self.prefix_string());
+            for t in 0..CallType::COUNT {
+                let prim = self.call_executed[t];
+                if prim == 0 && !self.verbose {
+                    continue;
+                }
+                let caught = self.call_caught[t];
+                let caught_pct = percent((prim - caught) as f64, prim as f64);
+                eprintln!(
+                    "{}{}: {} executed, {} caught ({:.0}%)",
+                    self.prefix_string(),
+                    call_type_from_index(t as i32).name(),
+                    prim,
+                    caught,
+                    caught_pct
+                );
+            }
+        }
+        eprintln!(
+            "{}generated {} traces: {} ok {}%, {} failed {}%, {} executed",
+            self.prefix_string(),
+            self.generated_traces,
+            self.ok_traces,
+            Mobical::rounded_percent(self.ok_traces, self.generated_traces),
+            self.failed_traces,
+            Mobical::rounded_percent(self.failed_traces, self.generated_traces),
+            self.executed_traces
+        );
+        eprintln!(
+            "{}solved {}: {} sat {}%, {} unsat {}%, {} incremental {}%, {} oom {}%",
+            self.prefix_string(),
+            self.solved_count,
+            self.sat_count,
+            Mobical::rounded_percent(self.sat_count, self.solved_count),
+            self.unsat_count,
+            Mobical::rounded_percent(self.unsat_count, self.solved_count),
+            self.incremental_count,
+            Mobical::rounded_percent(self.incremental_count, self.solved_count),
+            self.oom_count,
+            Mobical::rounded_percent(self.oom_count, self.solved_count)
+        );
+        if self.memout_count != 0 || self.timeout_count != 0 {
+            eprintln!(
+                "{}out-of-time {}, out-of-memory {}",
+                self.prefix_string(),
+                self.timeout_count,
+                self.memout_count
+            );
+        }
+        if self.spurious != 0 {
+            eprintln!(
+                "{}generated {} spurious traces {}%",
+                self.prefix_string(),
+                self.spurious,
+                Mobical::rounded_percent(self.spurious, self.traces)
+            );
+        }
+    }
+
+    /// 'Mobical::main'.  `args` is the argument vector without (or,
+    /// for compatibility, with) the program name; see `mobical_main`.
+    pub fn main(&mut self, args: Vec<String>) -> i32 {
+        let argv = strip_program_name(args);
+        match self.main_inner(&argv) {
+            Ok(code) => code,
+            Err(msg) => {
+                eprintln!("mobical: error: {}", msg);
+                1
+            }
+        }
+    }
+
+    fn main_inner(&mut self, argv: &[String]) -> Result<i32, String> {
+        // Colour pre-pass (as in C++).
+        for a in argv {
+            if is_color_option(a) {
+                self.terminal.force_colors();
+            } else if is_no_color_option(a) {
+                self.terminal.force_no_colors();
+            } else if a == "--no-terminal" {
+                self.terminal.disable();
+            }
+        }
+
+        let mut seed_str: Option<String> = None;
+        let mut input_path: Option<String> = None;
+        let mut output_path: Option<String> = None;
+        let mut limit: i64 = -1;
+        let mut bug_limit: i64 = -1;
+        let mut tracing = false;
+
+        macro_rules! die {
+            ($msg:expr) => {
+                return Err($msg.to_string())
+            };
+        }
+
+        let mut i = 0usize;
+        while i < argv.len() {
+            let arg = argv[i].clone();
+            if arg == "-h" || arg == "--help" {
+                print_usage();
+                return Ok(0);
+            } else if arg == "--version" {
+                println!("{}", Solver::version());
+                return Ok(0);
+            } else if arg == "--build" {
+                Solver::build();
+                return Ok(0);
+            } else if arg == "-v" || arg == "--verbose" {
+                self.verbose = true;
+            } else if arg == "-q" || arg == "--quiet" {
+                self.terminal.disable();
+                self.quiet = true;
+            } else if is_color_option(&arg) || is_no_color_option(&arg) {
+                // handled in the pre-pass
+            } else if arg == "--no-terminal" {
+                // handled in the pre-pass
+            } else if arg == "--do-not-execute" {
+                self.donot.execute = true;
+            } else if arg == "--do-not-fork" {
+                self.donot.fork = true;
+            } else if arg == "-f" || arg == "--enforce" || arg == "--enforce-contracts" {
+                self.force.contracts = true;
+            } else if arg == "--no-seeds" {
+                self.donot.seeds = true;
+            } else if arg == "--no-summary" {
+                self.summary = 0;
+            } else if arg == "--summary" {
+                self.summary = 1;
+            } else if arg == "--replay" {
+                self.donot.extend_map = true;
+                self.donot.mock_propagator = true;
+                self.donot.catching = true;
+                self.donot.shrink_atall = true;
+            } else if arg == "--trace" {
+                tracing = true;
+                self.donot.shrink_atall = true;
+                if !self.quiet {
+                    eprintln!("mobical: warning: '--trace' (API tracing) is not supported in this port; the trace is executed and copied");
+                }
+            } else if arg == "--do-not-catch" {
+                self.donot.catching = true;
+            } else if arg == "--do-not-extend-map" {
+                self.donot.extend_map = true;
+            } else if arg == "--do-not-mock-propagator" {
+                self.donot.shrink_atall = true;
+                self.donot.mock_propagator = true;
+            } else if arg == "--do-not-shrink" || arg == "--do-not-shrink-at-all" {
+                self.donot.shrink_atall = true;
+            } else if arg == "--do-not-add-options" || arg == "--do-not-add-options-before-shrinking" {
+                self.donot.add = true;
+            } else if arg == "--do-not-shrink-contracts" {
+                self.donot.shrink_contracts = true;
+            } else if arg == "--do-not-shrink-phases" {
+                self.donot.shrink_phases = true;
+            } else if arg == "--do-not-shrink-clauses" {
+                self.donot.shrink_clauses = true;
+            } else if arg == "--do-not-shrink-lemmas" {
+                self.donot.shrink_lemmas = true;
+            } else if arg == "--do-not-shrink-propagator" {
+                self.donot.shrink_propagator = true;
+            } else if arg == "--do-not-shrink-literals" {
+                self.donot.shrink_literals = true;
+            } else if arg == "--do-not-shrink-basic" || arg == "--do-not-shrink-basic-calls" {
+                self.donot.shrink_basic = true;
+            } else if arg == "--do-not-shrink-options" {
+                self.donot.shrink_options = true;
+            } else if arg == "--do-not-disable" || arg == "--do-not-disable-options" {
+                self.donot.disable = true;
+            } else if arg == "--do-not-shrink-variables" {
+                self.donot.map = true;
+            } else if arg == "--do-not-reduce" || arg == "--do-not-reduce-values" || arg == "--do-not-reduce-option-values" {
+                self.donot.reduce = true;
+            } else if arg == "--tiny" {
+                self.force.size = Size::Tiny;
+            } else if arg == "--small" {
+                self.force.size = Size::Small;
+            } else if arg == "--medium" {
+                self.force.size = Size::Medium;
+            } else if arg == "--big" {
+                self.force.size = Size::Big;
+            } else if arg == "--violate" {
+                self.force.violate = true;
+                self.donot.shrink_contracts = true;
+            } else if arg == "-l" || arg == "--log" {
+                self.add_set_log_to_true = true;
+            } else if arg == "-d" || arg == "--dump" {
+                self.add_dump_before_solve = true;
+            } else if arg == "-s" || arg == "--stats" {
+                self.add_stats_after_solve = true;
+            } else if arg == "-o" || arg == "--options" {
+                self.add_print_options = true;
+            } else if arg == "-p" || arg == "--plain" {
+                self.add_plain_after_options = true;
+            } else if arg == "--no-bad-alloc" {
+                self.bad_alloc = false;
+            } else if arg == "--no-leak-alloc" {
+                self.leak_alloc = false;
+            } else if arg == "--no-terminator" {
+                self.terminator = false;
+            } else if arg == "--do-not-ignore-resource-limits" {
+                self.donot.ignore_resource_limits = true;
+            } else if let Some(rest) = arg.strip_prefix("--always") {
+                let ok = rest
+                    .strip_prefix("-generate")
+                    .map(|s| self.tracegen.set_by_suffix(s, 1000))
+                    .unwrap_or(false);
+                if !ok {
+                    die!(format!("invalid argument '{}' (try '-h')", arg));
+                }
+            } else if let Some(rest) = arg.strip_prefix("--never") {
+                let ok = rest
+                    .strip_prefix("-generate")
+                    .map(|s| self.tracegen.set_by_suffix(s, 0))
+                    .unwrap_or(false);
+                if !ok {
+                    die!(format!("invalid argument '{}' (try '-h')", arg));
+                }
+            } else if arg.starts_with("--generate") {
+                let mut handled = false;
+                for suffix in GENERATE_SUFFIXES {
+                    let prefix = format!("--generate{}", suffix);
+                    if arg == prefix {
+                        handled = true;
+                        i += 1;
+                        if i >= argv.len() {
+                            die!(format!("argument to '{}' missing (try '-h')", prefix));
+                        }
+                        if !Mobical::is_unsigned_str(&argv[i]) {
+                            die!(format!("invalid argument '{}' to '{}' (try '-h')", argv[i], prefix));
+                        }
+                        let v: i64 = argv[i].parse().unwrap_or(-1);
+                        if !(0..=1000).contains(&v) {
+                            die!(format!("argument value '{}' to '{}' out of bounds (expected [0-1000])", v, prefix));
+                        }
+                        self.tracegen.set_by_suffix(suffix, v as i32);
+                        break;
+                    } else if let Some(rest) = arg.strip_prefix(&prefix) {
+                        handled = true;
+                        if !Mobical::is_unsigned_str(rest) {
+                            die!(format!("invalid argument '{}' to '{}' (try '-h')", rest, prefix));
+                        }
+                        let v: i64 = rest.parse().unwrap_or(-1);
+                        if !(0..=1000).contains(&v) {
+                            die!(format!("argument value '{}' to '{}' out of bounds (expected [0-1000])", v, prefix));
+                        }
+                        self.tracegen.set_by_suffix(suffix, v as i32);
+                        break;
+                    }
+                }
+                if !handled {
+                    die!(format!("invalid argument '{}' (try '-h')", arg));
+                }
+            } else if arg == "-L" {
+                if limit >= 0 {
+                    die!("multiple '-L' options (try '-h')");
+                }
+                i += 1;
+                if i >= argv.len() {
+                    die!("argument to '-L' missing (try '-h')");
+                }
+                if !Mobical::is_unsigned_str(&argv[i]) {
+                    die!(format!("invalid argument '{}' to '-L' (try '-h')", argv[i]));
+                }
+                limit = argv[i].parse().unwrap_or(-1);
+                if limit < 0 {
+                    die!(format!("invalid argument '{}' to '-L' (try '-h')", argv[i]));
+                }
+            } else if let Some(rest) = arg.strip_prefix("-L") {
+                if limit >= 0 {
+                    die!("multiple '-L' options (try '-h')");
+                }
+                if !Mobical::is_unsigned_str(rest) {
+                    die!(format!("invalid argument in '{}' (try '-h')", arg));
+                }
+                limit = rest.parse().unwrap_or(-1);
+                if limit < 0 {
+                    die!(format!("invalid argument in '{}' (try '-h')", arg));
+                }
+            } else if arg == "-X" {
+                if bug_limit >= 0 {
+                    die!("multiple '-X' options (try '-h')");
+                }
+                i += 1;
+                if i >= argv.len() {
+                    die!("argument to '-X' missing (try '-h')");
+                }
+                if !Mobical::is_unsigned_str(&argv[i]) {
+                    die!(format!("invalid argument '{}' to '-X' (try '-h')", argv[i]));
+                }
+                bug_limit = argv[i].parse().unwrap_or(-1);
+                if bug_limit < 0 {
+                    die!(format!("invalid argument '{}' to '-X' (try '-h')", argv[i]));
+                }
+            } else if let Some(rest) = arg.strip_prefix("-X") {
+                if bug_limit >= 0 {
+                    die!("multiple '-X' options (try '-h')");
+                }
+                if !Mobical::is_unsigned_str(rest) {
+                    die!(format!("invalid argument in '{}' (try '-h')", arg));
+                }
+                bug_limit = rest.parse().unwrap_or(-1);
+                if bug_limit < 0 {
+                    die!(format!("invalid argument in '{}' (try '-h')", arg));
+                }
+            } else if arg == "-F" {
+                i += 1;
+                if i >= argv.len() {
+                    die!("argument to '-F' missing (try '-h')");
+                }
+                let mut name = String::new();
+                let mut val = 0i32;
+                if !Mopts::parse_long_option(&argv[i], &mut name, &mut val) {
+                    die!(format!("invalid argument '{}' to '-F' (try '-h')", argv[i]));
+                }
+                self.mopts.set(&name, val);
+            } else if let Some(rest) = arg.strip_prefix("-F") {
+                let mut name = String::new();
+                let mut val = 0i32;
+                if !Mopts::parse_long_option(rest, &mut name, &mut val) {
+                    die!(format!("invalid argument '{}' to '-F' (try '-h')", arg));
+                }
+                self.mopts.set(&name, val);
+            } else if arg == "--time" {
+                i += 1;
+                if i >= argv.len() {
+                    die!("argument to '--time' missing (try '-h')");
+                }
+                if !Mobical::is_unsigned_str(&argv[i]) {
+                    die!(format!("invalid argument '{}' to '--time' (try '-h')", argv[i]));
+                }
+                let v: i64 = argv[i].parse().unwrap_or(-1);
+                if v < 0 || v > 1_000_000_000 {
+                    die!(format!("invalid argument '{}' to '--time' (try '-h')", argv[i]));
+                }
+                self.time_limit = v;
+            } else if arg == "--space" {
+                i += 1;
+                if i >= argv.len() {
+                    die!("argument to '--space' missing (try '-h')");
+                }
+                if !Mobical::is_unsigned_str(&argv[i]) {
+                    die!(format!("invalid argument '{}' to '--space' (try '-h')", argv[i]));
+                }
+                let v: i64 = argv[i].parse().unwrap_or(-1);
+                if v < 0 || v > 1_000_000_000 {
+                    die!(format!("invalid argument '{}' to '--space' (try '-h')", argv[i]));
+                }
+                self.space_limit = v;
+            } else if arg.starts_with('-') && arg.len() > 1 && Mobical::is_unsigned_str(&arg[1..]) {
+                let v: i32 = arg[1..].parse().unwrap_or(-1);
+                if v < 0 {
+                    die!(format!("invalid number of phases '{}'", arg));
+                }
+                self.force.phases = v;
+            } else if arg.starts_with('-') && arg.len() > 1 {
+                die!(format!("invalid option '{}' (try '-h')", arg));
+            } else if Mobical::is_unsigned_str(&arg) {
+                if let Some(s) = &seed_str {
+                    die!(format!("can not handle multiple seeds '{}' and '{}' (try '-h')", s, arg));
+                }
+                if let Some(inp) = &input_path {
+                    die!(format!("can not combine input trace '{}' and seed '{}' (try '-h')", inp, arg));
+                }
+                seed_str = Some(arg.clone());
+            } else if output_path.is_some() {
+                die!(format!(
+                    "too many trace files specified: '{}', '{}' and '{}' (try '-h')",
+                    input_path.clone().unwrap_or_default(),
+                    output_path.clone().unwrap_or_default(),
+                    arg
+                ));
+            } else if input_path.is_some() {
+                if let Some(s) = &seed_str {
+                    die!(format!("seed '{}' with two output files '{}' and '{}'", s, input_path.clone().unwrap(), arg));
+                }
+                let inp = input_path.clone().unwrap();
+                if inp != "-" && inp == arg {
+                    die!(format!("input '{}' and output '{}' are the same", inp, arg));
+                }
+                output_path = Some(arg.clone());
+            } else {
+                if seed_str.is_none() && arg != "-" && !file_exists(&arg) {
+                    die!(format!("can not access input trace '{}' (try '-h')", arg));
+                }
+                input_path = Some(arg.clone());
+            }
+            i += 1;
+        }
+
+        // '<seed> <output>' was collected as input+seed: swap.
+        if input_path.is_some() && seed_str.is_some() {
+            output_path = input_path.take();
+        }
+        if let Some(out) = &output_path {
+            if out != "-" && !file_writable(out) {
+                die!(format!("can not write output trace '{}' (try '-h')", out));
+            }
+        }
+
+        // Illegal combinations.
+        if input_path.is_some() && self.donot.seeds {
+            die!(format!("can not use '--no-seeds' while specifying input '{}' explicitly", input_path.clone().unwrap()));
+        }
+        if input_path.is_some() && limit >= 0 {
+            die!(format!("can not combine '-L' and input '{}'", input_path.clone().unwrap()));
+        }
+        if output_path.is_some() && limit >= 0 {
+            die!(format!("can not combine '-L' and output '{}'", output_path.clone().unwrap()));
+        }
+        if input_path.is_some() && bug_limit >= 0 {
+            die!(format!("can not combine '-X' and input '{}'", input_path.clone().unwrap()));
+        }
+        if output_path.is_some() && bug_limit >= 0 {
+            die!(format!("can not combine '-X' and output '{}'", output_path.clone().unwrap()));
+        }
+        if input_path.is_some() && self.force.violate {
+            die!(format!("can not combine '--violate' and input '{}'", input_path.clone().unwrap()));
+        }
+        if output_path.is_none() && self.donot.execute {
+            die!("can not use '--do-no-execute' without '<output>'");
+        }
+        if tracing && output_path.is_none() {
+            die!("can only use '--tracing' with '<output>'");
+        }
+        if tracing && self.donot.execute {
+            die!("can not combine '--tracing' with '--do-not-execute'");
+        }
+        if input_path.is_none() && self.force.contracts {
+            die!("can not use '--enforce-contracts' without '<input>'");
+        }
+        if input_path.is_none() && self.donot.mock_propagator {
+            die!("can not use '--do-not-mock-propagator' without <input>");
+        }
+        if input_path.is_none() && self.donot.extend_map {
+            die!("can not use '--do-not-extend-map' without <input>");
+        }
+
+        // Mode.
+        if limit >= 0 {
+            self.mode_bits = Mode::Random as i32;
+        } else {
+            let mut mode = 0i32;
+            if seed_str.is_none() && input_path.is_none() {
+                mode = Mode::Random as i32;
+            }
+            if seed_str.is_some() {
+                mode |= Mode::Seed as i32;
+            }
+            if input_path.is_some() {
+                mode |= Mode::Input as i32;
+            }
+            if output_path.is_some() {
+                mode |= Mode::Output as i32;
+            }
+            self.mode_bits = mode;
+        }
+        debug_assert!(self.check_mode_valid());
+        if self.summary == -1 && !self.has_mode(Mode::Random) {
+            self.summary = 0;
+        }
+        if self.summary == -1 && self.quiet {
+            self.summary = 0;
+        }
+
+        if !self.quiet {
+            self.prefix();
+            eprintln!("Model Based Tester for the CaDiCaL SAT Solver Library");
+            self.prefix();
+            eprintln!("CaDiCaL - Copyright (c) 2016-2026 Armin Biere, University of Freiburg");
+            self.prefix();
+            eprintln!("Armin Biere");
+            self.prefix();
+            eprintln!("University of Freiburg");
+            self.empty_line();
+            Solver::build();
+            self.empty_line();
+            self.prefix();
+            if self.donot.fork {
+                eprintln!("not using any time limit due to '--do-not-fork'");
+            } else if self.time_limit == DEFAULT_TIME_LIMIT {
+                eprintln!("using default time limit of {} seconds", self.time_limit);
+            } else if self.time_limit != 0 {
+                eprintln!("using explicitly specified time limit of {} seconds", self.time_limit);
+            } else {
+                eprintln!("explicitly using no time limit");
+            }
+            self.prefix();
+            if self.donot.fork {
+                eprintln!("not using any space limit due to '--do-not-fork'");
+            } else if self.space_limit == DEFAULT_SPACE_LIMIT {
+                eprintln!("using default space limit of {} MB", self.space_limit);
+            } else if self.space_limit != 0 {
+                eprintln!("using explicitly specified space limit of {} MB", self.space_limit);
+            } else {
+                eprintln!("explicitly using no space limit");
+            }
+            if self.add_plain_after_options {
+                self.prefix();
+                eprintln!("generating only plain instances (--plain)");
+            }
+            if self.has_mode(Mode::Random) {
+                self.prefix();
+                if limit >= 0 {
+                    eprint!("randomly generating {} traces", limit);
+                    if bug_limit >= 0 {
+                        eprint!(" or until {} failed", bug_limit);
+                    }
+                    eprintln!();
+                } else {
+                    eprint!("randomly generating traces");
+                    if bug_limit >= 0 {
+                        eprint!(" until {} failed", bug_limit);
+                    }
+                    eprintln!();
+                }
+                self.empty_line();
+            }
+            if self.has_mode(Mode::Seed) {
+                self.prefix();
+                eprintln!("generating single trace from seed '{}'", seed_str.clone().unwrap_or_default());
+            }
+            if self.has_mode(Mode::Input) {
+                self.prefix();
+                eprintln!("reading single trace from input '{}'", input_path.clone().unwrap_or_default());
+            }
+            if self.has_mode(Mode::Output) {
+                self.prefix();
+                eprintln!(
+                    "{} {} trace to output '{}'",
+                    if tracing { "tracing" } else { "writing" },
+                    if self.donot.shrink_atall { "original" } else { "shrunken" },
+                    output_path.clone().unwrap_or_default()
+                );
+            }
+        }
+
+        let mut res = 0i32;
+        if self.has_mode(Mode::Seed) || self.has_mode(Mode::Input) {
+            if !self.quiet {
+                self.prefix();
+                eprint!("{:>58}", "");
+                eprint!("calls vars clauses");
+                eprintln!();
+                self.hline();
+            }
+            let mut trace: Trace;
+            if let Some(seed_s) = &seed_str {
+                let seed = match Mobical::parse_seed(seed_s) {
+                    Some(s) => s,
+                    None => return Err(format!("invalid seed '{}'", seed_s)),
+                };
+                if self.quiet {
+                    eprintln!("seed: {:020}", seed);
+                } else {
+                    self.prefix();
+                    eprint!("seed:       {:020}                   ", seed);
+                }
+                self.generated_traces += 1;
+                trace = Trace::new(0, seed);
+                trace.generate(self, 0, seed);
+            } else {
+                let inp = input_path.clone().unwrap();
+                let text = read_text_file(&inp).map_err(|e| format!("can not read '{}': {}", inp, e))?;
+                trace = parse_trace_str(&text, self).map_err(|e| e.replace("<trace>", &inp))?;
+                if !self.quiet {
+                    self.prefix();
+                    eprint!("input:      {:<44}", inp);
+                }
+            }
+            if !self.quiet {
+                eprint!(" ");
+                self.summarize(&trace, false);
+                eprintln!();
+            }
+
+            if tracing {
+                // API tracing is not supported (see header); execute
+                // and write the (unshrunken) trace as a fallback.
+                self.executed_traces += 1;
+                res = trace.execute(self);
+                self.ok_traces += 1;
+                trace.write_path(self, &output_path.clone().unwrap_or_default(), res)
+                    .map_err(|e| e)?;
+            } else if output_path.is_some() {
+                let out = output_path.clone().unwrap();
+                if !self.donot.execute {
+                    res = trace.fork_and_execute(self);
+                    if res != 0 {
+                        let res2 = trace.fork_and_execute(self);
+                        if res2 == 0 {
+                            self.spurious += 1;
+                            res = 0;
+                        }
+                    }
+                    if res != 0 {
+                        if !self.donot.shrink_atall {
+                            self.failed_traces += 1;
+                            trace.shrink(self, res);
+                        } else {
+                            self.failed_traces += 1;
+                        }
+                    } else {
+                        self.ok_traces += 1;
+                    }
+                }
+                if !self.quiet {
+                    self.prefix();
+                    eprint!("output:     ");
+                }
+                trace.write_path(self, &out, res)?;
+                if !self.quiet {
+                    let shown = if out == "-" { "<stdout>".to_string() } else { out.clone() };
+                    eprint!("{:<44}", shown);
+                    eprint!(" ");
+                    self.summarize(&trace, false);
+                    eprintln!();
+                }
+            } else {
+                self.executed_traces += 1;
+                res = trace.execute(self);
+                if res != 0 {
+                    self.failed_traces += 1;
+                } else {
+                    self.ok_traces += 1;
+                }
+            }
+        } else {
+            // Random mode.
+            let mut random = Random::new();
+            if limit < 0 {
+                limit = i64::MAX;
+            }
+            if bug_limit < 0 {
+                bug_limit = i64::MAX;
+            }
+            if let Some(seed_s) = &seed_str {
+                let seed = match Mobical::parse_seed(seed_s) {
+                    Some(s) => s,
+                    None => return Err(format!("invalid seed '{}'", seed_s)),
+                };
+                random = Random::from_seed(seed);
+            }
+            if self.quiet {
+                eprintln!("seed: {:020}", random.seed());
+            } else {
+                self.prefix();
+                eprintln!("start seed {}", random.seed());
+                self.empty_line();
+                self.prefix();
+                eprint!("count         seed/buggy/reducing/reduced");
+                eprint!("calls vars clauses");
+                eprintln!();
+                self.hline();
+            }
+
+            let mut count = 1i64;
+            while count <= limit {
+                if self.failed_traces >= bug_limit {
+                    break;
+                }
+                if self.interrupted {
+                    break;
+                }
+                self.traces = count;
+                if !self.quiet && !self.donot.seeds {
+                    self.prefix();
+                    eprint!(" {:<15} {:020}", count, random.seed());
+                }
+                let seed = random.seed();
+                let mut trace = Trace::new(count, seed);
+                self.generated_traces += 1;
+                trace.generate(self, count, seed);
+                if !self.quiet && !self.donot.seeds {
+                    eprint!("                     ");
+                    self.summarize(&trace, false);
+                    eprintln!();
+                }
+                self.running = true;
+                res = trace.fork_and_execute(self);
+                if res != 0 {
+                    let res2 = trace.fork_and_execute(self);
+                    if res2 == 0 {
+                        self.spurious += 1;
+                        res = 0;
+                    }
+                }
+                if res != 0 {
+                    self.failed_traces += 1;
+                } else {
+                    self.ok_traces += 1;
+                }
+                if res != 0 {
+                    if !self.quiet {
+                        self.prefix();
+                        eprint!(" {:<11} ", count);
+                    }
+                    match trace.write_prefixed_seed(self, "bug", res) {
+                        Ok(p) => {
+                            if !self.quiet {
+                                eprint!("{}", p);
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    if self.quiet {
+                        eprintln!();
+                    } else {
+                        eprint!("               ");
+                        self.summarize(&trace, false);
+                        eprintln!();
+                    }
+                    self.running = false;
+                    if !self.donot.shrink_atall {
+                        trace.shrink(self, res);
+                    }
+                    if !self.quiet {
+                        self.prefix();
+                        eprint!(" {:<11} ", count);
+                    }
+                    match trace.write_prefixed_seed(self, "red", res) {
+                        Ok(p) => {
+                            if !self.quiet {
+                                eprint!("{}", p);
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    if self.quiet {
+                        eprintln!();
+                    } else {
+                        eprint!("               ");
+                        self.summarize(&trace, true);
+                        eprintln!();
+                    }
+                }
+                random.next();
+                count += 1;
+            }
+            self.traces = count - 1;
+        }
+
+        self.print_statistics();
+        let _ = res;
+        Ok(if self.failed_traces > 0 { 1 } else { 0 })
+    }
+}
+
+impl Default for Mobical {
+    fn default() -> Self {
+        Mobical::new()
+    }
+}
+
+fn strip_program_name(args: Vec<String>) -> Vec<String> {
+    if args.len() > 1 {
+        let first = &args[0];
+        let base = first.rsplit('/').next().unwrap_or(first);
+        let looks_like_program = !first.starts_with('-')
+            && !Mobical::is_unsigned_str(first)
+            && (base == "mobical"
+                || base == "mobical.exe"
+                || base == "cadical"
+                || base == "cadical.exe"
+                || base.contains("mobical"));
+        if looks_like_program {
+            return args[1..].to_vec();
+        }
+    }
+    args
+}
+
+fn print_usage() {
+    let text = USAGE
+        .replacen("%d", &DEFAULT_TIME_LIMIT.to_string(), 1)
+        .replacen("%d", &DEFAULT_SPACE_LIMIT.to_string(), 1);
+    print!("{}", text);
+}
+
+fn file_exists(path: &str) -> bool {
+    Path::new(path).is_file()
+}
+
+fn file_writable(path: &str) -> bool {
+    let p = Path::new(path);
+    if let Ok(md) = std::fs::metadata(p) {
+        return md.is_file() && !md.permissions().readonly();
+    }
+    match p.parent() {
+        None => true,
+        Some(parent) if parent.as_os_str().is_empty() => true,
+        Some(parent) => std::fs::metadata(parent).map(|m| m.is_dir()).unwrap_or(false),
+    }
+}
+
+/// Entry point mirroring the C++ `main`: `mobical [options] [mode]`.
+/// Accepts the argument vector with or without a leading program name.
+pub fn mobical_main(args: Vec<String>) -> i32 {
+    let mut mobical = Mobical::new();
+    mobical.main(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quiet_mobical() -> Mobical {
+        let mut m = Mobical::new();
+        m.quiet = true;
+        m.summary = 0;
+        m
+    }
+
+    #[test]
+    fn test_unsigned_and_seed() {
+        assert!(Mobical::is_unsigned_str("123"));
+        assert!(Mobical::is_unsigned_str("0"));
+        assert!(!Mobical::is_unsigned_str(""));
+        assert!(!Mobical::is_unsigned_str("-1"));
+        assert!(!Mobical::is_unsigned_str("12a"));
+        assert_eq!(Mobical::parse_seed("42"), Some(42));
+        assert_eq!(Mobical::parse_seed("18446744073709551615"), Some(u64::MAX));
+        assert_eq!(Mobical::parse_seed("18446744073709551616"), None);
+        assert_eq!(Mobical::parse_seed("x"), None);
+    }
+
+    #[test]
+    fn test_mopts_parse_long_option() {
+        let mut name = String::new();
+        let mut val = 0;
+        assert!(Mopts::parse_long_option("elim=0", &mut name, &mut val));
+        assert_eq!((name.as_str(), val), ("elim", 0));
+        assert!(Mopts::parse_long_option("no-elim", &mut name, &mut val));
+        assert_eq!((name.as_str(), val), ("elim", 0));
+        assert!(Mopts::parse_long_option("elim", &mut name, &mut val));
+        assert_eq!(val, 1);
+        assert!(!Mopts::parse_long_option("--elim", &mut name, &mut val));
+        assert!(!Mopts::parse_long_option("nosuchoption", &mut name, &mut val));
+    }
+
+    #[test]
+    fn test_call_classification() {
+        // spot-check the ALL_CALL_TYPE_CASES table
+        let add = Call::add_lit(1);
+        assert!(add.lit_type() && add.clausal_type() && add.before_type() && add.extendmap_type());
+        assert!(!add.basic_type() && !add.process_type());
+        let solve = Call::solve_res(0);
+        assert!(solve.process_type() && solve.basic_type());
+        assert!(!solve.before_type() && !solve.after_type());
+        let val = Call::val_call(1, 0);
+        assert!(val.after_type() && val.lit_type() && !val.before_type());
+        let set = Call::set("elim", 0);
+        assert!(set.config_type() && !set.always_type());
+        let always = Call::new(CallType::Vars);
+        assert!(always.always_type() && always.before_type() && always.after_type());
+    }
+
+    #[test]
+    fn test_extend_map() {
+        let mut solver = Solver::new();
+        let mut map = ExtendMap::new();
+        assert_eq!(map.map_arg(&mut solver, 0, true), 0);
+        assert_eq!(map.map_arg(&mut solver, 3, true), solver.vars());
+        let first = map.map[3];
+        assert_eq!(map.map_arg(&mut solver, -3, true), -first);
+        // already mapped stays stable
+        assert_eq!(map.map_arg(&mut solver, 3, true), first);
+        map.extend_map_by(&mut solver, 2);
+        assert!(map.map.len() >= 3);
+    }
+
+    #[test]
+    fn test_parse_dimacs_and_check_model() {
+        let f = parse_dimacs("c comment\np cnf 2 2\n1 2 0\n-1 0\n").unwrap();
+        assert_eq!(f.nvars, 2);
+        assert_eq!(f.clauses, vec![vec![1, 2], vec![-1]]);
+        assert!(model_satisfies(&f.clauses, &[false, false, true]));
+        assert_eq!(check_model(&f.clauses, &[false, true, true]), Some(1));
+        // no header, clause spanning lines
+        let f2 = parse_dimacs("1\n2 0\n-1 0\n").unwrap();
+        assert_eq!(f2.clauses, vec![vec![1, 2], vec![-1]]);
+        // errors
+        assert!(parse_dimacs("p cnf 1 1\n5 0\n").is_err());
+        assert!(parse_dimacs("p cnf 2 2\n1 0\n").is_err());
+        assert!(parse_dimacs("1 2\n").is_err());
+    }
+
+    #[test]
+    fn test_shrink_model_and_formula() {
+        let clauses = vec![vec![1, 2], vec![-1, 2]];
+        // model {1,2}=true shrinks to {2} only (1=false, 2=true)
+        let shrunk = shrink_model(&clauses, &[false, true, true]);
+        assert_eq!(shrunk, vec![-1, 2]);
+        assert!(model_satisfies(&clauses, &{
+            let mut a = vec![false, false, false];
+            for l in &shrunk {
+                a[l.unsigned_abs() as usize] = *l > 0;
+            }
+            a
+        }));
+        // formula shrinking keeps an unsatisfiable core
+        let core = vec![vec![1], vec![-1], vec![1, 2], vec![-2, 3]];
+        let mut pred = |cs: &[Vec<i32>]| solve_with_assumptions(cs, &[]).0 == 20;
+        let min = shrink_formula(&core, &mut pred);
+        assert_eq!(min, vec![vec![1], vec![-1]]);
+    }
+
+    #[test]
+    fn test_solve_with_assumptions() {
+        let clauses = vec![vec![1, 2], vec![-1, 2], vec![1, -2]];
+        // assume 1: satisfied by 1=true, 2=true
+        let (res, model) = solve_with_assumptions(&clauses, &[1]);
+        assert_eq!(res, 10);
+        let mut a = vec![false; 3];
+        for l in &model {
+            a[l.unsigned_abs() as usize] = *l > 0;
+        }
+        assert!(model_satisfies(&clauses, &a));
+        assert!(a[1]);
+        // assume -1 on [(1 2) (-1 2)]: forces 2=true, 1=false works
+        let clauses_b = vec![vec![1, 2], vec![-1, 2]];
+        let (res, model) = solve_with_assumptions(&clauses_b, &[-1]);
+        assert_eq!(res, 10);
+        let mut a = vec![false; 3];
+        for l in &model {
+            a[l.unsigned_abs() as usize] = *l > 0;
+        }
+        assert!(model_satisfies(&clauses_b, &a));
+        assert!(!a[1] && a[2]);
+        // contradictory unit + assumption is unsat
+        let (res, _) = solve_with_assumptions(&[vec![-1], vec![1, 2]], &[1]);
+        assert_eq!(res, 20);
+    }
+
+    #[test]
+    fn test_parse_trace_roundtrip_and_execute() {
+        let text = "\
+# seed: 7
+0 init
+1 set check 1
+2 add 1
+3 add 2
+4 add 0
+5 add -1
+6 add 2
+7 add 0
+8 add -1
+9 add -2
+10 add 0
+11 solve 10
+12 val 2 0
+13 reset
+";
+        let mut mob = quiet_mobical();
+        let mut trace = parse_trace_str(text, &mut mob).unwrap();
+        assert_eq!(trace.size(), 14);
+        assert_eq!(trace.vars(), 2);
+        assert_eq!(trace.clauses(), 3);
+        // print + reparse (val result of executed trace is +/-lit, so
+        // roundtrip the unexecuted lines, which use 0/1 results)
+        let printed = trace.to_text(0, false);
+        assert!(printed.contains("0 init"));
+        assert!(printed.contains("10 add 0"));
+        let mut mob2 = quiet_mobical();
+        let trace2 = parse_trace_str(&printed, &mut mob2).unwrap();
+        assert_eq!(trace2.size(), trace.size());
+
+        mob.executed_traces += 1;
+        let code = trace.execute(&mut mob);
+        assert_eq!(code, 0, "failure: {:?}", mob.failure_message);
+        let solve = trace.calls.iter().find(|c| c.typ == CallType::Solve).unwrap();
+        assert_eq!(solve.res, 10);
+        let val = trace.calls.iter().find(|c| c.typ == CallType::Val).unwrap();
+        assert_eq!(val.res, 2); // var 2 is true in the only model
+    }
+
+    #[test]
+    fn test_parse_trace_errors_and_enforce() {
+        let mut mob = quiet_mobical();
+        assert!(parse_trace_str("0 init\n1 add\n", &mut mob).is_err());
+        assert!(parse_trace_str("0 init\n1 set nosuchoption 1\n", &mut mob).is_err() == false); // warning only
+        let mut mob = quiet_mobical();
+        mob.force.contracts = true;
+        assert!(parse_trace_str("0 init\n1 set nosuchoption 1\n", &mut mob).is_err());
+        // implicitly adding 'init'
+        let mut mob = quiet_mobical();
+        let trace = parse_trace_str("0 add 1\n1 add 0\n2 solve 10\n", &mut mob).unwrap();
+        assert_eq!(trace.calls[0].typ, CallType::Init);
+    }
+
+    #[test]
+    fn test_execute_assumptions_and_failed() {
+        let text = "\
+0 init
+1 add 1
+2 add 2
+3 add 0
+4 add -1
+5 add 2
+6 add 0
+7 add -1
+8 add -2
+9 add 0
+10 assume 1
+11 solve 20
+12 failed 1 0
+13 failed 2 0
+14 reset_assumptions
+15 assume -1
+16 solve 10
+17 reset
+";
+        let mut mob = quiet_mobical();
+        let mut trace = parse_trace_str(text, &mut mob).unwrap();
+        mob.executed_traces += 1;
+        assert_eq!(trace.execute(&mut mob), 0, "{:?}", mob.failure_message);
+        let failed: Vec<i64> = trace
+            .calls
+            .iter()
+            .filter(|c| c.typ == CallType::Failed)
+            .map(|c| c.res)
+            .collect();
+        assert_eq!(failed, vec![1, 0]);
+    }
+
+    #[test]
+    fn test_generate_deterministic_and_executes() {
+        let mut mob = quiet_mobical();
+        conclude_generate_options_off(&mut mob);
+        mob.force.size = Size::Tiny;
+        mob.force.phases = 1;
+        let mut t1 = Trace::new(0, 42);
+        t1.generate(&mob, 0, 42);
+        let mut t2 = Trace::new(0, 42);
+        t2.generate(&mob, 0, 42);
+        assert_eq!(t1.calls.len(), t2.calls.len());
+        for (a, b) in t1.calls.iter().zip(t2.calls.iter()) {
+            assert_eq!(a.to_line(false), b.to_line(false));
+        }
+        assert_eq!(t1.calls.first().unwrap().typ, CallType::Init);
+        assert_eq!(t1.calls.last().unwrap().typ, CallType::Reset);
+        // different seed (almost surely) differs
+        let mut t3 = Trace::new(0, 43);
+        t3.generate(&mob, 0, 43);
+        assert_ne!(
+            t1.calls.iter().map(|c| c.to_line(false)).collect::<Vec<_>>(),
+            t3.calls.iter().map(|c| c.to_line(false)).collect::<Vec<_>>()
+        );
+        // executes without failure
+        let code = t1.fork_and_execute(&mut mob);
+        assert_eq!(code, 0, "generated trace failed: {:?}", mob.failure_message);
+    }
+
+    fn conclude_generate_options_off(mob: &mut Mobical) {
+        mob.tracegen.generate_options = 0;
+        mob.tracegen.generate_walk_off();
+    }
+
+    #[test]
+    fn test_shrink_failing_trace() {
+        // With '--do-not-catch', a 'val' before any 'solve' is a
+        // contract violation and fails; unrelated clauses must be
+        // shrinkable away while the failing call is retained.
+        let text = "\
+0 init
+1 add 1
+2 add 0
+3 add 2
+4 add -3
+5 add 0
+6 add 3
+7 add 0
+8 val 1 0
+";
+        let mut mob = quiet_mobical();
+        mob.donot.catching = true;
+        // keep the test fast/deterministic: skip the add-all-options,
+        // disable and reduce passes (covered by the other shrinkers)
+        mob.donot.add = true;
+        mob.donot.disable = true;
+        mob.donot.reduce = true;
+        let mut trace = parse_trace_str(text, &mut mob).unwrap();
+        let expected = trace.fork_and_execute(&mut mob);
+        assert_eq!(expected, 1, "precondition: trace must fail, got ok");
+        let before = trace.size();
+        trace.shrink(&mut mob, expected);
+        assert!(trace.size() < before, "expected shrinking, {} -> {}", before, trace.size());
+        assert_eq!(trace.fork_and_execute(&mut mob), expected);
+        assert!(trace.calls.iter().any(|c| c.typ == CallType::Val));
+        assert_eq!(trace.calls.first().unwrap().typ, CallType::Init);
+    }
+
+    #[test]
+    fn test_mobical_main_help_and_seed_mode() {
+        assert_eq!(mobical_main(vec!["--help".to_string()]), 0);
+        assert_eq!(mobical_main(vec!["mobical".to_string(), "--version".to_string()]), 0);
+        // seed mode with --do-not-fork style quiet run: generate + execute
+        let code = mobical_main(vec![
+            "mobical".to_string(),
+            "-q".to_string(),
+            "--tiny".to_string(),
+            "--never-generate-options".to_string(),
+            "-1".to_string(),
+            "42".to_string(),
+        ]);
+        assert_eq!(code, 0);
+        // '--always-generate-*' parsing (zero random traces to run)
+        assert_eq!(
+            mobical_main(vec![
+                "--always-generate-declare-one-more-variable".to_string(),
+                "-L0".to_string(),
+            ]),
+            0
+        );
+        // invalid option
+        assert_eq!(mobical_main(vec!["--nosuchoption".to_string()]), 1);
+    }
+
+    #[test]
+    fn test_mode_valid() {
+        let mut m = Mobical::new();
+        m.mode_bits = Mode::Random as i32;
+        assert!(m.check_mode_valid());
+        m.mode_bits = (Mode::Seed as i32) | (Mode::Output as i32);
+        assert!(m.check_mode_valid());
+        m.mode_bits = (Mode::Random as i32) | (Mode::Seed as i32);
+        assert!(!m.check_mode_valid());
+        m.mode_bits = 0;
+        assert!(!m.check_mode_valid());
+    }
+}
+
+impl TraceGen {
+    fn generate_walk_off(&mut self) {
+        // helper for tests: keep generated traces small/fast by also
+        // disabling propagator generation (no-op here anyway)
+        self.generate_propagator = 0;
+    }
+}
