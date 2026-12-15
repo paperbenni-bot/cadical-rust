@@ -250,25 +250,53 @@ impl Internal {
         let mut ticks: i64 = 0;
 
         while self.conflict.is_null() && self.propagated != self.trail.len() {
-            let lit = -self.trail[self.propagated];
+            // Invariant: `propagated < trail.len()` here (loop condition;
+            // `propagated` only advances by one below), so the unchecked
+            // read is safe. It is re-derived each iteration because
+            // `search_assign` may push to `trail` (reallocating it); no
+            // trail pointer is held across the inner loop.
+            let lit = -unsafe { *self.trail.get_unchecked(self.propagated) };
             self.propagated += 1;
             crate::LOG!("propagating {}", -lit);
             let widx = self.vlit(lit);
 
-            // The watch list is taken out of the watch table to allow
-            // modifying 'self' (assignments, other watch lists) while
-            // compacting this list in place.
-            let mut ws = std::mem::take(&mut self.wtab[widx]);
-
-            let eow = ws.len();
+            // Compact the watch list of `lit` in place through `base`.
+            // Invariants keeping `base` valid for the whole compaction,
+            // including across the `&mut self` calls below:
+            //  - `wtab` itself never resizes during propagation (no new
+            //    variables or watch tables are created here), and
+            //    `widx < wtab.len()` for every internal literal (same
+            //    invariant the previous checked `wtab[widx]` relied on).
+            //  - This list never grows: `watch_literal` pushes to the
+            //    replacement literal's list, and that literal differs
+            //    from `lit` (see `r != lit` at the `v == 0` branch:
+            //    `val(r) == 0` vs `val(lit) < 0`; `s != lit` in the chrono
+            //    branch: `level(s) > level(lit)` singles out a different
+            //    variable), so the push targets another list/allocation.
+            //  - `search_assign` (binary/unit assignments) and
+            //    `build_chain_for_units` touch values/`trail`/LRAT state
+            //    only, never `wtab`.
+            // `eow` is the list length at entry; slots are only read and
+            // written within `[0, eow)`.
+            // Raw slot pointer only: no `&mut` into `wtab` is held across
+            // the `&mut self` calls in the loop below.
+            let slot = unsafe { self.wtab.as_mut_ptr().add(widx) };
+            let base = unsafe { (*slot).as_mut_ptr() };
+            let eow = unsafe { (*slot).len() };
             let mut j: usize = 0;
             let mut i: usize = j;
-            ticks += 1 + self.cache_lines(ws.len() * std::mem::size_of::<Watch>());
+            ticks += 1 + self.cache_lines(eow * std::mem::size_of::<Watch>());
 
             while i != eow {
-                let w = ws[i];
+                // `j <= i < eow`, so both accesses are in bounds. Copy
+                // `w` out first: `&mut self` calls below may compact
+                // other lists but never rewrite this slot while in use.
+                // Skip the self-copy when `j == i` (no watch dropped yet).
+                let w = unsafe { *base.add(i) };
+                if j != i {
+                    unsafe { *base.add(j) = w; }
+                }
                 i += 1;
-                ws[j] = w;
                 j += 1;
                 let b = self.val(w.blit);
                 crate::LOG!(w.clause, "checking");
@@ -329,7 +357,8 @@ impl Internal {
                     let u = self.val(other); // value of the other watch
 
                     if u > 0 {
-                        ws[j - 1].blit = other; // satisfied, just replace blit
+                        // `j >= 1`: `j` was incremented for `w` above.
+                        unsafe { (*base.add(j - 1)).blit = other; } // satisfied, just replace blit
                     } else {
                         // This follows Ian Gent's (JAIR'13) idea of saving the
                         // position of the last watch replacement.  In essence
@@ -385,11 +414,16 @@ impl Internal {
 
                         if v > 0 {
                             // Replacement satisfied, so just replace 'blit'.
+                            // `j >= 1` as above; replacement `r` has
+                            // `val(r) > 0` while `val(lit) < 0`, so
+                            // `r != lit` (used by the `base` invariant).
 
-                            ws[j - 1].blit = r;
+                            unsafe { (*base.add(j - 1)).blit = r; }
                         } else if v == 0 {
                             // Found new unassigned replacement literal to be
-                            // watched.
+                            // watched. Here `val(r) == 0` while `val(lit) < 0`,
+                            // hence `r != lit`: `watch_literal` pushes to a
+                            // different list than the one compacted via `base`.
 
                             crate::LOG!(clause, "unwatch {} in", lit);
 
@@ -451,6 +485,10 @@ impl Internal {
                                     debug_assert!(s != 0);
                                     debug_assert!(pos < size);
 
+                                    // `level(s) == other_level > lit_level`
+                                    // excludes `s == ±lit` (same variable
+                                    // would share `lit_level`), so this push
+                                    // targets a different list than `base`'s.
                                     crate::LOG!(clause, "unwatch {} in", lit);
                                     unsafe {
                                         *lits.add(pos) = lit;
@@ -477,16 +515,17 @@ impl Internal {
                 }
             }
 
+            // Truncate only inside this guard (watch-truncation bug fix):
+            // on an early `break`, `j == i < eow` means the tail is
+            // already in place at its final length and must be kept.
             if j != i {
                 while i != eow {
-                    ws[j] = ws[i];
+                    unsafe { *base.add(j) = *base.add(i); }
                     j += 1;
                     i += 1;
                 }
-                ws.truncate(j);
+                unsafe { self.wtab.get_unchecked_mut(widx) }.truncate(j);
             }
-
-            self.wtab[widx] = ws;
         }
 
         if self.searching_lucky_phases {
@@ -545,23 +584,31 @@ impl Internal {
         assert!(self.propagated == self.trail.len());
 
         while self.propergated != self.trail.len() {
-            let lit = -self.trail[self.propergated];
+            // Invariant: `propergated < trail.len()` here (loop condition;
+            // only advances by one below), so the unchecked read is safe.
+            let lit = -unsafe { *self.trail.get_unchecked(self.propergated) };
             self.propergated += 1;
             crate::LOG!("propergating {}", -lit);
             let widx = self.vlit(lit);
 
-            // See 'propagate' above for why the watch list is taken out of
-            // the watch table.
-            let mut ws = std::mem::take(&mut self.wtab[widx]);
-
-            let eow = ws.len();
+            // Same `base` invariants as in `propagate` (see there): `wtab`
+            // never resizes here, `widx` is in bounds, and this list never
+            // grows -- the only push below is `watch_literal(r, ..)` with
+            // `val(r) > 0` (asserted) vs `val(lit) < 0`, hence `r != lit`,
+            // so it targets another list. This loop makes no assignments.
+            let slot = unsafe { self.wtab.as_mut_ptr().add(widx) };
+            let base = unsafe { (*slot).as_mut_ptr() };
+            let eow = unsafe { (*slot).len() };
             let mut j: usize = 0;
             let mut i: usize = j;
 
             while i != eow {
-                let w = ws[i];
+                // `j <= i < eow`; skip the self-copy when `j == i`.
+                let w = unsafe { *base.add(i) };
+                if j != i {
+                    unsafe { *base.add(j) = w; }
+                }
                 i += 1;
-                ws[j] = w;
                 j += 1;
                 crate::LOG!(w.clause, "propergate");
                 if w.binary() {
@@ -635,16 +682,15 @@ impl Internal {
                 j -= 1;
             }
 
+            // Truncate only inside this guard, as in `propagate`.
             if j != i {
                 while i != eow {
-                    ws[j] = ws[i];
+                    unsafe { *base.add(j) = *base.add(i); }
                     j += 1;
                     i += 1;
                 }
-                ws.truncate(j);
+                unsafe { self.wtab.get_unchecked_mut(widx) }.truncate(j);
             }
-
-            self.wtab[widx] = ws;
         }
     }
 }
