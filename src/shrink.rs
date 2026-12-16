@@ -84,6 +84,10 @@ impl Internal {
                 return 0;
             }
         }
+        // Upstream holds 'Var &v' and thus observes the level change
+        // 'learn_external_reason_clause' (through
+        // 'handle_external_clause') may have made for this literal.
+        let vlevel = self.var(lit).level;
         assert!(self.var(lit).reason as *mut Clause != self.external_reason);
         if self.flags(lit).shrinkable {
             return 0;

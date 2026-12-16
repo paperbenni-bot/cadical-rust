@@ -359,6 +359,13 @@ impl Internal {
             reason = r;
         }
 
+        // Upstream holds 'Var &v' and thus re-reads 'v.level' after
+        // 'learn_external_reason_clause', whose 'handle_external_clause'
+        // can elevate this literal's level (or fix it at level 0).
+        // Using the level captured before the explanation would leave
+        // 'open' inconsistent with the trail scan in 'analyze'.
+        let vlevel = self.var(lit).level;
+
         self.flags_mut(lit).seen = true;
         self.analyzed.push(lit);
 

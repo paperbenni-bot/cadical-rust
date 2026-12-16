@@ -10105,6 +10105,281 @@ mod tests {
         assert_eq!(solve.res, 10, "expected SAT after the forced backtrack");
     }
 
+    #[test]
+    fn test_mobical_propagator_external_reason_fuzz_traces() {
+        // Regression tests for external-propagator correctness bugs found
+        // by fuzzing the propagator mode against the C++ oracle.  Every
+        // trace below used to fail and now replays cleanly:
+        //
+        //  - 200000 / 100009: 'analyze_literal' cached a literal's level
+        //    before learning its external reason clause.  Learning can
+        //    elevate that literal (or fix it at level 0) through
+        //    'handle_external_clause', so the cached level no longer
+        //    matched the trail scan in 'analyze' and a decision literal
+        //    was eventually used as a UIP (null reason).
+        //  - 200014: the same stale-level root cause, surfaced while a
+        //    propagator callback forced a backtrack: 'unassign' was
+        //    asked to unassign a literal that was already falsified.
+        //  - 200021: an external clause simplified by a root-level unit
+        //    got an LRAT chain without that unit, because the
+        //    'External::add' unit bookkeeping was missing from the port.
+        //    The online checker then rejected the derived clause.
+        let traces: &[(&str, i64, &str)] = &[
+            (
+                "200000",
+                10,
+                r#"# status: exited with error or assertion thrown (1 / SIGABRT)
+0 init
+1 add -4
+2 add -7
+3 add 0
+4 connect mock-propagator
+5 observe -1
+6 observe 2
+7 observe -3
+8 observe -5
+9 observe -6
+10 observe 7
+11 observe 8
+12 lemma -8
+13 lemma -5
+14 lemma 0 1 5
+15 lemma -3
+16 lemma 7
+17 lemma 0 1 4
+18 lemma -1
+19 lemma -7
+20 lemma 0 1 0
+21 solve 0"#,
+            ),
+            (
+                "100009",
+                10,
+                r#"# status: exited with error or assertion thrown (1 / SIGABRT)
+0 init
+1 add -18
+2 add 24
+3 add 0
+4 add -14
+5 add -1
+6 add 0
+7 add 20
+8 add -6
+9 add 0
+10 add -17
+11 add 22
+12 add 0
+13 add -2
+14 add -10
+15 add 0
+16 add -25
+17 add 11
+18 add 0
+19 add 8
+20 add 0
+21 add 12
+22 add -4
+23 add 0
+24 declare_var
+25 add -28
+26 add 8
+27 add 0
+28 add -3
+29 add 14
+30 add 0
+31 add 24
+32 add 20
+33 add 0
+34 add 28
+35 add -11
+36 add 0
+37 add 1
+38 add -20
+39 add -28
+40 add 0
+41 add 22
+42 add 0
+43 add 11
+44 add -4
+45 add 0
+46 add -11
+47 add 17
+48 add 0
+49 connect mock-propagator
+50 observe 4
+51 observe 15
+52 observe 17
+53 observe -24
+54 observe -27
+55 lemma 15
+56 lemma 0 3 0
+57 lemma -24
+58 lemma -17
+59 lemma 0 3 0
+60 lemma -27
+61 lemma 4
+62 lemma 0 1 49
+63 solve 0"#,
+            ),
+            (
+                "200014",
+                20,
+                r#"9 add -2
+10 add 10
+11 add -3
+12 add 0
+18 add -1
+19 add 7
+20 add 5
+21 add 0
+22 add -7
+23 add 10
+24 add 2
+25 add 0
+27 add -8
+28 add -1
+29 add -5
+30 add 0
+31 add 4
+32 add -7
+33 add 9
+34 add 0
+49 add -9
+50 add -1
+51 add -5
+52 add 0
+53 add 4
+54 add 2
+55 add -3
+56 add 0
+57 add 8
+58 add 3
+59 add 7
+60 add 0
+61 add 2
+62 add 3
+63 add 6
+64 add 0
+70 add 3
+71 add -1
+72 add -2
+73 add 0
+87 add 10
+88 add 9
+89 add -3
+90 add 0
+115 add -4
+116 add -9
+117 add -3
+118 add 0
+120 add -1
+121 add -10
+122 add -4
+123 add 0
+133 add -6
+134 add 1
+135 add 3
+136 add 0
+137 add -10
+138 add 7
+139 add -5
+140 add 0
+145 add 1
+146 add 3
+147 add -2
+148 add 0
+162 connect mock-propagator
+164 observe -5
+167 observe 11
+656 limit preprocessing 5
+2264 add -13
+2265 add -12
+2266 add 14
+2267 add 16
+2268 add -10
+2269 add -11
+2270 add 0
+2660 add -11
+2661 add 17
+2662 add 15
+2663 add 14
+2664 add -12
+2665 add 13
+2666 add 0
+2888 add 19
+2889 add -16
+2890 add -13
+2956 add -16
+2957 add 17
+2958 add 0
+3122 add 14
+3123 add 15
+3124 add -19
+3125 add -16
+3126 add -13
+3127 add -12
+3128 add 0
+3449 observe -12
+3452 observe -17
+3456 observe 29
+3540 lemma 11
+3543 lemma 0 3 3
+3621 lemma 12
+3622 lemma 0 1 2
+3945 lemma -17
+3947 lemma 5
+3948 lemma 0 1 7
+4085 lemma 29
+4088 lemma 0 3 4
+4217 assume -14
+4218 assume 1
+4219 assume 6
+4220 assume 21
+4221 assume 20
+4222 assume -15
+4223 assume 2
+4224 assume -13
+4230 assume 16
+4253 solve 0"#,
+            ),
+            (
+                "200021",
+                20,
+                r#"2 set check 1
+21 set compactint 1
+23 set compactmin 1
+191 add 4
+192 add 0
+193 add -2
+194 add 3
+200 add 0
+202 add -2
+203 add -3
+208 add 0
+209 connect mock-propagator
+436 lemma 1
+437 lemma 0 1 39
+438 lemma 2
+440 lemma -1
+441 lemma 0 2 9
+968 solve 0"#,
+            ),
+        ];
+        for &(name, expected, text) in traces {
+            let mut mob = quiet_mobical();
+            let mut trace = parse_trace_str(text, &mut mob)
+                .unwrap_or_else(|e| panic!("parsing fuzz trace {}: {}", name, e));
+            let code = trace.execute(&mut mob);
+            assert_eq!(
+                code, 0,
+                "fuzz trace {} failed: {:?}",
+                name, mob.failure_message
+            );
+            let solve = trace.calls.iter().find(|c| c.typ == CallType::Solve).unwrap();
+            assert_eq!(solve.res, expected, "unexpected result for fuzz trace {}", name);
+        }
+    }
+
     /// Propagator forcing a backtrack from inside
     /// 'cb_check_found_model' and recording the nested
     /// 'notify_backtrack' delivery.

@@ -662,7 +662,45 @@ impl Internal {
             self.eclause.push(elit);
             let ilit = self.internal_lit_of_elit(elit);
             assert!(ilit != 0, "external clause over unmapped variable");
+            // ('External::add' in legacy/src/external.cpp): remember the
+            // unit clause of '-elit' in the LRAT chain of the clause we
+            // are about to add.  'solver_add_new_original_clause' later
+            // relies on this and skips pushing the same unit id again
+            // when 'ext_units' caches it.
+            if self.lrat {
+                let eidx = ((elit > 0) as usize) + 2 * elit.unsigned_abs() as usize;
+                if eidx >= self.ext_units.len() {
+                    self.ext_units.resize(eidx + 1, 0);
+                }
+                let id = self.ext_units[eidx];
+                let idx = elit.unsigned_abs() as usize;
+                let added = if idx < self.ext_flags.len() {
+                    self.ext_flags[idx]
+                } else {
+                    false
+                };
+                if id != 0 && !added {
+                    if idx >= self.ext_flags.len() {
+                        self.ext_flags.resize(idx + 1, false);
+                    }
+                    self.ext_flags[idx] = true;
+                    self.lrat_chain.push(id);
+                }
+            }
             self.original.push(ilit);
+        }
+        // Reset the duplicate-unit markers of this clause (upstream does
+        // this when the terminating zero is added).
+        if self.lrat {
+            for &elit in &tmp_elits {
+                if elit == 0 {
+                    continue;
+                }
+                let idx = elit.unsigned_abs() as usize;
+                if idx < self.ext_flags.len() {
+                    self.ext_flags[idx] = false;
+                }
+            }
         }
 
         let id = if self.original_id < self.reserved_ids {
