@@ -4,6 +4,17 @@ use crate::clause::Clause;
 use crate::internal::Internal;
 use crate::solver::ExternalPropagator;
 
+/// A callback notification which could not be delivered immediately
+/// because the propagator was taken out for an enclosing callback.
+/// Delivered in FIFO order once the callback returns, matching the
+/// order in which C++ delivers them re-entrantly.
+#[derive(Clone, Debug)]
+pub enum PendingExternalNotification {
+    Assignment(Vec<i32>),
+    NewDecisionLevel,
+    Backtrack(usize),
+}
+
 impl Internal {
     /*------------------------------------------------------------------*/
     // Callback plumbing for the connected external propagator
@@ -15,17 +26,111 @@ impl Internal {
     // 'Solver' calls from inside a callback still see a connected
     // propagator.  Invocations are guarded by the caller the way
     // upstream guards the dereference of 'external->propagator'.
+    //
+    // C++ keeps 'external->propagator' as a raw member pointer which
+    // stays valid during a callback, so a solver call made from
+    // inside a callback can deliver nested notifications (for
+    // example 'notify_backtrack' from 'force_backtrack') to the same
+    // propagator object re-entrantly.  Rust can not soundly hold two
+    // '&mut' borrows of the same trait object, so nested
+    // notifications are queued in 'pending_external_notifications'
+    // and delivered right after the enclosing callback returns
+    // (still before the solver continues), with the same levels and
+    // in the same order as C++.
 
     fn take_external_propagator(&mut self) -> Option<Box<dyn ExternalPropagator>> {
-        self.external_propagator.take()
+        let propagator = self.external_propagator.take();
+        if propagator.is_some() {
+            self.external_callback_depth += 1;
+        }
+        propagator
     }
 
     fn put_external_propagator(
         &mut self,
         propagator: Option<Box<dyn ExternalPropagator>>,
     ) {
+        if let Some(propagator) = propagator {
+            if self.external_propagator.is_none() {
+                self.external_propagator = Some(propagator);
+            }
+            debug_assert!(self.external_callback_depth > 0);
+            if self.external_callback_depth > 0 {
+                self.external_callback_depth -= 1;
+            }
+            self.process_pending_external_notifications();
+        }
+    }
+
+    /// Deliver one queued notification directly to the propagator.
+    fn deliver_external_notification(&mut self, notification: PendingExternalNotification) {
+        let Some(mut propagator) = self.external_propagator.take() else {
+            return;
+        };
+        self.external_callback_depth += 1;
+        match notification {
+            PendingExternalNotification::Assignment(lits) => {
+                propagator.notify_assignment(&lits)
+            }
+            PendingExternalNotification::NewDecisionLevel => {
+                propagator.notify_new_decision_level()
+            }
+            PendingExternalNotification::Backtrack(level) => {
+                propagator.notify_backtrack(level)
+            }
+        }
+        self.external_callback_depth -= 1;
         if self.external_propagator.is_none() {
-            self.external_propagator = propagator;
+            self.external_propagator = Some(propagator);
+        }
+    }
+
+    /// Deliver all notifications queued while a callback was active.
+    /// Only runs when no callback is active; notifications generated
+    /// by the delivery itself are appended and handled in order.
+    fn process_pending_external_notifications(&mut self) {
+        while self.external_callback_depth == 0 {
+            if self.pending_external_notifications.is_empty() {
+                break;
+            }
+            let notification = self.pending_external_notifications.remove(0);
+            self.deliver_external_notification(notification);
+        }
+    }
+
+    pub(crate) fn notify_external_assignment(&mut self, lits: &[i32]) {
+        if self.external_callback_depth > 0 {
+            self.pending_external_notifications
+                .push(PendingExternalNotification::Assignment(lits.to_vec()));
+            return;
+        }
+        if let Some(mut propagator) = self.take_external_propagator() {
+            propagator.notify_assignment(lits);
+            self.put_external_propagator(Some(propagator));
+        }
+    }
+
+    fn notify_external_new_decision_level(&mut self) {
+        if self.external_callback_depth > 0 {
+            self.pending_external_notifications
+                .push(PendingExternalNotification::NewDecisionLevel);
+            return;
+        }
+        if let Some(mut propagator) = self.take_external_propagator() {
+            propagator.notify_new_decision_level();
+            self.put_external_propagator(Some(propagator));
+        }
+    }
+
+    fn notify_external_backtrack(&mut self, new_level: usize) {
+        if self.external_callback_depth > 0 {
+            self.pending_external_notifications
+                .push(PendingExternalNotification::Backtrack(new_level));
+            return;
+        }
+        if let Some(mut propagator) = self.take_external_propagator() {
+            propagator.notify_backtrack(new_level);
+            self.put_external_propagator(Some(propagator));
         }
     }
 
@@ -156,17 +261,11 @@ impl Internal {
         if start_new_level {
             if !assigned.is_empty() {
                 let batch = std::mem::take(assigned);
-                if let Some(mut propagator) = self.take_external_propagator() {
-                    propagator.notify_assignment(&batch);
-                    self.put_external_propagator(Some(propagator));
-                }
+                self.notify_external_assignment(&batch);
             }
             assigned.clear();
             self.notified_level += 1;
-            if let Some(mut propagator) = self.take_external_propagator() {
-                propagator.notify_new_decision_level();
-                self.put_external_propagator(Some(propagator));
-            }
+            self.notify_external_new_decision_level();
         }
         let mut j = start_level as usize;
         while j < end_level as usize && j < self.trail.len() {
@@ -185,10 +284,7 @@ impl Internal {
         }
         if !assigned.is_empty() {
             let batch = std::mem::take(assigned);
-            if let Some(mut propagator) = self.take_external_propagator() {
-                propagator.notify_assignment(&batch);
-                self.put_external_propagator(Some(propagator));
-            }
+            self.notify_external_assignment(&batch);
         }
         assigned.clear();
     }
@@ -947,10 +1043,7 @@ impl Internal {
             assigned.push(elit);
         }
         if !assigned.is_empty() {
-            if let Some(mut propagator) = self.take_external_propagator() {
-                propagator.notify_assignment(&assigned);
-                self.put_external_propagator(Some(propagator));
-            }
+            self.notify_external_assignment(&assigned);
         }
     }
 
@@ -967,10 +1060,7 @@ impl Internal {
         }
         self.notify_assignments();
         self.notified_level = self.level;
-        if let Some(mut propagator) = self.take_external_propagator() {
-            propagator.notify_new_decision_level();
-            self.put_external_propagator(Some(propagator));
-        }
+        self.notify_external_new_decision_level();
     }
 
     /// ('Internal::notify_backtrack' in legacy/src/extprop.cpp.)
@@ -979,10 +1069,10 @@ impl Internal {
             return;
         }
         assert!(self.notified_level as usize > new_level);
-        if let Some(mut propagator) = self.take_external_propagator() {
-            propagator.notify_backtrack(new_level);
-            self.put_external_propagator(Some(propagator));
-        }
+        // 'notified_level' is updated even if the notification is
+        // queued, exactly as the solver-side state would advance in
+        // C++ right after the (possibly re-entrant) callback returns.
+        self.notify_external_backtrack(new_level);
         self.notified_level = new_level as i32;
     }
 

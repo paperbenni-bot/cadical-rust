@@ -3026,12 +3026,10 @@ impl Solver {
         let unit = if fixed_tmp < 0 { -elit } else { elit };
         let assigned = [unit];
         let internal = self.internal_mut();
-        if let Some(mut propagator) = internal.external_propagator.take() {
-            propagator.notify_assignment(&assigned);
-            if internal.external_propagator.is_none() {
-                internal.external_propagator = Some(propagator);
-            }
-        }
+        // Goes through the callback plumbing so a notification
+        // triggered from inside an active callback is queued and
+        // delivered after it returns (as C++ does re-entrantly).
+        internal.notify_external_assignment(&assigned);
     }
 
     /// ('External::remove_observed_var' in legacy/src/external.cpp:
@@ -4583,6 +4581,20 @@ impl Drop for Solver {
                         .contains(c as *const std::ffi::c_void)
                 {
                     crate::clause::Clause::free_alloc(c);
+                }
+            }
+            // The lazily allocated fake binary clause used by
+            // 'try_to_subsume_clause' (see 'dummy_binary_clause' in
+            // 'subsume.rs') is a standalone heap allocation that is not
+            // part of 'internal.clauses', so free it here as well.
+            if !internal.dummy_binary.is_null() {
+                let dummy = internal.dummy_binary;
+                internal.dummy_binary = std::ptr::null_mut();
+                if !internal
+                    .arena
+                    .contains(dummy as *const std::ffi::c_void)
+                {
+                    crate::clause::Clause::free_alloc(dummy);
                 }
             }
             if !internal.vals.is_null() && internal.vsize > 0 {

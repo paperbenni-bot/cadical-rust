@@ -10071,6 +10071,103 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_mobical_propagator_nested_force_backtrack_trace() {
+        // Regression test for the external-propagator re-entrancy bug
+        // found by fuzzing (seed 200000): 'cb_check_found_model' forced
+        // a backtrack, and the nested 'notify_backtrack' was dropped
+        // because the propagator was taken out of the solver for the
+        // duration of the callback.  The mock's level then drifted and
+        // the next forced backtrack tripped the level assertion.  C++
+        // delivers the notification re-entrantly through its raw
+        // propagator pointer; the Rust port queues it and delivers it
+        // right after the callback returns.
+        let text = "\
+# seed: 200000
+# status: exited with error or assertion thrown (1 / SIGABRT)
+0 init
+1 set phase 0
+2 connect mock-propagator
+3 observe -1
+4 lemma 1
+5 lemma 0 1 7
+6 solve 0
+";
+        let mut mob = quiet_mobical();
+        let mut trace = parse_trace_str(text, &mut mob).unwrap();
+        assert_eq!(
+            trace.execute(&mut mob),
+            0,
+            "propagator trace failed: {:?}",
+            mob.failure_message
+        );
+        let solve = trace.calls.iter().find(|c| c.typ == CallType::Solve).unwrap();
+        assert_eq!(solve.res, 10, "expected SAT after the forced backtrack");
+    }
+
+    /// Propagator forcing a backtrack from inside
+    /// 'cb_check_found_model' and recording the nested
+    /// 'notify_backtrack' delivery.
+    struct NestedForcePropagator {
+        solver: *mut Solver,
+        forced: bool,
+        pending: bool,
+        backtracks: Rc<RefCell<Vec<usize>>>,
+    }
+
+    impl ExternalPropagator for NestedForcePropagator {
+        fn notify_assignment(&mut self, _lits: &[i32]) {}
+        fn notify_new_decision_level(&mut self) {}
+        fn notify_backtrack(&mut self, new_level: usize) {
+            if self.pending {
+                self.pending = false;
+                self.backtracks.borrow_mut().push(new_level);
+            }
+        }
+        fn cb_check_found_model(&mut self, _model: &[i32]) -> bool {
+            let level = unsafe { (*(*self.solver).internal).level };
+            if !self.forced && level > 0 {
+                self.forced = true;
+                self.pending = true;
+                unsafe { (*self.solver).force_backtrack(0) };
+            }
+            true
+        }
+        fn cb_has_external_clause(&mut self, is_forgettable: &mut bool) -> bool {
+            *is_forgettable = false;
+            false
+        }
+        fn cb_add_external_clause_lit(&mut self) -> i32 {
+            0
+        }
+    }
+
+    #[test]
+    fn test_nested_force_backtrack_notified_exactly_once() {
+        let backtracks = Rc::new(RefCell::new(Vec::new()));
+        let mut solver = Solver::new();
+        assert!(solver.configure("plain"));
+        let solver_ptr: *mut Solver = &mut solver;
+        solver.connect_external_propagator(Box::new(NestedForcePropagator {
+            solver: solver_ptr,
+            forced: false,
+            pending: false,
+            backtracks: backtracks.clone(),
+        }));
+        solver.add(1);
+        solver.add(2);
+        solver.add(0);
+        solver.add(-1);
+        solver.add(2);
+        solver.add(0);
+        assert_eq!(solver.solve(), 10);
+        assert_eq!(
+            &*backtracks.borrow(),
+            &[0usize],
+            "nested notify_backtrack must reach the propagator exactly once"
+        );
+    }
+
     fn temp_path(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("mobical-test-{}-{}", std::process::id(), tag))
     }

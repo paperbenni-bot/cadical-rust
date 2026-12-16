@@ -218,6 +218,16 @@ pub struct Internal {
     pub learner: Option<Box<dyn crate::solver::Learner>>,
     pub fixed_listener: Option<Box<dyn crate::solver::FixedAssignmentListener>>,
     pub external_propagator: Option<Box<dyn crate::solver::ExternalPropagator>>,
+    /// Nesting depth of an external propagator callback that is
+    /// currently being invoked (the box above is taken out then).
+    /// Nested notifications generated while this is non-zero are
+    /// queued in 'pending_external_notifications' and delivered
+    /// right after the callback returns (see 'external_propagate.rs').
+    pub external_callback_depth: usize,
+    /// Notifications the external propagator missed because it was
+    /// taken out for an enclosing callback (C++ delivers these
+    /// re-entrantly through its raw propagator pointer).
+    pub pending_external_notifications: Vec<crate::external_propagate::PendingExternalNotification>,
     pub forgettable_original: std::collections::HashMap<i64, Vec<i32>>,
     pub queue: Queue,
     pub links: Links,
@@ -1514,6 +1524,8 @@ impl Default for Internal {
             learner: None,
             fixed_listener: None,
             external_propagator: None,
+            external_callback_depth: 0,
+            pending_external_notifications: Vec::new(),
             forgettable_original: std::collections::HashMap::new(),
             queue: Queue::default(),
             links: Links::default(),
