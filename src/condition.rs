@@ -37,7 +37,7 @@
 //    from 'internal.hpp', plus the guarded externalize/witness-mark
 //    helpers as in 'cover.rs'.
 
-use crate::clause::Clause;
+use crate::clause::{Clause, ClauseRef};
 use crate::internal::{Internal, Mode};
 use std::cmp::Ordering;
 
@@ -66,8 +66,10 @@ pub struct LessConditioned;
 
 impl LessConditioned {
     pub fn call(&self, a: *mut Clause, b: *mut Clause) -> Ordering {
-        let a_conditioned = unsafe { (*a).conditioned() };
-        let b_conditioned = unsafe { (*b).conditioned() };
+        // SAFETY: both pointers are live clauses from the candidate list;
+        // only the 'conditioned' bit is read.
+        let a_conditioned = unsafe { ClauseRef::from_raw(a) }.conditioned();
+        let b_conditioned = unsafe { ClauseRef::from_raw(b) }.conditioned();
         if !a_conditioned && b_conditioned {
             Ordering::Less
         } else if a_conditioned && !b_conditioned {
@@ -183,7 +185,10 @@ impl Internal {
             }
         }
         self.stats.weakened += 1;
-        let (id, size) = unsafe { ((*c).id, (*c).size) };
+        // SAFETY: 'c' is a live clause owned by the solver; only its
+        // header and literals are read here.
+        let c = unsafe { ClauseRef::from_raw(c) };
+        let (id, size) = (c.id(), c.size());
         self.stats.weakened_lengths += size as i64;
         self.extension.push(0);
         let higher_bits = (id << 32) as u32 as i32;
@@ -191,8 +196,7 @@ impl Internal {
         self.extension.push(higher_bits);
         self.extension.push(lower_bits);
         self.extension.push(0);
-        let lits = unsafe { (*c).lits().to_vec() };
-        for &lit in lits.iter() {
+        for lit in c.lits_iter() {
             let elit = self.condition_externalize(lit);
             if elit == 0 {
                 continue;
@@ -410,10 +414,13 @@ impl Internal {
         // the negation of some of their literals to be conditional.
         let clauses_snapshot = self.clauses.clone();
         for &c in clauses_snapshot.iter() {
-            if unsafe { (*c).garbage() } {
+            // SAFETY: 'c' is a live clause owned by the solver; the
+            // accesses below only read its header and literals.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.garbage() {
                 continue; // Can already be ignored.
             }
-            if unsafe { (*c).redundant() } {
+            if c_ref.redundant() {
                 continue; // Ignore redundant clauses too.
             }
 
@@ -423,7 +430,7 @@ impl Internal {
             let mut minsize = size_max; // Number of occurrences of 'watch'.
             let mut satisfied = false; // Root level satisfied.
 
-            let lits = unsafe { (*c).lits().to_vec() };
+            let lits: Vec<i32> = c_ref.lits_iter().collect();
             for &lit in lits.iter() {
                 let tmp = self.val(lit);
                 if tmp != 0 && self.var(lit).level == 0 {
@@ -453,7 +460,7 @@ impl Internal {
             if positive > 0 {
                 crate::LOG!(c, "found {} positive literals in candidate", positive);
                 candidates.push(c);
-                if unsafe { (*c).conditioned() } {
+                if c_ref.conditioned() {
                     conditioned += 1;
                 } else {
                     unconditioned += 1;
@@ -569,7 +576,7 @@ impl Internal {
             );
         } else if conditioned > 0 && unconditioned == 0 {
             for &c in candidates.iter() {
-                assert!(unsafe { (*c).conditioned() });
+                assert!(unsafe { ClauseRef::from_raw(c) }.conditioned());
                 unsafe { (*c).set_conditioned(false); } // Reset 'conditioned' bit.
             }
             crate::PHASE!(
@@ -599,7 +606,9 @@ impl Internal {
                 break;
             }
 
-            if unsafe { (*c).reason() } {
+            // SAFETY: 'c' is a live candidate clause owned by the solver.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.reason() {
                 continue;
             }
 
@@ -625,8 +634,8 @@ impl Internal {
             }
             untried -= 1;
 
-            assert!(!unsafe { (*c).garbage() });
-            assert!(!unsafe { (*c).redundant() });
+            assert!(!c_ref.garbage());
+            assert!(!c_ref.redundant());
 
             crate::LOG!(c, "candidate");
             unsafe { (*c).set_conditioned(true); } // Next time later.
@@ -635,7 +644,7 @@ impl Internal {
             // trying to globally block the clause as soon it turns
             // into a conditional literal and we can not find another
             // one.
-            let c_lits = unsafe { (*c).lits().to_vec() };
+            let c_lits: Vec<i32> = c_ref.lits_iter().collect();
             let mut watched_autarky_literal: i32 = 0;
 
             // First mark all true literals in the candidate clause and
@@ -740,8 +749,9 @@ impl Internal {
                         let mut replacement: i32 = 0; // New watched literal in 'd'.
                         let mut negative: i32 = 0; // Negative autarky literals in 'd'.
 
-                        let d_lits = unsafe { (*d).lits().to_vec() };
-                        for &lit in d_lits.iter() {
+                        // SAFETY: 'd' is a live watched clause owned by
+                        // the solver; only its literals are read.
+                        for lit in unsafe { ClauseRef::from_raw(d) }.lits_iter() {
                             let tmp = self.val(lit);
                             if tmp > 0 {
                                 replacement = lit;
@@ -778,7 +788,9 @@ impl Internal {
 
                         crate::LOG!(d, "found {} negative autarky literals in", negative);
 
-                        for &lit in d_lits.iter() {
+                        // SAFETY: 'd' is a live watched clause owned by the
+                        // solver; only its literals are read.
+                        for lit in unsafe { ClauseRef::from_raw(d) }.lits_iter() {
                             if watched_autarky_literal == 0 {
                                 break;
                             }
@@ -1113,7 +1125,8 @@ mod tests {
         internal.clause_id += 1;
         let id = internal.clause_id;
         let c = Clause::new_alloc(id, false, 0, &literals);
-        let size = unsafe { (*c).size };
+        // SAFETY: 'c' was just allocated by 'new_alloc'.
+        let size = unsafe { ClauseRef::from_raw(c) }.size();
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
         internal.stats.clauses += 1;
@@ -1243,8 +1256,13 @@ mod tests {
         // The candidate clause was marked garbage and collected; the
         // seeding clause remains.
         assert_eq!(internal.clauses.len(), 1);
-        assert_eq!(unsafe { (*internal.clauses[0]).lits().to_vec() }, vec![-1, 2]);
-        assert!(!unsafe { (*internal.clauses[0]).garbage() });
+        assert_eq!(
+            unsafe { ClauseRef::from_raw(internal.clauses[0]) }
+                .lits_iter()
+                .collect::<Vec<_>>(),
+            vec![-1, 2]
+        );
+        assert!(!unsafe { ClauseRef::from_raw(internal.clauses[0]) }.garbage());
 
         // The original assignment and decision level are restored and
         // no marks are left behind.
@@ -1286,7 +1304,7 @@ mod tests {
         assert_eq!(internal.clauses.len(), 2);
         assert!(internal.clauses
             .iter()
-            .all(|&c| !unsafe { (*c).garbage() }));
+            .all(|&c| !unsafe { ClauseRef::from_raw(c) }.garbage()));
         assert_eq!(internal.trail, vec![1, -2]);
         assert_eq!(internal.level, 1);
         assert!(internal.val(1) > 0);

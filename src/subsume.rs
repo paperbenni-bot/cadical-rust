@@ -1,7 +1,7 @@
 // Ported from legacy/src/subsume.cpp
 
 use crate::bins::Bin;
-use crate::clause::Clause;
+use crate::clause::{Clause, ClauseRef};
 use crate::internal::Internal;
 use std::cmp::Ordering;
 
@@ -109,20 +109,25 @@ impl Internal {
         // Only use 'subsumed' for these following assertion checks.  Otherwise we
         // only require that 'subsumed' has all its literals marked.
         //
-        debug_assert!(!unsafe { (*subsumed).garbage() });
-        debug_assert!(!unsafe { (*subsuming).garbage() });
+        // SAFETY: both are live clauses owned by the solver; the accesses
+        // below only read their headers (the rotation of 'subsuming'
+        // literals stays a raw in-place write).
+        let subsumed_ref = unsafe { ClauseRef::from_raw(subsumed) };
+        let subsuming_ref = unsafe { ClauseRef::from_raw(subsuming) };
+        debug_assert!(!subsumed_ref.garbage());
+        debug_assert!(!subsuming_ref.garbage());
         debug_assert!(subsuming != subsumed);
-        debug_assert!(unsafe { (*subsuming).size } <= unsafe { (*subsumed).size });
+        debug_assert!(subsuming_ref.size() <= subsumed_ref.size());
 
         self.stats.subsume_checks += 1;
-        if unsafe { (*subsuming).size } == 2 {
+        if subsuming_ref.size() == 2 {
             self.stats.subsume_checks_binary += 1;
         }
 
         let mut flipped: i32 = 0;
         let mut prev: i32 = 0;
         let mut failed = false;
-        let size = unsafe { (*subsuming).size } as usize;
+        let size = subsuming_ref.size() as usize;
 
         // The literals of the subsuming clause are rotated while they are
         // checked (the last literal is moved to the front), which avoids
@@ -172,28 +177,32 @@ impl Internal {
 
     pub fn subsume_clause(&mut self, subsuming: *mut Clause, subsumed: *mut Clause) {
         self.stats.subsumed += 1;
-        assert!(unsafe { (*subsuming).size } <= unsafe { (*subsumed).size });
+        // SAFETY: both are live clauses owned by the solver; the accesses
+        // below only read their headers.
+        let subsuming_ref = unsafe { ClauseRef::from_raw(subsuming) };
+        let subsumed_ref = unsafe { ClauseRef::from_raw(subsumed) };
+        assert!(subsuming_ref.size() <= subsumed_ref.size());
         crate::LOG!(subsumed, "subsumed");
-        if unsafe { (*subsumed).redundant() } {
+        if subsumed_ref.redundant() {
             self.stats.subsumed_redundant += 1;
         } else {
             self.stats.subsumed_irredundant += 1;
         }
-        if unsafe { (*subsumed).redundant() } || !unsafe { (*subsuming).redundant() } {
+        if subsumed_ref.redundant() || !subsuming_ref.redundant() {
             self.mark_garbage(subsumed);
             return;
         }
         crate::LOG!("turning redundant subsuming clause into irredundant clause");
         unsafe { (*subsuming).set_redundant(false) };
         if self.proof != 0 {
-            let id = unsafe { (*subsuming).id };
+            let id = subsuming_ref.id();
             let proof = self.proof as *mut crate::proof::Proof;
             unsafe { (*proof).strengthen(id) };
         }
         self.mark_garbage(subsumed);
         self.stats.clauses_now_irr += 1;
         self.stats.clauses_irredundant += 1;
-        self.stats.irredundant_literals += unsafe { (*subsuming).size } as i64;
+        self.stats.irredundant_literals += subsuming_ref.size() as i64;
         assert!(self.stats.clauses_now_red > 0);
         self.stats.clauses_now_red -= 1;
         assert!(self.stats.clauses_redundant > 0);
@@ -206,19 +215,22 @@ impl Internal {
     // Candidate clause 'c' is strengthened by removing 'lit'.
 
     pub fn strengthen_clause(&mut self, c: *mut Clause, lit: i32) {
-        let id = unsafe { (*c).id };
+        // SAFETY: 'c' is a live clause owned by the solver; the accesses
+        // below only read its header (the literal removal is a raw write).
+        let c_ref = unsafe { ClauseRef::from_raw(c) };
+        let id = c_ref.id();
         if self.opts.check != 0 && self.is_external_forgettable(id) {
             self.mark_garbage_external_forgettable(id);
         }
         self.stats.strengthened += 1;
-        assert!(unsafe { (*c).size } > 2);
+        assert!(c_ref.size() > 2);
         crate::LOG!(c, "removing {} in", lit);
         if self.proof != 0 {
             crate::LOG!("strengthening clause with chain");
             let proof = self.proof as *mut crate::proof::Proof;
             unsafe { (*proof).strengthen_clause(c, lit, &self.lrat_chain) };
         }
-        if !unsafe { (*c).redundant() } {
+        if !c_ref.redundant() {
             self.mark_removed(lit);
         }
         unsafe {
@@ -230,11 +242,11 @@ impl Internal {
                 literals.copy_within(pos + 1..len, pos);
             }
         }
-        let new_size = unsafe { (*c).size } - 1;
+        let new_size = c_ref.size() - 1;
         let _ = self.shrink_clause(c, new_size);
         // bump_clause2 (c);
         crate::LOG!(c, "strengthened");
-        if unsafe { (*c).size } == 2 {
+        if c_ref.size() == 2 {
             self.new_binary_since_dedup = true;
         }
         // TODO: external->check_shrunken_clause (c);
@@ -249,21 +261,24 @@ impl Internal {
     // 'new_binary_since_dedup' setting below).
 
     pub fn strengthen_clause_and_remove_units(&mut self, c: *mut Clause, lit: i32) {
-        let id = unsafe { (*c).id };
+        // SAFETY: 'c' is a live clause owned by the solver; the accesses
+        // below only read its header and literals (the literal update is
+        // a raw write through the existing unsafe block).
+        let c_ref = unsafe { ClauseRef::from_raw(c) };
+        let id = c_ref.id();
         if self.opts.check != 0 && self.is_external_forgettable(id) {
             self.mark_garbage_external_forgettable(id);
         }
         self.stats.strengthened += 1;
-        assert!(unsafe { (*c).size } > 2);
+        assert!(c_ref.size() > 2);
         crate::LOG!(c, "removing {} and units in", lit);
-        // `old_lits` is a borrowed slice: the scan only reads it and
+        // `old_lits` is iterated in place: the scan only reads it and
         // `fixed()` does not mutate this clause; `kept` (assigned into
         // the clause below) and the proof `clause` copy are separate
         // Vecs built during the scan, so no owned snapshot is needed.
-        let old_lits = unsafe { (*c).lits() };
-        let mut clause: Vec<i32> = Vec::with_capacity(old_lits.len());
-        let mut kept: Vec<i32> = Vec::with_capacity(old_lits.len());
-        for &other in old_lits {
+        let mut clause: Vec<i32> = Vec::with_capacity(c_ref.size().max(0) as usize);
+        let mut kept: Vec<i32> = Vec::with_capacity(c_ref.size().max(0) as usize);
+        for other in c_ref.lits_iter() {
             clause.push(other);
             if other == lit {
                 continue;
@@ -286,11 +301,11 @@ impl Internal {
             let proof = self.proof as *mut crate::proof::Proof;
             unsafe { (*proof).otfs_strengthen_clause(c, &clause, &self.lrat_chain) };
         }
-        if !unsafe { (*c).redundant() } {
+        if !c_ref.redundant() {
             self.mark_removed(lit);
         }
         crate::LOG!(c, "strengthened");
-        if unsafe { (*c).size } == 2 {
+        if c_ref.size() == 2 {
             self.new_binary_since_dedup = true;
         }
         // TODO: external->check_shrunken_clause (c);
@@ -314,13 +329,13 @@ impl Internal {
         let mut d: *mut Clause = std::ptr::null_mut();
         let mut flipped: i32 = 0;
 
-        // Bounded slice snapshot: during the scan `subsume_check`
-        // rotates the *subsuming* clause (never `c`, asserted unequal
-        // there) and the binary path only rewrites the dummy clause;
-        // `c` itself is strengthened/subsumed after the loop.
-        let literals = unsafe { (*c).lits() };
+        // Bounded iteration during the scan: `subsume_check` rotates
+        // the *subsuming* clause (never `c`, asserted unequal there)
+        // and the binary path only rewrites the dummy clause; `c`
+        // itself is strengthened/subsumed after the loop.
+        let c_ref = unsafe { ClauseRef::from_raw(c) };
 
-        for &lit in literals {
+        for lit in c_ref.lits_iter() {
             // Only clauses which have a variable which has recently been added are
             // checked for being subsumed.  The idea is that all these newly added
             // clauses are candidates for subsuming the clause.  Then we also only
@@ -410,7 +425,9 @@ impl Internal {
                 let occs_ptr = self.occs(sign * lit).as_ptr();
                 for oi in 0..occs_len {
                     let e = unsafe { *occs_ptr.add(oi) };
-                    if unsafe { (*e).garbage() } {
+                    // SAFETY: 'e' is a live clause in an occurrence list;
+                    // only its header is read.
+                    if unsafe { ClauseRef::from_raw(e) }.garbage() {
                         continue; // defensive: not needed
                     }
                     flipped = self.subsume_check(e, c);
@@ -441,13 +458,16 @@ impl Internal {
             crate::LOG!(d, "strengthening");
             if self.lrat {
                 assert!(self.lrat_chain.is_empty());
-                let cid = unsafe { (*c).id };
-                let did = unsafe { (*d).id };
+                let cid = c_ref.id();
+                // SAFETY: 'd' is a live clause owned by the solver.
+                let did = unsafe { ClauseRef::from_raw(d) }.id();
                 self.lrat_chain.push(cid);
                 self.lrat_chain.push(did);
             }
-            let d_used = unsafe { (*d).used };
-            let c_used = unsafe { (*c).used };
+            // SAFETY: 'd' and 'c' are live clauses; only 'used' is read
+            // (the update of 'c.used' stays a raw write).
+            let d_used = unsafe { ClauseRef::from_raw(d) }.used();
+            let c_used = c_ref.used();
             if d_used > c_used {
                 unsafe { (*c).used = d_used };
             }
@@ -564,10 +584,13 @@ impl Internal {
             if self.terminated_asynchronously() {
                 break;
             }
-            if unsafe { (*c).garbage() } {
+            // SAFETY: 'c' is a live clause owned by the solver; the
+            // accesses below only read its header and literals.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.garbage() {
                 continue;
             }
-            if unsafe { (*c).size } > self.opts.subsumeclslim {
+            if c_ref.size() > self.opts.subsumeclslim {
                 continue;
             }
             if !self.likely_to_be_kept_clause(c) {
@@ -576,10 +599,8 @@ impl Internal {
 
             let mut fixed = false;
             let mut subsume = 0;
-            // Bounded slice snapshot, reused for the `noccs` pass
-            // below: both passes only read `val`/`flags`.
-            let literals = unsafe { (*c).lits() };
-            for &lit in literals {
+            // Both passes below only read `val`/`flags`.
+            for lit in c_ref.lits_iter() {
                 if self.val(lit) != 0 {
                     fixed = true;
                 } else if self.flags(lit).subsume {
@@ -605,14 +626,14 @@ impl Internal {
                 continue;
             }
 
-            if unsafe { (*c).subsume() } {
+            if c_ref.subsume() {
                 left_over_from_last_subsumption_round += 1;
             }
             schedule.push(ClauseSize {
-                size: unsafe { (*c).size } as usize,
+                size: c_ref.size() as usize,
                 clause: c,
             });
-            for &lit in literals {
+            for lit in c_ref.lits_iter() {
                 *self.noccs(lit) += 1;
             }
         }
@@ -624,7 +645,9 @@ impl Internal {
 
         if left_over_from_last_subsumption_round == 0 {
             for cs in schedule.iter() {
-                if unsafe { (*cs.clause).size } > 2 {
+                // SAFETY: the schedule holds live clauses; only the header
+                // is read (the write stays raw).
+                if unsafe { ClauseRef::from_raw(cs.clause) }.size() > 2 {
                     unsafe { (*cs.clause).set_subsume(true) };
                 }
             }
@@ -667,7 +690,10 @@ impl Internal {
             }
 
             let c = s.clause;
-            assert!(!unsafe { (*c).garbage() });
+            // SAFETY: 'c' is a live scheduled clause owned by the solver;
+            // the accesses below only read its header and literals.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            assert!(!c_ref.garbage());
 
             checked += 1;
 
@@ -679,7 +705,7 @@ impl Internal {
             // care. In the same (lazy) spirit we also ignore clauses with fixed
             // literals (false or true).
             //
-            if unsafe { (*c).size } > 2 && unsafe { (*c).subsume() } {
+            if c_ref.size() > 2 && c_ref.subsume() {
                 unsafe { (*c).set_subsume(false) };
                 let tmp = self.try_to_subsume_clause(c, &mut shrunken);
                 if tmp > 0 {
@@ -702,15 +728,12 @@ impl Internal {
             let mut minoccs: i64 = 0;
             let mut minsize: usize = 0;
             let mut subsume = true;
-            let binary = unsafe { (*c).size } == 2 && !unsafe { (*c).redundant() };
+            let binary = c_ref.size() == 2 && !c_ref.redundant();
 
-            // Bounded slice snapshot for the min-occ scan only: the
-            // clause's literals are sorted (in place, below) strictly
+            // The clause's literals are sorted (in place, below) strictly
             // after this loop, and the scan itself only reads
             // flags/`bins`/`occs` lengths and `noccs_of`.
-            let literals = unsafe { (*c).lits() };
-
-            for &lit in literals {
+            for lit in c_ref.lits_iter() {
                 if !self.flags(lit).subsume {
                     subsume = false;
                 }
@@ -791,9 +814,9 @@ impl Internal {
                     minoccs
                 );
 
-                let minlit_pos = unsafe { (*c).lits()[1] == minlit };
-                let other = unsafe { (*c).lits()[usize::from(!minlit_pos)] };
-                let id = unsafe { (*c).id };
+                let minlit_pos = c_ref.lit(1) == minlit;
+                let other = c_ref.lit(usize::from(!minlit_pos));
+                let id = c_ref.id();
                 self.bins(minlit).push(Bin { lit: other, id });
             }
         }
@@ -931,7 +954,8 @@ mod tests {
         internal.clause_id += 1;
         let id = internal.clause_id;
         let c = Clause::new_alloc(id, redundant, 0, &literals);
-        let size = unsafe { (*c).size };
+        // SAFETY: 'c' was just allocated by 'new_alloc'.
+        let size = unsafe { ClauseRef::from_raw(c) }.size();
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
         internal.stats.clauses += 1;
@@ -947,7 +971,8 @@ mod tests {
     }
 
     fn literals_of(c: *mut Clause) -> Vec<i32> {
-        unsafe { (*c).lits().to_vec() }
+        // SAFETY: 'c' is a live clause owned by the caller.
+        unsafe { ClauseRef::from_raw(c) }.lits_iter().collect()
     }
 
     #[test]
@@ -1005,8 +1030,8 @@ mod tests {
         let b = add_clause(&mut internal, false, vec![1, 2, 3]);
         internal.subsume_round();
         // The second clause is subsumed by the first one.
-        assert!(!unsafe { (*a).garbage() });
-        assert!(unsafe { (*b).garbage() });
+        assert!(!unsafe { ClauseRef::from_raw(a) }.garbage());
+        assert!(unsafe { ClauseRef::from_raw(b) }.garbage());
         assert_eq!(internal.stats.subsumed, 1);
         assert_eq!(internal.stats.subsumed_irredundant, 1);
         assert_eq!(internal.stats.subsume_rounds, 1);
@@ -1024,9 +1049,9 @@ mod tests {
         let b = add_clause(&mut internal, false, vec![1, 2, -3]);
         internal.subsume_round();
         // The second clause is strengthened by the first one.
-        assert!(!unsafe { (*a).garbage() });
-        assert!(!unsafe { (*b).garbage() });
-        assert_eq!(unsafe { (*b).size }, 2);
+        assert!(!unsafe { ClauseRef::from_raw(a) }.garbage());
+        assert!(!unsafe { ClauseRef::from_raw(b) }.garbage());
+        assert_eq!(unsafe { ClauseRef::from_raw(b) }.size(), 2);
         assert_eq!(literals_of(b), vec![1, 2]);
         assert_eq!(internal.stats.strengthened, 1);
         assert_eq!(internal.stats.subsumed, 0);
@@ -1075,7 +1100,7 @@ mod tests {
         // Only the two binary clauses survive the subsumption round.
         let garbage = [true, true, true, false, true, false, true];
         for (i, &c) in clauses.iter().enumerate() {
-            assert_eq!(unsafe { (*c).garbage() }, garbage[i]);
+            assert_eq!(unsafe { ClauseRef::from_raw(c) }.garbage(), garbage[i]);
         }
 
         for c in clauses {

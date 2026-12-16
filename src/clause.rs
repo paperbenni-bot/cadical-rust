@@ -448,6 +448,66 @@ impl ClauseRef {
     }
 
     #[inline(always)]
+    pub fn transred(self) -> bool {
+        self.header().transred()
+    }
+
+    #[inline(always)]
+    pub fn conditioned(self) -> bool {
+        self.header().conditioned()
+    }
+
+    #[inline(always)]
+    pub fn instantiated(self) -> bool {
+        self.header().instantiated()
+    }
+
+    #[inline(always)]
+    pub fn gate(self) -> bool {
+        self.header().gate()
+    }
+
+    #[inline(always)]
+    pub fn frozen(self) -> bool {
+        self.header().frozen()
+    }
+
+    #[inline(always)]
+    pub fn covered(self) -> bool {
+        self.header().covered()
+    }
+
+    #[inline(always)]
+    pub fn subsume(self) -> bool {
+        self.header().subsume()
+    }
+
+    #[inline(always)]
+    pub fn used(self) -> u32 {
+        self.header().used
+    }
+
+    #[inline(always)]
+    pub fn swept(self) -> bool {
+        self.header().swept()
+    }
+
+    #[inline(always)]
+    pub fn flags(self) -> u32 {
+        self.header().flags
+    }
+
+    #[inline(always)]
+    pub fn vivify(self) -> bool {
+        self.header().vivify()
+    }
+
+    #[inline(always)]
+    pub fn vivified(self) -> bool {
+        self.header().vivified()
+    }
+
+    #[inline(always)]
     pub fn hyper(self) -> bool {
         self.header().hyper()
     }

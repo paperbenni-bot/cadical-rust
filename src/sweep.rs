@@ -6,7 +6,7 @@
 // The 'citten' solver is compiled and linked into the final binary by
 // 'build.rs'.
 
-use crate::clause::Clause;
+use crate::clause::{Clause, ClauseRef};
 use crate::internal::Internal;
 use crate::kitten as kit;
 use crate::random::Random;
@@ -166,7 +166,7 @@ extern "C" fn save_core_clause(
         if !learned {
             pc.sweep_id = id;
             let c = (*sweeper).clauses[id as usize];
-            pc.cad_id = (*c).id;
+            pc.cad_id = ClauseRef::from_raw(c).id();
         }
 
         for i in 0..size {
@@ -211,10 +211,10 @@ extern "C" fn save_core_clause_with_lrat(
 
         if !learned {
             let c = (*sweeper).clauses[id as usize];
-            pc.sweep_id = id;
-            pc.cad_id = (*c).id;
-            for lit in (*c).lits().iter() {
-                pc.literals.push(*lit);
+            let c_ref = ClauseRef::from_raw(c);
+            pc.cad_id = c_ref.id();
+            for lit in c_ref.lits_iter() {
+                pc.literals.push(lit);
             }
         } else {
             for i in 0..size {
@@ -340,7 +340,9 @@ impl Internal {
         if !self.can_sweep_clause(c) {
             return;
         }
-        for &lit in unsafe { (*c).lits() } {
+        // SAFETY: 'c' is a live sweepable clause owned by the solver; only
+        // its literals are read.
+        for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter() {
             let n = self.noccs(lit);
             debug_assert!(*n != 0);
             *n -= 1;
@@ -350,15 +352,16 @@ impl Internal {
     /// Whether the given clause can be used in the sweeping environment
     /// ('can_sweep_clause' in 'legacy/src/sweep.cpp').
     pub fn can_sweep_clause(&mut self, c: *mut Clause) -> bool {
-        unsafe {
-            if (*c).garbage() {
-                return false;
-            }
-            if !(*c).redundant() {
-                return true;
-            }
-            (*c).size == 2
+        // SAFETY: 'c' is a live clause owned by the solver; only its
+        // header is read.
+        let c = unsafe { ClauseRef::from_raw(c) };
+        if c.garbage() {
+            return false;
         }
+        if !c.redundant() {
+            return true;
+        }
+        c.size() == 2
     }
 
     /// Set up the occurrence lists for the sweeping environment
@@ -377,9 +380,11 @@ impl Internal {
             if !self.can_sweep_clause(c) {
                 continue;
             }
-            let lits = unsafe { (*c).lits() };
+            // SAFETY: 'c' is a live sweepable clause owned by the solver;
+            // only its literals are read.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
             let mut satisfied = false;
-            for &lit in lits {
+            for lit in c_ref.lits_iter() {
                 let tmp = self.val(lit);
                 if tmp <= 0 {
                     continue;
@@ -392,7 +397,7 @@ impl Internal {
             if satisfied {
                 self.mark_garbage(c);
             } else {
-                for &lit in lits {
+                for lit in c_ref.lits_iter() {
                     *self.noccs(lit) += 1;
                 }
             }
@@ -406,16 +411,20 @@ impl Internal {
             if self.terminated_asynchronously() {
                 break;
             }
-            unsafe {
-                if !(*c).garbage() {
-                    for &lit in (*c).lits() {
-                        if self.active(lit) {
-                            self.occs(lit).push(c);
-                        }
+            // SAFETY: 'c' is a live clause owned by the solver; the
+            // accesses below only read its header and literals (the
+            // 'flushed' update and proof call stay raw writes).
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if !c_ref.garbage() {
+                for lit in c_ref.lits_iter() {
+                    if self.active(lit) {
+                        self.occs(lit).push(c);
                     }
-                } else if (*c).size == 2 {
-                    if !(*c).flushed() {
-                        if self.proof != 0 {
+                }
+            } else if c_ref.size() == 2 {
+                if !c_ref.flushed() {
+                    if self.proof != 0 {
+                        unsafe {
                             (*c).set_flushed(true);
                             let proof = self.proof as *mut crate::proof::Proof;
                             (*proof).delete_clause_ptr(c);
@@ -470,7 +479,9 @@ impl Internal {
                 }
                 let mut unit = 0i32;
                 let mut satisfied = 0i32;
-                for &other in unsafe { (*c).lits() } {
+                // SAFETY: 'c' is a live sweepable clause; only its
+                // literals are read.
+                for other in unsafe { ClauseRef::from_raw(c) }.lits_iter() {
                     let tmp = self.val(other);
                     if tmp < 0 {
                         continue;
@@ -513,7 +524,7 @@ impl Internal {
             for pi in 0..ps_len {
                 let c = self.occs(lit)[pi];
                 sweeper.current_ticks += 1;
-                if unsafe { (*c).garbage() } {
+                if unsafe { ClauseRef::from_raw(c) }.garbage() {
                     continue;
                 }
                 self.sweep_update_noccs(c);
@@ -737,7 +748,7 @@ impl Internal {
     /// Add the given clause to the sweeping environment ('sweep_clause' in
     /// 'legacy/src/sweep.cpp').
     pub fn sweep_clause(&mut self, sweeper: &mut Sweeper, depth: u32, c: *mut Clause) {
-        if unsafe { (*c).swept() } {
+        if unsafe { ClauseRef::from_raw(c) }.swept() {
             return;
         }
         assert!(self.can_sweep_clause(c));
@@ -745,7 +756,7 @@ impl Internal {
         // Slice scan: pushes go to `sweeper.clause` (a different Vec);
         // `sweep_update_noccs`/`mark_garbage` run only on the
         // early-return path, after the scan has broken out.
-        for &lit in unsafe { (*c).lits() } {
+        for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter() {
             let tmp = self.val(lit);
             if tmp > 0 {
                 self.sweep_update_noccs(c);
@@ -819,8 +830,10 @@ impl Internal {
                         } else {
                             id = cpc.cad_id;
                             let c = sweeper.clauses[cpc.sweep_id as usize];
-                            debug_assert_eq!(cpc.cad_id, unsafe { (*c).id });
-                            debug_assert!(!unsafe { (*c).garbage() });
+                            // SAFETY: 'c' is a live clause tracked by the sweeper.
+                            let c_ref = unsafe { ClauseRef::from_raw(c) };
+                            debug_assert_eq!(cpc.cad_id, c_ref.id());
+                            debug_assert!(!c_ref.garbage());
                             for li in 0..cpc.literals.len() {
                                 let lit = cpc.literals[li];
                                 if self.val(lit) >= 0 {
@@ -1360,7 +1373,10 @@ impl Internal {
         if !self.lrat {
             return;
         }
-        for &lit in unsafe { (*c).lits() } {
+        // SAFETY: 'c' is a live clause owned by the solver; only its
+        // literals and id are read.
+        let c_ref = unsafe { ClauseRef::from_raw(c) };
+        for lit in c_ref.lits_iter() {
             debug_assert!(self.val(lit) <= 0);
             if self.val(lit) < 0 {
                 let uid = self.unit_id(-lit);
@@ -1368,7 +1384,7 @@ impl Internal {
             }
         }
         self.lrat_chain.push(id);
-        let cid = unsafe { (*c).id };
+        let cid = c_ref.id();
         self.lrat_chain.push(cid);
     }
 
@@ -1422,7 +1438,11 @@ impl Internal {
             q += 1;
             sweeper.current_ticks += 1;
 
-            if unsafe { (*c).garbage() } {
+            // SAFETY: 'c' is a live clause in an occurrence list; the
+            // accesses below only read its header and literals (the
+            // in-place literal rewrites stay on the raw pointer).
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.garbage() {
                 continue;
             }
 
@@ -1430,11 +1450,10 @@ impl Internal {
 
             let mut satisfied = false;
             let mut repr_already_watched = false;
-            // Slice scan building `self.clause` (a different Vec);
-            // this clause's literals are rewritten only far below,
-            // after the scan (and the `sweep_substitute_lrat` scan)
-            // have finished.
-            for &other in unsafe { (*c).lits() } {
+            // The scan builds `self.clause` (a different Vec); this
+            // clause's literals are rewritten only far below, after the
+            // scan (and the `sweep_substitute_lrat` scan) have finished.
+            for other in c_ref.lits_iter() {
                 if other == lit {
                     self.clause.push(repr);
                     continue;
@@ -1490,9 +1509,9 @@ impl Internal {
                 break;
             }
 
-            debug_assert!(unsafe { (*c).size } >= 2);
+            debug_assert!(c_ref.size() >= 2);
 
-            if !unsafe { (*c).redundant() } {
+            if !c_ref.redundant() {
                 self.mark_removed_clause(c, 0);
             }
 
@@ -1524,7 +1543,7 @@ impl Internal {
                     lits[i] = new_lit;
                 }
             }
-            let flushed = unsafe { (*c).size } as usize - new_size;
+            let flushed = c_ref.size() as usize - new_size;
             if flushed > 0 {
                 self.shrink_clause(c, new_size as i32);
             } else if self.likely_to_be_kept_clause(c) {
@@ -1538,8 +1557,8 @@ impl Internal {
             // that shrank ('flushed') is counted under *all* its literals;
             // otherwise the representative is only counted if the clause
             // can still be swept.
-            if flushed > 0 && unsafe { (*c).size } == 2 && unsafe { (*c).redundant() } {
-                for &l in unsafe { (*c).lits() } {
+            if flushed > 0 && c_ref.size() == 2 && c_ref.redundant() {
+                for l in c_ref.lits_iter() {
                     *self.noccs(l) += 1;
                 }
             } else if !repr_already_watched && self.can_sweep_clause(c) {
@@ -2584,7 +2603,7 @@ mod tests {
         internal.clause_id += 1;
         let id = internal.clause_id;
         let c = Clause::new_alloc(id, redundant, 0, &literals);
-        let size = unsafe { (*c).size };
+        let size = unsafe { ClauseRef::from_raw(c) }.size();
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
         internal.stats.clauses += 1;

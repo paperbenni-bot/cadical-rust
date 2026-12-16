@@ -46,7 +46,7 @@
 //  * Upstream 'block.cpp' has no 'inblocking' predicate and no
 //    separate 'block_round': 'block' itself is one round.
 
-use crate::clause::Clause;
+use crate::clause::{Clause, ClauseRef};
 use crate::flags::Flags;
 use crate::heap::Heap;
 use crate::internal::{Internal, Mode};
@@ -260,12 +260,15 @@ impl Internal {
     pub fn is_blocked_clause(&mut self, c: *mut Clause, lit: i32) -> bool {
         crate::LOG!(c, "trying to block on {}", lit);
 
-        assert!(unsafe { (*c).size } >= self.opts.blockminclslim);
-        assert!(unsafe { (*c).size } <= self.opts.blockmaxclslim);
+        // SAFETY: 'c' is a live candidate clause owned by the solver; the
+        // accesses below only read its header.
+        let c_ref = unsafe { ClauseRef::from_raw(c) };
+        assert!(c_ref.size() >= self.opts.blockminclslim);
+        assert!(c_ref.size() <= self.opts.blockmaxclslim);
         assert!(self.active(lit));
         assert!(self.val(lit) == 0);
-        assert!(!unsafe { (*c).garbage() });
-        assert!(!unsafe { (*c).redundant() });
+        assert!(!c_ref.garbage());
+        assert!(!c_ref.redundant());
         assert!(self.level == 0);
 
         self.mark_clause_literals(c); // First mark all literals in 'c'.
@@ -288,9 +291,12 @@ impl Internal {
             // faster later.
             let d = self.otab[os_idx][i];
 
-            assert!(!unsafe { (*d).garbage() });
-            assert!(!unsafe { (*d).redundant() });
-            assert!(unsafe { (*d).size } <= self.opts.blockmaxclslim);
+            // SAFETY: 'd' is a live clause in an occurrence list; the
+            // accesses below only read its header and literals.
+            let d_ref = unsafe { ClauseRef::from_raw(d) };
+            assert!(!d_ref.garbage());
+            assert!(!d_ref.redundant());
+            assert!(d_ref.size() <= self.opts.blockmaxclslim);
 
             self.otab[os_idx][i] = prev_d; // Move previous non-tautological clause
             prev_d = d; // backwards but remember clause at this position.
@@ -299,7 +305,7 @@ impl Internal {
             self.stats.blocked_resolutions += 1;
 
             let mut prev_other: i32 = 0; // Previous non-tautological literal.
-            let end_of_d = unsafe { (*d).size } as usize;
+            let end_of_d = d_ref.size() as usize;
             let mut l = 0usize;
             let mut found = false;
 
@@ -307,7 +313,7 @@ impl Internal {
                 // Same move-to-front mechanism for literals within a
                 // clause: moves the first negatively marked literal to
                 // the front to find it faster in the future.
-                let other = unsafe { (*d).lits()[l] };
+                let other = d_ref.lit(l);
                 unsafe { (*d).lits_mut()[l] = prev_other };
                 prev_other = other;
                 l += 1;
@@ -331,7 +337,7 @@ impl Internal {
                 // the old order of literals in the clause.
                 while l > 0 {
                     l -= 1;
-                    let other = unsafe { (*d).lits()[l] };
+                    let other = d_ref.lit(l);
                     unsafe { (*d).lits_mut()[l] = prev_other };
                     prev_other = other;
                 }
@@ -365,31 +371,34 @@ impl Internal {
         // Set skip flags for all literals in too large clauses.
         let clauses = self.clauses.clone();
         for &c in clauses.iter() {
-            if unsafe { (*c).garbage() } {
+            // SAFETY: 'c' is a live clause owned by the solver; the
+            // accesses below only read its header and literals.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.garbage() {
                 continue;
             }
-            if unsafe { (*c).redundant() } {
+            if c_ref.redundant() {
                 continue;
             }
-            if unsafe { (*c).size } <= self.opts.blockmaxclslim {
+            if c_ref.size() <= self.opts.blockmaxclslim {
                 continue;
             }
-            let lits = unsafe { (*c).lits().to_vec() };
-            for lit in lits {
+            for lit in c_ref.lits_iter() {
                 self.block_mark_skip(-lit);
             }
         }
 
         // Connect all literal occurrences in irredundant clauses.
         for &c in clauses.iter() {
-            if unsafe { (*c).garbage() } {
+            // SAFETY: as above.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.garbage() {
                 continue;
             }
-            if unsafe { (*c).redundant() } {
+            if c_ref.redundant() {
                 continue;
             }
-            let lits = unsafe { (*c).lits().to_vec() };
-            for lit in lits {
+            for lit in c_ref.lits_iter() {
                 assert!(self.active(lit));
                 assert!(self.val(lit) == 0);
                 self.occs(lit).push(c);
@@ -476,10 +485,13 @@ impl Internal {
         crate::LOG!("found pure literal {}", lit);
         let mut pured: i64 = 0;
         for &c in pos.iter() {
-            if unsafe { (*c).garbage() } {
+            // SAFETY: 'c' is a live clause in an occurrence list; the
+            // accesses below only read its header.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.garbage() {
                 continue;
             }
-            assert!(!unsafe { (*c).redundant() });
+            assert!(!c_ref.redundant());
             crate::LOG!(c, "pure literal {} in", lit);
             blocker.reschedule.push(c);
             if self.proof != 0 {
@@ -521,7 +533,9 @@ impl Internal {
         let mut d: *mut Clause = std::ptr::null_mut();
         let nos_snapshot = self.otab[nos_idx].clone();
         for &c in nos_snapshot.iter() {
-            if unsafe { (*c).garbage() } {
+            // SAFETY: 'c' is a live clause in an occurrence list; the
+            // accesses below only read its header.
+            if unsafe { ClauseRef::from_raw(c) }.garbage() {
                 continue;
             }
             debug_assert!(d.is_null());
@@ -530,15 +544,17 @@ impl Internal {
         self.otab[nos_idx].resize(1, std::ptr::null_mut());
         self.otab[nos_idx][0] = d;
 
-        if !d.is_null() && unsafe { (*d).size } > self.opts.blockmaxclslim {
+        if !d.is_null() && unsafe { ClauseRef::from_raw(d) }.size() > self.opts.blockmaxclslim {
             crate::LOG!(d, "skipped common antecedent");
             return;
         }
 
         assert!(!d.is_null());
-        assert!(!unsafe { (*d).garbage() });
-        assert!(!unsafe { (*d).redundant() });
-        assert!(unsafe { (*d).size } <= self.opts.blockmaxclslim);
+        // SAFETY: 'd' is a live clause (checked non-null above).
+        let d_ref = unsafe { ClauseRef::from_raw(d) };
+        assert!(!d_ref.garbage());
+        assert!(!d_ref.redundant());
+        assert!(d_ref.size() <= self.opts.blockmaxclslim);
 
         crate::LOG!(d, "common {} antecedent", lit);
         self.mark_clause_literals(d);
@@ -557,15 +573,18 @@ impl Internal {
             self.otab[pos_idx][j] = c;
             j += 1;
 
-            if unsafe { (*c).garbage() } {
+            // SAFETY: 'c' is a live clause in an occurrence list; the
+            // accesses below only read its header and literals.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.garbage() {
                 j -= 1;
                 continue;
             }
-            if unsafe { (*c).size } > self.opts.blockmaxclslim {
+            if c_ref.size() > self.opts.blockmaxclslim {
                 skipped += 1;
                 continue;
             }
-            if unsafe { (*c).size } < self.opts.blockminclslim {
+            if c_ref.size() < self.opts.blockminclslim {
                 skipped += 1;
                 continue;
             }
@@ -575,11 +594,11 @@ impl Internal {
             // Same literal move-to-front strategy as in
             // 'is_blocked_clause'.
             let mut prev_other: i32 = 0; // Previous non-tautological literal.
-            let end_of_c = unsafe { (*c).size } as usize;
+            let end_of_c = c_ref.size() as usize;
             let mut l = 0usize;
             let mut found = false;
             while l != end_of_c {
-                let other = unsafe { (*c).lits()[l] };
+                let other = c_ref.lit(l);
                 unsafe { (*c).lits_mut()[l] = prev_other };
                 prev_other = other;
                 l += 1;
@@ -602,7 +621,7 @@ impl Internal {
                 // Restore old literal order in the clause.
                 while l > 0 {
                     l -= 1;
-                    let other = unsafe { (*c).lits()[l] };
+                    let other = c_ref.lit(l);
                     unsafe { (*c).lits_mut()[l] = prev_other };
                     prev_other = other;
                 }
@@ -669,20 +688,22 @@ impl Internal {
             let c = self.otab[pos_idx][i];
             self.otab[pos_idx][j] = c;
             j += 1;
-            if unsafe { (*c).garbage() } {
+            // SAFETY: 'c' is a live clause in an occurrence list; the
+            // accesses below only read its header and literals.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.garbage() {
                 j -= 1;
                 continue;
             }
-            assert!(!unsafe { (*c).redundant() });
-            if unsafe { (*c).size } > self.opts.blockmaxclslim {
+            assert!(!c_ref.redundant());
+            if c_ref.size() > self.opts.blockmaxclslim {
                 continue;
             }
-            if unsafe { (*c).size } < self.opts.blockminclslim {
+            if c_ref.size() < self.opts.blockminclslim {
                 continue;
             }
-            let lits = unsafe { (*c).lits().to_vec() };
             let mut candidate = false;
-            for other in lits {
+            for other in c_ref.lits_iter() {
                 if other == lit {
                     continue;
                 }
@@ -734,12 +755,14 @@ impl Internal {
 
         let nos = self.otab[nos_idx].clone();
         for &c in nos.iter() {
-            assert!(!unsafe { (*c).garbage() });
-            assert!(!unsafe { (*c).redundant() });
-            assert!(unsafe { (*c).size } <= self.opts.blockmaxclslim);
-            let lits = unsafe { (*c).lits().to_vec() };
+            // SAFETY: 'c' is a live clause in an occurrence list; the
+            // accesses below only read its header and literals.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            assert!(!c_ref.garbage());
+            assert!(!c_ref.redundant());
+            assert!(c_ref.size() <= self.opts.blockmaxclslim);
             let mut found = false;
-            for other in lits {
+            for other in c_ref.lits_iter() {
                 if other == -lit {
                     continue;
                 }
@@ -795,10 +818,13 @@ impl Internal {
             let c = self.otab[nos_idx][i];
             self.otab[nos_idx][j] = c;
             j += 1;
-            if unsafe { (*c).garbage() } {
+            // SAFETY: 'c' is a live clause in an occurrence list; the
+            // accesses below only read its header.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.garbage() {
                 j -= 1;
-            } else if unsafe { (*c).size } > max_size {
-                max_size = unsafe { (*c).size };
+            } else if c_ref.size() > max_size {
+                max_size = c_ref.size();
             }
         }
         if j == 0 {
@@ -862,8 +888,11 @@ impl Internal {
         // Go over all remaining candidates and try to block them on 'lit'.
         let cand_snapshot = blocker.candidates.clone();
         for &c in cand_snapshot.iter() {
-            assert!(!unsafe { (*c).garbage() });
-            assert!(!unsafe { (*c).redundant() });
+            // SAFETY: 'c' is a live candidate clause owned by the solver;
+            // the accesses below only read its header.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            assert!(!c_ref.garbage());
+            assert!(!c_ref.redundant());
             if !self.is_blocked_clause(c, lit) {
                 continue;
             }
@@ -900,10 +929,12 @@ impl Internal {
     // Reschedule literals in a clause (except 'lit') which was blocked.
 
     pub fn block_reschedule_clause(&mut self, blocker: &mut Blocker, lit: i32, c: *mut Clause) {
-        assert!(unsafe { (*c).garbage() });
+        // SAFETY: 'c' is a live (garbage) clause owned by the solver; only
+        // its header and literals are read.
+        let c_ref = unsafe { ClauseRef::from_raw(c) };
+        assert!(c_ref.garbage());
 
-        let lits = unsafe { (*c).lits().to_vec() };
-        for other in lits {
+        for other in c_ref.lits_iter() {
             let n = self.noccs(other);
             assert!(*n > 0);
             *n -= 1;
@@ -1149,7 +1180,8 @@ mod tests {
         internal.clause_id += 1;
         let id = internal.clause_id;
         let c = Clause::new_alloc(id, false, 0, &literals);
-        let size = unsafe { (*c).size };
+        // SAFETY: 'c' was just allocated by 'new_alloc'.
+        let size = unsafe { ClauseRef::from_raw(c) }.size();
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
         internal.stats.clauses += 1;
@@ -1167,7 +1199,8 @@ mod tests {
     }
 
     fn lits_of(c: *mut Clause) -> Vec<i32> {
-        unsafe { (*c).lits().to_vec() }
+        // SAFETY: 'c' is a live clause owned by the caller.
+        unsafe { ClauseRef::from_raw(c) }.lits_iter().collect()
     }
 
     #[test]
@@ -1249,8 +1282,8 @@ mod tests {
         assert_eq!(internal.noccs_of(-1), 0);
         let mut blocker = Blocker::new();
         internal.block_pure_literal(&mut blocker, 1);
-        assert!(unsafe { (*c1).garbage() });
-        assert!(unsafe { (*c2).garbage() });
+        assert!(unsafe { ClauseRef::from_raw(c1) }.garbage());
+        assert!(unsafe { ClauseRef::from_raw(c2) }.garbage());
         assert_eq!(blocker.reschedule.len(), 2);
         assert!(internal.flags(1).pure());
         assert!(!internal.active(1));
@@ -1278,8 +1311,8 @@ mod tests {
         *internal.noccs(-1) = 1;
         let mut blocker = Blocker::new();
         internal.block_literal_with_one_negative_occ(&mut blocker, 1);
-        assert!(unsafe { (*c).garbage() });
-        assert!(!unsafe { (*d).garbage() });
+        assert!(unsafe { ClauseRef::from_raw(c) }.garbage());
+        assert!(!unsafe { ClauseRef::from_raw(d) }.garbage());
         assert_eq!(internal.stats.blocked, 1);
         assert_eq!(blocker.reschedule, vec![c]);
         // Garbage and blocked clauses flushed from occs(1) (erased if empty).
@@ -1354,10 +1387,10 @@ mod tests {
 
         let mut blocker = Blocker::new();
         internal.block_literal_with_at_least_two_negative_occs(&mut blocker, 1);
-        assert!(unsafe { (*c1).garbage() });
-        assert!(unsafe { (*c2).garbage() });
-        assert!(!unsafe { (*d1).garbage() });
-        assert!(!unsafe { (*d2).garbage() });
+        assert!(unsafe { ClauseRef::from_raw(c1) }.garbage());
+        assert!(unsafe { ClauseRef::from_raw(c2) }.garbage());
+        assert!(!unsafe { ClauseRef::from_raw(d1) }.garbage());
+        assert!(!unsafe { ClauseRef::from_raw(d2) }.garbage());
         assert_eq!(internal.stats.blocked, 2);
         assert!(blocker.candidates.is_empty());
         assert_eq!(blocker.reschedule, vec![c1, c2]);
@@ -1390,8 +1423,8 @@ mod tests {
         // Pure blocking does not increment 'stats.blocked' in C++ either,
         // so 'block' returns false here despite removing both clauses.
         assert!(!result);
-        assert!(unsafe { (*c1).garbage() });
-        assert!(unsafe { (*c2).garbage() });
+        assert!(unsafe { ClauseRef::from_raw(c1) }.garbage());
+        assert!(unsafe { ClauseRef::from_raw(c2) }.garbage());
         assert!(internal.flags(1).pure());
         assert_eq!(internal.stats.blockings, 1);
         assert!(internal.stats.blocked_pure_literals >= 1);

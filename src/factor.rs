@@ -1,6 +1,6 @@
 // Ported from legacy/src/factor.cpp and legacy/src/factor.hpp
 
-use crate::clause::Clause;
+use crate::clause::{Clause, ClauseRef};
 use crate::flags::Flags;
 use crate::heap::Heap;
 use crate::internal::Internal;
@@ -287,7 +287,7 @@ impl Internal {
         }
         assert! (!self.watching ());
         assert! (self.occurring ());
-        for lit in unsafe { (*res).lits().to_vec() } {
+        for lit in unsafe { ClauseRef::from_raw(res) }.lits_iter().collect::<Vec<_>>() {
             self.occs (lit).push (res);
         }
         res
@@ -351,8 +351,10 @@ impl Internal {
             if self.terminated_asynchronously () {
                 return;
             }
-            let (garbage, redundant, size) =
-                unsafe { ((*c).garbage(), (*c).redundant(), (*c).size) };
+            // SAFETY: 'c' is a live clause owned by the solver; the
+            // accesses below only read its header and literals.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            let (garbage, redundant, size) = (c_ref.garbage(), c_ref.redundant(), c_ref.size());
             if garbage {
                 continue;
             }
@@ -363,8 +365,7 @@ impl Internal {
                 continue;
             }
             if size == 2 {
-                let (lit, other) =
-                    unsafe { ((*c).lits()[0], (*c).lits()[1]) };
+                let (lit, other) = (c_ref.lit(0), c_ref.lit(1));
                 bincount[self.vlit (lit)] += 1;
                 bincount[self.vlit (other)] += 1;
                 self.occs (lit).push (c);
@@ -372,7 +373,7 @@ impl Internal {
                 continue;
             }
             candidates.push (c);
-            for lit in unsafe { (*c).lits().to_vec() } {
+            for lit in c_ref.lits_iter() {
                 largecount[self.vlit (lit)] += 1;
             }
         }
@@ -405,7 +406,7 @@ impl Internal {
             let mut kept: Vec<*mut Clause> = Vec::with_capacity (candidates.len ());
             for &c in candidates.iter () {
                 self.stats.ticks_factor += 1;
-                let literals = unsafe { (*c).lits().to_vec() };
+                let literals = unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>();
                 let mut useless = false;
                 for &lit in literals.iter () {
                     let idx = self.vlit (lit);
@@ -431,7 +432,7 @@ impl Internal {
             if self.terminated_asynchronously () {
                 return;
             }
-            for lit in unsafe { (*c).lits().to_vec() } {
+            for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>() {
                 self.occs (lit).push (c);
             }
         }
@@ -553,7 +554,7 @@ impl Internal {
 
     pub fn clear_flauses(&mut self, flauses: &mut Vec<*mut Clause>) {
         for &c in flauses.iter () {
-            assert! (unsafe { (*c).swept() });
+            assert! (unsafe { ClauseRef::from_raw(c) }.swept());
             unsafe { (*c).set_swept(false) };
         }
         flauses.clear ();
@@ -603,10 +604,10 @@ impl Internal {
         let occs_first = self.occs (first_factor).clone ();
         for &c in occs_first.iter () {
             ticks += 1;
-            if unsafe { (*c).garbage() } {
+            if unsafe { ClauseRef::from_raw(c) }.garbage() {
                 continue;
             }
-            if unsafe { (*c).size } < 3 {
+            if unsafe { ClauseRef::from_raw(c) }.size() < 3 {
                 continue;
             }
             if ticks > limit {
@@ -615,8 +616,8 @@ impl Internal {
             if self.terminated_asynchronously () {
                 break;
             }
-            let c_literals = unsafe { (*c).lits().to_vec() };
-            let c_size = unsafe { (*c).size };
+            let c_literals = unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>();
+            let c_size = unsafe { ClauseRef::from_raw(c) }.size();
             for &lit in c_literals.iter () {
                 self.markfact (lit, NOUNTED);
             }
@@ -628,10 +629,10 @@ impl Internal {
             let occs_neg_first = self.occs (-first_factor).clone ();
             for &d in occs_neg_first.iter () {
                 ticks += 1;
-                if unsafe { (*d).garbage() } {
+                if unsafe { ClauseRef::from_raw(d) }.garbage() {
                     continue;
                 }
-                if unsafe { (*d).size } != c_size {
+                if unsafe { ClauseRef::from_raw(d) }.size() != c_size {
                     continue;
                 }
                 if ticks > limit {
@@ -639,7 +640,7 @@ impl Internal {
                 }
                 let mut matched = true;
                 let mut other = 0;
-                for lit in unsafe { (*d).lits().to_vec() } {
+                for lit in unsafe { ClauseRef::from_raw(d) }.lits_iter().collect::<Vec<_>>() {
                     // match with c.
                     if lit == -first_factor {
                         continue;
@@ -721,12 +722,12 @@ impl Internal {
                 }
                 let c = res_qlauses[2 * idx];
                 let d = res_qlauses[2 * idx + 1];
-                let d_literals = unsafe { (*d).lits().to_vec() };
+                let d_literals = unsafe { ClauseRef::from_raw(d) }.lits_iter().collect::<Vec<_>>();
                 for &lit in d_literals.iter () {
                     self.markfact (lit, NOUNTED);
                 }
                 let mut other = 0;
-                for lit in unsafe { (*c).lits().to_vec() } {
+                for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>() {
                     if lit == first_factor {
                         continue;
                     }
@@ -813,7 +814,7 @@ impl Internal {
             } else {
                 continue;
             };
-            if unsafe { (*c).swept() } || unsafe { (*d).swept() } {
+            if unsafe { ClauseRef::from_raw(c) }.swept() || unsafe { ClauseRef::from_raw(d) }.swept() {
                 crate::LOG!("factor decrement matches due to duplicate clause");
                 assert! (matches > 0);
                 matches -= 1;
@@ -836,7 +837,7 @@ impl Internal {
             (*res).third = best_third;
         }
         for &c in unsafe { (*res).qlauses.iter () } {
-            assert! (unsafe { (*c).swept() });
+            assert! (unsafe { ClauseRef::from_raw(c) }.swept());
             unsafe { (*c).set_swept(false) };
         }
         assert_eq! (unsafe { (*res).qlauses.len () }, 2 * matches);
@@ -929,12 +930,12 @@ impl Internal {
         let mut ticks =
             1 + self.cache_lines_of (last_clauses.len (), std::mem::size_of::<*mut Clause> ());
         for &c in last_clauses.iter () {
-            assert! (!unsafe { (*c).swept() });
+            assert! (!unsafe { ClauseRef::from_raw(c) }.swept());
             let mut min_lit = 0;
             let mut factors = 0;
             let mut min_size = 0;
             ticks += 1;
-            for other in unsafe { (*c).lits().to_vec() } {
+            for other in unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>() {
                 if self.getfact (other, FACTORS) {
                     factors += 1;
                     if factors > 1 {
@@ -953,7 +954,7 @@ impl Internal {
             assert! (factors > 0);
             if factors == 1 {
                 assert! (min_lit != 0);
-                let c_size = unsafe { (*c).size };
+                let c_size = unsafe { ClauseRef::from_raw(c) }.size();
                 assert! (factoring.nounted.is_empty ());
                 let occs_min_lit = self.occs (min_lit).clone ();
                 ticks += 1
@@ -963,14 +964,14 @@ impl Internal {
                         continue;
                     }
                     ticks += 1;
-                    if unsafe { (*d).swept() } {
+                    if unsafe { ClauseRef::from_raw(d) }.swept() {
                         continue;
                     }
-                    if unsafe { (*d).size } != c_size {
+                    if unsafe { ClauseRef::from_raw(d) }.size() != c_size {
                         continue;
                     }
                     let mut next = 0;
-                    for other in unsafe { (*d).lits().to_vec() } {
+                    for other in unsafe { ClauseRef::from_raw(d) }.lits_iter().collect::<Vec<_>>() {
                         if self.getfact (other, QUOTIENT) {
                             continue;
                         }
@@ -1008,7 +1009,7 @@ impl Internal {
                 self.clear_nounted (&mut nounted);
                 factoring.nounted = nounted;
             }
-            for other in unsafe { (*c).lits().to_vec() } {
+            for other in unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>() {
                 if self.getfact (other, QUOTIENT) {
                     self.unmarkfact (other, QUOTIENT);
                 }
@@ -1101,12 +1102,12 @@ impl Internal {
             1 + self.cache_lines_of (last_clauses.len (), std::mem::size_of::<*mut Clause> ());
         let mut i = 0;
         for &c in last_clauses.iter () {
-            assert! (!unsafe { (*c).swept() });
+            assert! (!unsafe { ClauseRef::from_raw(c) }.swept());
             let mut min_lit = 0;
             let mut factors = 0;
             let mut min_size = 0;
             ticks += 1;
-            for other in unsafe { (*c).lits().to_vec() } {
+            for other in unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>() {
                 if self.getfact (other, FACTORS) {
                     factors += 1;
                     if factors > 1 {
@@ -1125,7 +1126,7 @@ impl Internal {
             assert! (factors > 0);
             if factors == 1 {
                 assert! (min_lit != 0);
-                let c_size = unsafe { (*c).size };
+                let c_size = unsafe { ClauseRef::from_raw(c) }.size();
                 let occs_min_lit = self.occs (min_lit).clone ();
                 ticks += 1
                     + self.cache_lines_of (occs_min_lit.len (), std::mem::size_of::<*mut Clause> ());
@@ -1134,13 +1135,13 @@ impl Internal {
                         continue;
                     }
                     ticks += 1;
-                    if unsafe { (*d).swept() } {
+                    if unsafe { ClauseRef::from_raw(d) }.swept() {
                         continue;
                     }
-                    if unsafe { (*d).size } != c_size {
+                    if unsafe { ClauseRef::from_raw(d) }.size() != c_size {
                         continue;
                     }
-                    for other in unsafe { (*d).lits().to_vec() } {
+                    for other in unsafe { ClauseRef::from_raw(d) }.lits_iter().collect::<Vec<_>>() {
                         if self.getfact (other, QUOTIENT) {
                             continue;
                         }
@@ -1159,7 +1160,7 @@ impl Internal {
                     break;
                 }
             }
-            for other in unsafe { (*c).lits().to_vec() } {
+            for other in unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>() {
                 if self.getfact (other, QUOTIENT) {
                     self.unmarkfact (other, QUOTIENT);
                 }
@@ -1241,7 +1242,7 @@ impl Internal {
         let qclauses = unsafe { (*q).qlauses.clone () };
         let pclauses = unsafe { (*p).qlauses.clone () };
         for &c in qclauses.iter () {
-            for lit in unsafe { (*c).lits().to_vec() } {
+            for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>() {
                 if lit == factor {
                     continue;
                 }
@@ -1250,7 +1251,7 @@ impl Internal {
             if self.lrat {
                 for &d in pclauses.iter () {
                     let mut matched = true;
-                    for lit in unsafe { (*d).lits().to_vec() } {
+                    for lit in unsafe { ClauseRef::from_raw(d) }.lits_iter().collect::<Vec<_>>() {
                         if lit == not_factor {
                             continue;
                         }
@@ -1260,11 +1261,11 @@ impl Internal {
                         }
                     }
                     if matched {
-                        self.lrat_chain.push (unsafe { (*d).id });
+                        self.lrat_chain.push (unsafe { ClauseRef::from_raw(d) }.id());
                         break;
                     }
                 }
-                self.lrat_chain.push (unsafe { (*c).id });
+                self.lrat_chain.push (unsafe { ClauseRef::from_raw(c) }.id());
                 assert_eq! (self.lrat_chain.len (), 2);
             }
             if self.clause.len () > 1 {
@@ -1393,7 +1394,7 @@ impl Internal {
         let qlauses = unsafe { (*q).qlauses.clone () };
         for (idx, &c) in qlauses.iter ().enumerate () {
             assert! (self.clause.is_empty ());
-            for other in unsafe { (*c).lits().to_vec() } {
+            for other in unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>() {
                 if other == factor {
                     continue;
                 }
@@ -1411,7 +1412,7 @@ impl Internal {
                         Some (&clause) => clause,
                         None => break,
                     };
-                    self.lrat_chain.push (unsafe { (*clause).id });
+                    self.lrat_chain.push (unsafe { ClauseRef::from_raw(clause) }.id());
                     if !quotient.prev.is_null () {
                         idxtoo = match quotient.matches.get (idx) {
                             Some (&matchidx) => matchidx,
@@ -1528,7 +1529,7 @@ impl Internal {
             self.clause_id += 1;
             let second_tmp_id = self.clause_id;
             if self.proof != 0 {
-                for lit in unsafe { (*c).lits().to_vec() } {
+                for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>() {
                     if lit == second || lit == -second {
                         continue;
                     }
@@ -1540,7 +1541,7 @@ impl Internal {
                     self.clause.push (-fresh);
                 }
                 if self.lrat {
-                    self.lrat_chain.push (unsafe { (*c).id });
+                    self.lrat_chain.push (unsafe { ClauseRef::from_raw(c) }.id());
                     self.lrat_chain.push (self.mini_chain[resolve * 2]);
                 }
                 let proof = self.proof as *mut crate::proof::Proof;
@@ -1556,7 +1557,7 @@ impl Internal {
                 }
                 self.lrat_chain.clear ();
                 self.clause.clear ();
-                for lit in unsafe { (*d).lits().to_vec() } {
+                for lit in unsafe { ClauseRef::from_raw(d) }.lits_iter().collect::<Vec<_>>() {
                     if lit == third || lit == -third {
                         continue;
                     }
@@ -1568,7 +1569,7 @@ impl Internal {
                     self.clause.push (-fresh);
                 }
                 if self.lrat {
-                    self.lrat_chain.push (unsafe { (*d).id });
+                    self.lrat_chain.push (unsafe { ClauseRef::from_raw(d) }.id());
                     self.lrat_chain.push (self.mini_chain[resolve * 2 + 1]);
                 }
                 let proof = self.proof as *mut crate::proof::Proof;
@@ -1586,7 +1587,7 @@ impl Internal {
                 self.clause.clear ();
             }
             // ite-clause could contain -second and -third.
-            for lit in unsafe { (*c).lits().to_vec() } {
+            for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>() {
                 if lit == factor {
                     continue;
                 } else if lit == -second {
@@ -1612,7 +1613,7 @@ impl Internal {
             self.clause.clear ();
             if self.proof != 0 {
                 // ite-clause could contain -second and -third.
-                for lit in unsafe { (*c).lits().to_vec() } {
+                for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>() {
                     if lit == second || lit == -second {
                         continue;
                     }
@@ -1630,7 +1631,7 @@ impl Internal {
                 }
                 self.clause.clear ();
                 // ite-clause could contain second and third.
-                for lit in unsafe { (*d).lits().to_vec() } {
+                for lit in unsafe { ClauseRef::from_raw(d) }.lits_iter().collect::<Vec<_>>() {
                     if lit == third || lit == -third {
                         continue;
                     }
@@ -1658,7 +1659,7 @@ impl Internal {
     // in legacy/src/factor.cpp).
 
     pub fn eagerly_remove_from_occurences(&mut self, c: *mut Clause) {
-        for lit in unsafe { (*c).lits().to_vec() } {
+        for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>() {
             let occ = self.occs (lit);
             crate::occs::remove_occs (occ, c);
         }
@@ -1675,8 +1676,8 @@ impl Internal {
         for &c in qclauses.iter () {
             self.eagerly_remove_from_occurences (c);
             self.mark_garbage (c);
-            self.stats.factor_removed_lits += unsafe { (*c).size } as i64;
-            if unsafe { (*c).redundant() } {
+            self.stats.factor_removed_lits += unsafe { ClauseRef::from_raw(c) }.size() as i64;
+            if unsafe { ClauseRef::from_raw(c) }.redundant() {
                 self.stats.factor_removed_red += 1;
             } else {
                 self.stats.factor_removed_irr += 1;
@@ -1696,7 +1697,7 @@ impl Internal {
         let qclauses = unsafe { (*q).qlauses.clone () };
         for &c in qclauses.iter () {
             crate::LOG!(c, "deleting unfactored");
-            for lit in unsafe { (*c).lits().to_vec() } {
+            for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>() {
                 if lit != factor {
                     self.update_factor_candidate (factoring, lit);
                 }

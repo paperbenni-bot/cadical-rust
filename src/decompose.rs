@@ -1,6 +1,6 @@
 // Ported from legacy/src/decompose.cpp and legacy/src/decompose.hpp
 
-use crate::clause::Clause;
+use crate::clause::{Clause, ClauseRef};
 use crate::internal::Internal;
 
 pub const TRAVERSED: u32 = u32::MAX;
@@ -152,9 +152,12 @@ impl Internal {
         if reason.is_null() {
             return;
         }
-        assert!(unsafe { (*reason).size } == 2);
-        self.mini_chain.push(unsafe { (*reason).id });
-        let (l0, l1) = unsafe { ((*reason).lits()[0], (*reason).lits()[1]) };
+        // SAFETY: 'reason' is a live reason clause owned by the solver;
+        // only its header and first two literals are read.
+        let reason = unsafe { ClauseRef::from_raw(reason) };
+        assert!(reason.size() == 2);
+        self.mini_chain.push(reason.id());
+        let (l0, l1) = (reason.lit(0), reason.lit(1));
         let mut other = l0;
         other = if other == from { -l1 } else { -other };
         if self.flags(other).seen {
@@ -178,8 +181,11 @@ impl Internal {
         let mut reason = unsafe { dfs_parent(dfs, self.vlit(from)) };
         while !reason.is_null() {
             result.push(reason);
-            assert!(unsafe { (*reason).size } == 2);
-            let (l0, l1) = unsafe { ((*reason).lits()[0], (*reason).lits()[1]) };
+            // SAFETY: 'reason' is a live reason clause owned by the
+            // solver; only its header and first two literals are read.
+            let reason_ref = unsafe { ClauseRef::from_raw(reason) };
+            assert!(reason_ref.size() == 2);
+            let (l0, l1) = (reason_ref.lit(0), reason_ref.lit(1));
             let mut other = l0;
             other = if other == from { -l1 } else { -other };
             if self.flags(other).seen {
@@ -258,12 +264,15 @@ impl Internal {
                     continue;
                 }
                 self.mark_decomposed(other);
-                let (l0, l1) = unsafe { ((*p).lits()[0], (*p).lits()[1]) };
+                // SAFETY: 'p' is a live binary chain clause owned by the
+                // solver; only its first two literals and id are read.
+                let p_ref = unsafe { ClauseRef::from_raw(p) };
+                let (l0, l1) = (p_ref.lit(0), p_ref.lit(1));
                 let mut implied = l0;
                 implied = if implied == other { -l1 } else { -implied };
-                crate::LOG!("ADDED {} -> {} ({})", implied, other, unsafe { (*p).id });
+                crate::LOG!("ADDED {} -> {} ({})", implied, other, p_ref.id());
                 other = implied;
-                self.mini_chain.push(unsafe { (*p).id });
+                self.mini_chain.push(p_ref.id());
                 if self.val(implied) <= 0 {
                     continue;
                 }
@@ -681,7 +690,7 @@ impl Internal {
                 self.watch_clause(c);
                 crate::LOG!(c, "new clause for frozen literal {}", idx);
                 unsafe { (*c).set_gate(true) };
-                id1 = unsafe { (*c).id };
+                id1 = unsafe { ClauseRef::from_raw(c) }.id();
                 assert_eq!(id1, self.clause_id);
                 frozen_binary_reasons.push(c);
             } else {
@@ -732,7 +741,7 @@ impl Internal {
                 let c = self.new_clause(false, 1);
                 self.watch_clause(c);
                 crate::LOG!(c, "new clause for frozen literal {}", idx);
-                id2 = unsafe { (*c).id };
+                id2 = unsafe { ClauseRef::from_raw(c) }.id();
                 assert_eq!(id2, self.clause_id);
                 unsafe { (*c).set_gate(true) };
                 frozen_binary_reasons.push(c);
@@ -772,13 +781,17 @@ impl Internal {
                 break;
             }
             let c = self.clauses[i];
-            if unsafe { (*c).garbage() } {
+            // SAFETY: 'c' is a live clause owned by the solver; the reads
+            // below only inspect its header and literals (all in-place
+            // header/literal writes stay on the raw pointer).
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.garbage() {
                 continue;
             }
-            let size = unsafe { (*c).size };
+            let size = c_ref.size();
             let mut j = 0;
             while j < size {
-                let lit = unsafe { (*c).lits()[j as usize] };
+                let lit = c_ref.lit(j as usize);
                 if decomp.reprs[self.vlit(lit)] != lit {
                     break;
                 }
@@ -804,7 +817,7 @@ impl Internal {
             // Gate clauses (in particular the frozen equivalence
             // clauses created above) are not rewritten; their
             // 'gate' flag is cleared again after this loop.
-            if unsafe { (*c).gate() } {
+            if c_ref.gate() {
                 continue;
             }
 
@@ -812,7 +825,7 @@ impl Internal {
                 if satisfied {
                     break;
                 }
-                let lit = unsafe { (*c).lits()[k as usize] };
+                let lit = c_ref.lit(k as usize);
                 let mut tmp = self.val(lit);
                 if tmp > 0 {
                     satisfied = true;
@@ -871,7 +884,7 @@ impl Internal {
                 }
             }
             if self.lrat {
-                self.lrat_chain.push(unsafe { (*c).id });
+                self.lrat_chain.push(c_ref.id());
             }
             self.clear_analyzed_literals();
             if satisfied {
@@ -888,8 +901,8 @@ impl Internal {
                 self.mark_garbage(c);
                 new_unit = true;
                 garbage += 1;
-            } else if unsafe { (*c).lits()[0] } != self.clause[0]
-                || unsafe { (*c).lits()[1] } != self.clause[1]
+            } else if c_ref.lit(0) != self.clause[0]
+                || c_ref.lit(1) != self.clause[1]
             {
                 crate::LOG!(c, "need new clause since at least one watched literal changed");
                 if self.clause.len() == 2 {
@@ -904,14 +917,14 @@ impl Internal {
                 garbage += 1;
             } else {
                 crate::LOG!(c, "simply shrinking clause since watches did not change");
-                assert!(unsafe { (*c).size } > 2);
-                if !unsafe { (*c).redundant() } {
+                assert!(c_ref.size() > 2);
+                if !c_ref.redundant() {
                     self.mark_removed_clause(c, 0);
                 }
                 if self.proof != 0 {
                     self.clause_id += 1;
                     let id = self.clause_id;
-                    let redundant = unsafe { (*c).redundant() };
+                    let redundant = c_ref.redundant();
                     let proof = self.proof as *mut crate::proof::Proof;
                     unsafe {
                         (*proof).add_derived_clause_literals(id, redundant, &self.clause, &self.lrat_chain);
@@ -924,7 +937,7 @@ impl Internal {
                     unsafe { (*c).lits_mut()[l] = self.clause[l] };
                     l += 1;
                 }
-                let flushed = unsafe { (*c).size } - l as i32;
+                let flushed = c_ref.size() - l as i32;
                 if flushed != 0 {
                     if l == 2 {
                         new_binary_clause = true;
@@ -937,11 +950,11 @@ impl Internal {
                 // we have shrunken c->size to l so even though there is an assertion
                 // for c->size > 2 at the beginning of this else block, the new size
                 // can be 2 now.
-                if unsafe { (*c).size } == 2 {
+                if c_ref.size() == 2 {
                     // cheaper to update only new binary clauses
                     assert!(new_binary_clause);
-                    let l0 = unsafe { (*c).lits()[0] };
-                    let l1 = unsafe { (*c).lits()[1] };
+                    let l0 = c_ref.lit(0);
+                    let l1 = c_ref.lit(1);
                     crate::watch::update_watch_size(self.watches(l0), l1, c);
                     crate::watch::update_watch_size(self.watches(l1), l0, c);
                 }
@@ -1112,7 +1125,8 @@ mod tests {
         internal.clause_id += 1;
         let id = internal.clause_id;
         let c = Clause::new_alloc(id, false, 0, &literals);
-        let size = unsafe { (*c).size };
+        // SAFETY: 'c' was just allocated by 'new_alloc'.
+        let size = unsafe { ClauseRef::from_raw(c) }.size();
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
         internal.stats.clauses += 1;
@@ -1185,11 +1199,13 @@ mod tests {
         // has been replaced by the equivalent clause '1 4'.
         let mut num_clauses = 0;
         for &c in internal.clauses.clone().iter() {
-            if unsafe { (*c).garbage() } {
+            // SAFETY: 'c' is a live clause owned by the test solver.
+            let c = unsafe { ClauseRef::from_raw(c) };
+            if c.garbage() {
                 continue;
             }
             num_clauses += 1;
-            let literals = unsafe { (*c).lits().to_vec() };
+            let literals: Vec<i32> = c.lits_iter().collect();
             assert_eq!(literals, vec![1, 4]);
         }
         assert_eq!(num_clauses, 1);
@@ -1227,13 +1243,15 @@ mod tests {
 
         let mut live: Vec<Vec<i32>> = Vec::new();
         for &c in internal.clauses.clone().iter() {
-            if unsafe { (*c).garbage() } {
+            // SAFETY: 'c' is a live clause owned by the test solver.
+            let c = unsafe { ClauseRef::from_raw(c) };
+            if c.garbage() {
                 continue;
             }
             // The 'gate' flags of the frozen equivalence clauses
             // must have been cleared again at the end of the round.
-            assert!(!unsafe { (*c).gate() });
-            let mut literals = unsafe { (*c).lits().to_vec() };
+            assert!(!c.gate());
+            let mut literals: Vec<i32> = c.lits_iter().collect();
             literals.sort_unstable();
             live.push(literals);
         }
@@ -1301,11 +1319,13 @@ mod tests {
             internal.decompose();
             println!("unsat {}", if internal.unsat { 1 } else { 0 });
             for &c in internal.clauses.clone().iter() {
-                if unsafe { (*c).garbage() } {
+                // SAFETY: 'c' is a live clause owned by the test solver.
+                let c = unsafe { ClauseRef::from_raw(c) };
+                if c.garbage() {
                     continue;
                 }
                 print!("c");
-                for lit in unsafe { (*c).lits().to_vec() } {
+                for lit in c.lits_iter() {
                     print!(" {}", lit);
                 }
                 println!();

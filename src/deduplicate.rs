@@ -1,6 +1,6 @@
 // Ported from legacy/src/deduplicate.cpp
 
-use crate::clause::Clause;
+use crate::clause::{Clause, ClauseRef};
 use crate::internal::Internal;
 
 /// Comparison used to order clauses for the duplicate detection below
@@ -19,13 +19,16 @@ use crate::internal::Internal;
 fn deduplicate_flush_smaller(a: *mut Clause, b: *mut Clause) -> std::cmp::Ordering {
     use std::cmp::Ordering;
 
-    let asize = unsafe { (*a).size } as usize;
-    let bsize = unsafe { (*b).size } as usize;
+    // SAFETY: 'a' and 'b' are live clauses from the clause vector; only
+    // their headers and literals are read.
+    let (a, b) = unsafe { (ClauseRef::from_raw(a), ClauseRef::from_raw(b)) };
+    let asize = a.size() as usize;
+    let bsize = b.size() as usize;
     let common = std::cmp::min(asize, bsize);
 
     for i in 0..common {
-        let al = unsafe { (*a).lits()[i] };
-        let bl = unsafe { (*b).lits()[i] };
+        let al = a.lit(i);
+        let bl = b.lit(i);
         if al != bl {
             return if al < bl { Ordering::Less } else { Ordering::Greater };
         }
@@ -41,7 +44,7 @@ fn deduplicate_flush_smaller(a: *mut Clause, b: *mut Clause) -> std::cmp::Orderi
         };
     }
 
-    let (aredundant, bredundant) = unsafe { ((*a).redundant(), (*b).redundant()) };
+    let (aredundant, bredundant) = (a.redundant(), b.redundant());
     if aredundant != bredundant {
         // Irredundant clauses come first.
         return if aredundant {
@@ -51,7 +54,7 @@ fn deduplicate_flush_smaller(a: *mut Clause, b: *mut Clause) -> std::cmp::Orderi
         };
     }
 
-    let (aid, bid) = unsafe { ((*a).id, (*b).id) };
+    let (aid, bid) = (a.id(), b.id());
     if aid != bid {
         return if aid < bid {
             Ordering::Less
@@ -151,7 +154,7 @@ impl Internal {
                     if tmp > 0 {
                         // Found duplicated binary clause.
 
-                        if unsafe { (*c).garbage() } {
+                        if unsafe { ClauseRef::from_raw(c) }.garbage() {
                             j -= 1;
                             continue;
                         }
@@ -162,7 +165,7 @@ impl Internal {
                         // irredundant), then we have to keep 'c' instead of
                         // 'd', thus we search for it and replace it.
 
-                        if !unsafe { (*c).redundant() } {
+                        if !unsafe { ClauseRef::from_raw(c) }.redundant() {
                             // Search for the previously seen identical binary
                             // clause in the already compacted part of the
                             // watch list.
@@ -172,7 +175,7 @@ impl Internal {
                                 let wk = ws[k];
                                 if wk.binary() && wk.blit == other {
                                     let d = wk.clause;
-                                    if !unsafe { (*d).garbage() } {
+                                    if !unsafe { ClauseRef::from_raw(d) }.garbage() {
                                         found = Some((k, d));
                                         break;
                                     }
@@ -208,14 +211,14 @@ impl Internal {
                         if self.lrat {
                             // Taken from fradical.
                             assert!(self.lrat_chain.is_empty());
-                            self.lrat_chain.push(unsafe { (*c).id });
+                            self.lrat_chain.push(unsafe { ClauseRef::from_raw(c) }.id());
                             // We've forgotten where the other binary clause
                             // is, so go find it again.
                             let mut k: usize = 0;
                             while k < j {
                                 let wk = ws[k];
                                 if wk.binary() && wk.blit == -other {
-                                    self.lrat_chain.push(unsafe { (*wk.clause).id });
+                                    self.lrat_chain.push(unsafe { ClauseRef::from_raw(wk.clause) }.id());
                                     break;
                                 }
                                 k += 1;
@@ -224,7 +227,7 @@ impl Internal {
                         j = 0; // Flush 'ws'.
                         units += 1;
                     } else {
-                        if unsafe { (*c).garbage() } {
+                        if unsafe { ClauseRef::from_raw(c) }.garbage() {
                             j -= 1;
                             continue;
                         }
@@ -301,7 +304,7 @@ impl Internal {
         let mut non_garbage: Vec<*mut Clause> = Vec::with_capacity(self.clauses.len());
         let mut garbage: Vec<*mut Clause> = Vec::with_capacity(self.clauses.len());
         for &c in self.clauses.iter() {
-            if unsafe { (*c).garbage() } {
+            if unsafe { ClauseRef::from_raw(c) }.garbage() {
                 garbage.push(c);
             } else {
                 non_garbage.push(c);
@@ -315,8 +318,10 @@ impl Internal {
         // Sort the literals of all non-garbage clauses.
         for i in 0..mid {
             let c = self.clauses[i];
-            let size = unsafe { (*c).size } as usize;
-            let len = unsafe { (*c).lits().len() };
+            // SAFETY: 'c' is a live non-garbage clause owned by the solver.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            let size = c_ref.size() as usize;
+            let len = c_ref.size().max(0) as usize;
             let k = std::cmp::min(size, len);
             unsafe { (*c).lits_mut()[..k].sort_unstable() };
         }
@@ -333,11 +338,11 @@ impl Internal {
             self.clauses[j] = c;
             j += 1;
 
-            let csize = unsafe { (*c).size };
+            let csize = unsafe { ClauseRef::from_raw(c) }.size();
             let psize = if prev.is_null() {
                 0
             } else {
-                unsafe { (*prev).size }
+                unsafe { ClauseRef::from_raw(prev) }.size()
             };
 
             if prev.is_null() || csize < psize {
@@ -345,12 +350,14 @@ impl Internal {
                 continue;
             }
 
+            // SAFETY: 'prev' is a live clause (checked non-null above).
+            let prev_ref = unsafe { ClauseRef::from_raw(prev) };
             // Check whether the literals of 'prev' are a prefix of the
             // literals of 'c', in which case 'prev' subsumes 'c'.
             let mut k: usize = 0;
             while k < psize as usize {
-                let pl = unsafe { (*prev).lits()[k] };
-                let cl = unsafe { (*c).lits()[k] };
+                let pl = prev_ref.lit(k);
+                let cl = unsafe { ClauseRef::from_raw(c) }.lit(k);
                 if pl != cl {
                     break;
                 }
@@ -360,15 +367,15 @@ impl Internal {
             if k == psize as usize {
                 crate::LOG!(c, "found subsumed");
                 crate::LOG!(prev, "subsuming");
-                debug_assert!(!unsafe { (*c).garbage() });
-                debug_assert!(!unsafe { (*prev).garbage() });
+                debug_assert!(!unsafe { ClauseRef::from_raw(c) }.garbage());
+                debug_assert!(!prev_ref.garbage());
                 // Defensive code that upstream does not manage to
                 // trigger with an assertion (identical clauses are
                 // redundant/irredundant in the same way), kept for
                 // faithfulness: an irredundant clause subsumed by a
                 // redundant identical clause makes the latter
                 // irredundant first ('make_irredundant' in C++).
-                if !unsafe { (*c).redundant() } && unsafe { (*prev).redundant() } {
+                if !unsafe { ClauseRef::from_raw(c) }.redundant() && prev_ref.redundant() {
                     self.make_irredundant(prev);
                 }
                 self.mark_garbage(c);
@@ -383,7 +390,7 @@ impl Internal {
         // Delete the remaining garbage clauses.
         for i in mid..n {
             let c = self.clauses[i];
-            debug_assert!(unsafe { (*c).garbage() });
+            debug_assert!(unsafe { ClauseRef::from_raw(c) }.garbage());
             self.delete_clause(c);
         }
 
@@ -442,7 +449,8 @@ mod tests {
         internal.clause_id += 1;
         let id = internal.clause_id;
         let c = Clause::new_alloc(id, redundant, 0, &literals);
-        let size = unsafe { (*c).size };
+        // SAFETY: 'c' was just allocated by 'new_alloc'.
+        let size = unsafe { ClauseRef::from_raw(c) }.size();
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
         internal.stats.clauses += 1;
@@ -468,7 +476,8 @@ mod tests {
         // Exactly one of the duplicated binary clauses is garbage and
         // the flag is consumed for the next round.
         assert_eq!(
-            (unsafe { (*a).garbage() } as i32) + (unsafe { (*b).garbage() } as i32),
+            (unsafe { ClauseRef::from_raw(a) }.garbage() as i32)
+                + (unsafe { ClauseRef::from_raw(b) }.garbage() as i32),
             1
         );
         assert_eq!(internal.stats.deduplicated, 1);
@@ -491,8 +500,8 @@ mod tests {
         // Upstream ('#ifndef NDEBUG' in 'deduplicate.cpp') returns
         // early without counting a deduplication round.
         assert_eq!(internal.stats.deduplications, 0);
-        assert!(!unsafe { (*a).garbage() });
-        assert!(!unsafe { (*b).garbage() });
+        assert!(!unsafe { ClauseRef::from_raw(a) }.garbage());
+        assert!(!unsafe { ClauseRef::from_raw(b) }.garbage());
         assert!(!internal.new_binary_since_dedup);
         unsafe {
             crate::clause::Clause::free_alloc(a);

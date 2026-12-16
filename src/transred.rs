@@ -1,6 +1,6 @@
 // Ported from legacy/src/transred.cpp
 
-use crate::clause::Clause;
+use crate::clause::ClauseRef;
 use crate::internal::Internal;
 
 impl Internal {
@@ -45,14 +45,16 @@ impl Internal {
         let mut i = 0usize;
         while i < n {
             let c = self.clauses[i];
-            let is_candidate = unsafe {
-                !(*c).garbage() && (*c).size == 2 && !((*c).redundant() && (*c).hyper())
-            };
+            // SAFETY: 'c' is a live clause owned by the solver; these
+            // accesses only read its header.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            let is_candidate =
+                !c_ref.garbage() && c_ref.size() == 2 && !(c_ref.redundant() && c_ref.hyper());
             if !is_candidate {
                 i += 1;
                 continue;
             }
-            let tr = unsafe { (*c).transred() };
+            let tr = c_ref.transred();
             if !tr {
                 break;
             }
@@ -95,26 +97,28 @@ impl Internal {
             i += 1;
 
             // candidate checks
-            unsafe {
-                if (*c).garbage() {
-                    continue;
-                }
-                if (*c).size != 2 {
-                    continue;
-                }
-                if (*c).redundant() && (*c).hyper() {
-                    continue;
-                }
-                if (*c).transred() {
-                    continue;
-                }
-                (*c).set_transred(true);
+            // SAFETY: 'c' is a live clause owned by the solver; the
+            // reads below only inspect its header and the single write
+            // updates the 'transred' bit.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.garbage() {
+                continue;
             }
+            if c_ref.size() != 2 {
+                continue;
+            }
+            if c_ref.redundant() && c_ref.hyper() {
+                continue;
+            }
+            if c_ref.transred() {
+                continue;
+            }
+            unsafe { (*c).set_transred(true) };
 
             crate::LOG!(c, "checking transitive reduction of");
 
-            let src0 = unsafe { -(*c).lits()[0] };
-            let dst0 = unsafe { (*c).lits()[1] };
+            let src0 = -c_ref.lit(0);
+            let dst0 = c_ref.lit(1);
             let mut src = src0;
             let mut dst = dst0;
             if self.val(src) != 0 || self.val(dst) != 0 {
@@ -131,7 +135,7 @@ impl Internal {
 
             crate::LOG!("searching path from {} to {}", src, dst);
 
-            let irredundant = !unsafe { (*c).redundant() };
+            let irredundant = !c_ref.redundant();
 
             work.clear();
             self.mark_lit(src);
@@ -172,10 +176,13 @@ impl Internal {
                     if d == c {
                         continue;
                     }
-                    if irredundant && unsafe { (*d).redundant() } {
+                    // SAFETY: 'd' is a live watched clause owned by the
+                    // solver; the accesses below only read its header.
+                    let d_ref = unsafe { ClauseRef::from_raw(d) };
+                    if irredundant && d_ref.redundant() {
                         continue;
                     }
-                    if unsafe { (*d).garbage() } {
+                    if d_ref.garbage() {
                         continue;
                     }
                     let other = w.blit;
@@ -188,7 +195,7 @@ impl Internal {
                         } else if tmpm < 0 {
                             if self.lrat {
                                 parents.push(lit);
-                                self.mini_chain.push(unsafe { (*d).id });
+                                self.mini_chain.push(d_ref.id());
                                 work.push(other);
                             }
                             crate::LOG!("found both {} and {} reachable", -other, other);
@@ -196,7 +203,7 @@ impl Internal {
                         } else {
                             if self.lrat {
                                 parents.push(lit);
-                                self.mini_chain.push(unsafe { (*d).id });
+                                self.mini_chain.push(d_ref.id());
                             }
                             self.mark_lit(other);
                             work.push(other);

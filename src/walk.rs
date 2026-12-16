@@ -84,7 +84,7 @@
 //    budget exactly as before this early exit was added.
 
 use crate::averages::Averages;
-use crate::clause::Clause;
+use crate::clause::{Clause, ClauseRef};
 use crate::flags::Flags;
 use crate::internal::{Internal, Mode, Vals};
 use crate::level::Level;
@@ -169,15 +169,18 @@ impl ClauseOrBinary {
     /// whose first (or, failing that, second) literal fits is stored as
     /// a `TaggedBinary`, everything else as a plain clause pointer.
     pub fn from_clause_internal(internal: &Internal, c: *mut Clause) -> Self {
-        if unsafe { (*c).size } == 2 {
+        // SAFETY: 'c' is a live clause owned by the solver; only its
+        // header and first two literals are read.
+        let c = unsafe { ClauseRef::from_raw(c) };
+        if c.size() == 2 {
             let limit: usize = 1usize << (internal.opts.walkbinarylimit as u32);
-            let (l0, l1) = unsafe { ((*c).lits()[0], (*c).lits()[1]) };
+            let (l0, l1) = (c.lit(0), c.lit(1));
             let lit1 = internal.vlit(l0);
             if lit1 < limit {
                 return ClauseOrBinary::Binary(TaggedBinary {
                     first_literal: lit1 as u32,
                     other: l1,
-                    d: c,
+                    d: c.as_ptr(),
                 });
             }
             let lit2 = internal.vlit(l1);
@@ -185,16 +188,18 @@ impl ClauseOrBinary {
                 return ClauseOrBinary::Binary(TaggedBinary {
                     first_literal: lit2 as u32,
                     other: l0,
-                    d: c,
+                    d: c.as_ptr(),
                 });
             }
         }
-        ClauseOrBinary::Clause(c)
+        ClauseOrBinary::Clause(c.as_ptr())
     }
 
     /// `ClauseOrBinary (Clause *)` in C++ (non-binary clauses only).
     pub fn from_clause(c: *mut Clause) -> Self {
-        assert!(unsafe { (*c).size } != 2);
+        // SAFETY: 'c' is a live clause owned by the solver; only its
+        // header is read.
+        assert!(unsafe { ClauseRef::from_raw(c) }.size() != 2);
         ClauseOrBinary::Clause(c)
     }
 
@@ -203,7 +208,9 @@ impl ClauseOrBinary {
     /// back to a plain clause pointer if neither literal fits.
     pub fn from_binary_parts(internal: &Internal, c: *mut Clause, lit: i32, other: i32) -> Self {
         assert!(lit != other);
-        assert!(unsafe { (*c).size } == 2);
+        // SAFETY: 'c' is a live clause owned by the solver; only its
+        // header is read.
+        assert!(unsafe { ClauseRef::from_raw(c) }.size() == 2);
         let limit: usize = 1usize << (internal.opts.walkbinarylimit as u32);
         let lit1 = internal.vlit(lit);
         if lit1 < limit {
@@ -560,7 +567,11 @@ impl Internal {
             let c = w.clause;
             local_ticks += 1;
 
-            assert!(lit == unsafe { *(*c).lits().as_ptr() });
+            // SAFETY: 'c' is a live watched clause; only its header and
+            // first literal are read (the literal permutation below stays
+            // on the raw pointer).
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            assert!(lit == c_ref.lit(0));
 
             // Now try to find a second satisfied literal starting at 'literals[1]'
             // shifting all the traversed literals to right by one position in order
@@ -568,7 +579,7 @@ impl Internal {
             // to front strategy improves the chances to find the second satisfying
             // literal earlier in subsequent break-count computations.
             let lits = unsafe { (*c).lits_mut().as_mut_ptr() };
-            let size = unsafe { (*c).size } as usize;
+            let size = c_ref.size() as usize;
             let mut i = 1usize;
             let mut prev = 0i32;
             while i != size {
@@ -767,7 +778,7 @@ impl Internal {
                 let literals = unsafe { (*d).lits_mut().as_mut_ptr() };
                 let mut prev = 0i32;
                 // Find 'lit' in 'd'.
-                let size = unsafe { (*d).size };
+                let size = unsafe { ClauseRef::from_raw(d) }.size();
                 let mut k = 0i32;
                 while k < size {
                     let other = unsafe { *literals.add(k as usize) };
@@ -854,13 +865,13 @@ impl Internal {
                     return false;
                 }
                 // now the expansive part
-                assert!(unsafe { (*d).size } != 2);
+                assert!(unsafe { ClauseRef::from_raw(d) }.size() != 2);
                 ticks += 1;
                 let literals = unsafe { (*d).lits_mut().as_mut_ptr() };
                 let mut replacement = 0i32;
                 let mut prev = neg_lit;
-                assert!(unsafe { (*d).size } == w.size);
-                let size = unsafe { (*d).size };
+                assert!(unsafe { ClauseRef::from_raw(d) }.size() == w.size);
+                let size = unsafe { ClauseRef::from_raw(d) }.size();
                 assert!(unsafe { *literals } == neg_lit);
 
                 let mut k = 1i32;
@@ -1046,13 +1057,17 @@ impl Internal {
             let clauses_len = self.clauses.len();
             for ci in 0..clauses_len {
                 let c = self.clauses[ci];
-                if unsafe { (*c).garbage() } {
+                // SAFETY: 'c' is a live clause owned by the solver; the
+                // header reads below only inspect it (the literal
+                // permutation stays on the raw pointer).
+                let c_ref = unsafe { ClauseRef::from_raw(c) };
+                if c_ref.garbage() {
                     continue;
                 }
-                if unsafe { (*c).redundant() } {
-                    let redundant = unsafe { (*c).redundant() };
-                    let csize = unsafe { (*c).size };
-                    let hyper = unsafe { (*c).hyper() };
+                if c_ref.redundant() {
+                    let redundant = c_ref.redundant();
+                    let csize = c_ref.size();
+                    let hyper = c_ref.hyper();
                     if self.opts.walkredundant == 1 && csize == 2 && !hyper {
                         crate::LOG!(c, "importing binary clause");
                     } else if self.opts.walkredundant == 0 {
@@ -1068,9 +1083,9 @@ impl Internal {
                 let mut satisfied = 0i32; // clause satisfied?
 
                 let lits_ptr = unsafe { (*c).lits_mut().as_mut_ptr() };
-                size_sum += unsafe { (*c).size } as f64;
+                size_sum += c_ref.size() as f64;
                 n += 1;
-                let csize = unsafe { (*c).size };
+                let csize = c_ref.size();
 
                 // Move to front satisfied literals and determine whether there
                 // is at least one (non-assumed) literal that can be flipped.
@@ -1114,7 +1129,7 @@ impl Internal {
                 } else {
                     assert!(satisfiable); // at least one non-assumed variable ...
                     crate::LOG!(c, "broken");
-                    assert!(unsafe { (*c).size } == csize);
+                    assert!(c_ref.size() == csize);
                     if csize == 2 {
                         walker
                             .broken
@@ -1336,9 +1351,12 @@ pub struct DDFWCounter {
 impl DDFWCounter {
     fn initialize_binary(&mut self, d: *mut Clause) {
         assert!(!d.is_null());
-        if unsafe { (*d).size } == 2 {
+        // SAFETY: 'd' is a live clause; only its header and first two
+        // literals are read.
+        let d_ref = unsafe { ClauseRef::from_raw(d) };
+        if d_ref.size() == 2 {
             self.binary = true;
-            let (l0, l1) = unsafe { ((*d).lits()[0], (*d).lits()[1]) };
+            let (l0, l1) = (d_ref.lit(0), d_ref.lit(1));
             self.binary_clause = DDFWCompactBinary {
                 lit: l0,
                 other: l1,
@@ -1514,8 +1532,9 @@ impl WalkerDDFW {
     pub fn connect_clause_all(&mut self, internal: &Internal, clause: *mut Clause, pos: PositionType) {
         assert!((pos as usize) < self.weight_clause_info.len());
         assert!(self.clause_info_ref(pos).binary || self.clause_info_ref(pos).clause == clause);
-        // Slice scan: `connect_clause` pushes only to `woccs` lists.
-        for &lit in unsafe { (*clause).lits() } {
+        // The clause is only scanned: `connect_clause` pushes to `woccs`
+        // lists.
+        for lit in unsafe { ClauseRef::from_raw(clause) }.lits_iter() {
             self.connect_clause(internal, lit, clause, pos);
         }
     }
@@ -1674,7 +1693,7 @@ impl WalkerDDFW {
             }
         } else {
             self.ticks += 1;
-            for &l in unsafe { (*counter.clause).lits() } {
+            for l in unsafe { ClauseRef::from_raw(counter.clause) }.lits_iter() {
                 let idx = internal.vidx(l);
                 self.remove_uvar(internal, idx);
                 *self.critical_unsat_weight_mut(internal, l) -= counter.weight;
@@ -1773,7 +1792,7 @@ impl WalkerDDFW {
                 }
             } else {
                 self.ticks += 1;
-                for &l in unsafe { (*counter.clause).lits() } {
+                for l in unsafe { ClauseRef::from_raw(counter.clause) }.lits_iter() {
                     self.add_uvar(internal, l);
                     *self.critical_unsat_weight_mut(internal, l) += weight;
                 }
@@ -1822,7 +1841,10 @@ impl WalkerDDFW {
             &binary_lits
         } else {
             self.ticks += 1;
-            unsafe { (*c.clause).lits() }
+            // SAFETY: 'c.clause' is a live clause; the slice is only
+            // read during the scan below.
+            let c_ref = unsafe { ClauseRef::from_raw(c.clause) };
+            unsafe { std::slice::from_raw_parts(c_ref.lits_ptr(), c_ref.size().max(0) as usize) }
         };
         // Bounded snapshot of the clause counters: this scan only
         // reads them (and bumps `ticks`, a separate field), so the
@@ -1997,7 +2019,10 @@ impl WalkerDDFW {
             &binary_lits
         } else {
             self.ticks += 1;
-            unsafe { (*w.clause).lits() }
+            // SAFETY: 'w.clause' is a live clause; the slice is only read
+            // during the scan below.
+            let w_ref = unsafe { ClauseRef::from_raw(w.clause) };
+            unsafe { std::slice::from_raw_parts(w_ref.lits_ptr(), w_ref.size().max(0) as usize) }
         };
         for &lit in lits {
             *self.critical_unsat_weight_mut(internal, lit) += weight_difference;
@@ -2039,7 +2064,7 @@ impl WalkerDDFW {
                 let mut count = 0u32;
                 let mut xor_lit = 0u32;
                 let mut satisfied = false;
-                for &lit in unsafe { (*c.always_clause).lits() } {
+                for lit in unsafe { ClauseRef::from_raw(c.always_clause) }.lits_iter() {
                     if internal.val(lit) > 0 {
                         count += 1;
                         xor_lit ^= internal.vidx(lit) as u32;
@@ -2059,7 +2084,7 @@ impl WalkerDDFW {
                     sat_weights[internal.vidx(xor_lit as i32) as usize] += c.weight;
                 }
                 if count == 0 {
-                    for &lit in unsafe { (*c.always_clause).lits() } {
+                    for lit in unsafe { ClauseRef::from_raw(c.always_clause) }.lits_iter() {
                         unsat_weights[internal.vidx(lit) as usize] += c.weight;
                     }
                 }
@@ -2099,7 +2124,7 @@ impl WalkerDDFW {
                 assert!(!t.c.is_null());
                 assert!((t.counter_pos as usize) < self.weight_clause_info.len());
                 assert!(self.clause_info_ref(t.counter_pos).always_clause == t.c);
-                for &lit in unsafe { (*t.c).lits() } {
+                for lit in unsafe { ClauseRef::from_raw(t.c) }.lits_iter() {
                     assert!(internal.val(lit) < 0);
                     count[internal.vidx(lit) as usize] += 1;
                 }
@@ -2134,7 +2159,7 @@ impl WalkerDDFW {
                 assert!(!t.c.is_null());
                 assert!((t.counter_pos as usize) < self.weight_clause_info.len());
                 assert!(self.clause_info_ref(t.counter_pos).always_clause == t.c);
-                for &lit in unsafe { (*t.c).lits() } {
+                for lit in unsafe { ClauseRef::from_raw(t.c) }.lits_iter() {
                     assert!(internal.val(lit) < 0);
                 }
             }
@@ -2243,10 +2268,14 @@ impl WalkerDDFW {
         let clauses_len = internal.clauses.len();
         for ci in 0..clauses_len {
             let c = internal.clauses[ci];
-            if unsafe { (*c).garbage() } {
+            // SAFETY: 'c' is a live clause owned by the solver; the
+            // header reads below only inspect it (the literal swaps stay
+            // on the raw pointer).
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.garbage() {
                 continue;
             }
-            if unsafe { (*c).redundant() } {
+            if c_ref.redundant() {
                 if internal.opts.walkredundant == 0 {
                     continue;
                 }
@@ -2265,7 +2294,7 @@ impl WalkerDDFW {
             // `break` below, exactly as the former assign-back (which
             // also preceded that check) did.
             let lits_ptr = unsafe { (*c).lits_mut().as_mut_ptr() };
-            let size = unsafe { (*c).size };
+            let size = c_ref.size();
             let mut critical = 0u32;
 
             // Move to front satisfied literals and determine whether there
@@ -2311,7 +2340,7 @@ impl WalkerDDFW {
                 self.clause_info(pos).pos = self.broken.len() as PositionType;
                 self.broken.push(DDFWTagged::new(c, pos));
                 self.ticks += 1;
-                for &lit in unsafe { (*c).lits() } {
+                for lit in c_ref.lits_iter() {
                     *self.critical_unsat_weight_mut(internal, lit) += cw.weight;
                     self.add_uvar(internal, lit);
                 }
@@ -2504,14 +2533,17 @@ fn walk_snapshot_build(src: &Internal) -> Option<WalkSnapshot> {
             return None;
         }
         known_ptrs.insert(c as usize);
+        // SAFETY: 'c' is a live clause owned by the solver; the header
+        // fields are copied out and the literals snapshotted.
+        let c_ref = unsafe { ClauseRef::from_raw(c) };
         clauses.push(WalkClauseSnapshot {
             old_ptr: c as usize,
-            id: unsafe { (*c).id },
-            used: unsafe { (*c).used },
-            flags: unsafe { (*c).flags },
-            glue: unsafe { (*c).glue },
-            pos: unsafe { (*c).pos },
-            lits: unsafe { (*c).lits().to_vec() },
+            id: c_ref.id(),
+            used: c_ref.used(),
+            flags: c_ref.flags(),
+            glue: c_ref.glue(),
+            pos: c_ref.pos(),
+            lits: c_ref.lits_iter().collect(),
         });
     }
     let decision_reason_ptr = src.decision_reason as usize;
@@ -2803,10 +2835,13 @@ fn walk_free_worker(mut boxed: Box<Internal>) {
 fn walk_count_unsatisfied_saved(internal: &Internal, saved: &[i8]) -> usize {
     let mut count = 0usize;
     for &c in &internal.clauses {
-        if unsafe { (*c).garbage() } {
+        // SAFETY: 'c' is a live clause owned by the solver; the accesses
+        // below only read its header and literals.
+        let c_ref = unsafe { ClauseRef::from_raw(c) };
+        if c_ref.garbage() {
             continue;
         }
-        if unsafe { (*c).redundant() } {
+        if c_ref.redundant() {
             if internal.opts.walkredundant == 0 {
                 continue;
             }
@@ -2815,7 +2850,7 @@ fn walk_count_unsatisfied_saved(internal: &Internal, saved: &[i8]) -> usize {
             }
         }
         let mut satisfied = false;
-        for &lit in unsafe { (*c).lits() } {
+        for lit in c_ref.lits_iter() {
             let idx = lit.unsigned_abs() as usize;
             if idx < saved.len() {
                 let v = saved[idx];
@@ -3445,7 +3480,7 @@ impl Internal {
 mod tests {
     use super::*;
     use crate::internal::Vals;
-    use crate::clause::Clause;
+    use crate::clause::{Clause, ClauseRef};
     use crate::var::Var;
 
     fn test_internal(max_var: i32) -> Internal {
@@ -3623,7 +3658,8 @@ mod tests {
         internal.clause_id += 1;
         let id = internal.clause_id;
         let c = Clause::new_alloc(id, false, 0, &literals);
-        let size = unsafe { (*c).size };
+        // SAFETY: 'c' was just allocated by 'new_alloc'.
+        let size = unsafe { ClauseRef::from_raw(c) }.size();
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
         internal.stats.clauses += 1;
@@ -3644,7 +3680,7 @@ mod tests {
     fn saved_assignment_satisfies_all(internal: &Internal) -> bool {
         for &c in internal.clauses.iter() {
             let mut satisfied = false;
-            for lit in unsafe { (*c).lits().to_vec() } {
+            for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter() {
                 let var_val = internal.phases.saved[lit.unsigned_abs() as usize];
                 if (lit > 0 && var_val > 0) || (lit < 0 && var_val < 0) {
                     satisfied = true;

@@ -1,6 +1,6 @@
 // Ported from legacy/src/instantiate.cpp and legacy/src/instantiate.hpp
 
-use crate::clause::Clause;
+use crate::clause::{Clause, ClauseRef};
 use crate::internal::Internal;
 
 // This provides an implementation of variable instantiation, a technique
@@ -92,18 +92,22 @@ impl Internal {
                 let negoccs = self.occs(-lit).len();
                 let os = self.occs(lit).clone();
                 for &c in os.iter() {
-                    if unsafe { (*c).garbage() } {
+                    // SAFETY: 'c' is a live clause in an occurrence list;
+                    // the accesses below only read its header and
+                    // literals.
+                    let c_ref = unsafe { ClauseRef::from_raw(c) };
+                    if c_ref.garbage() {
                         continue;
                     }
-                    if self.opts.instantiateonce != 0 && unsafe { (*c).instantiated() } {
+                    if self.opts.instantiateonce != 0 && c_ref.instantiated() {
                         continue;
                     }
-                    if unsafe { (*c).size } < self.opts.instantiateclslim {
+                    if c_ref.size() < self.opts.instantiateclslim {
                         continue;
                     }
                     let mut satisfied = false;
                     let mut unassigned = 0;
-                    for &other in unsafe { (*c).lits().iter() } {
+                    for other in c_ref.lits_iter() {
                         let tmp = self.val(other);
                         if tmp > 0 {
                             satisfied = true;
@@ -124,7 +128,7 @@ impl Internal {
                         lit,
                         negoccs
                     );
-                    instantiator.candidate(lit, c, unsafe { (*c).size }, negoccs);
+                    instantiator.candidate(lit, c, c_ref.size(), negoccs);
                 }
             }
         }
@@ -205,6 +209,11 @@ impl Internal {
                     // (its size never changes during propagation).
                     //
                     let lits: *mut i32 = unsafe { (*clause).lits_mut().as_mut_ptr() };
+                    // SAFETY: 'clause' is a live watched clause owned by
+                    // the solver; the reads below only inspect its header,
+                    // and 'set_pos' writes just the header field (no
+                    // '&mut Clause' is held across them).
+                    let clause_ref = unsafe { ClauseRef::from_raw(clause) };
 
                     // Simplify code by forcing 'lit' to be the second literal
                     // in the clause.
@@ -229,8 +238,8 @@ impl Internal {
                         // another one starting at the first non-watched
                         // literal until the saved position.
 
-                        let size = unsafe { (*clause).size } as usize;
-                        let middle = unsafe { (*clause).pos } as usize;
+                        let size = clause_ref.size() as usize;
+                        let middle = clause_ref.pos() as usize;
                         let mut k = middle;
 
                         // Find replacement watch 'r' at position 'k' with
@@ -263,7 +272,7 @@ impl Internal {
                             }
                         }
 
-                        unsafe { (*clause).pos = k as i32 }; // always save position
+                        clause_ref.set_pos(k as i32); // always save position
 
                         debug_assert!(2 <= k);
                         debug_assert!(k <= size);
@@ -339,10 +348,13 @@ impl Internal {
     // Remove the watches of a clause ('unwatch_clause' in C++).
 
     fn unwatch_clause(&mut self, c: *mut Clause) {
-        let l0 = unsafe { (*c).lits()[0] };
-        let l1 = unsafe { (*c).lits()[1] };
-        crate::watch::remove_watch(self.watches(l0), c);
-        crate::watch::remove_watch(self.watches(l1), c);
+        // SAFETY: 'c' is a live clause owned by the solver; only its first
+        // two literals are read.
+        let c = unsafe { ClauseRef::from_raw(c) };
+        let l0 = c.lit(0);
+        let l1 = c.lit(1);
+        crate::watch::remove_watch(self.watches(l0), c.as_ptr());
+        crate::watch::remove_watch(self.watches(l1), c.as_ptr());
     }
 
     /*------------------------------------------------------------------------*/
@@ -351,7 +363,12 @@ impl Internal {
 
     pub fn instantiate_candidate(&mut self, lit: i32, c: *mut Clause) -> bool {
         self.stats.instantiate_tried += 1;
-        if unsafe { (*c).garbage() } {
+        // SAFETY: 'c' is a live candidate clause owned by the solver; the
+        // header reads below and the literal snapshot stay valid across
+        // the in-place modifications of this function (the allocation is
+        // never freed here).
+        let c_ref = unsafe { ClauseRef::from_raw(c) };
+        if c_ref.garbage() {
             return false;
         }
         assert!(self.level == 0);
@@ -359,7 +376,7 @@ impl Internal {
         let mut satisfied = false;
         let mut inactive = false;
         let mut unassigned = 0;
-        let literals = unsafe { (*c).lits().to_vec() };
+        let literals: Vec<i32> = c_ref.lits_iter().collect();
         for &other in literals.iter() {
             if other == lit {
                 found = true;
@@ -394,7 +411,7 @@ impl Internal {
         assert!(self.active(lit));
         assert!(self.inst_chain.is_empty());
         crate::LOG!(c, "trying to instantiate {} in", lit);
-        assert!(!unsafe { (*c).garbage() });
+        assert!(!c_ref.garbage());
         unsafe { (*c).set_instantiated(true) };
         assert!(self.lrat_chain.is_empty());
         self.level += 1;
@@ -418,8 +435,11 @@ impl Internal {
             // analyze conflict for lrat
             assert!(!self.inst_chain.is_empty());
             let reason = self.inst_chain.pop().unwrap();
-            self.lrat_chain.push(unsafe { (*reason).id });
-            for &other in unsafe { (*reason).lits().iter() } {
+            // SAFETY: 'reason' is a live reason clause owned by the solver;
+            // only its id and literals are read.
+            let reason_ref = unsafe { ClauseRef::from_raw(reason) };
+            self.lrat_chain.push(reason_ref.id());
+            for other in reason_ref.lits_iter() {
                 assert!(!self.flags(other).seen);
                 self.flags_mut(other).seen = true;
                 self.analyzed.push(other);
@@ -437,8 +457,11 @@ impl Internal {
             if !ok && !self.inst_chain.is_empty() && self.lrat {
                 if self.flags(other).seen {
                     let reason = *self.inst_chain.last().unwrap();
-                    self.lrat_chain.push(unsafe { (*reason).id });
-                    for &o in unsafe { (*reason).lits().iter() } {
+                    // SAFETY: 'reason' is a live reason clause owned by the
+                    // solver; only its id and literals are read.
+                    let reason_ref = unsafe { ClauseRef::from_raw(reason) };
+                    self.lrat_chain.push(reason_ref.id());
+                    for o in reason_ref.lits_iter() {
                         if self.flags(o).seen {
                             continue;
                         }
@@ -454,7 +477,7 @@ impl Internal {
         // post processing step for lrat
         if !ok && self.lrat {
             if self.flags(lit).seen {
-                self.lrat_chain.push(unsafe { (*c).id });
+                self.lrat_chain.push(c_ref.id());
             }
             for &other in literals.iter() {
                 self.flags_mut(other).seen = false;
@@ -486,7 +509,7 @@ impl Internal {
         self.strengthen_clause(c, lit);
         self.watch_clause(c);
         self.lrat_chain.clear();
-        assert!(unsafe { (*c).size } > 1);
+        assert!(c_ref.size() > 1);
         crate::LOG!("instantiation succeeded");
         self.stats.instantiated += 1;
         true
@@ -600,7 +623,8 @@ mod tests {
         internal.clause_id += 1;
         let id = internal.clause_id;
         let c = Clause::new_alloc(id, redundant, 0, &literals);
-        let size = unsafe { (*c).size };
+        // SAFETY: 'c' was just allocated by 'new_alloc'.
+        let size = unsafe { ClauseRef::from_raw(c) }.size();
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
         internal.stats.clauses += 1;
@@ -616,7 +640,8 @@ mod tests {
     }
 
     fn literals_of(c: *mut Clause) -> Vec<i32> {
-        unsafe { (*c).lits().to_vec() }
+        // SAFETY: 'c' is a live clause owned by the caller.
+        unsafe { ClauseRef::from_raw(c) }.lits_iter().collect()
     }
 
     /// Connect the occurrence lists and the one-sided occurrence counters
@@ -632,10 +657,12 @@ mod tests {
         internal.init_noccs();
         let clauses = internal.clauses.clone();
         for c in clauses {
-            if unsafe { (*c).garbage() } {
+            // SAFETY: 'c' is a live clause owned by the solver.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.garbage() {
                 continue;
             }
-            for &lit in unsafe { (*c).lits().iter() } {
+            for lit in c_ref.lits_iter() {
                 internal.occs(lit).push(c);
                 *internal.noccs(lit) += 1;
             }
@@ -719,12 +746,12 @@ mod tests {
         assert!(internal.instantiate_candidate(1, c));
 
         // The literal '1' has been removed from the clause.
-        assert_eq!(unsafe { (*c).size }, 3);
+        assert_eq!(unsafe { ClauseRef::from_raw(c) }.size(), 3);
         assert_eq!(literals_of(c), vec![2, 3, 4]);
         assert_eq!(internal.stats.instantiate_tried, 1);
         assert_eq!(internal.stats.instantiated, 1);
         assert_eq!(internal.stats.strengthened, 1);
-        assert!(unsafe { (*c).instantiated() });
+        assert!(unsafe { ClauseRef::from_raw(c) }.instantiated());
 
         // The trail and the assignments have been restored.
         assert!(internal.trail.is_empty());
@@ -745,7 +772,7 @@ mod tests {
         assert!(!internal.instantiate_candidate(1, c));
 
         // The clause is unchanged.
-        assert_eq!(unsafe { (*c).size }, 3);
+        assert_eq!(unsafe { ClauseRef::from_raw(c) }.size(), 3);
         assert_eq!(literals_of(c), vec![1, 2, 3]);
         assert_eq!(internal.stats.instantiate_tried, 1);
         assert_eq!(internal.stats.instantiated, 0);
@@ -767,7 +794,7 @@ mod tests {
 
         internal.instantiate(&mut instantiator);
 
-        assert_eq!(unsafe { (*c).size }, 3);
+        assert_eq!(unsafe { ClauseRef::from_raw(c) }.size(), 3);
         assert_eq!(literals_of(c), vec![2, 3, 4]);
         assert_eq!(internal.stats.instantiate_tried, 1);
         assert_eq!(internal.stats.instantiated, 1);

@@ -44,6 +44,7 @@
 //    code only breaks the inner loop and then asserts '!unsat' on the
 //    next depth iteration).
 
+use crate::clause::ClauseRef;
 use crate::internal::{Internal, Mode};
 use std::cmp::Ordering;
 
@@ -131,11 +132,13 @@ impl Internal {
             .collect();
         let clauses = self.clauses.clone();
         for &c in clauses.iter() {
-            if unsafe { (*c).redundant() } {
+            // SAFETY: 'c' is a live clause owned by the solver; the
+            // accesses below only read its header and literals.
+            let c = unsafe { ClauseRef::from_raw(c) };
+            if c.redundant() {
                 continue;
             }
-            let literals = unsafe { (*c).lits().to_vec() };
-            for &lit in literals.iter() {
+            for lit in c.lits_iter() {
                 assert!(lit != 0);
                 if self.active(lit) {
                     loccs[lit.unsigned_abs() as usize].inc();
@@ -175,11 +178,13 @@ impl Internal {
         self.init_noccs();
         let clauses = self.clauses.clone();
         for &c in clauses.iter() {
-            if unsafe { (*c).redundant() } {
+            // SAFETY: 'c' is a live clause owned by the solver; the
+            // accesses below only read its header and literals.
+            let c = unsafe { ClauseRef::from_raw(c) };
+            if c.redundant() {
                 continue;
             }
-            let literals = unsafe { (*c).lits().to_vec() };
-            for &lit in literals.iter() {
+            for lit in c.lits_iter() {
                 if self.active(lit) {
                     *self.noccs(lit) += 1;
                 }
@@ -749,7 +754,7 @@ pub fn non_tautological_cube(mut cube: Vec<i32>) -> bool {
 mod tests {
     use super::*;
     use crate::internal::Vals;
-    use crate::clause::Clause;
+    use crate::clause::{Clause, ClauseRef};
     use crate::flags::Flags;
     use crate::var::Var;
 
@@ -784,7 +789,8 @@ mod tests {
         internal.clause_id += 1;
         let id = internal.clause_id;
         let c = Clause::new_alloc(id, redundant, 0, &literals);
-        let size = unsafe { (*c).size };
+        // SAFETY: 'c' was just allocated by 'new_alloc'.
+        let size = unsafe { ClauseRef::from_raw(c) }.size();
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
         internal.stats.clauses += 1;

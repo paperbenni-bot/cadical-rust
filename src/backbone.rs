@@ -22,7 +22,7 @@
 //  * 'SET_EFFORT_LIMIT (totalticks, backbone, false)' is inlined as
 //    'backbone_effort_limit'; with threshold 'false' it never delays.
 
-use crate::clause::Clause;
+use crate::clause::{Clause, ClauseRef};
 use crate::internal::{Internal, Mode};
 use crate::watch::Watch;
 
@@ -37,7 +37,10 @@ impl Internal {
         crate::LOG!("backbone building chain for units");
         assert!(self.lrat_chain.is_empty());
         assert!(!reason.is_null());
-        for &reason_lit in unsafe { (*reason).lits().iter() } {
+        // SAFETY: 'reason' is a live clause owned by the solver; only its
+        // header and literals are read here.
+        let reason = unsafe { ClauseRef::from_raw(reason) };
+        for reason_lit in reason.lits_iter() {
             if lit == reason_lit {
                 continue;
             }
@@ -49,7 +52,7 @@ impl Internal {
             let id = self.unit_id(signed_reason_lit);
             self.lrat_chain.push(id);
         }
-        let id = unsafe { (*reason).id };
+        let id = reason.id();
         self.lrat_chain.push(id);
     }
 
@@ -109,7 +112,12 @@ impl Internal {
                     }
                     *ticks += 1;
                     let clause = w.clause;
-                    if unsafe { (*clause).garbage() } {
+                    // SAFETY: 'clause' is a live watched clause owned by
+                    // the solver; the reads below only inspect its header
+                    // and literals, and 'set_pos' writes just the header
+                    // field (no '&mut Clause' is held across them).
+                    let clause_ref = unsafe { ClauseRef::from_raw(clause) };
+                    if clause_ref.garbage() {
                         j -= 1;
                         continue;
                     }
@@ -119,8 +127,8 @@ impl Internal {
                     if u > 0 {
                         ws[j - 1].blit = other;
                     } else {
-                        let size = unsafe { (*clause).size } as usize;
-                        let middle = unsafe { (*clause).pos } as usize;
+                        let size = clause_ref.size() as usize;
+                        let middle = clause_ref.pos() as usize;
                         let mut k = middle;
                         let mut r: i32 = 0;
                         let mut v: i8 = -1;
@@ -135,7 +143,7 @@ impl Internal {
                         }
                         if v < 0 {
                             k = 2;
-                            assert!((unsafe { (*clause).pos } as usize) <= size);
+                            assert!((clause_ref.pos() as usize) <= size);
                             while k < middle {
                                 r = unsafe { *lits.add(k) };
                                 v = self.val(r);
@@ -146,7 +154,7 @@ impl Internal {
                                 }
                             }
                         }
-                        unsafe { (*clause).pos = k as i32 };
+                        clause_ref.set_pos(k as i32);
                         assert!(2 <= k);
                         assert!(k <= size);
                         if v > 0 {
@@ -281,16 +289,19 @@ impl Internal {
 
     pub fn backbone_analyze(&mut self, _c: *mut Clause, ticks: &mut i64) -> i32 {
         assert!(!self.conflict.is_null());
-        assert!(unsafe { (*self.conflict).size } == 2);
+        // SAFETY: 'conflict' is a live clause owned by the solver; only
+        // its header and literals are read here.
+        let conflict_ref = unsafe { ClauseRef::from_raw(self.conflict) };
+        assert!(conflict_ref.size() == 2);
         let conflict = self.conflict;
-        let (lit0, lit1) = unsafe { ((*conflict).lits()[0], (*conflict).lits()[1]) };
+        let (lit0, lit1) = (conflict_ref.lit(0), conflict_ref.lit(1));
         self.analyzed.push(lit0.abs());
         self.flags_mut(lit0).seen = true;
         self.analyzed.push(lit1.abs());
         self.flags_mut(lit1).seen = true;
         crate::LOG!(conflict, "analyzing conflict");
         if self.lrat {
-            self.lrat_chain.push(unsafe { (*conflict).id });
+            self.lrat_chain.push(conflict_ref.id());
         }
         self.conflict = std::ptr::null_mut();
         let mut t_idx = self.trail.len();
@@ -305,9 +316,12 @@ impl Internal {
             assert!(!reason.is_null());
             assert!(reason != self.decision_reason);
             *ticks += 1;
-            let other = unsafe { (*reason).lits()[0] } ^ unsafe { (*reason).lits()[1] } ^ lit;
+            // SAFETY: 'reason' is a live reason clause of an assigned
+            // literal; only its header and first two literals are read.
+            let reason_ref = unsafe { ClauseRef::from_raw(reason) };
+            let other = reason_ref.lit(0) ^ reason_ref.lit(1) ^ lit;
             if self.lrat {
-                self.lrat_chain.push(unsafe { (*reason).id });
+                self.lrat_chain.push(reason_ref.id());
             }
             if !self.flags(other).seen {
                 self.flags_mut(other).seen = true;
@@ -359,7 +373,7 @@ impl Internal {
         let idx = self.vidx(lit);
         assert!(self.val(idx) == 0);
         assert!(!self.flags(idx).eliminated() || reason.is_null());
-        assert!(reason == self.decision_reason || reason.is_null() || unsafe { (*reason).size } >= 2);
+        assert!(reason == self.decision_reason || reason.is_null() || unsafe { ClauseRef::from_raw(reason) }.size() >= 2);
         let level = self.level;
         let trail_size = self.trail.len() as i32;
         {
@@ -386,7 +400,7 @@ impl Internal {
         let idx = self.vidx(lit);
         assert!(self.val(idx) == 0);
         assert!(!self.flags(idx).eliminated() || reason.is_null());
-        assert!(reason == self.decision_reason || reason.is_null() || unsafe { (*reason).size } == 2);
+        assert!(reason == self.decision_reason || reason.is_null() || unsafe { ClauseRef::from_raw(reason) }.size() == 2);
         let level = self.level;
         let trail_size = self.trail.len() as i32;
         {
@@ -755,7 +769,8 @@ mod tests {
         internal.clause_id += 1;
         let id = internal.clause_id;
         let c = Clause::new_alloc(id, false, 0, &literals);
-        let size = unsafe { (*c).size };
+        // SAFETY: 'c' was just allocated by 'new_alloc'.
+        let size = unsafe { ClauseRef::from_raw(c) }.size();
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
         internal.stats.clauses += 1;

@@ -1,6 +1,6 @@
 // Ported from legacy/src/gates.cpp
 
-use crate::clause::Clause;
+use crate::clause::{Clause, ClauseRef};
 use crate::elim::Eliminator;
 use crate::internal::Internal;
 
@@ -49,10 +49,13 @@ impl Internal {
         c: *mut Clause,
         first: i32,
     ) -> i32 {
-        assert!(!unsafe { (*c).garbage() });
+        // SAFETY: 'c' is a live clause owned by the solver; the accesses
+        // below only read its header and literals.
+        let c_ref = unsafe { ClauseRef::from_raw(c) };
+        assert!(!c_ref.garbage());
         let mut second: i32 = 0;
         eliminator.ticks += 1;
-        for &lit in unsafe { (*c).lits() } {
+        for lit in c_ref.lits_iter() {
             if lit == first {
                 continue;
             }
@@ -78,7 +81,9 @@ impl Internal {
             return 0;
         }
         assert!(self.active(second));
-        if unsafe { (*c).size } == 2 {
+        // SAFETY: 'c' is a live clause owned by the solver; only its
+        // header is read.
+        if c_ref.size() == 2 {
             crate::LOG!(c, "found binary");
         } else {
             crate::LOG!(c, "found actual binary {} {}", first, second);
@@ -91,11 +96,14 @@ impl Internal {
     // need a copy from above that does not care about garbage
 
     pub fn second_literal_in_binary_clause_lrat(&mut self, c: *mut Clause, first: i32) -> i32 {
-        if unsafe { (*c).garbage() } {
+        // SAFETY: 'c' is a live clause owned by the solver; the accesses
+        // below only read its header and literals.
+        let c_ref = unsafe { ClauseRef::from_raw(c) };
+        if c_ref.garbage() {
             return 0;
         }
         let mut second: i32 = 0;
-        for &lit in unsafe { (*c).lits() } {
+        for lit in c_ref.lits_iter() {
             if lit == first {
                 continue;
             }
@@ -167,7 +175,10 @@ impl Internal {
 
         let os = self.occs(first).clone();
         for &c in os.iter() {
-            if unsafe { (*c).garbage() } {
+            // SAFETY: 'c' is a live clause in an occurrence list; the
+            // accesses below only read its header and literals.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.garbage() {
                 continue;
             }
             let second = self.second_literal_in_binary_clause(eliminator, c, first);
@@ -182,8 +193,9 @@ impl Internal {
                 if self.lrat {
                     let d = self.find_binary_clause(first, -second);
                     assert!(!d.is_null());
-                    let dlits = unsafe { (*d).lits().to_vec() };
-                    for &lit in dlits.iter() {
+                    // SAFETY: 'd' is a live binary clause owned by the solver.
+                    let d_ref = unsafe { ClauseRef::from_raw(d) };
+                    for lit in d_ref.lits_iter() {
                         if lit == first || lit == -second {
                             continue;
                         }
@@ -196,8 +208,7 @@ impl Internal {
                         let id = self.unit_id(-lit);
                         self.lrat_chain.push(id);
                     }
-                    let clits = unsafe { (*c).lits().to_vec() };
-                    for &lit in clits.iter() {
+                    for lit in c_ref.lits_iter() {
                         if lit == first || lit == second {
                             continue;
                         }
@@ -210,8 +221,8 @@ impl Internal {
                         let id = self.unit_id(-lit);
                         self.lrat_chain.push(id);
                     }
-                    self.lrat_chain.push(unsafe { (*c).id });
-                    self.lrat_chain.push(unsafe { (*d).id });
+                    self.lrat_chain.push(c_ref.id());
+                    self.lrat_chain.push(d_ref.id());
                     self.clear_analyzed_literals();
                 }
                 self.assign_unit(first);
@@ -272,7 +283,10 @@ impl Internal {
         if !self.unsat && self.val(pivot) == 0 {
             let os = self.occs(-pivot).clone();
             for &c in os.iter() {
-                if unsafe { (*c).garbage() } {
+                // SAFETY: 'c' is a live clause in an occurrence list; the
+                // accesses below only read its header and literals.
+                let c_ref = unsafe { ClauseRef::from_raw(c) };
+                if c_ref.garbage() {
                     continue;
                 }
 
@@ -288,8 +302,10 @@ impl Internal {
                     if self.lrat {
                         let d = self.find_binary_clause(pivot, second);
                         assert!(!d.is_null());
-                        let dlits = unsafe { (*d).lits().to_vec() };
-                        for &lit in dlits.iter() {
+                        // SAFETY: 'd' is a live binary clause owned by the
+                        // solver.
+                        let d_ref = unsafe { ClauseRef::from_raw(d) };
+                        for lit in d_ref.lits_iter() {
                             if lit == pivot || lit == second {
                                 continue;
                             }
@@ -302,8 +318,7 @@ impl Internal {
                             let id = self.unit_id(-lit);
                             self.lrat_chain.push(id);
                         }
-                        let clits = unsafe { (*c).lits().to_vec() };
-                        for &lit in clits.iter() {
+                        for lit in c_ref.lits_iter() {
                             if lit == -pivot || lit == second {
                                 continue;
                             }
@@ -316,8 +331,8 @@ impl Internal {
                             let id = self.unit_id(-lit);
                             self.lrat_chain.push(id);
                         }
-                        self.lrat_chain.push(unsafe { (*c).id });
-                        self.lrat_chain.push(unsafe { (*d).id });
+                        self.lrat_chain.push(c_ref.id());
+                        self.lrat_chain.push(d_ref.id());
                         self.clear_analyzed_literals();
                     }
                     self.assign_unit(second);
@@ -338,14 +353,14 @@ impl Internal {
                 self.stats.eliminate_gates += 1;
 
                 crate::LOG!(c, "first gate clause");
-                assert!(!unsafe { (*c).gate() });
+                assert!(!c_ref.gate());
                 unsafe { (*c).set_gate(true) };
                 eliminator.gates.push(c);
 
                 let mut d: *mut Clause = std::ptr::null_mut();
                 let ps = self.occs(pivot).clone();
                 for &e in ps.iter() {
-                    if unsafe { (*e).garbage() } {
+                    if unsafe { ClauseRef::from_raw(e) }.garbage() {
                         continue;
                     }
                     let other = self.second_literal_in_binary_clause(eliminator, e, pivot);
@@ -357,7 +372,7 @@ impl Internal {
                 assert!(!d.is_null());
 
                 crate::LOG!(d, "second gate clause");
-                assert!(!unsafe { (*d).gate() });
+                assert!(!unsafe { ClauseRef::from_raw(d) }.gate());
                 unsafe { (*d).set_gate(true) };
                 eliminator.gates.push(d);
                 eliminator.gatetype = GateType::Equi as i32;
@@ -396,10 +411,13 @@ impl Internal {
         if !self.unsat && self.val(pivot) == 0 {
             for oidx in 0..self.occs(-pivot).len() {
                 let c = self.occs(-pivot)[oidx];
-                if unsafe { (*c).garbage() } {
+                // SAFETY: 'c' is a live clause in an occurrence list; the
+                // accesses below only read its header and literals.
+                let c_ref = unsafe { ClauseRef::from_raw(c) };
+                if c_ref.garbage() {
                     continue;
                 }
-                if unsafe { (*c).size } < 3 {
+                if c_ref.size() < 3 {
                     continue;
                 }
 
@@ -407,7 +425,7 @@ impl Internal {
                 let mut arity: u32 = 0;
                 let mut satisfied: i32 = 0;
 
-                for &lit in unsafe { (*c).lits() } {
+                for lit in c_ref.lits_iter() {
                     if lit == -pivot {
                         continue;
                     }
@@ -447,10 +465,10 @@ impl Internal {
                 self.stats.eliminate_gates += 1;
                 eliminator.gatetype = GateType::And as i32;
 
-                assert!(!unsafe { (*c).gate() });
+                assert!(!c_ref.gate());
                 unsafe { (*c).set_gate(true) };
                 eliminator.gates.push(c);
-                for &lit in unsafe { (*c).lits() } {
+                for lit in c_ref.lits_iter() {
                     if lit == -pivot {
                         continue;
                     }
@@ -468,7 +486,7 @@ impl Internal {
                 let mut count: u32 = 0;
                 let ps = self.occs(pivot).clone();
                 for &d in ps.iter() {
-                    if unsafe { (*d).garbage() } {
+                    if unsafe { ClauseRef::from_raw(d) }.garbage() {
                         continue;
                     }
                     let other = self.second_literal_in_binary_clause(eliminator, d, pivot);
@@ -480,7 +498,7 @@ impl Internal {
                         continue;
                     }
                     crate::LOG!(d, "AND gate binary side clause");
-                    assert!(!unsafe { (*d).gate() });
+                    assert!(!unsafe { ClauseRef::from_raw(d) }.gate());
                     unsafe { (*d).set_gate(true) };
                     eliminator.gates.push(d);
                     count += 1;
@@ -505,17 +523,20 @@ impl Internal {
         b: &mut i32,
         c: &mut i32,
     ) -> bool {
-        if unsafe { (*d).garbage() } {
+        // SAFETY: 'd' is a live clause owned by the solver; the accesses
+        // below only read its header and literals.
+        let d = unsafe { ClauseRef::from_raw(d) };
+        if d.garbage() {
             return false;
         }
-        if unsafe { (*d).size } < 3 {
+        if d.size() < 3 {
             return false;
         }
         let mut found = 0;
         *a = 0;
         *b = 0;
         *c = 0;
-        for &lit in unsafe { (*d).lits() } {
+        for lit in d.lits_iter() {
             if self.val(lit) != 0 {
                 continue;
             }
@@ -536,11 +557,14 @@ impl Internal {
     // This function checks whether 'd' exists as ternary clause.
 
     pub fn match_ternary_clause(&mut self, d: *mut Clause, a: i32, b: i32, c: i32) -> bool {
-        if unsafe { (*d).garbage() } {
+        // SAFETY: 'd' is a live clause owned by the solver; the accesses
+        // below only read its header and literals.
+        let d = unsafe { ClauseRef::from_raw(d) };
+        if d.garbage() {
             return false;
         }
         let mut found = 0;
-        for &lit in unsafe { (*d).lits() } {
+        for lit in d.lits_iter() {
             if self.val(lit) != 0 {
                 continue;
             }
@@ -643,10 +667,10 @@ impl Internal {
                 crate::LOG!(d1, "3rd if-then-else");
                 crate::LOG!(d2, "4th if-then-else");
                 crate::LOG!("found ITE gate {} == ({} ? {} : {})", pivot, -bi, -ci, -cj);
-                assert!(!unsafe { (*di).gate() });
-                assert!(!unsafe { (*dj).gate() });
-                assert!(!unsafe { (*d1).gate() });
-                assert!(!unsafe { (*d2).gate() });
+                assert!(!unsafe { ClauseRef::from_raw(di) }.gate());
+                assert!(!unsafe { ClauseRef::from_raw(dj) }.gate());
+                assert!(!unsafe { ClauseRef::from_raw(d1) }.gate());
+                assert!(!unsafe { ClauseRef::from_raw(d2) }.gate());
                 unsafe { (*di).set_gate(true) };
                 unsafe { (*dj).set_gate(true) };
                 unsafe { (*d1).set_gate(true) };
@@ -668,11 +692,14 @@ impl Internal {
     // Find and extract clause.
 
     pub fn get_clause(&mut self, c: *mut Clause, l: &mut Vec<i32>) -> bool {
-        if unsafe { (*c).garbage() } {
+        // SAFETY: 'c' is a live clause owned by the solver; the accesses
+        // below only read its header and literals.
+        let c = unsafe { ClauseRef::from_raw(c) };
+        if c.garbage() {
             return false;
         }
         l.clear();
-        for &lit in unsafe { (*c).lits() } {
+        for lit in c.lits_iter() {
             let tmp = self.val(lit);
             if tmp < 0 {
                 continue;
@@ -689,15 +716,18 @@ impl Internal {
     // Check whether 'c' contains only the literals in 'l'.
 
     pub fn is_clause(&mut self, c: *mut Clause, lits: &Vec<i32>) -> bool {
-        if unsafe { (*c).garbage() } {
+        // SAFETY: 'c' is a live clause owned by the solver; the accesses
+        // below only read its header and literals.
+        let c = unsafe { ClauseRef::from_raw(c) };
+        if c.garbage() {
             return false;
         }
         let size = lits.len() as i32;
-        if unsafe { (*c).size } < size {
+        if c.size() < size {
             return false;
         }
         let mut found = 0;
-        for &lit in unsafe { (*c).lits() } {
+        for lit in c.lits_iter() {
             let tmp = self.val(lit);
             if tmp < 0 {
                 continue;
@@ -828,7 +858,7 @@ impl Internal {
             let mut j = 0usize;
             for i in 0..eliminator.gates.len() {
                 let e = eliminator.gates[i];
-                if unsafe { (*e).gate() } {
+                if unsafe { ClauseRef::from_raw(e) }.gate() {
                     continue;
                 }
                 unsafe { (*e).set_gate(true) };
@@ -875,7 +905,7 @@ impl Internal {
         crate::LOG!("unmarking {} gate clauses", eliminator.gates.len());
         let gates = eliminator.gates.clone();
         for &c in gates.iter() {
-            assert!(unsafe { (*c).gate() });
+            assert!(unsafe { ClauseRef::from_raw(c) }.gate());
             unsafe { (*c).set_gate(false) };
         }
         eliminator.gates.clear();
@@ -917,8 +947,9 @@ mod tests {
 
     /// Add a clause to the occurrence lists of all its literals.
     fn add_clause(internal: &mut Internal, c: *mut Clause) {
-        let lits = unsafe { (*c).lits().to_vec() };
-        for lit in lits {
+        // SAFETY: 'c' is a live clause owned by the caller; only its
+        // literals are read.
+        for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter() {
             internal.occs(lit).push(c);
         }
     }
@@ -1035,16 +1066,16 @@ mod tests {
 
         internal.find_equivalence(&mut eliminator, 1);
         assert_eq!(eliminator.gates.len(), 2);
-        assert!(unsafe { (*c1).gate() });
-        assert!(unsafe { (*c2).gate() });
+        assert!(unsafe { ClauseRef::from_raw(c1) }.gate());
+        assert!(unsafe { ClauseRef::from_raw(c2) }.gate());
         assert_eq!(internal.stats.eliminate_equivalence, 1);
         assert_eq!(internal.stats.eliminate_gates, 1);
         assert_eq!(eliminator.gatetype, GateType::Equi as i32);
 
         internal.unmark_gate_clauses(&mut eliminator);
         assert!(eliminator.gates.is_empty());
-        assert!(!unsafe { (*c1).gate() });
-        assert!(!unsafe { (*c2).gate() });
+        assert!(!unsafe { ClauseRef::from_raw(c1) }.gate());
+        assert!(!unsafe { ClauseRef::from_raw(c2) }.gate());
 
         unsafe {
             crate::clause::Clause::free_alloc(c1);
@@ -1068,9 +1099,9 @@ mod tests {
 
         internal.find_and_gate(&mut eliminator, 1);
         assert_eq!(eliminator.gates.len(), 3);
-        assert!(unsafe { (*c1).gate() });
-        assert!(unsafe { (*c2).gate() });
-        assert!(unsafe { (*c3).gate() });
+        assert!(unsafe { ClauseRef::from_raw(c1) }.gate());
+        assert!(unsafe { ClauseRef::from_raw(c2) }.gate());
+        assert!(unsafe { ClauseRef::from_raw(c3) }.gate());
         assert_eq!(internal.stats.eliminate_and, 1);
         assert_eq!(internal.stats.eliminate_gates, 1);
         assert_eq!(eliminator.gatetype, GateType::And as i32);
@@ -1196,7 +1227,7 @@ mod tests {
         assert_eq!(internal.stats.eliminate_gates, 1);
         assert_eq!(eliminator.gatetype, GateType::Xor as i32);
         for &c in [c1, c2, c3, c4].iter() {
-            assert!(unsafe { (*c).gate() });
+            assert!(unsafe { ClauseRef::from_raw(c) }.gate());
         }
 
         unsafe {
@@ -1228,7 +1259,7 @@ mod tests {
         assert_eq!(internal.stats.eliminate_gates, 1);
         assert_eq!(eliminator.gatetype, GateType::Ite as i32);
         for &c in [di, dj, d1, d2].iter() {
-            assert!(unsafe { (*c).gate() });
+            assert!(unsafe { ClauseRef::from_raw(c) }.gate());
         }
 
         unsafe {

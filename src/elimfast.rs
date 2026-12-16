@@ -1,6 +1,6 @@
 // Ported from legacy/src/elimfast.cpp
 
-use crate::clause::Clause;
+use crate::clause::{Clause, ClauseRef};
 use crate::elim::Eliminator;
 use crate::internal::Internal;
 use std::cmp::Ordering;
@@ -26,12 +26,15 @@ impl Internal {
         while i < len {
             let c = os[i];
             i += 1;
-            if unsafe { (*c).collect() } {
+            // SAFETY: 'c' is a live clause in an occurrence list; the
+            // accesses below only read its header.
+            let c = unsafe { ClauseRef::from_raw(c) };
+            if c.collect() {
                 continue;
             }
-            os[j] = c;
+            os[j] = c.as_ptr();
             j += 1;
-            if unsafe { (*c).size } as i64 > clslim {
+            if c.size() as i64 > clslim {
                 res = failed;
                 break;
             }
@@ -132,15 +135,20 @@ impl Internal {
                 return false;
             }
             eliminator.ticks += 1;
-            assert!(!unsafe { (*c).redundant() });
-            if unsafe { (*c).garbage() } {
+            // SAFETY: 'c' is a live clause in an occurrence list; the
+            // accesses below only read its header.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            assert!(!c_ref.redundant());
+            if c_ref.garbage() {
                 continue;
             }
             for di in 0..ns_len {
                 let d = self.occs(-pivot)[di];
                 eliminator.ticks += 1;
-                assert!(!unsafe { (*d).redundant() });
-                if unsafe { (*d).garbage() } {
+                // SAFETY: as for 'c' above.
+                let d_ref = unsafe { ClauseRef::from_raw(d) };
+                assert!(!d_ref.redundant());
+                if d_ref.garbage() {
                     continue;
                 }
                 if self.resolve_clauses(eliminator, c, pivot, d, true) {
@@ -216,7 +224,9 @@ impl Internal {
             if self.unsat {
                 break;
             }
-            if unsafe { (*c).garbage() } {
+            // SAFETY: 'c' is a live clause in an occurrence list; the
+            // accesses below only read its header.
+            if unsafe { ClauseRef::from_raw(c) }.garbage() {
                 continue;
             }
             for di in 0..ns_len {
@@ -225,7 +235,8 @@ impl Internal {
                 if self.unsat {
                     break;
                 }
-                if unsafe { (*d).garbage() } {
+                // SAFETY: as for 'c' above.
+                if unsafe { ClauseRef::from_raw(d) }.garbage() {
                     continue;
                 }
                 if !self.resolve_clauses(eliminator, c, pivot, d, false) {
@@ -320,10 +331,12 @@ impl Internal {
         {
             let ps = self.occs(pivot);
             ps.sort_by(|a, b| {
-                let (a, b) = unsafe { (&**a, &**b) };
-                if crate::clause::clause_smaller_size(a, b) {
+                // SAFETY: occurrence lists hold live clauses; only their
+                // sizes are read here.
+                let (a, b) = unsafe { (ClauseRef::from_raw(*a), ClauseRef::from_raw(*b)) };
+                if a.size() < b.size() {
                     Ordering::Less
-                } else if crate::clause::clause_smaller_size(b, a) {
+                } else if b.size() < a.size() {
                     Ordering::Greater
                 } else {
                     Ordering::Equal
@@ -333,10 +346,12 @@ impl Internal {
         {
             let ns = self.occs(-pivot);
             ns.sort_by(|a, b| {
-                let (a, b) = unsafe { (&**a, &**b) };
-                if crate::clause::clause_smaller_size(a, b) {
+                // SAFETY: occurrence lists hold live clauses; only their
+                // sizes are read here.
+                let (a, b) = unsafe { (ClauseRef::from_raw(*a), ClauseRef::from_raw(*b)) };
+                if a.size() < b.size() {
                     Ordering::Less
-                } else if crate::clause::clause_smaller_size(b, a) {
+                } else if b.size() < a.size() {
                     Ordering::Greater
                 } else {
                     Ordering::Equal
@@ -438,13 +453,15 @@ impl Internal {
             if self.terminated_asynchronously() {
                 break;
             }
-            if unsafe { (*c).garbage() } || unsafe { (*c).redundant() } {
+            // SAFETY: 'c' is a live clause owned by the solver; the
+            // accesses below only read its header and literals.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.garbage() || c_ref.redundant() {
                 continue;
             }
             let mut satisfied = false;
             let mut falsified = false;
-            let lits = unsafe { (*c).lits() };
-            for &lit in lits {
+            for lit in c_ref.lits_iter() {
                 let tmp = self.val(lit);
                 if tmp > 0 {
                     satisfied = true;
@@ -457,7 +474,7 @@ impl Internal {
             if satisfied {
                 self.mark_garbage(c); // forces more precise counts
             } else {
-                for &lit in lits {
+                for lit in c_ref.lits_iter() {
                     if !self.active(lit) {
                         continue;
                     }
@@ -515,10 +532,13 @@ impl Internal {
             if self.terminated_asynchronously() {
                 break;
             }
-            if !unsafe { (*c).garbage() } && !unsafe { (*c).redundant() } {
-                for &lit in unsafe { (*c).lits() } {
+            // SAFETY: 'c' is a live clause owned by the solver; the
+            // accesses below only read its header and literals.
+            let c = unsafe { ClauseRef::from_raw(c) };
+            if !c.garbage() && !c.redundant() {
+                for lit in c.lits_iter() {
                     if self.active(lit) {
-                        self.occs(lit).push(c);
+                        self.occs(lit).push(c.as_ptr());
                     }
                 }
             }

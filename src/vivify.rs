@@ -35,7 +35,7 @@
 //  * `vivify_analyze_redundant` is declared in legacy internal.hpp
 //    but has no definition in vivify.cpp; it is omitted.
 
-use crate::clause::Clause;
+use crate::clause::{Clause, ClauseRef};
 use crate::internal::{Internal, Mode};
 use crate::level::Level;
 use std::cmp::Ordering;
@@ -370,32 +370,36 @@ fn set_vivifier_mode(vivifier: &mut Vivifier, tier: VivifyMode) {
 
 /// Lexicographic comparison of two clauses ('vivify_flush_smaller').
 fn vivify_flush_smaller_cmp(a: *mut Clause, b: *mut Clause) -> Ordering {
-    let alits = unsafe { &(*a).lits()[..(*a).size as usize] };
-    let blits = unsafe { &(*b).lits()[..(*b).size as usize] };
-    for i in 0..std::cmp::min(alits.len(), blits.len()) {
-        if alits[i] != blits[i] {
-            return alits[i].cmp(&blits[i]);
+    // SAFETY: 'a' and 'b' are live clauses; only headers and literals are
+    // read.
+    let (a, b) = unsafe { (ClauseRef::from_raw(a), ClauseRef::from_raw(b)) };
+    let asize = a.size().max(0) as usize;
+    let bsize = b.size().max(0) as usize;
+    for i in 0..std::cmp::min(asize, bsize) {
+        if a.lit(i) != b.lit(i) {
+            return a.lit(i).cmp(&b.lit(i));
         }
     }
     // One is a prefix of the other: the longer clause sorts first.
-    blits.len().cmp(&alits.len())
+    bsize.cmp(&asize)
 }
 
 /// Build a 'vivify_ref' for a clause ('create_ref' in C++).
 fn vivify_create_ref(internal: &Internal, c: *mut Clause) -> VivifyRef {
     crate::LOG!(c, "creating vivify_refs of clause");
+    // SAFETY: 'c' is a live clause; only its header and literals are read.
+    let c_ref = unsafe { ClauseRef::from_raw(c) };
     let mut r = VivifyRef {
-        vivify: unsafe { (*c).vivify() },
-        size: unsafe { (*c).size } as usize,
+        vivify: c_ref.vivify(),
+        size: c_ref.size() as usize,
         count: [0; 2],
         clause: c,
     };
-    let lits = unsafe { (*c).lits() };
     let mut best_lits: [i32; 2] = [0, 0];
-    for i in 0..std::cmp::min(2, lits.len()) {
+    for i in 0..std::cmp::min(2, c_ref.size().max(0) as usize) {
         let mut best: i32 = 0;
         let mut best_count: u64 = 0;
-        for &lit in lits {
+        for lit in c_ref.lits_iter() {
             if best_lits[..i].contains(&lit) {
                 continue;
             }
@@ -430,7 +434,8 @@ impl Internal {
         let mut res = 0;
         self.stats.clause_recompute_glue += 1;
         let stamp = self.stats.clause_recompute_glue;
-        for &lit in unsafe { (*c).lits() } {
+        // SAFETY: 'c' is a live clause; only its literals are read.
+        for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter() {
             let level = self.var(lit).level;
             if self.gtab[level as usize] == stamp {
                 continue;
@@ -450,26 +455,30 @@ impl Internal {
         self.stats.vivify_subsumed += 1;
         crate::LOG!(subsumed, "subsumed to be deleted");
         crate::LOG!(subsuming, "subsuming to be (un)deleted");
-        if unsafe { (*subsumed).redundant() }
-            && unsafe { (*subsuming).redundant() }
-            && unsafe { (*subsumed).glue } < unsafe { (*subsuming).glue }
+        // SAFETY: both are live clauses; only headers are read below (the
+        // flag updates stay raw writes).
+        let (subsumed_ref, subsuming_ref) =
+            unsafe { (ClauseRef::from_raw(subsumed), ClauseRef::from_raw(subsuming)) };
+        if subsumed_ref.redundant()
+            && subsuming_ref.redundant()
+            && subsumed_ref.glue() < subsuming_ref.glue()
         {
-            let glue = unsafe { (*subsumed).glue };
+            let glue = subsumed_ref.glue();
             self.promote_clause(subsuming, glue);
         }
-        if unsafe { (*subsumed).redundant() } {
+        if subsumed_ref.redundant() {
             self.stats.subsumed_redundant += 1;
             self.stats.vivify_subsumed_red += 1;
         } else {
             self.stats.subsumed_irredundant += 1;
             self.stats.vivify_subsumed_irr += 1;
         }
-        if unsafe { (*subsuming).garbage() } {
-            assert!(unsafe { (*subsuming).size } == 2);
+        if subsuming_ref.garbage() {
+            assert!(subsuming_ref.size() == 2);
             crate::LOG!(subsuming, "binary subsuming clause was already deleted, so undeleting");
             self.undelete_clause(subsuming);
         }
-        if unsafe { (*subsumed).redundant() } || !unsafe { (*subsuming).redundant() } {
+        if subsumed_ref.redundant() || !subsuming_ref.redundant() {
             self.mark_garbage(subsumed);
             return;
         }
@@ -482,17 +491,20 @@ impl Internal {
         self.stats.subsumed += 1;
         self.stats.vivify_demote += 1;
         crate::LOG!(c, "demoting");
-        assert!(!unsafe { (*c).redundant() });
+        // SAFETY: 'c' is a live clause; only its header is read below (the
+        // flag and glue updates stay raw writes).
+        let c_ref = unsafe { ClauseRef::from_raw(c) };
+        assert!(!c_ref.redundant());
         self.mark_removed_clause(c, 0);
         unsafe { (*c).set_redundant(true) };
         assert!(self.stats.clauses_now_irr > 0);
         self.stats.clauses_now_irr -= 1;
         assert!(self.stats.clauses_irredundant > 0);
         self.stats.clauses_irredundant -= 1;
-        self.stats.irredundant_literals -= unsafe { (*c).size } as i64;
+        self.stats.irredundant_literals -= c_ref.size() as i64;
         self.stats.clauses_now_red += 1;
         self.stats.clauses_redundant += 1;
-        let size = unsafe { (*c).size };
+        let size = c_ref.size();
         unsafe { (*c).glue = size - 1 };
         // ... and keep 'stats.clauses'.
     }
@@ -503,7 +515,9 @@ impl Internal {
             (*c).glue = 1;
         }
         self.stats.clauses_now_total += 1;
-        let (redundant, size) = unsafe { ((*c).redundant(), (*c).size) };
+        // SAFETY: 'c' is a live clause; only its header is read.
+        let c_ref = unsafe { ClauseRef::from_raw(c) };
+        let (redundant, size) = (c_ref.redundant(), c_ref.size());
         if redundant {
             self.stats.clauses_now_red += 1;
         } else {
@@ -572,7 +586,9 @@ impl Internal {
             return; // not decision level 0
         }
         assert!(self.lrat_chain.is_empty());
-        for &reason_lit in unsafe { (*reason).lits() } {
+        // SAFETY: 'reason' is a live reason clause; only its literals are
+        // read.
+        for reason_lit in unsafe { ClauseRef::from_raw(reason) }.lits_iter() {
             if lit == reason_lit {
                 continue;
             }
@@ -581,7 +597,7 @@ impl Internal {
             let id = self.unit_id(signed_reason_lit);
             self.lrat_chain.push(id);
         }
-        let id = unsafe { (*reason).id };
+        let id = unsafe { ClauseRef::from_raw(reason) }.id();
         self.lrat_chain.push(id);
     }
 
@@ -645,7 +661,11 @@ impl Internal {
                     }
                     *ticks += 1;
                     let clause = w.clause;
-                    if unsafe { (*clause).garbage() } {
+                    // SAFETY: 'clause' is a live watched clause; the
+                    // header reads below only inspect it (the literal
+                    // swaps and 'set_pos' stay raw writes).
+                    let clause_ref = unsafe { ClauseRef::from_raw(clause) };
+                    if clause_ref.garbage() {
                         j -= 1;
                         continue;
                     }
@@ -655,8 +675,8 @@ impl Internal {
                     if u > 0 {
                         ws[j - 1].blit = other;
                     } else {
-                        let size = unsafe { (*clause).size } as usize;
-                        let middle = unsafe { (*clause).pos } as usize;
+                        let size = clause_ref.size() as usize;
+                        let middle = clause_ref.pos() as usize;
                         let mut k = middle;
                         let mut r: i32 = 0;
                         let mut v: i8 = -1;
@@ -671,7 +691,7 @@ impl Internal {
                         }
                         if v < 0 {
                             k = 2;
-                            debug_assert!((unsafe { (*clause).pos } as usize) <= size);
+                            debug_assert!((clause_ref.pos() as usize) <= size);
                             while k < middle {
                                 r = unsafe { *lits.add(k) };
                                 v = self.val(r);
@@ -682,7 +702,7 @@ impl Internal {
                                 }
                             }
                         }
-                        unsafe { (*clause).pos = k as i32 };
+                        clause_ref.set_pos(k as i32);
                         debug_assert!(2 <= k);
                         debug_assert!(k <= size);
                         if v > 0 {
@@ -811,25 +831,31 @@ impl Internal {
             schedule[j] = c;
             j += 1;
             i += 1;
-            if prev.is_null() || unsafe { (*c).size } < unsafe { (*prev).size } {
+            // SAFETY: 'c' and 'prev' (when non-null) are live scheduled
+            // clauses; only headers and literals are read.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if prev.is_null() {
                 prev = c;
                 continue;
             }
-            let prev_lits = unsafe { (*prev).lits() };
-            let c_lits = unsafe { (*c).lits() };
+            let prev_ref = unsafe { ClauseRef::from_raw(prev) };
+            if c_ref.size() < prev_ref.size() {
+                prev = c;
+                continue;
+            }
             let mut k: usize = 0;
-            while k < prev_lits.len() {
-                if prev_lits[k] != c_lits[k] {
+            while k < prev_ref.size() as usize {
+                if prev_ref.lit(k) != c_ref.lit(k) {
                     break;
                 }
                 k += 1;
             }
-            if k == prev_lits.len() {
+            if k == prev_ref.size().max(0) as usize {
                 crate::LOG!(c, "found subsumed");
                 crate::LOG!(prev, "subsuming");
-                assert!(!unsafe { (*c).garbage() });
-                assert!(!unsafe { (*prev).garbage() });
-                assert!(unsafe { (*c).redundant() } || !unsafe { (*prev).redundant() });
+                assert!(!unsafe { ClauseRef::from_raw(c) }.garbage());
+                assert!(!unsafe { ClauseRef::from_raw(prev) }.garbage());
+                assert!(unsafe { ClauseRef::from_raw(c) }.redundant() || !unsafe { ClauseRef::from_raw(prev) }.redundant());
                 self.mark_garbage(c);
                 subsumed += 1;
                 j -= 1;
@@ -861,16 +887,18 @@ impl Internal {
     // clauses, we schedule a clause to be vivified.
 
     pub fn consider_to_vivify_clause(&self, c: *mut Clause) -> bool {
-        if unsafe { (*c).garbage() } {
+        // SAFETY: 'c' is a live clause; only its header is read.
+        let c = unsafe { ClauseRef::from_raw(c) };
+        if c.garbage() {
             return false;
         }
-        if self.opts.vivifyonce >= 1 && unsafe { (*c).redundant() } && unsafe { (*c).vivified() } {
+        if self.opts.vivifyonce >= 1 && c.redundant() && c.vivified() {
             return false;
         }
-        if self.opts.vivifyonce >= 2 && !unsafe { (*c).redundant() } && unsafe { (*c).vivified() } {
+        if self.opts.vivifyonce >= 2 && !c.redundant() && c.vivified() {
             return false;
         }
-        if !unsafe { (*c).redundant() } {
+        if !c.redundant() {
             return true;
         }
         // likely_to_be_kept_clause is too aggressive at removing tier-3
@@ -981,7 +1009,7 @@ impl Internal {
 
         let mut new_level = self.level;
 
-        let lit0 = unsafe { (*c).lits()[0] };
+        let lit0 = unsafe { ClauseRef::from_raw(c) }.lit(0);
         let val0 = self.val(lit0);
         if val0 < 0 {
             let level0 = self.var(lit0).level;
@@ -989,7 +1017,7 @@ impl Internal {
             new_level = level0 - 1;
         }
 
-        let lit1 = unsafe { (*c).lits()[1] };
+        let lit1 = unsafe { ClauseRef::from_raw(c) }.lit(1);
         let val1 = self.val(lit1);
         if val1 < 0 && !(val0 > 0 && self.var(lit0).level <= self.var(lit1).level) {
             let level1 = self.var(lit1).level;
@@ -1031,11 +1059,14 @@ impl Internal {
 
         while i >= 0 {
             if !reason.is_null() {
-                *redundant = *redundant || unsafe { (*reason).redundant() };
-                *subsumes = start != reason
-                    && unsafe { (*reason).size } <= unsafe { (*start).size };
+                // SAFETY: 'reason' and 'start' are live reason clauses;
+                // only their headers and literals are read.
+                let reason_ref = unsafe { ClauseRef::from_raw(reason) };
+                let start_ref = unsafe { ClauseRef::from_raw(start) };
+                *redundant = *redundant || reason_ref.redundant();
+                *subsumes = start != reason && reason_ref.size() <= start_ref.size();
                 crate::LOG!(reason, "resolving on {} with", uip);
-                for &other in unsafe { (*reason).lits() } {
+                for other in reason_ref.lits_iter() {
                     let v_level = self.var(other).level;
                     if !self.marked2_lit(other) && v_level != 0 {
                         crate::LOG!("not subsuming due to lit {}", other);
@@ -1072,10 +1103,10 @@ impl Internal {
                     self.analyzed.push(other);
                     self.flags_mut(other).seen = true;
                 }
-                if reason != start && unsafe { (*reason).redundant() } {
+                if reason != start && reason_ref.redundant() {
                     let new_glue = self.recompute_glue(reason);
                     self.promote_clause(reason, new_glue);
-                } else if reason != start && unsafe { (*reason).garbage() } {
+                } else if reason != start && reason_ref.garbage() {
                     self.undelete_clause(reason);
                 }
                 if *subsumes {
@@ -1109,7 +1140,9 @@ impl Internal {
             let w_reason = self.var(uip).reason as *mut Clause;
             reason = w_reason;
             if self.lrat && !reason.is_null() {
-                let id = unsafe { (*reason).id };
+                // SAFETY: 'reason' is a live reason clause; only its id is
+                // read.
+                let id = unsafe { ClauseRef::from_raw(reason) }.id();
                 self.lrat_chain.push(id);
             }
         }
@@ -1145,16 +1178,19 @@ impl Internal {
         } else {
             reason = if !conflict.is_null() { conflict } else { candidate };
             assert!(!reason.is_null());
-            assert!(!unsafe { (*reason).garbage() } || unsafe { (*reason).size } == 2);
+            // SAFETY: 'reason' is a live reason clause; only its header
+            // and literals are read.
+            let reason_ref = unsafe { ClauseRef::from_raw(reason) };
+            assert!(!reason_ref.garbage() || reason_ref.size() == 2);
             self.mark2_clause_literals(candidate);
             subsumes = candidate != reason;
-            *redundant = unsafe { (*reason).redundant() };
+            *redundant = reason_ref.redundant();
             crate::LOG!(reason, "resolving with");
             if self.lrat {
-                let id = unsafe { (*reason).id };
+                let id = reason_ref.id();
                 self.lrat_chain.push(id);
             }
-            for &lit in unsafe { (*reason).lits() } {
+            for lit in reason_ref.lits_iter() {
                 let v_level = self.var(lit).level;
                 assert!(self.val(lit) < 0);
                 if v_level == 0 {
@@ -1181,10 +1217,10 @@ impl Internal {
                 self.analyzed.push(lit);
                 self.flags_mut(lit).seen = true;
             }
-            if reason != candidate && unsafe { (*reason).redundant() } {
+            if reason != candidate && reason_ref.redundant() {
                 let new_glue = self.recompute_glue(reason);
                 self.promote_clause(reason, new_glue);
-            } else if reason != candidate && unsafe { (*reason).garbage() } {
+            } else if reason != candidate && unsafe { ClauseRef::from_raw(reason) }.garbage() {
                 self.undelete_clause(reason);
             }
             if subsumes {
@@ -1308,7 +1344,10 @@ impl Internal {
             self.conflict = std::ptr::null_mut();
             // 'unwatch_clause' (see the header comment): remove the
             // watches on the two watched literals of 'c'.
-            let (l0, l1) = unsafe { ((*c).lits()[0], (*c).lits()[1]) };
+            // SAFETY: 'c' is a live clause; only its first two literals
+            // are read (the clause is strengthened below).
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            let (l0, l1) = (c_ref.lit(0), c_ref.lit(1));
             crate::watch::remove_watch(self.watches(l0), c);
             crate::watch::remove_watch(self.watches(l1), c);
             self.backtrack_without_updating_phases(self.level - 2);
@@ -1347,7 +1386,9 @@ impl Internal {
                 continue;
             }
             if finished {
-                let id = unsafe { (*reason).id };
+                // SAFETY: 'reason' is a live reason clause; only its id is
+                // read.
+                let id = unsafe { ClauseRef::from_raw(reason) }.id();
                 self.lrat_chain.push(id);
                 if lit != 0 && !reason.is_null() {
                     self.flags_mut(lit).seen = true;
@@ -1358,7 +1399,9 @@ impl Internal {
             } else {
                 stack.push((lit, reason, true));
             }
-            for &other in unsafe { (*reason).lits() } {
+            // SAFETY: 'reason' is a live reason clause; only its literals
+            // are read.
+            for other in unsafe { ClauseRef::from_raw(reason) }.lits_iter() {
                 if other == lit {
                     continue;
                 }
@@ -1388,7 +1431,10 @@ impl Internal {
     // Main function: try to vivify this candidate clause in the given mode.
 
     pub fn vivify_clause(&mut self, vivifier: &mut Vivifier, c: *mut Clause) -> bool {
-        assert!(unsafe { (*c).size } > 2);
+        // SAFETY: 'c' is a live candidate clause; the accesses below only
+        // read its header and literals (the flag updates stay raw).
+        let c_ref = unsafe { ClauseRef::from_raw(c) };
+        assert!(c_ref.size() > 2);
         assert!(self.analyzed.is_empty());
         assert!(self.ignore.is_null());
 
@@ -1396,7 +1442,7 @@ impl Internal {
             (*c).set_vivify(false);
             (*c).set_vivified(true);
         }
-        assert!(!unsafe { (*c).garbage() });
+        assert!(!c_ref.garbage());
 
         vivifier.ticks += 1;
 
@@ -1404,7 +1450,7 @@ impl Internal {
         sorted.clear();
         let mut found_units = false;
 
-        for &lit in unsafe { (*c).lits() } {
+        for lit in c_ref.lits_iter() {
             let tmp = self.fixed(lit);
             if tmp > 0 {
                 crate::LOG!(c, "satisfied by propagated unit {}", lit);
@@ -1438,7 +1484,7 @@ impl Internal {
 
         if self.level != 0 {
             let mut forced: i32 = 0;
-            for &lit in unsafe { (*c).lits() } {
+            for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter() {
                 let tmp = self.val(lit);
                 if tmp < 0 {
                     continue;
@@ -1576,13 +1622,13 @@ impl Internal {
             self.vivify_strengthen(c, &mut vivifier.ticks);
             found_units = false;
             res = true;
-        } else if subsume != 0 && unsafe { (*c).redundant() } {
+        } else if subsume != 0 && c_ref.redundant() {
             crate::LOG!(c, "vivification implied");
             self.mark_garbage(c);
             self.stats.vivify_implied += 1;
             res = true;
         } else if (!self.conflict.is_null() || subsume != 0)
-            && !unsafe { (*c).redundant() }
+            && !c_ref.redundant()
             && !redundant
         {
             if self.opts.vivifydemote != 0 {
@@ -1599,7 +1645,7 @@ impl Internal {
             }
         } else if subsume != 0 {
             crate::LOG!(c, "no vivification instantiation with implied literal {}", subsume);
-            assert!(!unsafe { (*c).redundant() });
+            assert!(!unsafe { ClauseRef::from_raw(c) }.redundant());
             assert!(redundant);
             res = false;
             self.stats.vivify_implied += 1;
@@ -1677,12 +1723,12 @@ impl Internal {
             if prioritized != 0 {
                 let mut partitioned: Vec<*mut Clause> = Vec::with_capacity(schedule.len());
                 for &c in schedule.iter() {
-                    if unsafe { (*c).vivify() } {
+                    if unsafe { ClauseRef::from_raw(c) }.vivify() {
                         partitioned.push(c);
                     }
                 }
                 for &c in schedule.iter() {
-                    if !unsafe { (*c).vivify() } {
+                    if !unsafe { ClauseRef::from_raw(c) }.vivify() {
                         partitioned.push(c);
                     }
                 }
@@ -1712,37 +1758,40 @@ impl Internal {
         for ci in 0..clauses_len {
             let c = self.clauses[ci];
             *ticks += 1;
-            if unsafe { (*c).size } == 2 {
+            // SAFETY: 'c' is a live clause owned by the solver; the
+            // accesses below only read its header and literals.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.size() == 2 {
                 continue;
             }
             if !self.consider_to_vivify_clause(c) {
                 continue;
             }
-            let size = unsafe { (*c).size };
+            let size = c_ref.size();
             let shift = 12 - size;
             let score: i64 = if shift < 1 { 1 } else { 1i64 << shift };
-            for &lit in unsafe { (*c).lits() } {
+            for lit in c_ref.lits_iter() {
                 *self.noccs(lit) += score;
             }
             crate::LOG!(c, "putting clause in candidates");
-            if !unsafe { (*c).redundant() } {
+            if !c_ref.redundant() {
                 vivifier.schedule_irred().push(c);
-                if unsafe { (*c).vivify() } {
+                if c_ref.vivify() {
                     prioritized_irred += 1;
                 }
-            } else if unsafe { (*c).glue } <= tier1 {
+            } else if c_ref.glue() <= tier1 {
                 vivifier.schedule_tier1().push(c);
-                if unsafe { (*c).vivify() } {
+                if unsafe { ClauseRef::from_raw(c) }.vivify() {
                     prioritized_tier1 += 1;
                 }
-            } else if unsafe { (*c).glue } <= tier2 {
+            } else if c_ref.glue() <= tier2 {
                 vivifier.schedule_tier2().push(c);
-                if unsafe { (*c).vivify() } {
+                if c_ref.vivify() {
                     prioritized_tier2 += 1;
                 }
             } else {
                 vivifier.schedule_tier3().push(c);
-                if unsafe { (*c).vivify() } {
+                if c_ref.vivify() {
                     prioritized_tier3 += 1;
                 }
             }
@@ -1879,12 +1928,12 @@ impl Internal {
             let sched = std::mem::take(&mut vivifier.schedules[sched_idx]);
             let mut partitioned: Vec<*mut Clause> = Vec::with_capacity(sched.len());
             for &c in sched.iter() {
-                if !unsafe { (*c).vivify() } {
+                if !unsafe { ClauseRef::from_raw(c) }.vivify() {
                     partitioned.push(c);
                 }
             }
             for &c in sched.iter() {
-                if unsafe { (*c).vivify() } {
+                if unsafe { ClauseRef::from_raw(c) }.vivify() {
                     partitioned.push(c);
                 }
             }
@@ -1927,9 +1976,11 @@ impl Internal {
         {
             let c = vivifier.schedules[sched_idx].pop().unwrap();
             let res = self.vivify_clause(vivifier, c);
+            // SAFETY: 'c' is a live clause popped from the schedule.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
             if res
-                && !unsafe { (*c).garbage() }
-                && unsafe { (*c).size } > 2
+                && !c_ref.garbage()
+                && c_ref.size() > 2
                 && retry < self.opts.vivifyretry
             {
                 retry += 1;
@@ -2309,7 +2360,7 @@ mod tests {
         internal.clause_id += 1;
         let id = internal.clause_id;
         let c = Clause::new_alloc(id, redundant, glue, &literals);
-        let size = unsafe { (*c).size };
+        let size = unsafe { ClauseRef::from_raw(c) }.size();
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
         internal.stats.clauses += 1;
@@ -2334,7 +2385,7 @@ mod tests {
     }
 
     fn literals_of(c: *mut Clause) -> Vec<i32> {
-        unsafe { (*c).lits().to_vec() }
+        unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>()
     }
 
     #[test]
@@ -2347,8 +2398,8 @@ mod tests {
         internal.flush_vivification_schedule(&mut schedule, &mut ticks);
         assert_eq!(schedule.len(), 1);
         assert_eq!(schedule[0], a);
-        assert!(!unsafe { (*a).garbage() });
-        assert!(unsafe { (*b).garbage() });
+        assert!(!unsafe { ClauseRef::from_raw(a) }.garbage());
+        assert!(unsafe { ClauseRef::from_raw(b) }.garbage());
         assert_eq!(internal.stats.vivify_subsumed, 1);
         assert_eq!(internal.stats.vivify_flushed, 1);
         assert!(ticks > 0);
@@ -2367,9 +2418,9 @@ mod tests {
         internal.init_noccs();
         let mut vivifier = Vivifier::new(VivifyMode::Tier1);
         assert!(internal.vivify_clause(&mut vivifier, c));
-        assert!(unsafe { (*c).garbage() });
-        assert!(unsafe { (*c).vivified() });
-        assert!(!unsafe { (*c).vivify() });
+        assert!(unsafe { ClauseRef::from_raw(c) }.garbage());
+        assert!(unsafe { ClauseRef::from_raw(c) }.vivified());
+        assert!(!unsafe { ClauseRef::from_raw(c) }.vivify());
         assert_eq!(internal.stats.vivify_checks, 1);
         assert_eq!(internal.stats.vivify_strength, 1);
         assert_eq!(internal.stats.vivify_strength_tier1, 1);
@@ -2384,7 +2435,7 @@ mod tests {
         let last = *internal.clauses.last().unwrap();
         assert_ne!(last, c);
         assert_eq!(literals_of(last), vec![2, 1]);
-        assert_eq!(unsafe { (*last).size }, 2);
+        assert_eq!(unsafe { ClauseRef::from_raw(last) }.size(), 2);
         drop_clauses(&mut internal);
     }
 
@@ -2398,8 +2449,8 @@ mod tests {
         internal.init_noccs();
         let mut vivifier = Vivifier::new(VivifyMode::Irredundant);
         assert!(!internal.vivify_clause(&mut vivifier, c));
-        assert!(unsafe { (*c).garbage() });
-        assert!(!unsafe { (*bin).garbage() });
+        assert!(unsafe { ClauseRef::from_raw(c) }.garbage());
+        assert!(!unsafe { ClauseRef::from_raw(bin) }.garbage());
         assert_eq!(internal.stats.vivify_subsumed, 1);
         assert_eq!(internal.stats.vivify_subsumed_irr, 1);
         assert_eq!(internal.stats.subsumed_irredundant, 1);
@@ -2424,7 +2475,7 @@ mod tests {
         internal.var_mut(3).level = 0;
         let mut vivifier = Vivifier::new(VivifyMode::Tier1);
         assert!(!internal.vivify_clause(&mut vivifier, c));
-        assert!(!unsafe { (*c).garbage() });
+        assert!(!unsafe { ClauseRef::from_raw(c) }.garbage());
         assert_eq!(internal.stats.vivify_checks, 0);
         drop_clauses(&mut internal);
     }
@@ -2436,7 +2487,7 @@ mod tests {
         add_clause(&mut internal, false, 0, vec![1, 4]);
         add_clause(&mut internal, false, 0, vec![2, -4]);
         assert!(internal.vivify());
-        assert!(unsafe { (*c).garbage() });
+        assert!(unsafe { ClauseRef::from_raw(c) }.garbage());
         assert_eq!(internal.stats.vivifications, 1);
         assert_eq!(internal.stats.vivify_checks, 1);
         assert_eq!(internal.stats.vivify_strength_irr, 1);
@@ -2637,12 +2688,12 @@ mod tests {
         assert_eq!(internal.stats.ternary_htrs, 1);
         assert_eq!(internal.stats.ternary_htrs_binary, 1);
         assert_eq!(internal.stats.ternary_htrs_ternary, 0);
-        assert!(unsafe { (*c).garbage() });
-        assert!(unsafe { (*d).garbage() });
+        assert!(unsafe { ClauseRef::from_raw(c) }.garbage());
+        assert!(unsafe { ClauseRef::from_raw(d) }.garbage());
         let resolvents: Vec<&Clause> = internal
             .clauses
             .iter()
-            .filter(|&&p| !unsafe { (*p).garbage() } && unsafe { (*p).size } == 2)
+            .filter(|&&p| !unsafe { ClauseRef::from_raw(p) }.garbage() && unsafe { ClauseRef::from_raw(p) }.size() == 2)
             .map(|&p| unsafe { &*p })
             .collect();
         assert_eq!(resolvents.len(), 1);

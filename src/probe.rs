@@ -1,6 +1,6 @@
 // Ported from legacy/src/probe.cpp
 
-use crate::clause::Clause;
+use crate::clause::{Clause, ClauseRef};
 use crate::internal::{Internal, Mode};
 use crate::level::Level;
 
@@ -191,8 +191,10 @@ impl Internal {
         }
         crate::LOG!(reason, "probe dominator LRAT for {} from", dom);
         assert!(!reason.is_null());
-        let literals = unsafe { (*reason).lits().to_vec() };
-        for &lit in literals.iter() {
+        // SAFETY: 'reason' is a live reason clause owned by the solver;
+        // only its literals and id are read.
+        let reason = unsafe { ClauseRef::from_raw(reason) };
+        for lit in reason.lits_iter() {
             if self.val(lit) >= 0 {
                 continue;
             }
@@ -217,7 +219,7 @@ impl Internal {
             let id = self.unit_id(other);
             self.lrat_chain.push(id);
         }
-        let id = unsafe { (*reason).id };
+        let id = reason.id();
         self.lrat_chain.push(id);
     }
 
@@ -279,9 +281,12 @@ impl Internal {
     pub fn hyper_binary_resolve(&mut self, reason: *mut Clause) -> i32 {
         self.require_mode(Mode::Probe);
         assert!(self.level == 1);
-        let size = unsafe { (*reason).size };
+        // SAFETY: 'reason' is a live reason clause owned by the solver;
+        // only its header and literals are read.
+        let reason_ref = unsafe { ClauseRef::from_raw(reason) };
+        let size = reason_ref.size();
         assert!(size > 2);
-        let lits = unsafe { (*reason).lits().to_vec() };
+        let lits: Vec<i32> = reason_ref.lits_iter().collect();
         debug_assert!(self.val(lits[0]) == 0);
         for k in 1..size as usize {
             debug_assert!(self.val(lits[k]) < 0);
@@ -316,7 +321,7 @@ impl Internal {
                     break;
                 }
             }
-            let redundant = unsafe { (*reason).redundant() };
+            let redundant = reason_ref.redundant();
             let red = !contained || redundant;
             if red {
                 self.stats.hbr_redundant += 1;
@@ -448,8 +453,10 @@ impl Internal {
         assert!(self.lrat_chain.is_empty());
         assert!(!self.probe_reason.is_null());
         let reason = self.probe_reason;
-        let literals = unsafe { (*reason).lits().to_vec() };
-        for &reason_lit in literals.iter() {
+        // SAFETY: 'probe_reason' is a live reason clause owned by the
+        // solver; only its literals and id are read.
+        let reason = unsafe { ClauseRef::from_raw(reason) };
+        for reason_lit in reason.lits_iter() {
             if lit == reason_lit {
                 continue;
             }
@@ -461,7 +468,7 @@ impl Internal {
             let id = self.unit_id(signed_reason_lit);
             self.lrat_chain.push(id);
         }
-        let id = unsafe { (*reason).id };
+        let id = reason.id();
         self.lrat_chain.push(id);
     }
 
@@ -559,7 +566,12 @@ impl Internal {
                     self.stats.ticks_probe += 1;
 
                     let clause = w.clause;
-                    if unsafe { (*clause).garbage() } {
+                    // SAFETY: 'clause' is a live watched clause owned by
+                    // the solver; the reads below only inspect its header
+                    // and literals, and 'set_pos' writes just the header
+                    // field (no '&mut Clause' is held across them).
+                    let clause_ref = unsafe { ClauseRef::from_raw(clause) };
+                    if clause_ref.garbage() {
                         continue;
                     }
                     let lits: *mut i32 = unsafe { (*clause).lits_mut().as_mut_ptr() };
@@ -569,8 +581,8 @@ impl Internal {
                     if u > 0 {
                         self.wtab[widx][j - 1].blit = other;
                     } else {
-                        let size = unsafe { (*clause).size } as usize;
-                        let middle = unsafe { (*clause).pos } as usize;
+                        let size = clause_ref.size() as usize;
+                        let middle = clause_ref.pos() as usize;
                         let mut k = middle;
                         let mut r: i32 = 0;
                         let mut v: i8 = -1;
@@ -585,7 +597,7 @@ impl Internal {
                         }
                         if v < 0 {
                             k = 2;
-                            debug_assert!((unsafe { (*clause).pos } as usize) <= size);
+                            debug_assert!((clause_ref.pos() as usize) <= size);
                             while k < middle {
                                 r = unsafe { *lits.add(k) };
                                 v = self.val(r);
@@ -596,7 +608,7 @@ impl Internal {
                                 }
                             }
                         }
-                        unsafe { (*clause).pos = k as i32 };
+                        clause_ref.set_pos(k as i32);
                         debug_assert!(2 <= k);
                         debug_assert!(k <= size);
 
@@ -681,7 +693,10 @@ impl Internal {
         crate::LOG!(conflict, "analyzing failed literal conflict");
 
         let mut uip = 0;
-        let conflict_literals = unsafe { (*conflict).lits().to_vec() };
+        // SAFETY: 'conflict' is a live conflict clause owned by the
+        // solver; only its literals are read.
+        let conflict_literals: Vec<i32> =
+            unsafe { ClauseRef::from_raw(conflict) }.lits_iter().collect();
         for &lit in conflict_literals.iter() {
             let other = -lit;
             if self.var(other).level == 0 {
@@ -755,13 +770,15 @@ impl Internal {
 
     pub fn is_binary_clause(&mut self, c: *mut Clause, a: &mut i32, b: &mut i32) -> bool {
         assert!(self.level == 0);
-        if unsafe { (*c).garbage() } {
+        // SAFETY: 'c' is a live clause owned by the solver; only its
+        // header and literals are read.
+        let c = unsafe { ClauseRef::from_raw(c) };
+        if c.garbage() {
             return false;
         }
         let mut first = 0;
         let mut second = 0;
-        let literals = unsafe { (*c).lits().to_vec() };
-        for &lit in literals.iter() {
+        for lit in c.lits_iter() {
             let tmp = self.val(lit);
             if tmp > 0 {
                 return false;
@@ -1237,7 +1254,8 @@ mod tests {
         internal.clause_id += 1;
         let id = internal.clause_id;
         let c = Clause::new_alloc(id, redundant, 0, &literals);
-        let size = unsafe { (*c).size };
+        // SAFETY: 'c' was just allocated by 'new_alloc'.
+        let size = unsafe { ClauseRef::from_raw(c) }.size();
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
         internal.stats.clauses += 1;
@@ -1444,13 +1462,14 @@ mod tests {
         assert_eq!(internal.stats.hbrs, 1);
         assert_eq!(internal.stats.hbr_subsuming, 1);
         assert_eq!(internal.stats.hbr_redundant, 0);
-        assert!(unsafe { (*reason).garbage() });
+        assert!(unsafe { ClauseRef::from_raw(reason) }.garbage());
 
         let resolvent = internal.probe_reason;
         assert!(!resolvent.is_null());
-        assert_eq!(unsafe { (*resolvent).lits().to_vec() }, vec![-1, 4]);
-        assert!(!unsafe { (*resolvent).redundant() });
-        assert!(!unsafe { (*resolvent).hyper() });
+        let resolvent = unsafe { ClauseRef::from_raw(resolvent) };
+        assert_eq!(resolvent.lits_iter().collect::<Vec<_>>(), vec![-1, 4]);
+        assert!(!resolvent.redundant());
+        assert!(!resolvent.hyper());
         assert!(internal.clause.is_empty());
 
         drop_clauses(&internal);

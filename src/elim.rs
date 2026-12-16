@@ -1,6 +1,6 @@
 // Ported from legacy/src/elim.cpp and legacy/src/elim.hpp
 
-use crate::clause::Clause;
+use crate::clause::{Clause, ClauseRef};
 use crate::gates::GateType;
 use crate::heap::{Heap, Less};
 use crate::instantiate::Instantiator;
@@ -186,11 +186,14 @@ impl Internal {
         for ci in 0..clauses_len {
             *ticks += 1;
             let c = self.clauses[ci];
-            if unsafe { (*c).garbage() } || !unsafe { (*c).redundant() } {
+            // SAFETY: 'c' is a live clause owned by the solver; the
+            // accesses below only read its header and literals.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.garbage() || !c_ref.redundant() {
                 continue;
             }
             let mut clean = true;
-            for &lit in unsafe { (*c).lits() } {
+            for lit in c_ref.lits_iter() {
                 let f = self.flags(lit);
                 if f.eliminated() {
                     clean = false;
@@ -276,11 +279,14 @@ impl Internal {
     // 'elim_update_removed_clause' in C++).
 
     pub fn elim_update_added_clause(&mut self, eliminator: &mut Eliminator, c: *mut Clause) {
-        assert!(!unsafe { (*c).redundant() });
+        // SAFETY: 'c' is a live clause owned by the solver; the accesses
+        // below only read its header and literals.
+        let c_ref = unsafe { ClauseRef::from_raw(c) };
+        assert!(!c_ref.redundant());
         eliminator.ticks += 1;
-        // Slice snapshot: pushing to `occs(lit)` reallocates that
-        // occurrence Vec, never this clause's `literals`.
-        for &lit in unsafe { (*c).lits() } {
+        // Iterate the live literals directly: pushing to `occs(lit)`
+        // reallocates that occurrence Vec, never this clause's literals.
+        for lit in c_ref.lits_iter() {
             if !self.active(lit) {
                 continue;
             }
@@ -321,9 +327,12 @@ impl Internal {
         c: *mut Clause,
         except: i32,
     ) {
-        assert!(!unsafe { (*c).redundant() });
+        // SAFETY: 'c' is a live clause owned by the solver; the accesses
+        // below only read its header and literals.
+        let c_ref = unsafe { ClauseRef::from_raw(c) };
+        assert!(!c_ref.redundant());
         eliminator.ticks += 1;
-        for &lit in unsafe { (*c).lits() } {
+        for lit in c_ref.lits_iter() {
             if lit == except {
                 continue;
             }
@@ -357,13 +366,16 @@ impl Internal {
                 + self.cache_lines_of(ns_len, std::mem::size_of::<*mut Clause>());
             for ni in 0..ns_len {
                 let c = self.occs(-lit)[ni];
-                if unsafe { (*c).garbage() } {
+                // SAFETY: 'c' is a live clause in an occurrence list; the
+                // accesses below only read its header and literals.
+                let c_ref = unsafe { ClauseRef::from_raw(c) };
+                if c_ref.garbage() {
                     continue;
                 }
                 eliminator.ticks += 1;
                 let mut unit: i32 = 0;
                 let mut satisfied: i32 = 0;
-                for &other in unsafe { (*c).lits() } {
+                for other in c_ref.lits_iter() {
                     let tmp = self.val(other);
                     if tmp < 0 {
                         continue;
@@ -412,7 +424,7 @@ impl Internal {
                 + self.cache_lines_of(ps_len, std::mem::size_of::<*mut Clause>());
             for pi in 0..ps_len {
                 let c = self.occs(lit)[pi];
-                if unsafe { (*c).garbage() } {
+                if unsafe { ClauseRef::from_raw(c) }.garbage() {
                     continue;
                 }
                 crate::LOG!(c, "elimination propagation of {} produces satisfied", lit);
@@ -438,7 +450,9 @@ impl Internal {
         self.stats.strengthened += 1;
         assert!(self.clause.is_empty());
         eliminator.ticks += 1;
-        for &lit in unsafe { (*c).lits() } {
+        // SAFETY: 'c' is a live clause owned by the solver; only its
+        // literals are read (the caller marks it garbage afterwards).
+        for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter() {
             if lit == pivot {
                 continue;
             }
@@ -474,22 +488,30 @@ impl Internal {
         d_in: *mut Clause,
         propagate_eagerly: bool,
     ) -> bool {
-        assert!(!unsafe { (*c_in).redundant() });
-        assert!(!unsafe { (*d_in).redundant() });
+        assert!(!unsafe { ClauseRef::from_raw(c_in) }.redundant());
+        assert!(!unsafe { ClauseRef::from_raw(d_in) }.redundant());
         eliminator.ticks += 2; // access of the 2 clauses
 
         self.stats.eliminate_resolved += 1;
 
-        if unsafe { (*c_in).garbage() } || unsafe { (*d_in).garbage() } {
+        if unsafe { ClauseRef::from_raw(c_in) }.garbage()
+            || unsafe { ClauseRef::from_raw(d_in) }.garbage()
+        {
             return false;
         }
 
         let mut c = c_in;
         let mut d = d_in;
         let mut pivot = pivot_in;
-        if unsafe { (*c).size } > unsafe { (*d).size } {
+        // SAFETY: 'c' and 'd' are live clauses owned by the solver; the
+        // accesses below only read their headers and literals (the two
+        // clauses are marked garbage later but never freed here).
+        let (mut c_ref, mut d_ref) =
+            unsafe { (ClauseRef::from_raw(c), ClauseRef::from_raw(d)) };
+        if c_ref.size() > d_ref.size() {
             pivot = -pivot;
             std::mem::swap(&mut c, &mut d);
+            std::mem::swap(&mut c_ref, &mut d_ref);
         }
 
         assert!(self.level == 0);
@@ -503,9 +525,9 @@ impl Internal {
 
         // First determine whether the first antecedent is satisfied, add
         // its literals to 'clause' and mark them (except for 'pivot').
-        // Slice scan: the body pushes to `clause`/`analyzed` (separate
-        // Vecs) and reads `val`; it never mutates this antecedent.
-        for &lit in unsafe { (*c).lits() } {
+        // The body pushes to `clause`/`analyzed` (separate Vecs) and
+        // reads `val`; it never mutates this antecedent.
+        for lit in c_ref.lits_iter() {
             if lit == pivot {
                 s += 1;
                 continue;
@@ -547,7 +569,7 @@ impl Internal {
         // Then determine whether the second antecedent is satisfied, add
         // its literals to 'clause' and check for a clashing literal such
         // that the resolvent would be tautological.
-        for &lit in unsafe { (*d).lits() } {
+        for lit in d_ref.lits_iter() {
             if lit == -pivot {
                 t += 1;
                 continue;
@@ -591,8 +613,8 @@ impl Internal {
         let size = self.clause.len() as i64;
 
         if self.lrat {
-            self.lrat_chain.push(unsafe { (*d).id });
-            self.lrat_chain.push(unsafe { (*c).id });
+            self.lrat_chain.push(d_ref.id());
+            self.lrat_chain.push(c_ref.id());
         }
 
         if satisfied != 0 {
@@ -734,8 +756,11 @@ impl Internal {
         for pi in 0..ps_len {
             let c = self.occs(pivot)[pi];
             eliminator.ticks += 1;
-            assert!(!unsafe { (*c).redundant() });
-            if unsafe { (*c).garbage() } {
+            // SAFETY: 'c' is a live clause in an occurrence list; the
+            // accesses below only read its header.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            assert!(!c_ref.redundant());
+            if c_ref.garbage() {
                 continue;
             }
             // Upstream 'elim.cpp:514-515': an oversized antecedent makes
@@ -744,21 +769,23 @@ impl Internal {
             // on-the-fly self-subsuming clause from such an antecedent,
             // whose later addition/removal churns the schedule/noccs of
             // all its literals (the adder-equivalence blowup).
-            if unsafe { (*c).size } > self.opts.elimclslim {
+            if c_ref.size() > self.opts.elimclslim {
                 return false;
             }
             for di in 0..ns_len {
                 let d = self.occs(-pivot)[di];
                 eliminator.ticks += 1;
-                assert!(!unsafe { (*d).redundant() });
-                if unsafe { (*d).garbage() } {
+                // SAFETY: as for 'c' above.
+                let d_ref = unsafe { ClauseRef::from_raw(d) };
+                assert!(!d_ref.redundant());
+                if d_ref.garbage() {
                     continue;
                 }
-                if !resolve_gates && substitute && unsafe { (*c).gate() } == unsafe { (*d).gate() } {
+                if !resolve_gates && substitute && c_ref.gate() == d_ref.gate() {
                     continue;
                 }
                 // Upstream 'elim.cpp:523-524' (see above).
-                if unsafe { (*d).size } > self.opts.elimclslim {
+                if d_ref.size() > self.opts.elimclslim {
                     return false;
                 }
                 self.stats.eliminate_tried_res += 1;
@@ -847,7 +874,10 @@ impl Internal {
             if self.unsat {
                 break;
             }
-            if unsafe { (*c).garbage() } {
+            // SAFETY: 'c' is a live clause in an occurrence list; the
+            // accesses below only read its header.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.garbage() {
                 continue;
             }
             for di in 0..ns_len {
@@ -855,10 +885,12 @@ impl Internal {
                 if self.unsat {
                     break;
                 }
-                if unsafe { (*d).garbage() } {
+                // SAFETY: as for 'c' above.
+                let d_ref = unsafe { ClauseRef::from_raw(d) };
+                if d_ref.garbage() {
                     continue;
                 }
-                if !resolve_gates && substitute && unsafe { (*c).gate() } == unsafe { (*d).gate() } {
+                if !resolve_gates && substitute && c_ref.gate() == d_ref.gate() {
                     continue;
                 }
                 if !self.resolve_clauses(eliminator, c, pivot, d, false) {
@@ -908,16 +940,19 @@ impl Internal {
         for pi in 0..ps_len {
             let c = self.occs(pivot)[pi];
             eliminator.ticks += 1;
-            if unsafe { (*c).garbage() } {
+            // SAFETY: 'c' is a live clause in an occurrence list; the
+            // accesses below only read its header.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.garbage() {
                 continue;
             }
-            assert!(!unsafe { (*c).redundant() });
-            if substitute == 0 || unsafe { (*c).gate() } {
+            assert!(!c_ref.redundant());
+            if substitute == 0 || c_ref.gate() {
                 if self.proof != 0 {
                     let proof = self.proof as *mut crate::proof::Proof;
                     unsafe { (*proof).weaken_minus_clause(c) };
                 }
-                if unsafe { (*c).size } == 2 {
+                if c_ref.size() == 2 {
                     *deleted_binary_clause = true;
                 }
                 if self.external != 0 {
@@ -938,16 +973,19 @@ impl Internal {
         for di in 0..ns_len {
             let d = self.occs(-pivot)[di];
             eliminator.ticks += 1;
-            if unsafe { (*d).garbage() } {
+            // SAFETY: 'd' is a live clause in an occurrence list; the
+            // accesses below only read its header.
+            let d_ref = unsafe { ClauseRef::from_raw(d) };
+            if d_ref.garbage() {
                 continue;
             }
-            assert!(!unsafe { (*d).redundant() });
-            if substitute == 0 || unsafe { (*d).gate() } {
+            assert!(!d_ref.redundant());
+            if substitute == 0 || d_ref.gate() {
                 if self.proof != 0 {
                     let proof = self.proof as *mut crate::proof::Proof;
                     unsafe { (*proof).weaken_minus_clause(d) };
                 }
-                if unsafe { (*d).size } == 2 {
+                if d_ref.size() == 2 {
                     *deleted_binary_clause = true;
                 }
                 if self.external != 0 {
@@ -1012,10 +1050,12 @@ impl Internal {
         {
             let ps = self.occs(pivot);
             ps.sort_by(|a, b| {
-                let (a, b) = unsafe { (&**a, &**b) };
-                if crate::clause::clause_smaller_size(a, b) {
+                // SAFETY: occurrence lists hold live clauses; only their
+                // sizes are read here.
+                let (a, b) = unsafe { (ClauseRef::from_raw(*a), ClauseRef::from_raw(*b)) };
+                if a.size() < b.size() {
                     Ordering::Less
-                } else if crate::clause::clause_smaller_size(b, a) {
+                } else if b.size() < a.size() {
                     Ordering::Greater
                 } else {
                     Ordering::Equal
@@ -1025,10 +1065,12 @@ impl Internal {
         {
             let ns = self.occs(-pivot);
             ns.sort_by(|a, b| {
-                let (a, b) = unsafe { (&**a, &**b) };
-                if crate::clause::clause_smaller_size(a, b) {
+                // SAFETY: occurrence lists hold live clauses; only their
+                // sizes are read here.
+                let (a, b) = unsafe { (ClauseRef::from_raw(*a), ClauseRef::from_raw(*b)) };
+                if a.size() < b.size() {
                     Ordering::Less
-                } else if crate::clause::clause_smaller_size(b, a) {
+                } else if b.size() < a.size() {
                     Ordering::Greater
                 } else {
                     Ordering::Equal
@@ -1131,13 +1173,15 @@ impl Internal {
         let clauses_len = self.clauses.len();
         for ci in 0..clauses_len {
             let c = self.clauses[ci];
-            if unsafe { (*c).garbage() } || unsafe { (*c).redundant() } {
+            // SAFETY: 'c' is a live clause owned by the solver; the
+            // accesses below only read its header and literals.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.garbage() || c_ref.redundant() {
                 continue;
             }
             let mut satisfied = false;
             let mut falsified = false;
-            let lits = unsafe { (*c).lits() };
-            for &lit in lits {
+            for lit in c_ref.lits_iter() {
                 let tmp = self.val(lit);
                 if tmp > 0 {
                     satisfied = true;
@@ -1150,7 +1194,7 @@ impl Internal {
             if satisfied {
                 self.mark_garbage(c); // forces more precise counts
             } else {
-                for &lit in lits {
+                for lit in c_ref.lits_iter() {
                     if !self.active(lit) {
                         continue;
                     }
@@ -1204,8 +1248,11 @@ impl Internal {
             if self.terminated_asynchronously() {
                 break;
             }
-            if !unsafe { (*c).garbage() } && !unsafe { (*c).redundant() } {
-                for &lit in unsafe { (*c).lits() } {
+            // SAFETY: 'c' is a live clause owned by the solver; the
+            // accesses below only read its header and literals.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if !c_ref.garbage() && !c_ref.redundant() {
+                for lit in c_ref.lits_iter() {
                     if self.active(lit) {
                         self.occs(lit).push(c);
                     }
@@ -1607,7 +1654,8 @@ mod tests {
         internal.clause_id += 1;
         let id = internal.clause_id;
         let c = Clause::new_alloc(id, false, 0, &literals);
-        let size = unsafe { (*c).size };
+        // SAFETY: 'c' was just allocated by 'new_alloc'.
+        let size = unsafe { ClauseRef::from_raw(c) }.size();
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
         internal.stats.clauses += 1;
@@ -1618,7 +1666,8 @@ mod tests {
     }
 
     fn literals_of(c: *mut Clause) -> Vec<i32> {
-        unsafe { (*c).lits().to_vec() }
+        // SAFETY: 'c' is a live clause owned by the caller.
+        unsafe { ClauseRef::from_raw(c) }.lits_iter().collect()
     }
 
     #[test]
@@ -1710,8 +1759,8 @@ mod tests {
         // The resolvent [2, 3] subsumes both antecedents, so the pivot is
         // resolved away on-the-fly and no resolvent is returned.
         assert!(!internal.resolve_clauses(&mut eliminator, c, 1, d, true));
-        assert!(unsafe { (*c).garbage() });
-        assert!(unsafe { (*d).garbage() });
+        assert!(unsafe { ClauseRef::from_raw(c) }.garbage());
+        assert!(unsafe { ClauseRef::from_raw(d) }.garbage());
         assert_eq!(internal.stats.eliminate_otf_str, 1);
         assert_eq!(internal.stats.eliminate_otf_sub, 1);
         assert_eq!(internal.stats.subsumed, 1);
@@ -1750,8 +1799,8 @@ mod tests {
         // Wait: resolving [1,2,3] and [-1,2,3] on '1' is a double
         // self-subsuming resolution, so both antecedents are garbage and
         // the strengthened clause [2,3] is the only resolvent added.
-        assert!(unsafe { (*c).garbage() });
-        assert!(unsafe { (*d).garbage() });
+        assert!(unsafe { ClauseRef::from_raw(c) }.garbage());
+        assert!(unsafe { ClauseRef::from_raw(d) }.garbage());
         assert_eq!(internal.clauses.len(), 3);
         assert_eq!(literals_of(internal.clauses[2]), vec![2, 3]);
         assert!(!deleted_binary_clause);
@@ -1802,8 +1851,8 @@ mod tests {
         assert!(completed);
         assert!(eliminated > 0);
         assert!(internal.flags(1).eliminated());
-        assert!(unsafe { (*c).garbage() });
-        assert!(unsafe { (*d).garbage() });
+        assert!(unsafe { ClauseRef::from_raw(c) }.garbage());
+        assert!(unsafe { ClauseRef::from_raw(d) }.garbage());
         assert_eq!(internal.stats.eliminations, 1);
         // Occurrence lists and counters are reset at the end of the round.
         assert!(!internal.occurring());
@@ -1903,7 +1952,7 @@ mod tests {
         assert_eq!(internal.stats.eliminate_tried_res, 0);
         assert_eq!(internal.stats.eliminate_otf_str, 0);
         assert_eq!(internal.clauses.len(), 2);
-        assert!(!unsafe { (*d).garbage() });
+        assert!(!unsafe { ClauseRef::from_raw(d) }.garbage());
         // Ticks: '1 + cache_lines' per occurrence list (one clause each:
         // '1 + 1'), plus one per outer and inner loop iteration.
         assert_eq!(eliminator.ticks, 6);
@@ -1928,7 +1977,7 @@ mod tests {
         assert_eq!(internal.stats.eliminate_tried_res, 0);
         assert_eq!(internal.stats.eliminate_otf_str, 0);
         assert_eq!(internal.clauses.len(), 2);
-        assert!(!unsafe { (*c).garbage() });
+        assert!(!unsafe { ClauseRef::from_raw(c) }.garbage());
         assert_eq!(eliminator.ticks, 5);
         for clause in internal.clauses.clone() {
             unsafe { crate::clause::Clause::free_alloc(clause) };

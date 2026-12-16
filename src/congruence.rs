@@ -161,7 +161,7 @@
 //    'find_eager_representative_and_compress' delegates to the lazy
 //    representative when 'lrat' is off).
 
-use crate::clause::Clause;
+use crate::clause::{Clause, ClauseRef};
 use crate::internal::Internal;
 use std::collections::VecDeque;
 
@@ -234,7 +234,7 @@ pub struct LitEquivalence {
 }
 
 fn clause_contains_lit(c: *mut Clause, lit: i32) -> bool {
-    !c.is_null() && unsafe { (*c).lits().contains(&lit) }
+    !c.is_null() && unsafe { ClauseRef::from_raw(c) }.lits_iter().any(|l| l == lit)
 }
 
 impl LitEquivalence {
@@ -343,7 +343,7 @@ impl ClauseSize {
         ClauseSize { size: s as usize, clause: c }
     }
     pub fn from_clause(c: *mut Clause) -> Self {
-        ClauseSize { size: unsafe { (*c).size } as usize, clause: c }
+        ClauseSize { size: unsafe { ClauseRef::from_raw(c) }.size() as usize, clause: c }
     }
 }
 
@@ -1265,14 +1265,14 @@ impl<'a> Closure<'a> {
             };
         }
         for &c in self.extra_clauses.iter() {
-            if !c.is_null() && unsafe { (*c).id } == id {
-                return unsafe { (*c).lits().to_vec() };
+            if !c.is_null() && unsafe { ClauseRef::from_raw(c) }.id() == id {
+                return unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>();
             }
         }
         let internal = &*self.internal;
         for &c in internal.clauses.iter() {
-            if unsafe { (*c).id } == id {
-                return unsafe { (*c).lits().to_vec() };
+            if unsafe { ClauseRef::from_raw(c) }.id() == id {
+                return unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>();
             }
         }
         // Root-level unit clause?
@@ -1390,18 +1390,18 @@ impl<'a> Closure<'a> {
         let g = &self.gates[gate_idx];
         if g.neg_lhs_id.is_present() && !g.neg_lhs_id.content.clause.is_null() {
             let c = g.neg_lhs_id.content.clause;
-            let id = unsafe { (*c).id };
+            let id = unsafe { ClauseRef::from_raw(c) }.id();
             if id != 0 && !pool.iter().any(|&(pid, _)| pid == id) {
-                pool.push((id, unsafe { (*c).lits().to_vec() }));
+                pool.push((id, unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>()));
             }
         }
         for p in g.pos_lhs_ids.iter() {
             if p.clause.is_null() {
                 continue;
             }
-            let id = unsafe { (*p.clause).id };
+            let id = unsafe { ClauseRef::from_raw(p.clause) }.id();
             if id != 0 && !pool.iter().any(|&(pid, _)| pid == id) {
-                pool.push((id, unsafe { (*p.clause).lits().to_vec() }));
+                pool.push((id, unsafe { ClauseRef::from_raw(p.clause) }.lits_iter().collect::<Vec<_>>()));
             }
         }
         pool
@@ -1554,7 +1554,7 @@ impl<'a> Closure<'a> {
                 if c.is_null() {
                     return None;
                 }
-                let tmp_id = unsafe { (*c).id };
+                let tmp_id = unsafe { ClauseRef::from_raw(c) }.id();
                 known.push((tmp_id, resolvent));
             }
             processed += 1;
@@ -1625,7 +1625,7 @@ impl<'a> Closure<'a> {
         unit: i32,
     ) -> Option<Vec<i64>> {
         let mut pool = self.gate_pool(gate_idx);
-        pool.push((unsafe { (*c).id }, unsafe { (*c).lits().to_vec() }));
+        pool.push((unsafe { ClauseRef::from_raw(c) }.id(), unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>()));
         self.augment_pool(&mut pool, &[unit]);
         self.prove_unit_from_pool(&pool, unit)
     }
@@ -1780,7 +1780,7 @@ impl<'a> Closure<'a> {
         if c.is_null() {
             return None;
         }
-        Some((unsafe { (*c).id }, target.to_vec()))
+        Some((unsafe { ClauseRef::from_raw(c) }.id(), target.to_vec()))
     }
 
     // Merge 'lit' and 'other' from two verified chains, in the
@@ -1985,7 +1985,7 @@ impl<'a> Closure<'a> {
                 debug_assert!(self.lrat_chain.is_empty());
                 self.produce_representative_lrat(lit);
                 if let Some(equiv) = self.add_tmp_binary_clause(-lit, res) {
-                    let eid = unsafe { (*equiv).id };
+                    let eid = unsafe { ClauseRef::from_raw(equiv) }.id();
                     let idx = self.vlit(lit);
                     if idx < self.representant_id.len() {
                         self.representant_id[idx] = eid;
@@ -2068,7 +2068,7 @@ impl<'a> Closure<'a> {
                     unsafe {
                         (*equiv).set_hyper(true);
                     }
-                    let eid = unsafe { (*equiv).id };
+                    let eid = unsafe { ClauseRef::from_raw(equiv) }.id();
                     let idx = self.vlit(lit);
                     if idx < self.eager_representative_id.len() {
                         self.eager_representative_id[idx] = eid;
@@ -2345,12 +2345,13 @@ impl<'a> Closure<'a> {
         // keys are 'binary_key' pairs packed into 'u64's.
         self.binary_set.clear();
         for &c in self.internal.clauses.iter() {
-            if unsafe { (*c).garbage() } || unsafe { (*c).size } != 2 {
+            // SAFETY: 'c' is a live clause owned by the solver.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.garbage() || c_ref.size() != 2 {
                 continue;
             }
-            let lits: &[i32] = unsafe { (*c).lits() };
-            if lits.len() >= 2 {
-                let key = pack_binary_key(binary_key(self.internal, lits[0], lits[1]));
+            if c_ref.size() >= 2 {
+                let key = pack_binary_key(binary_key(self.internal, c_ref.lit(0), c_ref.lit(1)));
                 self.binary_set.insert(key);
             }
         }
@@ -2421,8 +2422,8 @@ impl<'a> Closure<'a> {
             if self.internal.terminated_asynchronously() {
                 return;
             }
-            let (garbage, size, redundant) =
-                unsafe { ((*c).garbage(), (*c).size, (*c).redundant()) };
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            let (garbage, size, redundant) = (c_ref.garbage(), c_ref.size(), c_ref.redundant());
             if garbage {
                 continue;
             }
@@ -2434,14 +2435,14 @@ impl<'a> Closure<'a> {
             if size != 2 {
                 continue;
             }
-            let lits = unsafe { (*c).lits().to_vec() };
+            let lits = c_ref.lits_iter().collect::<Vec<_>>();
             let (lit, other) = (lits[0], lits[1]);
             let (a, b) = if self.internal.vlit(lit) < self.internal.vlit(other) {
                 (lit, other)
             } else {
                 (other, lit)
             };
-            let id = unsafe { (*c).id };
+            let id = c_ref.id();
             self.binaries.push(CompactBinary::new(c, id, a, b));
         }
         if self.internal.terminated_asynchronously() {
@@ -2473,12 +2474,12 @@ impl<'a> Closure<'a> {
                 return;
             }
             let d = self.internal.clauses[i];
-            let (garbage, redundant, size) =
-                unsafe { ((*d).garbage(), (*d).redundant(), (*d).size) };
+            let d_ref = unsafe { ClauseRef::from_raw(d) };
+            let (garbage, redundant, size) = (d_ref.garbage(), d_ref.redundant(), d_ref.size());
             if garbage || redundant || size != 3 {
                 continue;
             }
-            let lits = unsafe { (*d).lits().to_vec() };
+            let lits = d_ref.lits_iter().collect::<Vec<_>>();
             if lits.len() < 3 {
                 continue;
             }
@@ -2509,8 +2510,8 @@ impl<'a> Closure<'a> {
                         if let Some(bid) = self.real_binary_id(-x, y) {
                             let blits = self.antecedent_lits(bid);
                             let mut sim = ResSim::start(
-                                unsafe { (*d).id },
-                                &unsafe { (*d).lits().to_vec() },
+                                d_ref.id(),
+                                &d_ref.lits_iter().collect::<Vec<_>>(),
                             );
                             if sim.resolve(bid, &blits) && sim.set_eq(&[l, k]) {
                                 self.internal.lrat_chain = sim.stored_chain();
@@ -2632,7 +2633,7 @@ impl<'a> Closure<'a> {
         self.internal.clause.clear();
         self.binary_set.insert(key);
         let (lo, hi) = if self.internal.vlit(a) < self.internal.vlit(b) { (a, b) } else { (b, a) };
-        let id = unsafe { (*res).id };
+        let id = unsafe { ClauseRef::from_raw(res) }.id();
         self.binaries.push(CompactBinary::new(res, id, lo, hi));
         if self.full_watching {
             self.internal.watch_clause(res);
@@ -2678,7 +2679,7 @@ impl<'a> Closure<'a> {
     // Promote a clause from redundant to irredundant
     // ('Closure::promote_clause', non-LRAT part).
     pub fn promote_clause(&mut self, c: *mut Clause) {
-        if c.is_null() || !unsafe { (*c).redundant() } {
+        if c.is_null() || !unsafe { ClauseRef::from_raw(c) }.redundant() {
             return;
         }
         let internal = &mut *self.internal;
@@ -2687,24 +2688,24 @@ impl<'a> Closure<'a> {
         }
         if internal.proof != 0 {
             let proof = internal.proof as *mut crate::proof::Proof;
-            let id = unsafe { (*c).id };
+            let id = unsafe { ClauseRef::from_raw(c) }.id();
             unsafe { (*proof).strengthen(id) };
         }
         internal.stats.clauses_now_irr += 1;
         debug_assert!(internal.stats.clauses_now_red > 0);
         internal.stats.clauses_now_red -= 1;
-        internal.stats.irredundant_literals += unsafe { (*c).size } as i64;
+        internal.stats.irredundant_literals += unsafe { ClauseRef::from_raw(c) }.size() as i64;
     }
 
     // 'subsumed' is subsumed by 'subsuming'
     // ('Closure::subsume_clause').  We need this copy because
     // 'congruence' is too early to reuse the version from 'subsume'.
     pub fn subsume_clause(&mut self, subsuming: *mut Clause, subsumed: *mut Clause) {
-        debug_assert!(unsafe { (*subsuming).size } <= unsafe { (*subsumed).size });
+        debug_assert!(unsafe { ClauseRef::from_raw(subsuming) }.size() <= unsafe { ClauseRef::from_raw(subsumed) }.size());
         let internal = &mut *self.internal;
         internal.stats.subsumed += 1;
         crate::LOG!(subsumed, "subsumed");
-        if unsafe { (*subsumed).redundant() } || !unsafe { (*subsuming).redundant() } {
+        if unsafe { ClauseRef::from_raw(subsumed) }.redundant() || !unsafe { ClauseRef::from_raw(subsuming) }.redundant() {
             internal.mark_garbage(subsumed);
             return;
         }
@@ -2729,8 +2730,8 @@ impl<'a> Closure<'a> {
         }
         let clauses = internal.clauses.clone();
         for &c in clauses.iter() {
-            let (garbage, redundant, size) =
-                unsafe { ((*c).garbage(), (*c).redundant(), (*c).size) };
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            let (garbage, redundant, size) = (c_ref.garbage(), c_ref.redundant(), c_ref.size());
             if garbage {
                 continue;
             }
@@ -2740,7 +2741,7 @@ impl<'a> Closure<'a> {
             if size != 2 {
                 continue;
             }
-            let lits = unsafe { (*c).lits().to_vec() };
+            let lits = c_ref.lits_iter().collect::<Vec<_>>();
             if lits.len() < 2 {
                 continue;
             }
@@ -2812,13 +2813,13 @@ impl<'a> Closure<'a> {
                     let mut pool = self.gate_pool(h);
                     if !base_clause.is_null() {
                         pool.push((
-                            unsafe { (*base_clause).id },
-                            unsafe { (*base_clause).lits().to_vec() },
+                            unsafe { ClauseRef::from_raw(base_clause) }.id(),
+                            unsafe { ClauseRef::from_raw(base_clause) }.lits_iter().collect::<Vec<_>>(),
                         ));
                     }
                     for p in self.lrat_chain_and_gate.iter() {
                         if !p.clause.is_null() {
-                            pool.push((unsafe { (*p.clause).id }, unsafe { (*p.clause).lits().to_vec() }));
+                            pool.push((unsafe { ClauseRef::from_raw(p.clause) }.id(), unsafe { ClauseRef::from_raw(p.clause) }.lits_iter().collect::<Vec<_>>()));
                         }
                     }
                     self.merge_from_pool(lhs, h_lhs, &pool)
@@ -2870,7 +2871,7 @@ impl<'a> Closure<'a> {
             if !w.binary() {
                 continue;
             }
-            if unsafe { (*w.clause).garbage() } {
+            if unsafe { ClauseRef::from_raw(w.clause) }.garbage() {
                 continue;
             }
             let other = w.blit;
@@ -2912,7 +2913,7 @@ impl<'a> Closure<'a> {
             if !w.binary() {
                 continue;
             }
-            if unsafe { (*w.clause).garbage() } {
+            if unsafe { ClauseRef::from_raw(w.clause) }.garbage() {
                 continue;
             }
             let other = w.blit;
@@ -2972,7 +2973,7 @@ impl<'a> Closure<'a> {
 
     pub fn extract_and_gates_with_base_clause(&mut self, c: *mut Clause) {
         let internal = &mut *self.internal;
-        debug_assert!(!unsafe { (*c).garbage() });
+        debug_assert!(!unsafe { ClauseRef::from_raw(c) }.garbage());
         debug_assert!(self.lrat_chain.is_empty());
         crate::LOG!(c, "extracting and gates with clause");
         let arity_limit =
@@ -2981,7 +2982,7 @@ impl<'a> Closure<'a> {
         let mut max_negbincount = 0usize;
         self.lits.clear();
         let mut size = 0usize;
-        for &lit in unsafe { (*c).lits() } {
+        for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter() {
             let v = internal.val(lit);
             if v < 0 {
                 continue;
@@ -3049,7 +3050,7 @@ impl<'a> Closure<'a> {
             if self.internal.unsat {
                 break;
             }
-            if unsafe { (*c).garbage() } {
+            if unsafe { ClauseRef::from_raw(c) }.garbage() {
                 break;
             }
             if self.internal.terminated_asynchronously() {
@@ -3099,8 +3100,9 @@ impl<'a> Closure<'a> {
             }
             debug_assert!(self.lrat_chain.is_empty());
             let c = (&self.internal.clauses)[i];
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
             let (garbage, size, hyper, redundant) =
-                unsafe { ((*c).garbage(), (*c).size, (*c).hyper(), (*c).redundant()) };
+                (c_ref.garbage(), c_ref.size(), c_ref.hyper(), c_ref.redundant());
             if garbage {
                 continue;
             }
@@ -3189,14 +3191,14 @@ impl<'a> Closure<'a> {
         for idx in 0..nclauses {
             let c = self.internal.clauses[idx];
             crate::LOG!(c, "considering clause for XOR");
-            let (redundant, garbage, size) =
-                unsafe { ((*c).redundant(), (*c).garbage(), (*c).size) };
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            let (redundant, garbage, size) = (c_ref.redundant(), c_ref.garbage(), c_ref.size());
             if redundant || garbage || size < 3 {
                 continue;
             }
             let mut size_unassigned = 0u32;
             let mut skip = false;
-            for &lit in unsafe { (*c).lits() } {
+            for lit in c_ref.lits_iter() {
                 let v = self.internal.val(lit);
                 if v < 0 {
                     continue;
@@ -3216,7 +3218,7 @@ impl<'a> Closure<'a> {
             if skip || size_unassigned < 3 {
                 continue;
             }
-            for &lit in unsafe { (*c).lits() } {
+            for lit in c_ref.lits_iter() {
                 if self.internal.val(lit) == 0 {
                     *self.largecount(lit) += 1;
                 }
@@ -3239,7 +3241,7 @@ impl<'a> Closure<'a> {
             for i in 0..cand_len {
                 let c = candidates[i];
                 let mut size_unassigned = 0u32;
-                for &lit in unsafe { (*c).lits() } {
+                for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter() {
                     if self.internal.val(lit) == 0 {
                         size_unassigned += 1;
                     }
@@ -3249,7 +3251,7 @@ impl<'a> Closure<'a> {
                 let arity = size_unassigned - 1;
                 let needed_clauses = 1u64 << (arity - 1);
                 let mut enough = true;
-                for &lit in unsafe { (*c).lits() } {
+                for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter() {
                     if self.largecount_val(lit) < needed_clauses {
                         enough = false;
                         break;
@@ -3259,7 +3261,7 @@ impl<'a> Closure<'a> {
                     removed += 1;
                     continue;
                 }
-                for &lit in unsafe { (*c).lits() } {
+                for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter() {
                     if self.internal.val(lit) == 0 {
                         *self.new_largecounts_ref(lit) += 1;
                     }
@@ -3278,7 +3280,7 @@ impl<'a> Closure<'a> {
             if self.internal.terminated_asynchronously() {
                 return;
             }
-            for &lit in unsafe { (*c).lits() } {
+            for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter() {
                 self.internal.occs(lit).push(c);
             }
         }
@@ -3312,13 +3314,13 @@ impl<'a> Closure<'a> {
         crate::LOG!("searching XOR side clause watched by {}", least_occurring_literal);
         let occs = self.internal.occs(least_occurring_literal).clone();
         for &c in occs.iter() {
-            if unsafe { (*c).garbage() } {
+            if unsafe { ClauseRef::from_raw(c) }.garbage() {
                 continue;
             }
-            if (unsafe { (*c).size } as usize) < size_lits {
+            if (unsafe { ClauseRef::from_raw(c) }.size() as usize) < size_lits {
                 continue;
             }
-            let clits = unsafe { (*c).lits().to_vec() };
+            let clits = unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>();
             let mut found = 0usize;
             let mut bad = false;
             for other in clits.iter() {
@@ -3341,7 +3343,7 @@ impl<'a> Closure<'a> {
                     break;
                 }
             }
-            if !bad && found == size_lits && !unsafe { (*c).garbage() } {
+            if !bad && found == size_lits && !unsafe { ClauseRef::from_raw(c) }.garbage() {
                 res = Some(c);
                 break;
             }
@@ -3386,7 +3388,7 @@ impl<'a> Closure<'a> {
                 let mut pool = self.gate_pool(h);
                 for p in glauses.iter() {
                     if !p.clause.is_null() {
-                        pool.push((unsafe { (*p.clause).id }, unsafe { (*p.clause).lits().to_vec() }));
+                        pool.push((unsafe { ClauseRef::from_raw(p.clause) }.id(), unsafe { ClauseRef::from_raw(p.clause) }.lits_iter().collect::<Vec<_>>()));
                     }
                 }
                 self.merge_from_pool(h_lhs, lhs, &pool)
@@ -3426,7 +3428,7 @@ impl<'a> Closure<'a> {
         let size_limit = arity_limit + 1;
         let mut negated = 0u32;
         let mut size = 0u32;
-        let clits = unsafe { (*c).lits().to_vec() };
+        let clits = unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>();
         for lit in clits.iter() {
             let lit = *lit;
             let v = internal.val(lit);
@@ -3496,10 +3498,10 @@ impl<'a> Closure<'a> {
                     Some(d) => d,
                     None => return,
                 };
-                debug_assert!(!unsafe { (*d).redundant() });
+                debug_assert!(!unsafe { ClauseRef::from_raw(d) }.redundant());
                 glauses.push(LitClausePair::new(i as i32, d));
             } else {
-                debug_assert!(!unsafe { (*c).redundant() });
+                debug_assert!(!unsafe { ClauseRef::from_raw(c) }.redundant());
             }
             inc_lits(&mut self.lits);
         }
@@ -3555,7 +3557,7 @@ impl<'a> Closure<'a> {
                 self.reset_xor_gate_extraction();
                 return;
             }
-            if unsafe { (*c).garbage() } {
+            if unsafe { ClauseRef::from_raw(c) }.garbage() {
                 continue;
             }
             self.extract_xor_gates_with_base_clause(c);
@@ -3632,10 +3634,10 @@ impl<'a> Closure<'a> {
     // C++ ITE extraction does by dropping them in its init phase).
     pub fn get_ternary_clause_cong(&mut self, d: *mut Clause) -> Option<(i32, i32, i32)> {
         let internal = &*self.internal;
-        if unsafe { (*d).garbage() } || unsafe { (*d).size } < 3 {
+        if unsafe { ClauseRef::from_raw(d) }.garbage() || unsafe { ClauseRef::from_raw(d) }.size() < 3 {
             return None;
         }
-        let lits = unsafe { (*d).lits().to_vec() };
+        let lits = unsafe { ClauseRef::from_raw(d) }.lits_iter().collect::<Vec<_>>();
         let mut found = 0;
         let (mut a, mut b, mut c) = (0i32, 0i32, 0i32);
         for lit in lits.iter() {
@@ -3662,10 +3664,10 @@ impl<'a> Closure<'a> {
 
     pub fn match_ternary_clause_cong(&mut self, d: *mut Clause, a: i32, b: i32, c: i32) -> bool {
         let internal = &*self.internal;
-        if unsafe { (*d).garbage() } {
+        if unsafe { ClauseRef::from_raw(d) }.garbage() {
             return false;
         }
-        let lits = unsafe { (*d).lits().to_vec() };
+        let lits = unsafe { ClauseRef::from_raw(d) }.lits_iter().collect::<Vec<_>>();
         let mut found = 0;
         for lit in lits.iter() {
             let v = internal.val(*lit);
@@ -3739,7 +3741,7 @@ impl<'a> Closure<'a> {
                 let pool: Vec<(i64, Vec<i32>)> = clauses
                     .iter()
                     .filter(|p| !p.clause.is_null())
-                    .map(|p| (unsafe { (*p.clause).id }, unsafe { (*p.clause).lits().to_vec() }))
+                    .map(|p| (unsafe { ClauseRef::from_raw(p.clause) }.id(), unsafe { ClauseRef::from_raw(p.clause) }.lits_iter().collect::<Vec<_>>()))
                     .collect();
                 self.merge_from_pool(lhs_in, then_lit, &pool)
             } else {
@@ -3797,7 +3799,7 @@ impl<'a> Closure<'a> {
                 let mut pool = self.gate_pool(h_idx);
                 for p in g.pos_lhs_ids.iter() {
                     if !p.clause.is_null() {
-                        pool.push((unsafe { (*p.clause).id }, unsafe { (*p.clause).lits().to_vec() }));
+                        pool.push((unsafe { ClauseRef::from_raw(p.clause) }.id(), unsafe { ClauseRef::from_raw(p.clause) }.lits_iter().collect::<Vec<_>>()));
                     }
                 }
                 self.merge_from_pool(h_lhs, lhs, &pool)
@@ -3847,14 +3849,14 @@ impl<'a> Closure<'a> {
         let nclauses = self.internal.clauses.len();
         for idx in 0..nclauses {
             let c = self.internal.clauses[idx];
-            let (garbage, redundant, size) =
-                unsafe { ((*c).garbage(), (*c).redundant(), (*c).size) };
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            let (garbage, redundant, size) = (c_ref.garbage(), c_ref.redundant(), c_ref.size());
             if garbage || redundant || size < 3 {
                 continue;
             }
             let mut size_unassigned = 0u32;
             let mut skip = false;
-            for &lit in unsafe { (*c).lits() } {
+            for lit in c_ref.lits_iter() {
                 let v = self.internal.val(lit);
                 if v < 0 {
                     continue;
@@ -3877,7 +3879,7 @@ impl<'a> Closure<'a> {
             debug_assert_eq!(size_unassigned, 3);
             ternary.push(c);
             crate::LOG!(c, "counting original ITE gate base");
-            for &lit in unsafe { (*c).lits() } {
+            for lit in c_ref.lits_iter() {
                 if self.internal.val(lit) == 0 {
                     *self.largecount(lit) += 1;
                 }
@@ -3885,8 +3887,8 @@ impl<'a> Closure<'a> {
         }
         crate::LOG!("counted {} ternary ITE candidates", ternary.len());
         for &c in ternary.iter() {
-            debug_assert!(!unsafe { (*c).garbage() });
-            debug_assert!(!unsafe { (*c).redundant() });
+            debug_assert!(!unsafe { ClauseRef::from_raw(c) }.garbage());
+            debug_assert!(!unsafe { ClauseRef::from_raw(c) }.redundant());
             if self.internal.terminated_asynchronously() {
                 break;
             }
@@ -3894,7 +3896,7 @@ impl<'a> Closure<'a> {
             let mut negative = 0u32;
             let mut twice = 0u32;
             let mut skip = false;
-            for &lit in unsafe { (*c).lits() } {
+            for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter() {
                 if self.internal.val(lit) != 0 {
                     continue;
                 }
@@ -3917,8 +3919,8 @@ impl<'a> Closure<'a> {
             if skip || twice < 2 {
                 continue;
             }
-            debug_assert_ne!(unsafe { (*c).size }, 2);
-            for &lit in unsafe { (*c).lits() } {
+            debug_assert_ne!(unsafe { ClauseRef::from_raw(c) }.size(), 2);
+            for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter() {
                 self.internal.occs(lit).push(c);
             }
             if positive > 0 && negative > 0 {
@@ -4110,10 +4112,10 @@ impl<'a> Closure<'a> {
         let internal = &mut *self.internal;
         for oidx in 0..internal.occs(lit).len() {
             let c = internal.occs(lit)[oidx];
-            debug_assert_ne!(unsafe { (*c).size }, 2);
+            debug_assert_ne!(unsafe { ClauseRef::from_raw(c) }.size(), 2);
             let (mut first, mut second) = (0i32, 0i32);
             let mut valid = true;
-            for &other in unsafe { (*c).lits() } {
+            for other in unsafe { ClauseRef::from_raw(c) }.lits_iter() {
                 if internal.val(other) != 0 {
                     continue;
                 }
@@ -4295,14 +4297,14 @@ impl<'a> Closure<'a> {
     pub fn real_binary_id(&self, a: i32, b: i32) -> Option<i64> {
         let internal = &*self.internal;
         for &c in internal.clauses.iter() {
-            if unsafe { (*c).garbage() } || unsafe { (*c).size } != 2 {
+            if unsafe { ClauseRef::from_raw(c) }.garbage() || unsafe { ClauseRef::from_raw(c) }.size() != 2 {
                 continue;
             }
-            let lits = unsafe { (*c).lits().to_vec() };
+            let lits = unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>();
             if lits.len() >= 2 && lits[0] != lits[1]
                 && ((lits[0] == a && lits[1] == b) || (lits[0] == b && lits[1] == a))
             {
-                return Some(unsafe { (*c).id });
+                return Some(unsafe { ClauseRef::from_raw(c) }.id());
             }
         }
         None
@@ -4427,7 +4429,7 @@ impl<'a> Closure<'a> {
                 let internal = &mut *self.internal;
                 internal.lrat_chain = chain1;
                 match self.add_binary_clause(r1[0], r1[1]) {
-                    Some(c) => unsafe { (*c).id },
+                    Some(c) => unsafe { ClauseRef::from_raw(c) }.id(),
                     None => match self.real_binary_id(r1[0], r1[1]) {
                         Some(id) => id,
                         None => return false,
@@ -4441,7 +4443,7 @@ impl<'a> Closure<'a> {
                 let internal = &mut *self.internal;
                 internal.lrat_chain = chain2;
                 match self.add_binary_clause(r2[0], r2[1]) {
-                    Some(c) => unsafe { (*c).id },
+                    Some(c) => unsafe { ClauseRef::from_raw(c) }.id(),
                     None => match self.real_binary_id(r2[0], r2[1]) {
                         Some(id) => id,
                         None => return false,
@@ -4513,11 +4515,11 @@ impl<'a> Closure<'a> {
                 (chain_a[0], target_a.clone())
             } else {
                 let c = self.new_tmp_clause_lits(&target_a, &chain_a);
-                (unsafe { (*c).id }, target_a.clone())
+                (unsafe { ClauseRef::from_raw(c) }.id(), target_a.clone())
             }
         } else {
             let c = self.new_tmp_clause_lits(&target_a, &chain_a);
-            (unsafe { (*c).id }, target_a.clone())
+            (unsafe { ClauseRef::from_raw(c) }.id(), target_a.clone())
         };
         let tmp_b: (i64, Vec<i32>) = if chain_b.len() == 1 {
             let lits = self.antecedent_lits(chain_b[0]);
@@ -4529,11 +4531,11 @@ impl<'a> Closure<'a> {
                 (chain_b[0], target_b.clone())
             } else {
                 let c = self.new_tmp_clause_lits(&target_b, &chain_b);
-                (unsafe { (*c).id }, target_b.clone())
+                (unsafe { ClauseRef::from_raw(c) }.id(), target_b.clone())
             }
         } else {
             let c = self.new_tmp_clause_lits(&target_b, &chain_b);
-            (unsafe { (*c).id }, target_b.clone())
+            (unsafe { ClauseRef::from_raw(c) }.id(), target_b.clone())
         };
         self.really_merge_with_tmps(lit, other, tmp_a, tmp_b)
     }
@@ -4555,8 +4557,8 @@ impl<'a> Closure<'a> {
             (internal.val(lit), internal.val(other))
         };
         let mut pool: Vec<(i64, Vec<i32>)> = vec![
-            (unsafe { (*c1).id }, unsafe { (*c1).lits().to_vec() }),
-            (unsafe { (*c2).id }, unsafe { (*c2).lits().to_vec() }),
+            (unsafe { ClauseRef::from_raw(c1) }.id(), unsafe { ClauseRef::from_raw(c1) }.lits_iter().collect::<Vec<_>>()),
+            (unsafe { ClauseRef::from_raw(c2) }.id(), unsafe { ClauseRef::from_raw(c2) }.lits_iter().collect::<Vec<_>>()),
         ];
         self.augment_pool(&mut pool, &[lit, other]);
         if repr_lit == -repr_other || (val_lit != 0 && val_other != 0 && val_lit == -val_other) {
@@ -4596,17 +4598,17 @@ impl<'a> Closure<'a> {
         // containment: 'representative_id(larger)' is the clause
         // '(-larger, smaller)').
         let (id_a, id_b) = if lit == repr_lit && other == repr_other {
-            (unsafe { (*c1).id }, unsafe { (*c2).id })
+            (unsafe { ClauseRef::from_raw(c1) }.id(), unsafe { ClauseRef::from_raw(c2) }.id())
         } else {
             let target_a = vec![repr_lit, -repr_other];
             let target_b = vec![-repr_lit, repr_other];
             let chain_a = self
-                .sim_derive(unsafe { (*c1).id }, &unsafe { (*c1).lits().to_vec() }, &target_a)
-                .or_else(|| self.sim_derive(unsafe { (*c2).id }, &unsafe { (*c2).lits().to_vec() }, &target_a))
+                .sim_derive(unsafe { ClauseRef::from_raw(c1) }.id(), &unsafe { ClauseRef::from_raw(c1) }.lits_iter().collect::<Vec<_>>(), &target_a)
+                .or_else(|| self.sim_derive(unsafe { ClauseRef::from_raw(c2) }.id(), &unsafe { ClauseRef::from_raw(c2) }.lits_iter().collect::<Vec<_>>(), &target_a))
                 .or_else(|| self.prove_from_pool(&pool, &target_a, 4));
             let chain_b = self
-                .sim_derive(unsafe { (*c2).id }, &unsafe { (*c2).lits().to_vec() }, &target_b)
-                .or_else(|| self.sim_derive(unsafe { (*c1).id }, &unsafe { (*c1).lits().to_vec() }, &target_b))
+                .sim_derive(unsafe { ClauseRef::from_raw(c2) }.id(), &unsafe { ClauseRef::from_raw(c2) }.lits_iter().collect::<Vec<_>>(), &target_b)
+                .or_else(|| self.sim_derive(unsafe { ClauseRef::from_raw(c1) }.id(), &unsafe { ClauseRef::from_raw(c1) }.lits_iter().collect::<Vec<_>>(), &target_b))
                 .or_else(|| self.prove_from_pool(&pool, &target_b, 4));
             let (chain_a, chain_b) = match (chain_a, chain_b) {
                 (Some(a), Some(b)) => (a, b),
@@ -4618,7 +4620,7 @@ impl<'a> Closure<'a> {
                     let internal = &mut *self.internal;
                     internal.lrat_chain = chain_a;
                     match self.add_binary_clause(target_a[0], target_a[1]) {
-                        Some(c) => unsafe { (*c).id },
+                        Some(c) => unsafe { ClauseRef::from_raw(c) }.id(),
                         None => match self.real_binary_id(target_a[0], target_a[1]) {
                             Some(id) => id,
                             None => return false,
@@ -4632,7 +4634,7 @@ impl<'a> Closure<'a> {
                     let internal = &mut *self.internal;
                     internal.lrat_chain = chain_b;
                     match self.add_binary_clause(target_b[0], target_b[1]) {
-                        Some(c) => unsafe { (*c).id },
+                        Some(c) => unsafe { ClauseRef::from_raw(c) }.id(),
                         None => match self.real_binary_id(target_b[0], target_b[1]) {
                             Some(id) => id,
                             None => return false,
@@ -4912,7 +4914,7 @@ impl<'a> Closure<'a> {
                         if !w.binary() {
                             break;
                         }
-                        if unsafe { (*w.clause).garbage() } {
+                        if unsafe { ClauseRef::from_raw(w.clause) }.garbage() {
                             continue;
                         }
                         let other = w.blit;
@@ -4927,12 +4929,12 @@ impl<'a> Closure<'a> {
                                         None
                                     } else {
                                         let mut sim = ResSim::start(
-                                            unsafe { (*c_other).id },
-                                            &unsafe { (*c_other).lits().to_vec() },
+                                            unsafe { ClauseRef::from_raw(c_other) }.id(),
+                                            &unsafe { ClauseRef::from_raw(c_other) }.lits_iter().collect::<Vec<_>>(),
                                         );
                                         if sim.resolve(
-                                            unsafe { (*w.clause).id },
-                                            &unsafe { (*w.clause).lits().to_vec() },
+                                            unsafe { ClauseRef::from_raw(w.clause) }.id(),
+                                            &unsafe { ClauseRef::from_raw(w.clause) }.lits_iter().collect::<Vec<_>>(),
                                         ) && sim.set_eq(&[lit])
                                         {
                                             Some(sim.stored_chain())
@@ -5011,7 +5013,7 @@ impl<'a> Closure<'a> {
                     if !w.binary() {
                         break;
                     }
-                    if unsafe { (*w.clause).garbage() } {
+                    if unsafe { ClauseRef::from_raw(w.clause) }.garbage() {
                         continue;
                     }
                     let other = w.blit;
@@ -5037,7 +5039,7 @@ impl<'a> Closure<'a> {
                     if !w.binary() {
                         break;
                     }
-                    if unsafe { (*w.clause).garbage() } {
+                    if unsafe { ClauseRef::from_raw(w.clause) }.garbage() {
                         continue;
                     }
                     let other = w.blit;
@@ -5581,11 +5583,12 @@ impl<'a> Closure<'a> {
             if self.internal.unsat {
                 break;
             }
-            let (garbage, size) = unsafe { ((*c).garbage(), (*c).size) };
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            let (garbage, size) = (c_ref.garbage(), c_ref.size());
             if garbage || size != 2 {
                 continue;
             }
-            let lits = unsafe { (*c).lits().to_vec() };
+            let lits = c_ref.lits_iter().collect::<Vec<_>>();
             if lits.len() < 2 {
                 continue;
             }
@@ -5616,7 +5619,7 @@ impl<'a> Closure<'a> {
             crate::LOG!(c, "binary clause as dummy AND gate forces {}", -h_lhs);
             let learned = if self.sim_mode() {
                 let mut pool = self.gate_pool(h);
-                pool.push((unsafe { (*c).id }, unsafe { (*c).lits().to_vec() }));
+                pool.push((c_ref.id(), c_ref.lits_iter().collect::<Vec<_>>()));
                 self.prove_and_learn_unit_from_pool(
                     &pool,
                     -h_lhs,
@@ -5762,8 +5765,8 @@ impl<'a> Closure<'a> {
             if let Some(pair) = self.gates[gate_idx].pos_lhs_ids.get(idx) {
                 if !pair.clause.is_null() {
                     pool.push((
-                        unsafe { (*pair.clause).id },
-                        unsafe { (*pair.clause).lits().to_vec() },
+                        unsafe { ClauseRef::from_raw(pair.clause) }.id(),
+                        unsafe { ClauseRef::from_raw(pair.clause) }.lits_iter().collect::<Vec<_>>(),
                     ));
                 }
             }
@@ -7313,8 +7316,8 @@ impl<'a> Closure<'a> {
                 if proof_nonzero {
                     let proof = self.internal.proof
                         as *mut crate::proof::Proof;
-                    let id = unsafe { (*c).id };
-                    let lits = unsafe { (*c).lits().to_vec() };
+                    let id = unsafe { ClauseRef::from_raw(c) }.id();
+                    let lits = unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>();
                     unsafe { (*proof).delete_clause(id, false, &lits) };
                 }
                 unsafe { crate::clause::Clause::free_alloc(c) };
@@ -7591,7 +7594,7 @@ impl<'a> Closure<'a> {
 
     pub fn push_id_on_chain_clause(chain: &mut Vec<i64>, c: *mut Clause) {
         if !c.is_null() {
-            chain.push(unsafe { (*c).id });
+            chain.push(unsafe { ClauseRef::from_raw(c) }.id());
         }
     }
 
@@ -7632,7 +7635,7 @@ impl<'a> Closure<'a> {
         }
         let mut units: Vec<i64> = Vec::new();
         let mut rewriting: Vec<i64> = Vec::new();
-        let clits = unsafe { (*c).lits().to_vec() };
+        let clits = unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>();
         for other in clits.iter() {
             let other = *other;
             if other == except_lhs || other == -except_lhs {
@@ -7666,7 +7669,7 @@ impl<'a> Closure<'a> {
             chain.push(*id);
         }
         if !flag {
-            chain.push(unsafe { (*c).id });
+            chain.push(unsafe { ClauseRef::from_raw(c) }.id());
         }
         for id in rewriting.iter() {
             if !chain.contains(id) {
@@ -7674,7 +7677,7 @@ impl<'a> Closure<'a> {
             }
         }
         if flag {
-            chain.push(unsafe { (*c).id });
+            chain.push(unsafe { ClauseRef::from_raw(c) }.id());
         }
     }
 
@@ -7697,8 +7700,8 @@ impl<'a> Closure<'a> {
             return None;
         }
         let saved_chain = std::mem::take(&mut self.lrat_chain);
-        let clits = unsafe { (*c).lits().to_vec() };
-        let cid = unsafe { (*c).id };
+        let clits = unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>();
+        let cid = unsafe { ClauseRef::from_raw(c) }.id();
         let mut sim = ResSim::start(cid, &clits);
         let mut ok = sim.is_valid();
         if ok && remove_units {
@@ -7788,8 +7791,8 @@ impl<'a> Closure<'a> {
         if c.is_null() {
             return;
         }
-        let clits = unsafe { (*c).lits().to_vec() };
-        let cid = unsafe { (*c).id };
+        let clits = unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>();
+        let cid = unsafe { ClauseRef::from_raw(c) }.id();
         let mut sim = ResSim::start(cid, &clits);
         let mut ok = sim.is_valid();
         if ok {
@@ -7882,7 +7885,7 @@ impl<'a> Closure<'a> {
         if c.is_null() {
             return Some(c);
         }
-        let lits = unsafe { (*c).lits().to_vec() };
+        let lits = unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>();
         if lits.len() != 2 {
             return Some(c);
         }
@@ -7897,13 +7900,13 @@ impl<'a> Closure<'a> {
         if let Some(id) = self.real_binary_id(lits[0], lits[1]) {
             let internal = &*self.internal;
             for &dc in internal.clauses.iter() {
-                if unsafe { (*dc).id } == id {
+                if unsafe { ClauseRef::from_raw(dc) }.id() == id {
                     return Some(dc);
                 }
             }
             return Some(c);
         }
-        let chain = vec![unsafe { (*c).id }];
+        let chain = vec![unsafe { ClauseRef::from_raw(c) }.id()];
         {
             let internal = &mut *self.internal;
             internal.lrat_chain = chain;
@@ -7914,7 +7917,7 @@ impl<'a> Closure<'a> {
                 Some(id) => {
                     let internal = &*self.internal;
                     for &dc in internal.clauses.iter() {
-                        if unsafe { (*dc).id } == id {
+                        if unsafe { ClauseRef::from_raw(dc) }.id() == id {
                             return Some(dc);
                         }
                     }
@@ -7927,7 +7930,7 @@ impl<'a> Closure<'a> {
 
     pub fn check_not_tmp_binary_clause(&mut self, c: *mut Clause) {
         debug_assert!(!c.is_null());
-        debug_assert_eq!(unsafe { (*c).size }, 2);
+        debug_assert_eq!(unsafe { ClauseRef::from_raw(c) }.size(), 2);
         debug_assert!(!self.extra_clauses.contains(&c));
     }
 
@@ -8256,8 +8259,8 @@ impl<'a> Closure<'a> {
         for pair in clauses2.iter() {
             if !pair.clause.is_null() {
                 pool.push((
-                    unsafe { (*pair.clause).id },
-                    unsafe { (*pair.clause).lits().to_vec() },
+                    unsafe { ClauseRef::from_raw(pair.clause) }.id(),
+                    unsafe { ClauseRef::from_raw(pair.clause) }.lits_iter().collect::<Vec<_>>(),
                 ));
             }
         }
@@ -8441,7 +8444,7 @@ impl<'a> Closure<'a> {
             pair.current_lit = 0;
             return;
         }
-        let mut lits = unsafe { (*pair.clause).lits().to_vec() };
+        let mut lits = unsafe { ClauseRef::from_raw(pair.clause) }.lits_iter().collect::<Vec<_>>();
         let rank = |lit: i32, closure: &Self| -> i64 {
             let res: i64 = if except2 != 0 && lit.abs() == except2.abs() {
                 1 - (lit > 0) as i64
@@ -8626,10 +8629,10 @@ impl<'a> Closure<'a> {
             debug_assert!(!clauses[1].clause.is_null());
             debug_assert!(!clauses[2].clause.is_null());
             debug_assert!(!clauses[3].clause.is_null());
-            reasons_implication.push(unsafe { (*clauses[0].clause).id });
-            reasons_implication.push(unsafe { (*clauses[2].clause).id });
-            reasons_back.push(unsafe { (*clauses[1].clause).id });
-            reasons_back.push(unsafe { (*clauses[3].clause).id });
+            reasons_implication.push(unsafe { ClauseRef::from_raw(clauses[0].clause) }.id());
+            reasons_implication.push(unsafe { ClauseRef::from_raw(clauses[2].clause) }.id());
+            reasons_back.push(unsafe { ClauseRef::from_raw(clauses[1].clause) }.id());
+            reasons_back.push(unsafe { ClauseRef::from_raw(clauses[3].clause) }.id());
         }
     }
 
@@ -8656,8 +8659,8 @@ impl<'a> Closure<'a> {
             if let Some(pair) = self.gates[g].pos_lhs_ids.get(idx) {
                 if !pair.clause.is_null() {
                     pool.push((
-                        unsafe { (*pair.clause).id },
-                        unsafe { (*pair.clause).lits().to_vec() },
+                        unsafe { ClauseRef::from_raw(pair.clause) }.id(),
+                        unsafe { ClauseRef::from_raw(pair.clause) }.lits_iter().collect::<Vec<_>>(),
                     ));
                 }
             }
@@ -8704,8 +8707,8 @@ impl<'a> Closure<'a> {
             if let Some(pair) = self.gates[g].pos_lhs_ids.get(idx) {
                 if !pair.clause.is_null() {
                     pool.push((
-                        unsafe { (*pair.clause).id },
-                        unsafe { (*pair.clause).lits().to_vec() },
+                        unsafe { ClauseRef::from_raw(pair.clause) }.id(),
+                        unsafe { ClauseRef::from_raw(pair.clause) }.lits_iter().collect::<Vec<_>>(),
                     ));
                 }
             }
@@ -8755,18 +8758,18 @@ impl<'a> Closure<'a> {
         let nclauses = self.internal.clauses.len();
         for cidx in 0..nclauses {
             let c = (&self.internal.clauses)[cidx];
-            if unsafe { (*c).garbage() } {
+            if unsafe { ClauseRef::from_raw(c) }.garbage() {
                 continue;
             }
-            if unsafe { (*c).redundant() } {
+            if unsafe { ClauseRef::from_raw(c) }.redundant() {
                 continue;
             }
-            if unsafe { (*c).size } == 2 {
+            if unsafe { ClauseRef::from_raw(c) }.size() == 2 {
                 continue;
             }
             debug_assert!(self.internal.analyzed.is_empty());
             let mut contains_matchable = false;
-            for &lit in unsafe { (*c).lits() } {
+            for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter() {
                 let v = self.internal.val(lit);
                 if v < 0 {
                     continue;
@@ -8797,7 +8800,7 @@ impl<'a> Closure<'a> {
                 *self.marked(lit) = 0;
             }
             self.internal.analyzed.clear();
-            if unsafe { (*c).garbage() } {
+            if unsafe { ClauseRef::from_raw(c) }.garbage() {
                 continue;
             }
             if !contains_matchable {
@@ -8805,13 +8808,13 @@ impl<'a> Closure<'a> {
             }
             candidates.push(c);
         }
-        candidates.sort_by_key(|&c| unsafe { (*c).size });
+        candidates.sort_by_key(|&c| unsafe { ClauseRef::from_raw(c) }.size());
         self.internal.init_occs();
         for &c in candidates.iter() {
             if self.internal.terminated_asynchronously() {
                 break;
             }
-            if unsafe { (*c).garbage() } {
+            if unsafe { ClauseRef::from_raw(c) }.garbage() {
                 continue;
             }
             self.find_subsuming_clause(c);
@@ -8824,14 +8827,14 @@ impl<'a> Closure<'a> {
     pub fn subsume_clause_forward(&mut self, subsuming: *mut Clause, subsumed: *mut Clause) {
         let internal = &mut *self.internal;
         internal.stats.subsumed += 1;
-        if unsafe { (*subsumed).redundant() } {
+        if unsafe { ClauseRef::from_raw(subsumed) }.redundant() {
             internal.stats.subsumed_redundant += 1;
         } else {
             internal.stats.subsumed_irredundant += 1;
         }
         crate::LOG!(subsumed, "subsumed (forward)");
-        debug_assert!(unsafe { (*subsuming).size } <= unsafe { (*subsumed).size });
-        if unsafe { (*subsumed).redundant() } || !unsafe { (*subsuming).redundant() } {
+        debug_assert!(unsafe { ClauseRef::from_raw(subsuming) }.size() <= unsafe { ClauseRef::from_raw(subsumed) }.size());
+        if unsafe { ClauseRef::from_raw(subsumed) }.redundant() || !unsafe { ClauseRef::from_raw(subsuming) }.redundant() {
             internal.mark_garbage(subsumed);
             return;
         }
@@ -8841,13 +8844,13 @@ impl<'a> Closure<'a> {
         }
         if internal.proof != 0 {
             let proof = internal.proof as *mut crate::proof::Proof;
-            let id = unsafe { (*subsuming).id };
+            let id = unsafe { ClauseRef::from_raw(subsuming) }.id();
             unsafe { (*proof).strengthen(id) };
         }
         internal.mark_garbage(subsumed);
         internal.stats.clauses_now_irr += 1;
         internal.stats.clauses_irredundant += 1;
-        internal.stats.irredundant_literals += unsafe { (*subsuming).size } as i64;
+        internal.stats.irredundant_literals += unsafe { ClauseRef::from_raw(subsuming) }.size() as i64;
         debug_assert!(internal.stats.clauses_now_red > 0);
         internal.stats.clauses_now_red -= 1;
         debug_assert!(internal.stats.clauses_redundant > 0);
@@ -8858,8 +8861,8 @@ impl<'a> Closure<'a> {
     // start empty here; clauses that are not subsumed are added
     // to the occurrence list of their least occurring literal.
     pub fn find_subsuming_clause(&mut self, subsumed: *mut Clause) -> bool {
-        debug_assert!(!unsafe { (*subsumed).garbage() });
-        for &lit in unsafe { (*subsumed).lits() } {
+        debug_assert!(!unsafe { ClauseRef::from_raw(subsumed) }.garbage());
+        for lit in unsafe { ClauseRef::from_raw(subsumed) }.lits_iter() {
             let repr_lit = self.find_representative_already_compressed(lit);
             let repr_val = self.internal.val(repr_lit);
             debug_assert!(repr_val <= 0);
@@ -8875,7 +8878,7 @@ impl<'a> Closure<'a> {
         let mut least_occurring_lit = 0i32;
         let mut count_least = usize::MAX;
         let mut subsuming: *mut Clause = std::ptr::null_mut();
-        'outer: for &lit in unsafe { (*subsumed).lits() } {
+        'outer: for lit in unsafe { ClauseRef::from_raw(subsumed) }.lits_iter() {
             let repr_lit = self.find_representative_already_compressed(lit);
             let occs_len = {
                 let internal = &mut *self.internal;
@@ -8891,14 +8894,14 @@ impl<'a> Closure<'a> {
                     let internal = &mut *self.internal;
                     internal.occs(repr_lit)[oidx]
                 };
-                if d == subsumed || unsafe { (*d).garbage() } {
+                if d == subsumed || unsafe { ClauseRef::from_raw(d) }.garbage() {
                     continue;
                 }
-                if !unsafe { (*subsumed).redundant() } && unsafe { (*d).redundant() } {
+                if !unsafe { ClauseRef::from_raw(subsumed) }.redundant() && unsafe { ClauseRef::from_raw(d) }.redundant() {
                     continue;
                 }
                 let mut all_marked = true;
-                for &other in unsafe { (*d).lits() } {
+                for other in unsafe { ClauseRef::from_raw(d) }.lits_iter() {
                     let v = self.internal.val(other);
                     if v < 0 {
                         continue;
@@ -8918,7 +8921,7 @@ impl<'a> Closure<'a> {
             }
         }
         debug_assert_ne!(least_occurring_lit, 0);
-        for &lit in unsafe { (*subsumed).lits() } {
+        for lit in unsafe { ClauseRef::from_raw(subsumed) }.lits_iter() {
             let repr_lit = self.find_representative_already_compressed(lit);
             let v = self.internal.val(lit);
             if v == 0 {
@@ -8971,12 +8974,12 @@ impl<'a> Closure<'a> {
         let internal = &*self.internal;
         let mut res: Vec<(i64, Vec<i32>)> = Vec::new();
         for &c in internal.clauses.iter() {
-            if unsafe { (*c).garbage() } {
+            if unsafe { ClauseRef::from_raw(c) }.garbage() {
                 continue;
             }
-            let lits = unsafe { (*c).lits().to_vec() };
+            let lits = unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>();
             if lits.iter().all(|lit| vars.contains(&lit.abs())) {
-                res.push((unsafe { (*c).id }, lits));
+                res.push((unsafe { ClauseRef::from_raw(c) }.id(), lits));
             }
         }
         res
@@ -9138,12 +9141,12 @@ impl<'a> Closure<'a> {
         let internal = &*self.internal;
         let mut pool: Vec<(i64, Vec<i32>)> = Vec::new();
         for &c in internal.clauses.iter() {
-            if unsafe { (*c).garbage() } {
+            if unsafe { ClauseRef::from_raw(c) }.garbage() {
                 continue;
             }
-            let lits = unsafe { (*c).lits().to_vec() };
+            let lits = unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>();
             if lits.iter().all(|lit| gate_vars.contains(&lit.abs())) {
-                pool.push((unsafe { (*c).id }, lits));
+                pool.push((unsafe { ClauseRef::from_raw(c) }.id(), lits));
             }
         }
         if pool.is_empty() {
@@ -10056,7 +10059,7 @@ mod tests {
         assert!(internal.extract_gates(true));
         assert_eq!(internal.stats.congruent, 1);
         assert_eq!(internal.stats.congruence_subsumed, 1);
-        assert!(unsafe { (*subsumed).garbage() });
+        assert!(unsafe { ClauseRef::from_raw(subsumed) }.garbage());
         assert!(!internal.unsat);
 
         drop_clauses(&internal);

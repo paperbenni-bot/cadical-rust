@@ -1,6 +1,6 @@
 // Ported from legacy/src/cover.cpp and legacy/src/cover.hpp
 
-use crate::clause::Clause;
+use crate::clause::{Clause, ClauseRef};
 use crate::internal::{Internal, Mode};
 use crate::watch::Watch;
 use std::cmp::Ordering;
@@ -89,14 +89,14 @@ fn cover_mark_ext(map: &mut Vec<bool>, elit: i32) {
 /// The 'clause_covered_or_smaller' functor of legacy/src/cover.cpp.
 ///
 /// Not yet tried and larger clauses are tried first.
-fn clause_covered_or_smaller(a: &Clause, b: &Clause) -> bool {
+fn clause_covered_or_smaller(a: ClauseRef, b: ClauseRef) -> bool {
     if a.covered() && !b.covered() {
         return true;
     }
     if !a.covered() && b.covered() {
         return false;
     }
-    a.size < b.size
+    a.size() < b.size()
 }
 
 impl Internal {
@@ -271,7 +271,9 @@ impl Internal {
                 continue;
             }
 
-            if unsafe { (*w.clause).garbage() } {
+            // SAFETY: 'w.clause' is a live watched clause owned by the
+            // solver; only its header is read here.
+            if unsafe { ClauseRef::from_raw(w.clause) }.garbage() {
                 j -= 1;
             } else if w.binary() {
                 if b < 0 {
@@ -283,7 +285,12 @@ impl Internal {
             } else {
                 let clause = w.clause;
                 let lits: *mut i32 = unsafe { (*clause).lits_mut().as_mut_ptr() };
-                let size = unsafe { (*clause).size } as usize;
+                // SAFETY: 'clause' is a live watched clause owned by the
+                // solver; the reads below only inspect its header, and
+                // 'set_pos' writes just the header field (no '&mut Clause'
+                // is held across them).
+                let clause_ref = unsafe { ClauseRef::from_raw(clause) };
+                let size = clause_ref.size() as usize;
 
                 // Simplify code by forcing 'lit' to be the second literal in
                 // the clause.  This goes back to MiniSAT.
@@ -307,7 +314,7 @@ impl Internal {
                     // find a replacement another one starting at the first
                     // non-watched literal until the saved position.
                     //
-                    let middle = unsafe { (*clause).pos } as usize;
+                    let middle = clause_ref.pos() as usize;
                     let mut k = middle;
 
                     // Find replacement watch 'r' at position 'k' with value 'v'.
@@ -340,7 +347,7 @@ impl Internal {
                         }
                     }
 
-                    unsafe { (*clause).pos = k as i32 }; // always save position
+                    clause_ref.set_pos(k as i32); // always save position
 
                     debug_assert!(2 <= k);
                     debug_assert!(k <= size);
@@ -432,7 +439,10 @@ impl Internal {
 
         while idx < os.len() {
             let c = os[idx];
-            if unsafe { (*c).garbage() } {
+            // SAFETY: 'c' is a live clause in an occurrence list; the
+            // accesses below only read its header and literals.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            if c_ref.garbage() {
                 idx += 1;
                 continue;
             }
@@ -440,7 +450,7 @@ impl Internal {
             // First check whether clause is 'blocked', i.e., is double satisfied.
 
             let mut blocked = false;
-            for &other in unsafe { (*c).lits().iter() } {
+            for other in c_ref.lits_iter() {
                 if other == -lit {
                     continue;
                 }
@@ -463,7 +473,7 @@ impl Internal {
             if first {
                 // Copy and mark literals of first clause.
 
-                for &other in unsafe { (*c).lits().iter() } {
+                for other in c_ref.lits_iter() {
                     if other == -lit {
                         continue;
                     }
@@ -481,7 +491,7 @@ impl Internal {
             } else {
                 // Unmark all literals in current clause.
 
-                for &other in unsafe { (*c).lits().iter() } {
+                for other in c_ref.lits_iter() {
                     if other == -lit {
                         continue;
                     }
@@ -575,7 +585,9 @@ impl Internal {
     // (ATA) proof, but they are added to avoid RAT proofs.
     //
     fn cover_add_missing_literals(&mut self, c: *mut Clause, coveror: &Coveror) {
-        let lits = unsafe { (*c).lits().to_vec() };
+        // SAFETY: 'c' is a live candidate clause owned by the solver; only
+        // its literals are read.
+        let lits: Vec<i32> = unsafe { ClauseRef::from_raw(c) }.lits_iter().collect();
         let mut j: i32 = 0;
         for &lit in lits.iter() {
             debug_assert!(j >= 0);
@@ -591,11 +603,14 @@ impl Internal {
 
     pub fn cover_clause(&mut self, c: *mut Clause, coveror: &mut Coveror) -> bool {
         self.require_mode(Mode::Cover);
-        assert!(!unsafe { (*c).garbage() });
+        // SAFETY: 'c' is a live candidate clause owned by the solver; the
+        // accesses below only read its header and literals.
+        let c_ref = unsafe { ClauseRef::from_raw(c) };
+        assert!(!c_ref.garbage());
 
         crate::LOG!(c, "trying covered clauses elimination on");
         let mut satisfied = false;
-        for &lit in unsafe { (*c).lits().iter() } {
+        for lit in c_ref.lits_iter() {
             if self.val(lit) > 0 {
                 satisfied = true;
             }
@@ -614,7 +629,7 @@ impl Internal {
         assert!(self.level == 0);
         self.level = 1;
         crate::LOG!("assuming literals of candidate clause");
-        for &lit in unsafe { (*c).lits().iter() } {
+        for lit in c_ref.lits_iter() {
             if self.val(lit) != 0 {
                 continue;
             }
@@ -666,7 +681,7 @@ impl Internal {
                         }
                         if self.proof != 0 && already_pushed {
                             if self.lrat {
-                                self.lrat_chain.push(unsafe { (*c).id });
+                                self.lrat_chain.push(c_ref.id());
                             }
                             crate::LOG!("LEARNING clause with id {}", last_id);
                             let proof = self.proof as *mut crate::proof::Proof;
@@ -701,7 +716,7 @@ impl Internal {
                     // but avoid RAT proofs
                     self.cover_add_missing_literals(c, coveror);
                     if self.lrat {
-                        self.lrat_chain.push(unsafe { (*c).id });
+                        self.lrat_chain.push(c_ref.id());
                     }
                     let proof = self.proof as *mut crate::proof::Proof;
                     let chain = self.lrat_chain.clone();
@@ -779,16 +794,19 @@ impl Internal {
         let mut untried: i64 = 0;
 
         for c in self.clauses.clone() {
-            assert!(!unsafe { (*c).frozen() });
-            if unsafe { (*c).garbage() } {
+            // SAFETY: 'c' is a live clause owned by the solver; the
+            // accesses below only read its header and literals.
+            let c_ref = unsafe { ClauseRef::from_raw(c) };
+            assert!(!c_ref.frozen());
+            if c_ref.garbage() {
                 continue;
             }
-            if unsafe { (*c).redundant() } {
+            if c_ref.redundant() {
                 continue;
             }
             let mut satisfied = false;
             let mut allfrozen = true;
-            for &lit in unsafe { (*c).lits().iter() } {
+            for lit in c_ref.lits_iter() {
                 if self.val(lit) > 0 {
                     satisfied = true;
                     break;
@@ -804,16 +822,16 @@ impl Internal {
                 unsafe { (*c).set_frozen(true) };
                 continue;
             }
-            for &lit in unsafe { (*c).lits().iter() } {
+            for lit in c_ref.lits_iter() {
                 self.occs(lit).push(c);
             }
-            if unsafe { (*c).size } < self.opts.coverminclslim {
+            if c_ref.size() < self.opts.coverminclslim {
                 continue;
             }
-            if unsafe { (*c).size } > self.opts.covermaxclslim {
+            if c_ref.size() > self.opts.covermaxclslim {
                 continue;
             }
-            if unsafe { (*c).covered() } {
+            if c_ref.covered() {
                 continue;
             }
             schedule.push(c);
@@ -828,23 +846,26 @@ impl Internal {
             );
 
             for c in self.clauses.clone() {
-                if unsafe { (*c).garbage() } {
+                // SAFETY: 'c' is a live clause owned by the solver; the
+                // accesses below only read its header.
+                let c_ref = unsafe { ClauseRef::from_raw(c) };
+                if c_ref.garbage() {
                     continue;
                 }
-                if unsafe { (*c).redundant() } {
+                if c_ref.redundant() {
                     continue;
                 }
-                if unsafe { (*c).frozen() } {
+                if c_ref.frozen() {
                     unsafe { (*c).set_frozen(false) };
                     continue;
                 }
-                if unsafe { (*c).size } < self.opts.coverminclslim {
+                if c_ref.size() < self.opts.coverminclslim {
                     continue;
                 }
-                if unsafe { (*c).size } > self.opts.covermaxclslim {
+                if c_ref.size() > self.opts.covermaxclslim {
                     continue;
                 }
-                assert!(unsafe { (*c).covered() });
+                assert!(c_ref.covered());
                 unsafe { (*c).set_covered(false) };
                 schedule.push(c);
             }
@@ -852,23 +873,26 @@ impl Internal {
             // Mix of tried and not tried clauses ....
 
             for c in self.clauses.clone() {
-                if unsafe { (*c).garbage() } {
+                // SAFETY: 'c' is a live clause owned by the solver; the
+                // accesses below only read its header.
+                let c_ref = unsafe { ClauseRef::from_raw(c) };
+                if c_ref.garbage() {
                     continue;
                 }
-                if unsafe { (*c).redundant() } {
+                if c_ref.redundant() {
                     continue;
                 }
-                if unsafe { (*c).frozen() } {
+                if c_ref.frozen() {
                     unsafe { (*c).set_frozen(false) };
                     continue;
                 }
-                if unsafe { (*c).size } < self.opts.coverminclslim {
+                if c_ref.size() < self.opts.coverminclslim {
                     continue;
                 }
-                if unsafe { (*c).size } > self.opts.covermaxclslim {
+                if c_ref.size() > self.opts.covermaxclslim {
                     continue;
                 }
-                if !unsafe { (*c).covered() } {
+                if !c_ref.covered() {
                     continue;
                 }
                 schedule.push(c);
@@ -876,9 +900,11 @@ impl Internal {
         }
 
         schedule.sort_by(|a, b| {
-            if clause_covered_or_smaller(unsafe { &**a }, unsafe { &**b }) {
+            // SAFETY: the schedule holds live clauses; only headers are read.
+            let (a, b) = unsafe { (ClauseRef::from_raw(*a), ClauseRef::from_raw(*b)) };
+            if clause_covered_or_smaller(a, b) {
                 Ordering::Less
-            } else if clause_covered_or_smaller(unsafe { &**b }, unsafe { &**a }) {
+            } else if clause_covered_or_smaller(b, a) {
                 Ordering::Greater
             } else {
                 Ordering::Equal
@@ -907,7 +933,12 @@ impl Internal {
                     continue;
                 }
                 let os = self.occs(lit);
-                os.sort_by(|a, b| unsafe { (**a).size.cmp(&(**b).size) });
+                os.sort_by(|a, b| {
+                    // SAFETY: occurrence lists hold live clauses; only their
+                    // sizes are read.
+                    let (a, b) = unsafe { (ClauseRef::from_raw(*a), ClauseRef::from_raw(*b)) };
+                    a.size().cmp(&b.size())
+                });
             }
         }
 
@@ -1056,7 +1087,8 @@ mod tests {
         internal.clause_id += 1;
         let id = internal.clause_id;
         let c = Clause::new_alloc(id, false, 0, &literals);
-        let size = unsafe { (*c).size };
+        // SAFETY: 'c' was just allocated by 'new_alloc'.
+        let size = unsafe { ClauseRef::from_raw(c) }.size();
         internal.clauses.push(c);
         internal.stats.clauses_now_total += 1;
         internal.stats.clauses += 1;
@@ -1119,11 +1151,13 @@ mod tests {
             internal.stats.clauses_now_irr, internal.stats.clauses_now_red
         );
         for c in internal.clauses.clone() {
-            print!("clause {}:", unsafe { (*c).id });
-            for lit in unsafe { (*c).lits().to_vec() } {
+            // SAFETY: 'c' is a live clause owned by the test solver.
+            let c = unsafe { ClauseRef::from_raw(c) };
+            print!("clause {}:", c.id());
+            for lit in c.lits_iter() {
                 print!(" {}", lit);
             }
-            println!("{}", if unsafe { (*c).garbage() } { " GARBAGE" } else { "" });
+            println!("{}", if c.garbage() { " GARBAGE" } else { "" });
         }
     }
 }

@@ -14,7 +14,7 @@
 // state instead (it is only used within 'find_definition' and cleared by
 // the callbacks, exactly as upstream).
 
-use crate::clause::Clause;
+use crate::clause::{Clause, ClauseRef};
 use crate::elim::Eliminator;
 use crate::gates::GateType;
 use crate::internal::Internal;
@@ -185,7 +185,8 @@ extern "C" fn traverse_one_sided_core_lemma_with_lrat(
         pc.cid = cid;
         pc.learned = false;
         let (clause, _) = clause_for_id(extractor, id);
-        pc.id = unsafe { (*clause).id };
+        // SAFETY: 'clause' is a live clause owned by the eliminator.
+        pc.id = unsafe { ClauseRef::from_raw(clause) }.id();
         extractor.proof_clauses.push(pc);
     } else {
         // actually add to proof
@@ -313,14 +314,17 @@ impl Internal {
                 // representation we instead implement the translation in
                 // 'citten': the pivot literal itself is passed as the
                 // 'except' literal and skipped there.
-                if !unsafe { (*c).garbage() } {
+                // SAFETY: 'c' is a live clause in an occurrence list; only
+                // its header and literals are read.
+                let c_ref = unsafe { ClauseRef::from_raw(c) };
+                if !c_ref.garbage() {
                     crate::LOG!(c, "adding to citten");
                     unsafe {
                         kit::kitten_clause_with_id_and_exception(
                             citten,
                             exported,
-                            (*c).size as usize,
-                            (*c).lits().as_ptr(),
+                            c_ref.size() as usize,
+                            c_ref.lits_ptr(),
                             except,
                         );
                     }
@@ -478,8 +482,9 @@ mod tests {
 
     /// Add a clause to the occurrence lists of all its literals.
     fn add_clause(internal: &mut Internal, c: *mut Clause) {
-        let lits = unsafe { (*c).lits().to_vec() };
-        for lit in lits {
+        // SAFETY: 'c' is a live clause owned by the caller; only its
+        // literals are read.
+        for lit in unsafe { ClauseRef::from_raw(c) }.lits_iter() {
             internal.occs(lit).push(c);
         }
     }
@@ -521,7 +526,7 @@ mod tests {
         assert_eq!(eliminator.definition_unit, 3);
         assert_eq!(eliminator.gates.len(), 3);
         for &c in [c1, c2, c3].iter() {
-            assert!(unsafe { (*c).gate() });
+            assert!(unsafe { ClauseRef::from_raw(c) }.gate());
             assert!(eliminator.gates.contains(&c));
         }
 
@@ -551,7 +556,7 @@ mod tests {
         assert!(eliminator.gates.is_empty());
         assert_eq!(eliminator.definition_unit, 0);
         for &c in [c1, c2, c3].iter() {
-            assert!(!unsafe { (*c).gate() });
+            assert!(!unsafe { ClauseRef::from_raw(c) }.gate());
         }
 
         internal.reset_citten();
@@ -578,7 +583,7 @@ mod tests {
         assert!(eliminator.gates.is_empty());
         assert_eq!(eliminator.definition_unit, 0);
         for &c in [c1, c2].iter() {
-            assert!(!unsafe { (*c).gate() });
+            assert!(!unsafe { ClauseRef::from_raw(c) }.gate());
         }
 
         internal.reset_citten();
