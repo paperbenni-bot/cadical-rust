@@ -7,6 +7,8 @@
 // exactly as the pre-3.1.0 Rust table excluded them).
 
 
+#![forbid(unsafe_code)]
+
 pub type Internal = crate::internal::Internal;
 
 #[derive(Clone, Copy)]

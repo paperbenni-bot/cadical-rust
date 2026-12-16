@@ -1,11 +1,14 @@
 // Ported from legacy/src/heap.hpp
 
+#![forbid(unsafe_code)]
+
 /// Less-than functor for heap elements ('C' template parameter of the
 /// C++ 'heap' class in legacy/src/heap.hpp).  Mirroring the C++ design,
 /// the comparator is a value stored inside the heap, so a functor that
 /// needs solver state (like 'score_smaller' or 'elim_more') can capture
 /// a pointer to 'Internal' instead of being restricted to a plain
 /// function pointer.
+
 pub trait Less {
     /// ('operator()' in C++): true iff 'a' is considered smaller than
     /// 'b', i.e. 'b' percolates above 'a' in the heap.

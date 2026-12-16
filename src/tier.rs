@@ -1,5 +1,7 @@
 // Ported from legacy/src/tier.cpp and legacy/src/tier.hpp
 
+#![forbid(unsafe_code)]
+
 use crate::internal::Internal;
 
 /// Format a percentage the same way the C++ code does, i.e., using six

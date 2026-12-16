@@ -200,6 +200,8 @@
 // 'bump_used[2]', 'used[2]' (used clauses in focused mode),
 // 'walk_minimum' and the 'internal' back-pointer.
 
+#![forbid(unsafe_code)]
+
 #[derive(Clone, Copy, Default)]
 pub struct StatsTime {
     pub process: f64,

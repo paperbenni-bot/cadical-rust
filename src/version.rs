@@ -1,5 +1,7 @@
 // Ported from legacy/src/version.cpp and legacy/src/version.hpp
 
+#![forbid(unsafe_code)]
+
 use crate::internal::Internal;
 
 pub fn version() -> &'static str {

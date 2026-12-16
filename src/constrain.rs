@@ -1,5 +1,7 @@
 // Ported from legacy/src/constrain.cpp
 
+#![forbid(unsafe_code)]
+
 use crate::internal::Internal;
 
 impl Internal {

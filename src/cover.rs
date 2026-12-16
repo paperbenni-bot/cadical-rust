@@ -1031,6 +1031,7 @@ impl Internal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::internal::Vals;
     use crate::flags::Flags;
     use crate::var::Var;
 
@@ -1040,10 +1041,7 @@ mod tests {
         let mut internal = Internal::default();
         let nvars = (max_var + 1) as usize;
         internal.max_var = max_var;
-        internal.vals = unsafe {
-            (Box::into_raw(vec![0i8; 2 * nvars].into_boxed_slice()) as *mut i8)
-                .offset(nvars as isize)
-        };
+        internal.vals = Vals::new(nvars);
         internal.marks = vec![0i8; nvars];
         internal.ftab = vec![Flags::default(); nvars];
         internal.vtab = vec![Var::default(); nvars];

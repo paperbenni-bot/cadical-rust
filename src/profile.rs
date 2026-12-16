@@ -1,5 +1,7 @@
 // Ported from legacy/src/profile.hpp and profile.cpp
 
+#![forbid(unsafe_code)]
+
 pub struct Profile {
     pub active: bool,
     pub value: f64,

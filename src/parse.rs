@@ -1,5 +1,7 @@
 // Ported from legacy/src/parse.cpp and legacy/src/parse.hpp
 
+#![forbid(unsafe_code)]
+
 use crate::internal::Internal;
 
 pub struct Parser {

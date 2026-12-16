@@ -1,5 +1,7 @@
 // Ported from legacy/src/range.hpp
 
+#![forbid(unsafe_code)]
+
 #[derive(Clone, Copy)]
 pub struct Range<'a> {
     n: &'a i32,

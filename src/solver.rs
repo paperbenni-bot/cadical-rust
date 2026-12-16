@@ -4600,14 +4600,6 @@ impl Drop for Solver {
                     crate::clause::Clause::free_alloc(dummy);
                 }
             }
-            if !internal.vals.is_null() && internal.vsize > 0 {
-                let base = internal.vals.sub(internal.vsize);
-                let _ = Box::from_raw(std::slice::from_raw_parts_mut(
-                    base,
-                    2 * internal.vsize,
-                ));
-                internal.vals = std::ptr::null_mut();
-            }
             if internal.external != 0 {
                 drop(Box::from_raw(
                     internal.external as *mut crate::extend::ExtendState,

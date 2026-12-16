@@ -1,6 +1,8 @@
 // Ported from legacy/src/var.hpp and var.cpp
 
 // Opaque clause pointer placeholder.
+#![forbid(unsafe_code)]
+
 pub struct Clause;
 
 #[derive(Clone, Copy, Default)]

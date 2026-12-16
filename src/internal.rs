@@ -148,6 +148,133 @@ pub enum Mode {
     Backbone = 1 << 18,
 }
 
+/// Owns the solver value array ('vals' in C++).
+///
+/// The allocation has '2 * vsize' bytes and 'ptr' points at its middle
+/// ('base + vsize'), so that 'ptr[lit]' and 'ptr[-lit]' are both valid
+/// for every literal with '|lit| <= vsize' (the C++ 'vals' indexing
+/// trick).  Keeping the offset pointer together with the allocation
+/// size (instead of a bare shifted pointer) makes resizing and freeing
+/// possible without re-deriving the base, and rules out the
+/// unshifted-pointer bug class.
+pub struct Vals {
+    ptr: *mut i8,
+    vsize: usize,
+}
+
+impl Vals {
+    /// Allocate '2 * vsize' zero-initialized bytes and offset the
+    /// pointer to the middle (the allocation part of 'enlarge_vals' in
+    /// legacy/src/internal.cpp).
+    pub fn new(vsize: usize) -> Self {
+        let buf = vec![0i8; 2 * vsize].into_boxed_slice();
+        let base = Box::into_raw(buf) as *mut i8;
+        Vals {
+            ptr: unsafe { base.add(vsize) },
+            vsize,
+        }
+    }
+
+    /// Number of variables the allocation can index on each side.
+    pub fn vsize(&self) -> usize {
+        self.vsize
+    }
+
+    /// Get the value of an internal literal: -1=false, 0=unassigned,
+    /// 1=true (the raw access of 'val' in C++).
+    #[inline(always)]
+    pub fn get(&self, lit: i32) -> i8 {
+        debug_assert!(lit != 0);
+        debug_assert!(lit.unsigned_abs() as usize <= self.vsize);
+        unsafe { *self.ptr.offset(lit as isize) }
+    }
+
+    /// Set the value of a literal and its negation (the raw accesses of
+    /// 'set_val' in C++).
+    #[inline(always)]
+    pub fn set(&mut self, lit: i32, val: i8) {
+        debug_assert!((-1..=1).contains(&val));
+        debug_assert!(lit != 0);
+        debug_assert!(lit.unsigned_abs() as usize <= self.vsize);
+        unsafe {
+            *self.ptr.offset(lit as isize) = val;
+            *self.ptr.offset((-lit) as isize) = -val;
+        }
+    }
+
+    /// Unchecked single read at 'lit' (no debug assertions).
+    ///
+    /// # Safety
+    /// 'lit.abs() <= vsize' must hold.
+    #[inline(always)]
+    pub unsafe fn get_unchecked(&self, lit: i32) -> i8 {
+        *self.ptr.offset(lit as isize)
+    }
+
+    /// Unchecked single write at 'lit' (no debug assertions).
+    ///
+    /// # Safety
+    /// 'lit.abs() <= vsize' must hold.
+    #[inline(always)]
+    pub unsafe fn set_unchecked(&mut self, lit: i32, val: i8) {
+        *self.ptr.offset(lit as isize) = val;
+    }
+
+    /// Raw offset pointer for reading (points at index 0, i.e. at the
+    /// middle of the allocation).
+    pub fn as_ptr(&self) -> *const i8 {
+        self.ptr
+    }
+
+    /// Raw offset pointer for writing (points at index 0, i.e. at the
+    /// middle of the allocation).
+    pub fn as_mut_ptr(&mut self) -> *mut i8 {
+        self.ptr
+    }
+
+    /// Grow to 'new_vsize' slots, migrating the values of variables
+    /// '1..=max_var' (both polarities) from the old allocation (the
+    /// reallocation part of 'enlarge_vals' in legacy/src/internal.cpp).
+    /// A no-op if the allocation is already large enough.
+    pub fn resize(&mut self, new_vsize: usize, max_var: i32) {
+        if self.ptr.is_null() || new_vsize > self.vsize {
+            let mut new_vals = Vals::new(new_vsize);
+            if !self.ptr.is_null() {
+                for src in 1..=max_var {
+                    unsafe {
+                        new_vals.set_unchecked(-src, self.get_unchecked(-src));
+                        new_vals.set_unchecked(src, self.get_unchecked(src));
+                    }
+                }
+            }
+            *self = new_vals;
+        }
+    }
+}
+
+impl Default for Vals {
+    fn default() -> Self {
+        Vals {
+            ptr: std::ptr::null_mut(),
+            vsize: 0,
+        }
+    }
+}
+
+impl Drop for Vals {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.vsize > 0 {
+            unsafe {
+                let base = self.ptr.sub(self.vsize);
+                let _ = Box::from_raw(std::slice::from_raw_parts_mut(
+                    base,
+                    2 * self.vsize,
+                ));
+            }
+        }
+    }
+}
+
 pub struct Internal {
     pub mode: i32,
     pub tier1: [i32; 2],
@@ -192,7 +319,7 @@ pub struct Internal {
     pub new_binary_since_dedup: bool,
     pub level: i32,
     pub phases: Phases,
-    pub vals: *mut i8,
+    pub vals: Vals,
     pub marks: Vec<i8>,
     pub frozentab: Vec<u32>,
     /// External frozen counters ('External::frozentab' in C++), indexed
@@ -454,7 +581,7 @@ impl Internal {
         debug_assert!(-self.max_var <= lit);
         debug_assert!(lit != 0);
         debug_assert!(lit <= self.max_var);
-        unsafe { *self.vals.offset(lit as isize) }
+        self.vals.get(lit)
     }
 
     /// Set the value of a literal and its negation ('set_val' in C++).
@@ -464,10 +591,7 @@ impl Internal {
         debug_assert!(-self.max_var <= lit);
         debug_assert!(lit != 0);
         debug_assert!(lit <= self.max_var);
-        unsafe {
-            *self.vals.offset(lit as isize) = val;
-            *self.vals.offset((-lit) as isize) = -val;
-        }
+        self.vals.set(lit, val);
     }
 
     #[inline(always)]
@@ -531,7 +655,7 @@ impl Internal {
         assert!(lit != 0);
         assert!(lit <= self.max_var);
         let idx = self.vidx(lit);
-        let mut res = unsafe { *self.vals.offset(idx as isize) } as i32;
+        let mut res = self.vals.get(idx) as i32;
         if res != 0 && self.vtab[idx as usize].level != 0 {
             res = 0;
         }
@@ -848,32 +972,7 @@ impl Internal {
     /// shifted 'vals' array of 'enlarge_vals').
     fn resize_var_tables(&mut self, new_vsize: usize) {
         let was_first = self.vsize == 0;
-        if self.vals.is_null() || new_vsize > self.vsize {
-            let old_max_var = self.max_var;
-            let old_vals = self.vals;
-            let old_vsize = self.vsize;
-            let mut new_vals_box = vec![0i8; 2 * new_vsize].into_boxed_slice();
-            let new_vals =
-                unsafe { (Box::into_raw(new_vals_box) as *mut i8).add(new_vsize) };
-            if !old_vals.is_null() {
-                for src in 1..=old_max_var {
-                    unsafe {
-                        *new_vals.offset(-(src as isize)) = *old_vals.offset(-(src as isize));
-                        *new_vals.offset(src as isize) = *old_vals.offset(src as isize);
-                    }
-                }
-                if old_vsize > 0 {
-                    unsafe {
-                        let base = old_vals.sub(old_vsize);
-                        let _ = Box::from_raw(std::slice::from_raw_parts_mut(
-                            base,
-                            2 * old_vsize,
-                        ));
-                    }
-                }
-            }
-            self.vals = new_vals;
-        }
+        self.vals.resize(new_vsize, self.max_var);
         if new_vsize > self.vsize {
             self.vsize = new_vsize;
         }
@@ -1510,7 +1609,7 @@ impl Default for Internal {
             new_binary_since_dedup: true,
             level: 0,
             phases: Phases::default(),
-            vals: std::ptr::null_mut(),
+            vals: Vals::default(),
             marks: Vec::new(),
             frozentab: Vec::new(),
             ext_frozentab: Vec::new(),

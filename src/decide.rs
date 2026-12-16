@@ -1,5 +1,7 @@
 // Ported from legacy/src/decide.cpp and legacy/src/decide.hpp
 
+#![forbid(unsafe_code)]
+
 use crate::internal::Internal;
 use crate::level::Level;
 use crate::random::Random;

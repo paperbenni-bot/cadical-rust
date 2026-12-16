@@ -1,5 +1,7 @@
 // Ported from legacy/src/ema.hpp and ema.cpp
 
+#![forbid(unsafe_code)]
+
 use std::ops::Deref;
 
 #[derive(Clone, Copy)]

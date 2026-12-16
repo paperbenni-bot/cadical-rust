@@ -1,5 +1,7 @@
 // Ported from legacy/src/flags.hpp and legacy/src/flags.cpp
 
+#![forbid(unsafe_code)]
+
 use crate::internal::Internal;
 
 #[derive(Clone, Copy)]

@@ -1,5 +1,7 @@
 // Ported from legacy/src/unstable.cpp
 
+#![forbid(unsafe_code)]
+
 use crate::internal::Internal;
 
 impl Internal {

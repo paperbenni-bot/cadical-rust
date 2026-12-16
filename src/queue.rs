@@ -1,5 +1,7 @@
 // Ported from legacy/src/queue.hpp
 
+#![forbid(unsafe_code)]
+
 #[derive(Clone, Copy, Default)]
 pub struct Link {
     pub prev: i32,

@@ -1,5 +1,7 @@
 // Ported from legacy/src/logging.hpp and logging.cpp
 
+#![forbid(unsafe_code)]
+
 pub const LOGGING: bool = false;
 
 #[macro_export]

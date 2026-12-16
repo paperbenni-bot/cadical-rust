@@ -1,5 +1,7 @@
 // Ported from legacy/src/config.hpp and config.cpp
 
+#![forbid(unsafe_code)]
+
 use crate::options::Options;
 
 pub struct Config;

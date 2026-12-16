@@ -1,5 +1,7 @@
 // Ported from legacy/src/message.hpp and message.cpp
 
+#![forbid(unsafe_code)]
+
 #[macro_export]
 macro_rules! LINE {
     () => {};

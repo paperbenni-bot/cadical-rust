@@ -11,6 +11,8 @@
 // 'last_deleted'. Popping finds the smallest non-empty bucket and extracts
 // its minimum, redistributing the remaining elements of that bucket into
 // lower buckets.
+#![forbid(unsafe_code)]
+
 #[derive(Clone)]
 pub struct Reap {
     pub num_elements: usize,

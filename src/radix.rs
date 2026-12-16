@@ -24,6 +24,8 @@
 //     ranks keep their original relative order.  This matters where
 //     ties are expected, e.g. bumped timestamps in 'bump_variables'.
 
+#![forbid(unsafe_code)]
+
 pub struct PointerRank;
 
 impl PointerRank {

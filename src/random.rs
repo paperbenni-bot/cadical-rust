@@ -1,5 +1,7 @@
 // Ported from legacy/src/random.hpp and random.cpp
 
+#![forbid(unsafe_code)]
+
 #[derive(Clone, Copy)]
 pub struct Random {
     state: u64,

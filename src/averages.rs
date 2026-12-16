@@ -1,5 +1,7 @@
 // Ported from legacy/src/averages.hpp
 
+#![forbid(unsafe_code)]
+
 use crate::ema::EMA;
 
 #[derive(Clone, Copy, Default)]

@@ -1,5 +1,7 @@
 // Ported from legacy/src/limit.hpp and limit.cpp
 
+#![forbid(unsafe_code)]
+
 #[derive(Clone, Copy, Default)]
 pub struct LimitTerminate {
     pub check: i32,

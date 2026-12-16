@@ -2,7 +2,7 @@
 
 use crate::clause::Clause;
 use crate::ema::EMA;
-use crate::internal::Internal;
+use crate::internal::{Internal, Vals};
 use crate::util;
 use crate::watch::Watch;
 
@@ -456,31 +456,19 @@ impl Internal {
 
         // val remapping.
         {
-            let mut new_vals_box = vec![0i8; 2 * mapper.new_vsize].into_boxed_slice();
-            let new_vals = unsafe {
-                (Box::into_raw(new_vals_box) as *mut i8).add(mapper.new_vsize)
-            };
+            let mut new_vals = Vals::new(mapper.new_vsize);
             for src in 1..=old_max_var {
                 let dst = mapper.map_idx(src);
                 if dst == 0 {
                     continue;
                 }
                 unsafe {
-                    *new_vals.offset(-dst as isize) = *self.vals.offset(-src as isize);
-                    *new_vals.offset(dst as isize) = *self.vals.offset(src as isize);
+                    new_vals.set_unchecked(-dst, self.vals.get_unchecked(-src));
+                    new_vals.set_unchecked(dst, self.vals.get_unchecked(src));
                 }
             }
             unsafe {
-                *new_vals = 0;
-            }
-            if !self.vals.is_null() && self.vsize > 0 {
-                unsafe {
-                    let base = self.vals.sub(self.vsize);
-                    let _ = Box::from_raw(std::slice::from_raw_parts_mut(
-                        base,
-                        2 * self.vsize,
-                    ));
-                }
+                new_vals.set_unchecked(0, 0);
             }
             self.vals = new_vals;
             self.vsize = mapper.new_vsize;

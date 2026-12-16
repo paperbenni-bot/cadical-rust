@@ -2028,32 +2028,8 @@ impl Internal {
         };
         let nvars = new_max_var as usize + 1;
 
-        // the 'vals' array is shifted by the maximum variable index and thus
-        // has to be reallocated separately
-        {
-            let mut new_vals_box = vec![0i8; 2 * new_vsize].into_boxed_slice ();
-            let new_vals =
-                unsafe { (Box::into_raw (new_vals_box) as *mut i8).add (new_vsize) };
-            if !self.vals.is_null () {
-                for src in 1..=old_max_var {
-                    unsafe {
-                        *new_vals.offset (-(src as isize)) = *self.vals.offset (-(src as isize));
-                        *new_vals.offset (src as isize) = *self.vals.offset (src as isize);
-                    }
-                }
-                if self.vsize > 0 {
-                    unsafe {
-                        let base = self.vals.sub (self.vsize);
-                        let _ = Box::from_raw (std::slice::from_raw_parts_mut (
-                            base,
-                            2 * self.vsize,
-                        ));
-                    }
-                }
-            }
-            self.vals = new_vals;
-            self.vsize = new_vsize;
-        }
+        self.vals.resize(new_vsize, old_max_var);
+        self.vsize = new_vsize;
 
         if self.vtab.len () < nvars {
             self.vtab.resize (nvars, Var::default ());

@@ -1,5 +1,7 @@
 // Ported from legacy/src/bins.hpp and bins.cpp
 
+#![forbid(unsafe_code)]
+
 use crate::internal::Internal;
 
 #[derive(Clone, Copy, Default)]

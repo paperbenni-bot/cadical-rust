@@ -1118,6 +1118,7 @@ impl Internal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::internal::Vals;
     use crate::var::Var;
 
     /// Minimal 'Internal' setup sufficient for blocked clause elimination
@@ -1126,8 +1127,7 @@ mod tests {
         let mut internal = Internal::default();
         let nvars = (max_var + 1) as usize;
         internal.max_var = max_var;
-        let vals = vec![0i8; 2 * nvars].into_boxed_slice();
-        internal.vals = unsafe { (Box::into_raw(vals) as *mut i8).offset(nvars as isize) };
+        internal.vals = Vals::new(nvars);
         internal.marks = vec![0i8; nvars];
         internal.ftab = vec![Flags::default(); nvars];
         for f in internal.ftab.iter_mut() {

@@ -86,7 +86,7 @@
 use crate::averages::Averages;
 use crate::clause::Clause;
 use crate::flags::Flags;
-use crate::internal::{Internal, Mode};
+use crate::internal::{Internal, Mode, Vals};
 use crate::level::Level;
 use crate::limit::{Delay, Inc, Last, Limit};
 use crate::options::Options;
@@ -2732,12 +2732,7 @@ fn walk_build_worker(snap: &WalkSnapshot, thread_id: usize) -> Box<Internal> {
     boxed.external = 0; // no extension stacks in the throwaway clone
     {
         let vsize = snap.vsize;
-        let mut buf = vec![0i8; 2 * vsize].into_boxed_slice();
-        let base = buf.as_mut_ptr();
-        let vals_ptr = unsafe { base.add(vsize) };
-        std::mem::forget(buf);
-        boxed.vals = vals_ptr;
-        boxed.vsize = vsize;
+        boxed.vals = Vals::new(vsize);
         for idx in 1..=snap.max_var {
             let v = snap.vals[(idx + snap.max_var) as usize];
             if v != 0 {
@@ -2800,13 +2795,6 @@ fn walk_free_worker(mut boxed: Box<Internal>) {
         if !c.is_null() && !boxed.arena.contains(c as *const std::ffi::c_void) {
             unsafe { Clause::free_alloc(c) };
         }
-    }
-    if !boxed.vals.is_null() && boxed.vsize > 0 {
-        let base = unsafe { boxed.vals.sub(boxed.vsize) };
-        let _ = unsafe {
-            Box::from_raw(std::slice::from_raw_parts_mut(base, 2 * boxed.vsize))
-        };
-        boxed.vals = std::ptr::null_mut();
     }
 }
 
@@ -3456,6 +3444,7 @@ impl Internal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::internal::Vals;
     use crate::clause::Clause;
     use crate::var::Var;
 
@@ -3609,8 +3598,7 @@ mod tests {
         let mut internal = Internal::default();
         let nvars = (max_var + 1) as usize;
         internal.max_var = max_var;
-        let vals = vec![0i8; 2 * nvars].into_boxed_slice();
-        internal.vals = unsafe { (Box::into_raw(vals) as *mut i8).offset(nvars as isize) };
+        internal.vals = Vals::new(nvars);
         internal.marks = vec![0i8; nvars];
         internal.ftab = vec![Flags::default(); nvars];
         for f in internal.ftab.iter_mut() {

@@ -1,5 +1,7 @@
 // Ported from legacy/src/delay.hpp
 
+#![forbid(unsafe_code)]
+
 #[derive(Clone, Copy, Default)]
 pub struct Delay {
     pub count: u32,

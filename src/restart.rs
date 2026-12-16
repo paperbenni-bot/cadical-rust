@@ -1,6 +1,8 @@
 // Ported from legacy/src/restart.cpp (and 'score_smaller' from
 // legacy/src/internal.hpp, needed by 'reuse_trail').
 
+#![forbid(unsafe_code)]
+
 use crate::internal::Internal;
 
 impl Internal {

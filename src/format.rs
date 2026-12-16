@@ -1,5 +1,7 @@
 // Ported from legacy/src/format.hpp and format.cpp
 
+#![forbid(unsafe_code)]
+
 use std::ops::Deref;
 
 pub struct Format {

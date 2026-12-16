@@ -1573,6 +1573,7 @@ impl Internal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::internal::Vals;
     use crate::flags::Flags;
     use crate::var::Var;
 
@@ -1585,8 +1586,7 @@ mod tests {
         // As in the C++ version the 'vals' array is accessed with negative
         // indices as well, thus it is allocated with an offset into the
         // middle of the allocated block.
-        let vals = vec![0i8; 2 * nvars].into_boxed_slice();
-        internal.vals = unsafe { (Box::into_raw(vals) as *mut i8).offset(nvars as isize) };
+        internal.vals = Vals::new(nvars);
         internal.marks = vec![0i8; nvars];
         internal.ftab = vec![Flags::default(); nvars];
         for f in internal.ftab.iter_mut() {
