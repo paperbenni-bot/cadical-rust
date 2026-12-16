@@ -84,7 +84,7 @@ use crate::solver::{
 };
 use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 /*========================================================================*/
 // `Solver` object layout offsets (see the header comment).
@@ -2167,18 +2167,17 @@ extern "C" fn dummy_tracer_noop(_this: *mut c_void) -> usize {
     0
 }
 
-static mut DUMMY_VTABLE: [usize; 25] = [0; 25];
-static VTABLE_ONCE: Once = Once::new();
+static DUMMY_VTABLE: OnceLock<[usize; 25]> = OnceLock::new();
 
 fn dummy_vtable() -> *const usize {
-    VTABLE_ONCE.call_once(|| unsafe {
-        for slot in DUMMY_VTABLE.iter_mut() {
-            *slot = dummy_tracer_noop as usize;
-        }
-        DUMMY_VTABLE[0] = dummy_tracer_d1 as usize;
-        DUMMY_VTABLE[1] = dummy_tracer_d0 as usize;
-    });
-    unsafe { DUMMY_VTABLE.as_ptr() }
+    DUMMY_VTABLE
+        .get_or_init(|| {
+            let mut vtable = [dummy_tracer_noop as usize; 25];
+            vtable[0] = dummy_tracer_d1 as usize;
+            vtable[1] = dummy_tracer_d0 as usize;
+            vtable
+        })
+        .as_ptr()
 }
 
 fn init_tracer_object(this: *mut c_void, internal: *mut c_void) {

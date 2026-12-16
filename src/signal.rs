@@ -1,7 +1,6 @@
 // Ported from legacy/src/signal.hpp and signal.cpp
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 pub trait Handler {
     fn catch_signal(&mut self, sig: i32);
@@ -10,21 +9,19 @@ pub trait Handler {
 
 pub struct Signal;
 
-#[derive(Clone, Copy)]
-struct HandlerPtr {
-    data: usize,
-    vtable: usize,
-}
-unsafe impl Send for HandlerPtr {}
-unsafe impl Sync for HandlerPtr {}
-
-
-static SIGNAL_HANDLER: Mutex<HandlerPtr> = Mutex::new(HandlerPtr { data: 0, vtable: 0 });
+// The installed handler is a `*mut dyn Handler`, i.e. a data pointer
+// plus a vtable pointer.  It is shared with the asynchronous signal
+// handler, which may only use async-signal-safe operations: no locking
+// (a `Mutex` can deadlock if the signal interrupts the thread holding
+// it) and no allocation.  Both halves are therefore plain atomics.
+static HANDLER_DATA: AtomicUsize = AtomicUsize::new(0);
+static HANDLER_VTABLE: AtomicUsize = AtomicUsize::new(0);
 static SIGNAL_VALUE: AtomicI32 = AtomicI32::new(0);
 static CAUGHT_SIGNAL: AtomicBool = AtomicBool::new(false);
 static CAUGHT_ALARM: AtomicBool = AtomicBool::new(false);
 static ALARM_SET: AtomicBool = AtomicBool::new(false);
-static ALARM_TIME: Mutex<f64> = Mutex::new(-1.0);
+// Alarm deadline as `f64` bits; `-1.0` means "no alarm set".
+static ALARM_TIME: AtomicU64 = AtomicU64::new((-1.0f64).to_bits());
 
 const SIGABRT: i32 = 6;
 const SIGINT: i32 = 2;
@@ -38,18 +35,29 @@ extern "C" {
     fn alarm(seconds: u32) -> u32;
 }
 
+/// Calls the installed handler.  Only atomic loads and a virtual call,
+/// so it is async-signal-safe.
+fn call_handler(f: impl FnOnce(&mut dyn Handler)) {
+    let data = HANDLER_DATA.load(Ordering::Acquire);
+    if data == 0 {
+        return;
+    }
+    let vtable = HANDLER_VTABLE.load(Ordering::Acquire);
+    // SAFETY: `Signal::set` stores the vtable before publishing the data
+    // pointer (both with `Release`), and `Signal::reset` only clears the
+    // data pointer, so observing non-zero `data` implies the matching
+    // vtable is already visible.  The handler object stays alive while
+    // registered: `reset` is called before it is dropped.
+    let handler: *mut dyn Handler = unsafe { std::mem::transmute((data, vtable)) };
+    f(unsafe { &mut *handler });
+}
+
 extern "C" fn catch_signal(sig: i32) {
     if sig == SIGALRM {
-        let alarm_time = *ALARM_TIME.lock().unwrap();
+        let alarm_time = f64::from_bits(ALARM_TIME.load(Ordering::Relaxed));
         if alarm_time >= 0.0 && crate::resources::absolute_real_time() >= alarm_time {
             if !CAUGHT_ALARM.swap(true, Ordering::SeqCst) {
-                let hp = *SIGNAL_HANDLER.lock().unwrap();
-                if hp.data != 0 {
-                    let h: *mut dyn Handler = unsafe { std::mem::transmute((hp.data, hp.vtable)) };
-                    unsafe {
-                        (*h).catch_alarm();
-                    }
-                }
+                call_handler(|h| h.catch_alarm());
             }
             Signal::reset_alarm();
         }
@@ -67,20 +75,18 @@ extern "C" fn catch_signal(sig: i32) {
     }
 
     if !CAUGHT_SIGNAL.swap(true, Ordering::SeqCst) {
-        let hp = *SIGNAL_HANDLER.lock().unwrap();
-        if hp.data != 0 {
-            let h: *mut dyn Handler = unsafe { std::mem::transmute((hp.data, hp.vtable)) };
-            unsafe {
-                (*h).catch_signal(sig);
-            }
-        }
+        call_handler(|h| h.catch_signal(sig));
     }
 }
 
 impl Signal {
     pub fn set(h: *mut dyn Handler) {
         let (data, vtable): (usize, usize) = unsafe { std::mem::transmute(h) };
-        *SIGNAL_HANDLER.lock().unwrap() = HandlerPtr { data, vtable };
+        // Publish the vtable first: the handler loads `data` first and only
+        // then the vtable, so it must never observe new data with an old
+        // vtable.
+        HANDLER_VTABLE.store(vtable, Ordering::Release);
+        HANDLER_DATA.store(data, Ordering::Release);
         for &sig in &[SIGABRT, SIGINT, SIGSEGV, SIGTERM] {
             unsafe {
                 signal(sig, catch_signal as *const () as usize);
@@ -89,7 +95,11 @@ impl Signal {
     }
 
     pub fn reset() {
-        *SIGNAL_HANDLER.lock().unwrap() = HandlerPtr { data: 0, vtable: 0 };
+        // Clear the data pointer first (the handler gates on it); the vtable
+        // is intentionally left in place so that a concurrent handler which
+        // already loaded the old data pointer still finds the matching
+        // vtable.
+        HANDLER_DATA.store(0, Ordering::Release);
         for &sig in &[SIGABRT, SIGINT, SIGSEGV, SIGTERM] {
             unsafe {
                 signal(sig, 0);
@@ -107,7 +117,10 @@ impl Signal {
             signal(SIGALRM, catch_signal as *const () as usize);
         }
         ALARM_SET.store(true, Ordering::SeqCst);
-        *ALARM_TIME.lock().unwrap() = crate::resources::absolute_real_time() + seconds as f64;
+        ALARM_TIME.store(
+            (crate::resources::absolute_real_time() + seconds as f64).to_bits(),
+            Ordering::SeqCst,
+        );
         unsafe {
             alarm(seconds as u32);
         }
@@ -126,7 +139,7 @@ impl Signal {
         }
         CAUGHT_ALARM.store(false, Ordering::SeqCst);
         ALARM_SET.store(false, Ordering::SeqCst);
-        *ALARM_TIME.lock().unwrap() = -1.0;
+        ALARM_TIME.store((-1.0f64).to_bits(), Ordering::SeqCst);
     }
 
     pub fn name(sig: i32) -> &'static str {

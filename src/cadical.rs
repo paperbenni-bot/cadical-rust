@@ -330,19 +330,19 @@ fn out_write(s: &str) {
 }
 
 fn code_magenta() -> String {
-    unsafe { crate::terminal::TOUT.magenta_code().to_string() }
+    crate::terminal::TOUT.magenta_code().to_string()
 }
 fn code_bright_magenta() -> String {
-    unsafe { crate::terminal::TOUT.bright_magenta_code().to_string() }
+    crate::terminal::TOUT.bright_magenta_code().to_string()
 }
 fn code_green() -> String {
-    unsafe { crate::terminal::TOUT.green_code().to_string() }
+    crate::terminal::TOUT.green_code().to_string()
 }
 fn code_normal() -> String {
-    unsafe { crate::terminal::TOUT.normal_code().to_string() }
+    crate::terminal::TOUT.normal_code().to_string()
 }
 fn code_cyan() -> String {
-    unsafe { crate::terminal::TOUT.cyan_code().to_string() }
+    crate::terminal::TOUT.cyan_code().to_string()
 }
 
 fn solver_prefix(solver: &Solver) -> String {
@@ -1524,10 +1524,8 @@ impl App {
         self.signal_value = 0;
         self.sections = 0;
 
-        unsafe {
-            crate::terminal::TOUT = crate::terminal::Terminal::new(1);
-            crate::terminal::TERR = crate::terminal::Terminal::new(2);
-        }
+        crate::terminal::TOUT.init();
+        crate::terminal::TERR.init();
 
         let mut solver = Solver::new();
         // Stand-alone default: `Options::reportdefault = 1`.
@@ -1730,7 +1728,7 @@ impl App {
                     return 0;
                 }
                 "--build" => {
-                    unsafe { crate::terminal::TOUT.disable() };
+                    crate::terminal::TOUT.disable();
                     print_build("");
                     return 0;
                 }
@@ -1792,7 +1790,7 @@ impl App {
                         return 0;
                     }
                     "--build" => {
-                        unsafe { crate::terminal::TOUT.disable() };
+                        crate::terminal::TOUT.disable();
                         print_build("");
                         return 0;
                     }
@@ -1889,15 +1887,11 @@ impl App {
                     extension_path = Some(args[i].clone());
                 }
             } else if is_color_option(&arg) {
-                unsafe {
-                    crate::terminal::TOUT.force_colors();
-                    crate::terminal::TERR.force_colors();
-                }
+                crate::terminal::TOUT.force_colors();
+                crate::terminal::TERR.force_colors();
             } else if is_no_color_option(&arg) {
-                unsafe {
-                    crate::terminal::TOUT.force_no_colors();
-                    crate::terminal::TERR.force_no_colors();
-                }
+                crate::terminal::TOUT.force_no_colors();
+                crate::terminal::TERR.force_no_colors();
             } else if arg == "--witness" || arg == "--witness=true" || arg == "--witness=1" {
                 witness = true;
             } else if arg == "-n"

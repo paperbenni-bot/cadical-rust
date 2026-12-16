@@ -190,7 +190,7 @@ impl Internal {
             self.reported = true;
             crate::MSG!(
                 "{}time measured in {} time {}{}",
-                unsafe { crate::terminal::TOUT.magenta_code() },
+                crate::terminal::TOUT.magenta_code(),
                 if self.opts.realtime != 0 {
                     "real"
                 } else {
@@ -201,7 +201,7 @@ impl Internal {
                 } else {
                     "since initialization"
                 },
-                unsafe { crate::terminal::TOUT.normal_code() }
+                crate::terminal::TOUT.normal_code()
             );
         }
         let mut reports = self.make_reports();
@@ -235,10 +235,10 @@ impl Internal {
                     i -= 1;
                 }
                 self.print_prefix();
-                unsafe { crate::terminal::TOUT.yellow(false) };
+                crate::terminal::TOUT.yellow(false);
                 use std::io::Write;
                 let _ = std::io::stdout().write_all(&line[..i]);
-                unsafe { crate::terminal::TOUT.normal() };
+                crate::terminal::TOUT.normal();
                 println!();
             }
             self.print_prefix();
@@ -250,43 +250,39 @@ impl Internal {
         }
         self.print_prefix();
         // Color the report type character ('switch (type)' in C++).
-        unsafe {
-            let tout = &crate::terminal::TOUT;
-            match type_ {
-                '[' | ']' => tout.magenta(true),
-                's' | 'b' | 'c' => tout.green(false),
-                'e' => tout.green(true),
-                'p' | '2' | '3' | 'u' | 'v' | 'w' | 'x' | 'f' | '=' => tout.blue(false),
-                't' => tout.cyan(false),
-                'd' => tout.blue(true),
-                'z' | '!' => tout.cyan(true),
-                '-' => tout.normal(),
-                '/' => tout.yellow(true),
-                'a' | 'n' => tout.red(false),
-                '0' | '1' | '?' | 'i' => tout.bold(),
-                'L' | 'P' => {
-                    tout.bold();
-                    tout.underline();
-                }
-                '(' | ')' => {
-                    tout.bold();
-                    tout.yellow(false);
-                }
-                '{' | '}' => tout.normal(),
-                _ => {}
+        let tout = &crate::terminal::TOUT;
+        match type_ {
+            '[' | ']' => tout.magenta(true),
+            's' | 'b' | 'c' => tout.green(false),
+            'e' => tout.green(true),
+            'p' | '2' | '3' | 'u' | 'v' | 'w' | 'x' | 'f' | '=' => tout.blue(false),
+            't' => tout.cyan(false),
+            'd' => tout.blue(true),
+            'z' | '!' => tout.cyan(true),
+            '-' => tout.normal(),
+            '/' => tout.yellow(true),
+            'a' | 'n' => tout.red(false),
+            '0' | '1' | '?' | 'i' => tout.bold(),
+            'L' | 'P' => {
+                tout.bold();
+                tout.underline();
             }
-        }
-        print!("{}", type_);
-        unsafe {
-            let tout = &crate::terminal::TOUT;
-            if self.stable || type_ == ']' {
-                tout.magenta(false);
-            } else if self.preprocessing || type_ == ')' {
+            '(' | ')' => {
                 tout.bold();
                 tout.yellow(false);
-            } else if type_ != 'L' && type_ != 'P' {
-                tout.normal();
             }
+            '{' | '}' => tout.normal(),
+            _ => {}
+        }
+        print!("{}", type_);
+        let tout = &crate::terminal::TOUT;
+        if self.stable || type_ == ']' {
+            tout.magenta(false);
+        } else if self.preprocessing || type_ == ')' {
+            tout.bold();
+            tout.yellow(false);
+        } else if type_ != 'L' && type_ != 'P' {
+            tout.normal();
         }
         {
             let mut out = String::new();
@@ -297,7 +293,7 @@ impl Internal {
             print!("{}", out);
         }
         if self.stable || type_ == 'L' || type_ == 'P' || type_ == ']' {
-            unsafe { crate::terminal::TOUT.normal() };
+            crate::terminal::TOUT.normal();
         }
         println!();
         use std::io::Write;
