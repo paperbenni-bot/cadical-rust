@@ -1793,7 +1793,10 @@ impl Internal {
     // variables after propagating it).
     pub fn iterate(&mut self) {
         self.iterating = false;
-        self.report('i', 2);
+        // Upstream 'report (type, verbose_level = 0)' default
+        // (legacy/src/internal.hpp:1791), called as 'report ('i')'
+        // in 'iterate' (legacy/src/analyze.cpp:1503).
+        self.report('i', 0);
     }
 }
 
@@ -1834,6 +1837,25 @@ mod tests {
         assert_eq!(unsafe { (*c).size }, 2);
         assert!(internal.new_binary_since_dedup);
         unsafe { crate::clause::Clause::free_alloc(c) };
+    }
+
+    #[test]
+    fn test_iterate_reports_learned_unit_at_verbose_level_zero() {
+        // Upstream 'iterate' calls "report ('i')" with the default
+        // verbose level 0 (legacy/src/analyze.cpp:1503 and the default
+        // argument in legacy/src/internal.hpp:1791), so the 'i' line is
+        // printed at default verbosity.  A level-2 call would be
+        // suppressed unless '-v -v' is given and 'reported' would stay
+        // false here (and no 'i' lines would ever appear, as happened
+        // on php9/phpfunc9).
+        let mut internal = new_internal(2);
+        internal.opts.quiet = 0;
+        internal.opts.report = 1;
+        internal.opts.verbose = 0;
+        internal.iterating = true;
+        internal.iterate();
+        assert!(!internal.iterating);
+        assert!(internal.reported);
     }
 
     #[test]

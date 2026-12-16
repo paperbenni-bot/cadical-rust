@@ -659,7 +659,14 @@ impl Internal {
     //
     /// ('marked' in C++)
     pub fn marked_lit(&self, lit: i32) -> i8 {
-        let mut res = self.marks[self.vidx(lit) as usize];
+        // Unchecked like upstream 'marks[vidx (lit)]'
+        // (legacy/src/internal.hpp:508); 'marks' is kept sized past
+        // 'max_var' (see the growth at 'internal.rs' resize sites), and
+        // this read sits in the eager-subsumption inner loop in
+        // 'analyze', where a per-literal bounds check is measurable.
+        let idx = self.vidx(lit) as usize;
+        debug_assert!(idx < self.marks.len());
+        let mut res = unsafe { *self.marks.get_unchecked(idx) };
         if lit < 0 {
             res = -res;
         }

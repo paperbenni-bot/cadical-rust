@@ -479,10 +479,13 @@ impl Internal {
             self.propagated2 += 1;
             crate::LOG!("probe propagating {} over binary clauses", -lit);
             let widx = self.vlit(lit);
+            // Upstream charges 'sizeof (const_watch_iterator *)' here
+            // (legacy/src/probe.cpp:391), i.e. pointer size, not
+            // 'sizeof (Watch)' as in 'propagate.cpp'.
             self.stats.ticks_probe += 1
                 + self.cache_lines_of(
                     self.wtab[widx].len(),
-                    std::mem::size_of::<crate::watch::Watch>(),
+                    std::mem::size_of::<*const crate::watch::Watch>(),
                 );
             // Index-based traversal of the live watch list, as in C++
             // (adding clauses may extend watch lists during probing).
@@ -527,10 +530,13 @@ impl Internal {
                 self.propagated += 1;
                 crate::LOG!("probe propagating {} over large clauses", -lit);
                 let widx = self.vlit(lit);
+                // Upstream charges 'sizeof (const_watch_iterator *)'
+                // here too (legacy/src/probe.cpp:427), not
+                // 'sizeof (Watch)'.
                 self.stats.ticks_probe += 1
                     + self.cache_lines_of(
                         self.wtab[widx].len(),
-                        std::mem::size_of::<crate::watch::Watch>(),
+                        std::mem::size_of::<*const crate::watch::Watch>(),
                     );
 
                 // Index-based in-place compaction of the live watch list.
@@ -1138,6 +1144,7 @@ impl Internal {
             let _ = self.vivify(); // resets watches
             self.transred(); // builds big
             self.binary_clauses_backbone();
+            self.mark_duplicated_binary_clauses_as_garbage();
             let _ = self.factor(); // resets watches, partial occurrence list
         }
 
@@ -1341,6 +1348,46 @@ mod tests {
         // is drained (popping above took the scheduled ones).
         assert!(internal.probes.is_empty());
 
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_probe_propagate2_ticks_use_pointer_size_cache_lines() {
+        // Upstream charges 'cache_lines (ws.size (),
+        // sizeof (const_watch_iterator *))' (legacy/src/probe.cpp:391),
+        // i.e. 8 bytes per watch, not 'sizeof (Watch)' (16).  With nine
+        // watches on the propagated literal the charges differ:
+        // '1 + (9*8+127)/128 = 2' here vs '1 + (9*16+127)/128 = 3' with
+        // the wrong size, which makes the probe effort limit fire one
+        // probe earlier than upstream (the phpfunc9 divergence).
+        let mut internal = new_internal(10);
+        internal.set_mode(Mode::Probe);
+        for k in 2..=10 {
+            add_clause(&mut internal, false, vec![-1, k]);
+            internal.set_val(k, 1); // blocking literal true: watch is skipped
+        }
+        internal.probe_assign_decision(1);
+        internal.probe_propagate2();
+        assert_eq!(internal.stats.ticks_probe, 2);
+        drop_clauses(&internal);
+    }
+
+    #[test]
+    fn test_probe_propagate_ticks_use_pointer_size_cache_lines() {
+        // Both the binary drain in 'probe_propagate2'
+        // (legacy/src/probe.cpp:391) and the long-clause drain in
+        // 'probe_propagate' (legacy/src/probe.cpp:427) charge
+        // pointer-size cache lines: '2 + 2 = 4' ticks for nine watches
+        // (the 'sizeof (Watch)' charge would give '3 + 3 = 6').
+        let mut internal = new_internal(10);
+        internal.set_mode(Mode::Probe);
+        internal.set_val(2, 1); // blocking literal true: watches are skipped
+        for _ in 0..9 {
+            add_clause(&mut internal, false, vec![-1, 2, 3]);
+        }
+        internal.probe_assign_decision(1);
+        assert!(internal.probe_propagate());
+        assert_eq!(internal.stats.ticks_probe, 4);
         drop_clauses(&internal);
     }
 
