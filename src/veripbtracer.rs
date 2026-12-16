@@ -10,8 +10,10 @@ use crate::tracer::{proof_message, proof_print_enabled, ProofOutput};
 use std::collections::HashSet;
 
 pub struct VeripbTracer {
+    /// Non-owning back-pointer to the solver state (see 'DratTracer').
     pub internal: *mut Internal,
-    pub file: *mut ProofOutput,
+    /// Owned proof file (transferred in 'new', dropped with the tracer).
+    pub file: Option<Box<ProofOutput>>,
     pub binary: bool,
     pub with_antecedents: bool,
     pub checked_deletions: bool,
@@ -29,6 +31,14 @@ impl VeripbTracer {
         antecedents: bool,
         checked: bool,
     ) -> Self {
+        // Take ownership of 'file' (see 'DratTracer::new').
+        // SAFETY: the caller transfers a live 'Box<ProofOutput>'
+        // allocation exactly once; null means no file.
+        let file = if file.is_null() {
+            None
+        } else {
+            Some(unsafe { Box::from_raw(file) })
+        };
         VeripbTracer {
             internal,
             file,
@@ -47,15 +57,11 @@ impl VeripbTracer {
     }
 
     fn out(&mut self) -> Option<&mut ProofOutput> {
-        if self.file.is_null() {
-            None
-        } else {
-            unsafe { Some(&mut *self.file) }
-        }
+        self.file.as_deref_mut()
     }
 
     pub fn closed(&self) -> bool {
-        self.file.is_null() || unsafe { (*self.file).closed() }
+        self.file.as_ref().map_or(true, |f| f.closed())
     }
 
     fn find_and_delete(&mut self, id: i64) -> bool {
@@ -371,17 +377,6 @@ impl VeripbTracer {
                 &format!("VeriPB proof file '{}' flushed", name),
             );
             self.print_statistics();
-        }
-    }
-}
-
-impl Drop for VeripbTracer {
-    fn drop(&mut self) {
-        if !self.file.is_null() {
-            unsafe {
-                drop(Box::from_raw(self.file));
-            }
-            self.file = std::ptr::null_mut();
         }
     }
 }

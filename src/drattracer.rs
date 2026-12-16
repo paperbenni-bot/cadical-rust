@@ -112,8 +112,12 @@ fn replay_rat(clauses: &[Vec<i32>], clause: &[i32]) -> bool {
 }
 
 pub struct DratTracer {
+    /// Non-owning back-pointer to the solver state; it is valid while the
+    /// owning 'Solver' (which owns both 'Internal' and the 'Proof') lives.
     pub internal: *mut Internal,
-    pub file: *mut ProofOutput,
+    /// The proof file is owned by this tracer (transferred in 'new'); it is
+    /// closed and dropped with the tracer, so no other owner may free it.
+    pub file: Option<Box<ProofOutput>>,
     pub binary: bool,
     pub added: u64,
     pub deleted: u64,
@@ -128,6 +132,17 @@ pub struct DratTracer {
 
 impl DratTracer {
     pub fn new(internal: *mut Internal, file: *mut ProofOutput, binary: bool) -> Self {
+        // Take ownership of the heap allocation behind 'file' (the
+        // caller transfers it and must not free or use it afterwards;
+        // null means 'no file').
+        let file = if file.is_null() {
+            None
+        } else {
+            // SAFETY: 'file' is a live 'Box<ProofOutput>' allocation
+            // created by 'Box::into_raw' at the call site, transferred
+            // to the tracer exactly once.
+            Some(unsafe { Box::from_raw(file) })
+        };
         DratTracer {
             internal,
             file,
@@ -143,15 +158,11 @@ impl DratTracer {
     }
 
     fn out(&mut self) -> Option<&mut ProofOutput> {
-        if self.file.is_null() {
-            None
-        } else {
-            unsafe { Some(&mut *self.file) }
-        }
+        self.file.as_deref_mut()
     }
 
     pub fn closed(&self) -> bool {
-        self.file.is_null() || unsafe { (*self.file).closed() }
+        self.file.as_ref().map_or(true, |f| f.closed())
     }
 
     fn put_binary_zero(&mut self) {
@@ -494,17 +505,6 @@ impl DratTracer {
                 &format!("DRAT proof file '{}' flushed", name),
             );
             self.print_statistics();
-        }
-    }
-}
-
-impl Drop for DratTracer {
-    fn drop(&mut self) {
-        if !self.file.is_null() {
-            unsafe {
-                drop(Box::from_raw(self.file));
-            }
-            self.file = std::ptr::null_mut();
         }
     }
 }

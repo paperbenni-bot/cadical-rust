@@ -1693,17 +1693,16 @@ fn solver_copy_flags(this: &Internal, other: &mut Internal) {
 // 'Internal::connect_proof_tracer (FileTracer *)' and
 // 'Internal::trace' from legacy/src/proof.cpp, plus
 // 'Internal::reserve_ids' from legacy/src/internal.cpp.  The
-// 'Proof' object and its tracers are boxed allocations owned by
-// the 'Solver' (freed in 'Solver::drop', following the
-// 'ExtendState' precedent in 'Solver::new').
+// 'Proof' object is a boxed allocation owned by the 'Solver' (freed in
+// 'Solver::drop'); the file tracers connected to it are owned by
+// 'Proof' itself (see proof.rs), while checker carriers use the legacy
+// non-owned 'Proof::connect' path.
 
 fn solver_new_proof_on_demand(internal: *mut Internal) -> *mut crate::proof::Proof {
+    // SAFETY: 'internal' is a live solver state for the duration of the
+    // call; 'new_proof_on_demand' allocates the proof exactly once.
     unsafe {
-        if (*internal).proof == 0 {
-            crate::LOG!("connecting proof to internal solver");
-            let proof = Box::new(crate::proof::Proof::new(internal));
-            (*internal).proof = Box::into_raw(proof) as usize;
-        }
+        (*internal).new_proof_on_demand();
         (*internal).proof as *mut crate::proof::Proof
     }
 }
@@ -1734,9 +1733,10 @@ fn solver_connect_file_tracer(
     tracer: crate::tracer::AnyTracer,
     antecedents: bool,
     finalize_clauses: bool,
-) -> usize {
+) -> crate::tracer::TracerKey {
     let proof_ptr = solver_new_proof_on_demand(internal_ptr);
-    let ptr = Box::into_raw(Box::new(tracer)) as usize;
+    // SAFETY: 'internal_ptr' is live and 'proof_ptr' is the boxed proof it
+    // owns; 'connect_owned' transfers the tracer to the proof.
     unsafe {
         let internal = &mut *internal_ptr;
         if antecedents {
@@ -1748,11 +1748,10 @@ fn solver_connect_file_tracer(
         solver_resize_unit_clause_idx(internal);
         // 'tracer->connect_internal (this)' happened at
         // construction in 'solver_trace_proof_output' below.
-        (*proof_ptr).connect(ptr);
-        (*proof_ptr).file_tracers.push(ptr);
-        internal.file_tracers.push(ptr);
+        let key = (*proof_ptr).connect_owned(tracer);
+        internal.file_tracers.push(key);
+        key
     }
-    ptr
 }
 
 /// ('Internal::trace' in legacy/src/proof.cpp: connect the file
@@ -1822,12 +1821,12 @@ fn solver_trace_proof_output(
 
 /// Whether the back file tracer exists and is closed.
 fn solver_proof_trace_closed(internal: &Internal) -> bool {
-    match internal.file_tracers.last() {
-        Some(&t) => {
-            t != 0 && unsafe { (*(t as *mut crate::tracer::AnyTracer)).closed() }
-        }
-        None => false,
+    if internal.proof == 0 {
+        return false;
     }
+    // SAFETY: 'internal.proof' is a live 'Box<Proof>' owned by the solver
+    // and only read here; the proof outlives this shared borrow.
+    unsafe { (*(internal.proof as *mut crate::proof::Proof)).file_tracer_closed() }
 }
 
 impl Default for Solver {
@@ -1875,14 +1874,10 @@ impl Solver {
                 }
             };
         let ptr = Box::into_raw(Box::new(Internal::default()));
-        // Back-pointers as in the C++ constructors ('opts (this)',
-        // 'stats (this)', 'arena (this)', 'profiles (this)' and
-        // 'Internal::internal (this)').
+        // Back-pointer as in the C++ constructor ('Internal::internal
+        // (this)'); the other self-pointers ('opts', 'stats', 'arena',
+        // 'profiles') were never read and have been removed.
         unsafe {
-            (*ptr).opts.internal = ptr;
-            (*ptr).stats.internal = ptr;
-            (*ptr).arena.internal = ptr as usize;
-            (*ptr).profiles.internal = ptr as usize;
             (*ptr).internal = ptr as usize;
             // As in C++ ('external = new External (internal)' in
             // 'Solver::Solver', with 'Internal::external' pointing to it):
@@ -3734,7 +3729,7 @@ impl Solver {
 
     /// Plain-text statistics output (see the header comment).
     fn solver_print_statistics(&mut self) {
-        let internal = self.internal_ref();
+        let internal = self.internal_mut();
         if internal.opts.quiet != 0 {
             return;
         }
@@ -3775,21 +3770,14 @@ impl Solver {
         // 'Internal::print_statistics' in upstream also prints the
         // connected stat tracers (the online proof checkers).
         {
-            let stat_tracers = internal.stat_tracers.clone();
             let checkproof = internal.opts.checkproof;
             let mut idx = 0usize;
-            if checkproof > 1 && idx < stat_tracers.len() {
-                let p = stat_tracers[idx] as *mut crate::lratchecker::LratChecker;
+            if checkproof > 1 && idx < internal.stat_tracers.len() {
+                internal.stat_tracers[idx].print_stats();
                 idx += 1;
-                unsafe {
-                    (*p).print_stats();
-                }
             }
-            if (checkproof == 1 || checkproof == 3) && idx < stat_tracers.len() {
-                let p = stat_tracers[idx] as *mut crate::checker::Checker;
-                unsafe {
-                    (*p).print_stats();
-                }
+            if (checkproof == 1 || checkproof == 3) && idx < internal.stat_tracers.len() {
+                internal.stat_tracers[idx].print_stats();
             }
         }
         println!(
@@ -3982,16 +3970,14 @@ impl Solver {
         if solver_proof_trace_closed(self.internal_ref()) {
             return;
         }
-        let tracers = self.internal_ref().file_tracers.clone();
-        for t in tracers {
-            if t != 0 {
-                unsafe {
-                    let tracer = &mut *(t as *mut crate::tracer::AnyTracer);
-                    if !tracer.closed() {
-                        tracer.flush(print);
-                    }
-                }
-            }
+        let proof_ptr = self.internal_ref().proof;
+        if proof_ptr == 0 {
+            return;
+        }
+        // SAFETY: the solver owns the live 'Box<Proof>' at 'proof_ptr';
+        // no other borrow of it is active here.
+        unsafe {
+            (*(proof_ptr as *mut crate::proof::Proof)).flush_file_tracers(print);
         }
     }
 
@@ -4007,16 +3993,14 @@ impl Solver {
         if solver_proof_trace_closed(self.internal_ref()) {
             return;
         }
-        let tracers = self.internal_ref().file_tracers.clone();
-        for t in tracers {
-            if t != 0 {
-                unsafe {
-                    let tracer = &mut *(t as *mut crate::tracer::AnyTracer);
-                    if !tracer.closed() {
-                        tracer.close(print);
-                    }
-                }
-            }
+        let proof_ptr = self.internal_ref().proof;
+        if proof_ptr == 0 {
+            return;
+        }
+        // SAFETY: the solver owns the live 'Box<Proof>' at 'proof_ptr';
+        // no other borrow of it is active here.
+        unsafe {
+            (*(proof_ptr as *mut crate::proof::Proof)).close_file_tracers(print);
         }
     }
 
@@ -4628,57 +4612,27 @@ impl Drop for Solver {
                 ));
                 internal.external = 0;
             }
-            // Free the proof object and its tracers (owned by this
-            // 'Solver', cf. 'trace_proof'), closing any still-open
-            // proof file first.  This guarantees the proof file is
-            // flushed/closed on every exit path, including early
-            // application errors that never reach
-            // 'close_proof_trace'.  As in 'Internal::~Internal' in
-            // C++ ('delete proof' deletes the tracers and their
-            // files).
+            // Drop the proof object.  'Proof' is the single owner of the
+            // file tracers opened by 'trace_proof': its Drop closes any
+            // still-open proof file and frees the tracer boxes.  Only the
+            // non-owned tracer boxes connected through the raw legacy API
+            // (the online checker carriers) are freed here, exactly once.
             if internal.proof != 0 {
                 let proof_ptr = internal.proof as *mut crate::proof::Proof;
                 internal.proof = 0;
-                let mut tracer_ptrs = (*proof_ptr).tracers.clone();
-                for t in internal.file_tracers.clone() {
-                    // 'file_tracers' entries are the same allocations
-                    // as those in 'proof.tracers'.
-                    let tracer = &mut *(t as *mut crate::tracer::AnyTracer);
-                    if !tracer.closed() {
-                        tracer.close(false);
-                    }
-                    if !tracer_ptrs.contains(&t) {
-                        tracer_ptrs.push(t);
-                    }
-                }
-                for t in tracer_ptrs {
-                    if t != 0 {
-                        drop(Box::from_raw(t as *mut crate::tracer::AnyTracer));
+                for key in (*proof_ptr).take_tracers() {
+                    if !key.is_null() {
+                        // SAFETY: the key was transferred to the proof by
+                        // 'connect' and is not owned by anything else.
+                        drop(key.into_box());
                     }
                 }
                 internal.file_tracers.clear();
                 drop(Box::from_raw(proof_ptr));
             }
-            // Free the online proof checkers (owned through
-            // 'stat_tracers', in upstream 'Internal::check' order:
-            // LRAT checker first when 'checkproof > 1', then the
-            // DRAT checker when 'checkproof' is 1 or 3).  Their
-            // 'FratTracer' carriers were freed with 'Proof' above;
-            // dropping a checker removes its carrier temp file.
-            if !internal.stat_tracers.is_empty() {
-                let checkproof = internal.opts.checkproof;
-                let stat_tracers = std::mem::take(&mut internal.stat_tracers);
-                let mut idx = 0usize;
-                if checkproof > 1 && idx < stat_tracers.len() {
-                    let p = stat_tracers[idx] as *mut crate::lratchecker::LratChecker;
-                    idx += 1;
-                    drop(Box::from_raw(p));
-                }
-                if (checkproof == 1 || checkproof == 3) && idx < stat_tracers.len() {
-                    let p = stat_tracers[idx] as *mut crate::checker::Checker;
-                    drop(Box::from_raw(p));
-                }
-            }
+            // The online proof checkers are owned by
+            // 'Internal::stat_tracers' and dropped together with 'ptr'
+            // below (their Drop removes the carrier temp files).
         }
         unsafe {
             drop(Box::from_raw(ptr));

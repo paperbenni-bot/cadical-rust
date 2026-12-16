@@ -556,7 +556,6 @@ pub struct Stats {
     pub bump_used: Vec<u64>,
     pub used: Vec<Vec<u64>>,
     pub walk_minimum: i64,
-    pub internal: *mut crate::options::Internal,
 }
 
 impl Stats {

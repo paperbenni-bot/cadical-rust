@@ -246,6 +246,37 @@ impl Drop for Vals {
     }
 }
 
+/// Owned online proof checker connected through 'Internal::stat_tracers'.
+/// Keeping the concrete boxes in an enum makes 'Internal' the single
+/// owner, so 'Solver::drop' no longer reconstructs and frees them by hand.
+pub enum ProofChecker {
+    Lrat(Box<crate::lratchecker::LratChecker>),
+    Drat(Box<crate::checker::Checker>),
+}
+
+impl ProofChecker {
+    pub fn sync_carrier(&mut self) {
+        match self {
+            ProofChecker::Lrat(c) => c.sync_carrier(),
+            ProofChecker::Drat(c) => c.sync_carrier(),
+        }
+    }
+
+    pub fn print_stats(&mut self) {
+        match self {
+            ProofChecker::Lrat(c) => c.print_stats(),
+            ProofChecker::Drat(c) => c.print_stats(),
+        }
+    }
+
+    pub fn report_status(&mut self, status: i32, id: i64) {
+        match self {
+            ProofChecker::Lrat(c) => c.report_status(status, id),
+            ProofChecker::Drat(c) => c.report_status(status, id),
+        }
+    }
+}
+
 pub struct Internal {
     pub mode: i32,
     pub tier1: [i32; 2],
@@ -415,10 +446,20 @@ pub struct Internal {
     pub inc: Inc,
     pub delaying_vivify_irredundant: Delay,
     pub delaying_sweep: Delay,
+    /// Proof object owned by the 'Solver' that owns this 'Internal':
+    /// null or a 'Box<Proof>' address.  Single owner is 'Solver'
+    /// (freed only in 'Solver::drop', or manually in tests that install a
+    /// proof on an unboxed 'Internal').  Kept as 'usize' because many
+    /// modules outside proof.rs compare it with 0 and cast it.
     pub proof: usize,
-    pub tracers: Vec<usize>,
-    pub file_tracers: Vec<usize>,
-    pub stat_tracers: Vec<usize>,
+    /// Legacy list of externally connected API tracers (never populated
+    /// in this port; kept because walk.rs inspects it when deciding
+    /// whether a parallel walk is allowed).
+    pub tracers: Vec<crate::tracer::TracerKey>,
+    /// Keys into the file tracers owned by 'Proof' (non-owning here).
+    pub file_tracers: Vec<crate::tracer::TracerKey>,
+    /// Owned online proof checkers (see 'ProofChecker').
+    pub stat_tracers: Vec<ProofChecker>,
     pub opts: Options,
     pub stats: Stats,
     pub profiles: Profiles,
@@ -1441,7 +1482,8 @@ impl Internal {
     // rounds and 'finalize').  The checkers themselves are owned
     // through 'stat_tracers' (in upstream order: LRAT checker first
     // when 'checkproof > 1', then the DRAT checker when
-    // 'checkproof' is 1 or 3) and freed in 'Solver::drop'.
+    // 'checkproof' is 1 or 3) as 'ProofChecker' boxes and dropped
+    // with 'Internal'.
 
     /// ('Internal::new_proof_on_demand' in legacy/src/proof.cpp.)
     pub fn new_proof_on_demand(&mut self) {
@@ -1492,14 +1534,14 @@ impl Internal {
             self.frat = true;
             self.resize_unit_clause_idx();
             lratchecker.connect_carrier(proof_ptr);
-            self.stat_tracers.push(Box::into_raw(lratchecker) as usize);
+            self.stat_tracers.push(ProofChecker::Lrat(lratchecker));
         }
         if self.opts.checkproof == 1 || self.opts.checkproof == 3 {
             let ptr = self as *mut Internal;
             let mut checker = Box::new(crate::checker::Checker::new(ptr));
             crate::LOG!("PROOF connecting proof checker");
             checker.connect_carrier(proof_ptr);
-            self.stat_tracers.push(Box::into_raw(checker) as usize);
+            self.stat_tracers.push(ProofChecker::Drat(checker));
         }
     }
 
@@ -1514,19 +1556,13 @@ impl Internal {
         let mut idx = 0usize;
         if self.opts.checkproof > 1 {
             if idx < self.stat_tracers.len() {
-                let p = self.stat_tracers[idx] as *mut crate::lratchecker::LratChecker;
-                unsafe {
-                    (*p).sync_carrier();
-                }
+                self.stat_tracers[idx].sync_carrier();
             }
             idx += 1;
         }
         if self.opts.checkproof == 1 || self.opts.checkproof == 3 {
             if idx < self.stat_tracers.len() {
-                let p = self.stat_tracers[idx] as *mut crate::checker::Checker;
-                unsafe {
-                    (*p).sync_carrier();
-                }
+                self.stat_tracers[idx].sync_carrier();
             }
         }
     }
@@ -1681,8 +1717,8 @@ impl Default for Internal {
             stat_tracers: Vec::new(),
             opts: Options::new(std::ptr::null_mut()),
             stats: Stats::new(),
-            profiles: Profiles::new(0),
-            arena: Arena::new(0),
+            profiles: Profiles::new(),
+            arena: Arena::new(),
             error_message: Format::new(),
             prefix: "c ".to_string(),
             internal: 0,
@@ -3041,10 +3077,7 @@ impl Internal {
         // the LRAT checker (see 'sync_checkers').
         self.sync_checkers();
         if self.opts.checkproof > 1 && !self.stat_tracers.is_empty() {
-            let p = self.stat_tracers[0] as *mut crate::lratchecker::LratChecker;
-            unsafe {
-                (*p).report_status(res, self.conflict_id);
-            }
+            self.stat_tracers[0].report_status(res, self.conflict_id);
         }
         unsafe {
             (*proof).report_status(res, self.conflict_id);

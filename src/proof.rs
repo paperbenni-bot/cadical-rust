@@ -18,17 +18,28 @@
 
 use crate::clause::{Clause, ClauseRef};
 use crate::internal::Internal;
-use crate::tracer::{AnyTracer, ConclusionType};
+use crate::tracer::{AnyTracer, ConclusionType, TracerKey};
 
 pub struct Proof {
+    /// Non-owning back-pointer to the solver state.  The owning 'Solver'
+    /// keeps 'Internal' (and thus this 'Proof') alive, so the pointer is
+    /// valid for the whole lifetime of the object; it is never freed here.
     pub internal: *mut Internal,
     pub clause: Vec<i32>,
     pub proof_chain: Vec<i64>,
     pub clause_id: i64,
     pub redundant: bool,
     pub witness: i32,
-    pub tracers: Vec<usize>,
-    pub file_tracers: Vec<usize>,
+    /// Non-owning tracer keys connected through the legacy raw API
+    /// ('connect').  The caller keeps ownership: in the solver this is
+    /// 'Solver::drop' for the checker carriers, and unit tests free them
+    /// after dropping the proof.  File tracers opened by the solver use
+    /// 'owned_tracers' instead.
+    pub tracers: Vec<TracerKey>,
+    /// File tracers owned by this proof, with stable heap addresses used
+    /// as keys by 'Internal::file_tracers'.  This is the single owner:
+    /// they are closed and dropped with the proof, never by 'Solver::drop'.
+    owned_tracers: Vec<Box<AnyTracer>>,
     /// External clauses in the order a DRAT checker would hold
     /// them after the streamed events so far (originals and
     /// derived additions inserted, deletions removed, weaken /
@@ -47,17 +58,45 @@ impl Proof {
             redundant: false,
             witness: 0,
             tracers: Vec::new(),
-            file_tracers: Vec::new(),
+            owned_tracers: Vec::new(),
             tracked_clauses: Vec::new(),
         }
     }
 
+    /// Connect a tracer through the legacy raw-pointer API.  The tracer
+    /// allocation stays owned by the caller (see 'tracers').
     pub fn connect(&mut self, t: usize) {
-        self.tracers.push(t);
+        let key = TracerKey::from_addr(t);
+        if !self.tracers.contains(&key) {
+            self.tracers.push(key);
+        }
     }
 
     pub fn disconnect(&mut self, t: usize) {
-        self.tracers.retain(|&x| x != t);
+        let key = TracerKey::from_addr(t);
+        self.tracers.retain(|&x| x != key);
+        if let Some(pos) = self
+            .owned_tracers
+            .iter()
+            .position(|x| TracerKey::from_ref(x) == key)
+        {
+            self.owned_tracers.remove(pos);
+        }
+    }
+
+    /// Transfer ownership of 'tracer' to the proof and return its stable
+    /// key.  Used for the file tracers opened by the solver.
+    pub fn connect_owned(&mut self, tracer: AnyTracer) -> TracerKey {
+        let boxed = Box::new(tracer);
+        let key = TracerKey::from_ref(&boxed);
+        self.owned_tracers.push(boxed);
+        key
+    }
+
+    /// Take the non-owned tracer keys out (used by 'Solver::drop' to free
+    /// them exactly once after the proof is gone).
+    pub fn take_tracers(&mut self) -> Vec<TracerKey> {
+        std::mem::take(&mut self.tracers)
     }
 
     fn add_literal(&mut self, internal_lit: i32) {
@@ -66,24 +105,32 @@ impl Proof {
     }
 
     fn for_each_tracer(&mut self, mut f: impl FnMut(&mut AnyTracer)) {
+        // Owned file tracers first (they are connected before the checker
+        // carriers in the solver), then the non-owned legacy keys.
+        for t in &mut self.owned_tracers {
+            f(t);
+        }
         let tracers = self.tracers.clone();
         for t in tracers {
-            if t == 0 {
+            if t.is_null() {
                 continue;
             }
-            let tracer = unsafe { &mut *(t as *mut AnyTracer) };
-            f(tracer);
+            // SAFETY: non-owned keys are live tracer allocations kept
+            // alive by the caller for the whole proof lifetime (see
+            // 'tracers'); they are never aliased by an owned tracer.
+            f(unsafe { t.as_mut() });
         }
     }
 
     fn has_drat_tracer(&self) -> bool {
-        self.tracers.iter().any(|&t| {
-            t != 0
-                && matches!(
-                    unsafe { &*(t as *mut AnyTracer) },
-                    AnyTracer::Drat(_)
-                )
-        })
+        self.owned_tracers
+            .iter()
+            .any(|t| matches!(&**t, AnyTracer::Drat(_)))
+            || self.tracers.iter().any(|&t| {
+                !t.is_null()
+                    // SAFETY: see 'for_each_tracer'.
+                    && matches!(unsafe { t.as_ref() }, AnyTracer::Drat(_))
+            })
     }
 
     fn tracked_add(&mut self, clause: &[i32]) {
@@ -587,5 +634,44 @@ impl Proof {
     /// Close all connected file tracers.
     pub fn close_tracers(&mut self, print: bool) {
         self.for_each_tracer(|t| t.close(print));
+    }
+
+    /// Flush the file tracers owned by this proof (the ones opened by
+    /// 'Solver::trace_proof'), matching 'Internal::flush_trace'.
+    pub fn flush_file_tracers(&mut self, print: bool) {
+        for t in &mut self.owned_tracers {
+            if !t.closed() {
+                t.flush(print);
+            }
+        }
+    }
+
+    /// Close the file tracers owned by this proof (idempotent).
+    pub fn close_file_tracers(&mut self, print: bool) {
+        for t in &mut self.owned_tracers {
+            if !t.closed() {
+                t.close(print);
+            }
+        }
+    }
+
+    /// Whether the most recently connected owned file tracer is closed
+    /// ('FileTracer::closed' of the back tracer in upstream).
+    pub fn file_tracer_closed(&self) -> bool {
+        self.owned_tracers.last().map_or(false, |t| t.closed())
+    }
+}
+
+impl Drop for Proof {
+    fn drop(&mut self) {
+        // Single owner of the file tracers: close any still-open proof
+        // file here so the stream is flushed on every exit path (the
+        // explicit 'close_proof_trace' is optional).  The boxes and their
+        // files are then dropped automatically.
+        for t in &mut self.owned_tracers {
+            if !t.closed() {
+                t.close(false);
+            }
+        }
     }
 }

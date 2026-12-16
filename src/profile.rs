@@ -22,13 +22,11 @@ impl Profile {
     }
 }
 
-pub struct Profiles {
-    pub internal: usize,
-}
+pub struct Profiles {}
 
 impl Profiles {
-    pub fn new(internal: usize) -> Self {
-        Profiles { internal }
+    pub fn new() -> Self {
+        Profiles {}
     }
 }
 

@@ -318,7 +318,6 @@ pub static TABLE: [Option; NUMBER_OF_OPTIONS] = [
 
 #[derive(Default)]
 pub struct Options {
-    pub internal: *mut Internal,
     pub arena: i32,
     pub arenacompact: i32,
     pub arenasort: i32,
@@ -609,9 +608,11 @@ pub struct Options {
 }
 
 impl Options {
-    pub fn new(internal: *mut Internal) -> Self {
+    /// The '_internal' parameter is kept for the C++ constructor shape
+    /// and existing callers; the back-pointer it used to store was never
+    /// read and has been removed.
+    pub fn new(_internal: *mut Internal) -> Self {
         let mut o = Self::default();
-        o.internal = internal;
         o.arena = 1;
         o.arenacompact = 1;
         o.arenasort = 1;

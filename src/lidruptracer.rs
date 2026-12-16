@@ -20,8 +20,10 @@ use crate::tracer::{proof_message, proof_print_enabled, ProofOutput};
 use std::collections::HashMap;
 
 pub struct LidrupTracer {
+    /// Non-owning back-pointer to the solver state (see 'DratTracer').
     pub internal: *mut Internal,
-    pub file: *mut ProofOutput,
+    /// Owned proof file (transferred in 'new', dropped with the tracer).
+    pub file: Option<Box<ProofOutput>>,
     pub binary: bool,
     pub piping: bool,
     pub added: u64,
@@ -44,7 +46,15 @@ pub struct LidrupTracer {
 
 impl LidrupTracer {
     pub fn new(internal: *mut Internal, file: *mut ProofOutput, binary: bool) -> Self {
-        let piping = !file.is_null() && unsafe { (*file).is_stdout() };
+        // Take ownership of 'file' (see 'DratTracer::new').
+        // SAFETY: the caller transfers a live 'Box<ProofOutput>'
+        // allocation exactly once; null means no file.
+        let file = if file.is_null() {
+            None
+        } else {
+            Some(unsafe { Box::from_raw(file) })
+        };
+        let piping = file.as_ref().map_or(false, |f| f.is_stdout());
         LidrupTracer {
             internal,
             file,
@@ -73,15 +83,11 @@ impl LidrupTracer {
     }
 
     fn out(&mut self) -> Option<&mut ProofOutput> {
-        if self.file.is_null() {
-            None
-        } else {
-            unsafe { Some(&mut *self.file) }
-        }
+        self.file.as_deref_mut()
     }
 
     pub fn closed(&self) -> bool {
-        self.file.is_null() || unsafe { (*self.file).closed() }
+        self.file.as_ref().map_or(true, |f| f.closed())
     }
 
     fn flush_if_piping(&mut self) {
@@ -686,17 +692,6 @@ impl LidrupTracer {
                 &format!("LIDRUP proof file '{}' flushed", name),
             );
             self.print_statistics();
-        }
-    }
-}
-
-impl Drop for LidrupTracer {
-    fn drop(&mut self) {
-        if !self.file.is_null() {
-            unsafe {
-                drop(Box::from_raw(self.file));
-            }
-            self.file = std::ptr::null_mut();
         }
     }
 }

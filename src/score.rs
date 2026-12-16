@@ -65,17 +65,44 @@ impl ScoreSmaller {
         if !self.internal.is_null() {
             return self.internal;
         }
-        // Address of this functor == address of the 'less' field of
-        // the enclosing heap == 'Internal' + offset_of(scores) +
-        // offset_of(Heap::less) + offset_of(ScoreSmaller::internal).
-        // All three offsets depend only on the types, so they are
-        // compile-time constants ('offset_of!' is a const expression):
-        // the only runtime arithmetic left is the one subtraction.
-        let slot = self as *const ScoreSmaller as usize;
+        // A null-bound comparator is only created by 'embedded', which is
+        // only used for 'Internal::scores'.  Its address is therefore the
+        // address of the 'less' field of that heap, i.e.
+        //   Internal + offset_of(scores) + less_offset + offset_of(internal).
+        // The offsets are compile-time constants ('offset_of!' is a const
+        // expression); the debug assertions below prove the arithmetic
+        // stays inside each enclosing object if the layout ever drifts.
+        debug_assert!(
+            std::mem::offset_of!(Internal, scores)
+                + Heap::<ScoreSmaller>::less_offset()
+                + std::mem::offset_of!(ScoreSmaller, internal)
+                + std::mem::size_of::<*mut Internal>()
+                <= std::mem::size_of::<Internal>()
+        );
+        debug_assert!(
+            Heap::<ScoreSmaller>::less_offset() + std::mem::size_of::<ScoreSmaller>()
+                <= std::mem::size_of::<Heap<ScoreSmaller>>()
+        );
+        debug_assert!(
+            std::mem::offset_of!(ScoreSmaller, internal)
+                + std::mem::size_of::<*mut Internal>()
+                <= std::mem::size_of::<ScoreSmaller>()
+        );
         let offset = std::mem::offset_of!(Internal, scores)
             + Heap::<ScoreSmaller>::less_offset()
             + std::mem::offset_of!(ScoreSmaller, internal);
-        (slot - offset) as *mut Internal
+        let slot = std::ptr::addr_of!(self.internal).cast::<u8>();
+        // SAFETY: 'self' is the 'less' field of the 'scores' heap embedded
+        // in an 'Internal' (the only way to obtain a null-bound
+        // comparator), and 'offset' is exactly the byte distance back to
+        // that 'Internal'; the assertions above show the distance is
+        // within the enclosing objects.  'sub' preserves the provenance
+        // of the field reference instead of round-tripping through
+        // 'usize'.
+        let owner = unsafe { slot.sub(offset) as *mut Internal };
+        debug_assert!(!owner.is_null());
+        debug_assert_eq!(owner as usize % std::mem::align_of::<Internal>(), 0);
+        owner
     }
 }
 
@@ -87,10 +114,15 @@ impl Less for ScoreSmaller {
         // -DNDEBUG, hence 'debug_assert!' here.
         let internal = self.owner();
         debug_assert!(!internal.is_null());
+        // SAFETY: 'owner' returns the live 'Internal' containing this
+        // comparator (see above); 'a'/'b' are checked against 'max_var'
+        // before 'stab' is indexed.
+        let max_var = unsafe { (*internal).max_var };
         debug_assert!(1 <= a);
-        debug_assert!(a as usize <= unsafe { (*internal).max_var } as usize);
+        debug_assert!(a as usize <= max_var as usize);
         debug_assert!(1 <= b);
-        debug_assert!(b as usize <= unsafe { (*internal).max_var } as usize);
+        debug_assert!(b as usize <= max_var as usize);
+        // SAFETY: same live 'Internal'; 'stab' is a 'Vec' field.
         let stab = unsafe { &(*internal).stab };
         let au = a as usize;
         let bu = b as usize;

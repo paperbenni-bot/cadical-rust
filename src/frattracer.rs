@@ -4,8 +4,13 @@ use crate::internal::Internal;
 use crate::tracer::{proof_message, proof_print_enabled, ProofOutput};
 
 pub struct FratTracer {
+    /// Non-owning back-pointer to the solver state (see 'DratTracer').
     pub internal: *mut Internal,
+    /// Non-owning view of 'owned_file', kept because 'checker.rs'
+    /// flushes the carrier through this field.  Never free it here.
     pub file: *mut ProofOutput,
+    /// Owned proof file (transferred in 'new', dropped with the tracer).
+    owned_file: Option<Box<ProofOutput>>,
     pub binary: bool,
     pub with_antecedents: bool,
     pub added: u64,
@@ -21,9 +26,21 @@ impl FratTracer {
         binary: bool,
         antecedents: bool,
     ) -> Self {
+        // Take ownership of 'file' (see 'DratTracer::new').
+        // SAFETY: the caller transfers a live 'Box<ProofOutput>'
+        // allocation exactly once; null means no file.
+        let mut owned_file = if file.is_null() {
+            None
+        } else {
+            Some(unsafe { Box::from_raw(file) })
+        };
+        let file = owned_file
+            .as_deref_mut()
+            .map_or(std::ptr::null_mut(), |f| f as *mut ProofOutput);
         FratTracer {
             internal,
             file,
+            owned_file,
             binary,
             with_antecedents: antecedents,
             added: 0,
@@ -38,15 +55,11 @@ impl FratTracer {
     }
 
     fn out(&mut self) -> Option<&mut ProofOutput> {
-        if self.file.is_null() {
-            None
-        } else {
-            unsafe { Some(&mut *self.file) }
-        }
+        self.owned_file.as_deref_mut()
     }
 
     pub fn closed(&self) -> bool {
-        self.file.is_null() || unsafe { (*self.file).closed() }
+        self.owned_file.as_ref().map_or(true, |f| f.closed())
     }
 
     fn put_binary_zero(&mut self) {
@@ -360,17 +373,6 @@ impl FratTracer {
                 &format!("FRAT proof file '{}' flushed", name),
             );
             self.print_statistics();
-        }
-    }
-}
-
-impl Drop for FratTracer {
-    fn drop(&mut self) {
-        if !self.file.is_null() {
-            unsafe {
-                drop(Box::from_raw(self.file));
-            }
-            self.file = std::ptr::null_mut();
         }
     }
 }

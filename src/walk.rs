@@ -2731,7 +2731,6 @@ fn walk_build_worker(snap: &WalkSnapshot, thread_id: usize) -> Box<Internal> {
     }
     {
         let mut stats = Stats::new();
-        stats.internal = ptr;
         stats.walk = snap.stats.walk;
         stats.walk_minimum = snap.stats.walk_minimum;
         stats.clauses_now_irr = snap.stats.clauses_now_irr;
@@ -2753,8 +2752,8 @@ fn walk_build_worker(snap: &WalkSnapshot, thread_id: usize) -> Box<Internal> {
         stats.walk_improved = snap.stats.walk_improved;
         boxed.stats = stats;
     }
-    boxed.arena.internal = ptr as usize;
-    boxed.profiles.internal = ptr as usize;
+    boxed.arena = crate::arena::Arena::new();
+    boxed.profiles = crate::profile::Profiles::new();
     boxed.internal = ptr as usize;
     boxed.external = 0; // no extension stacks in the throwaway clone
     {

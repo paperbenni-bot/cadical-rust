@@ -5,8 +5,6 @@ use std::ffi::c_char;
 pub struct InternalOpaque;
 
 pub struct Arena {
-    pub internal: usize,
-
     pub from_start: *mut u8,
     pub from_top: *mut u8,
     pub from_end: *mut u8,
@@ -17,10 +15,9 @@ pub struct Arena {
 }
 
 impl Arena {
-    pub fn new(internal: usize) -> Self {
+    pub fn new() -> Self {
         // memset zero
         Arena {
-            internal,
             from_start: std::ptr::null_mut(),
             from_top: std::ptr::null_mut(),
             from_end: std::ptr::null_mut(),

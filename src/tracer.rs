@@ -276,11 +276,67 @@ pub fn proof_message(internal: *mut Internal, text: &str) {
 //
 // Upstream 'Proof' holds 'Tracer*' pointers and virtual dispatch
 // picks the concrete file tracer ('Internal::trace' in
-// legacy/src/proof.cpp).  In this port 'Proof::tracers' holds
-// 'usize' pointers to boxed 'AnyTracer' values (allocated by
-// 'Solver::trace_proof' in solver.rs and freed in 'Solver::drop');
-// this enum performs the dispatch.  Each concrete tracer implements
-// the methods below as inherent methods ported from its C++ class.
+// legacy/src/proof.cpp).  In this port 'Proof' owns the file tracers
+// connected by 'Solver::trace_proof' ('owned_tracers') and keeps
+// 'TracerKey' handles to non-owned ones connected through the legacy
+// raw API; this enum performs the dispatch.  Each concrete tracer
+// implements the methods below as inherent methods ported from its
+// C++ class.
+
+/// Stable key of a heap-allocated 'AnyTracer' ('Proof::tracers' and
+/// 'Internal::file_tracers' hold these instead of untyped 'usize'
+/// addresses).  A key is the address of the allocation; it stays valid
+/// while the owning 'Box<AnyTracer>' lives.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TracerKey(usize);
+
+impl TracerKey {
+    pub const NULL: TracerKey = TracerKey(0);
+
+    #[inline]
+    pub fn from_addr(addr: usize) -> Self {
+        TracerKey(addr)
+    }
+
+    #[inline]
+    pub fn from_ref(tracer: &AnyTracer) -> Self {
+        TracerKey(tracer as *const AnyTracer as usize)
+    }
+
+    #[inline]
+    pub fn addr(self) -> usize {
+        self.0
+    }
+
+    #[inline]
+    pub fn is_null(self) -> bool {
+        self.0 == 0
+    }
+
+    /// # Safety
+    /// The key must refer to a live 'AnyTracer' allocation that the
+    /// caller only borrows (never frees through this reference), and
+    /// no unique reference to it may exist for the returned lifetime.
+    #[inline]
+    pub unsafe fn as_mut<'a>(self) -> &'a mut AnyTracer {
+        &mut *(self.0 as *mut AnyTracer)
+    }
+
+    /// # Safety
+    /// Same as 'as_mut', but only a shared reference is created.
+    #[inline]
+    pub unsafe fn as_ref<'a>(self) -> &'a AnyTracer {
+        &*(self.0 as *const AnyTracer)
+    }
+
+    /// # Safety
+    /// The key must be the unique owning allocation (a 'Box::into_raw'
+    /// address transferred to the caller) and must not be used again.
+    #[inline]
+    pub unsafe fn into_box(self) -> Box<AnyTracer> {
+        Box::from_raw(self.0 as *mut AnyTracer)
+    }
+}
 
 pub enum AnyTracer {
     Drat(Box<DratTracer>),
