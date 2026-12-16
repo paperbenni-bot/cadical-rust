@@ -303,7 +303,7 @@ impl Clause {
 
     pub fn bytes(size: usize) -> usize {
         // Memory sanitizer insists 8 byte aligned.
-        assert!(size > 1);
+        debug_assert!(size > 1);
         // C++-equivalent accounting: the C++ 'Clause' header is 24 bytes
         // (8-byte id/copy union, bitfields, glue/size/pos) with literals
         // in a flexible array member behind it, aligned to 8.  This is

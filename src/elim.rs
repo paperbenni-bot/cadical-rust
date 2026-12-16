@@ -2,7 +2,7 @@
 
 use crate::clause::Clause;
 use crate::gates::GateType;
-use crate::heap::Heap;
+use crate::heap::{Heap, Less};
 use crate::instantiate::Instantiator;
 use crate::internal::Internal;
 use std::cmp::Ordering;
@@ -22,7 +22,30 @@ pub struct Eliminator {
     /// score (the 'elim_more' comparator of 'elim.cpp').  It is shared with
     /// the elimination code in 'elim.cpp' which updates the schedule whenever
     /// clauses are added or removed.
-    pub schedule: Heap<Box<dyn Fn(u32, u32) -> bool>>,
+    pub schedule: Heap<ElimMore>,
+}
+
+/// The 'elim_more' heap comparator of 'elim.hpp'/'elim.cpp' as a
+/// value functor capturing the 'Internal' pointer (like
+/// 'ScoreSmaller'), so heap percolation compares scores by direct
+/// inlinable calls instead of a boxed 'dyn Fn' virtual call.
+pub struct ElimMore {
+    pub internal: *mut Internal,
+}
+
+impl Less for ElimMore {
+    #[inline]
+    fn less(&self, a: u32, b: u32) -> bool {
+        let s = elim_score(self.internal, a);
+        let t = elim_score(self.internal, b);
+        if s > t {
+            return true;
+        }
+        if s < t {
+            return false;
+        }
+        a > b
+    }
 }
 
 /// The elimination score of a variable, which is used to order the variables
@@ -72,19 +95,7 @@ impl Eliminator {
     pub fn new(internal: *mut Internal) -> Self {
         // The comparator of the schedule is the 'elim_more' functor of
         // 'elim.cpp', which orders the variables by their elimination score.
-        let ptr = internal;
-        let less: Box<dyn Fn(u32, u32) -> bool> = Box::new(move |a: u32, b: u32| -> bool {
-            let s = elim_score(ptr, a);
-            let t = elim_score(ptr, b);
-            if s > t {
-                return true;
-            }
-            if s < t {
-                return false;
-            }
-            a > b
-        });
-        let schedule = Heap::new(less);
+        let schedule = Heap::new(ElimMore { internal });
         Eliminator {
             internal,
             backward: Vec::new(),

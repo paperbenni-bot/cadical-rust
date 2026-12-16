@@ -2190,7 +2190,12 @@ impl Solver {
 
     /// Add valid literal to clause or zero to terminate clause.
     pub fn add(&mut self, lit: i32) {
-        self.trace_api_call(&format!("add {}", lit));
+        // Upstream 'TRACE' (legacy/src/solver.cpp) formats the line
+        // only when 'trace_api_file' is set; guard before 'format!'
+        // so the per-literal call in DIMACS parsing does not allocate.
+        if self.trace_api_file.is_some() {
+            self.trace_api_call(&format!("add {}", lit));
+        }
         assert!(
             self.state_in(State::READY | State::Adding.bit()),
             "state not ready or adding"

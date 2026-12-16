@@ -105,6 +105,7 @@ impl Internal {
 
     /*------------------------------------------------------------------------*/
 
+    #[inline(always)]
     pub fn search_assign(&mut self, lit: i32, reason: *mut Clause) {
         if self.level != 0 {
             self.require_mode(Mode::Search);

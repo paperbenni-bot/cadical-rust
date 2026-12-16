@@ -109,10 +109,10 @@ impl Internal {
         // Only use 'subsumed' for these following assertion checks.  Otherwise we
         // only require that 'subsumed' has all its literals marked.
         //
-        assert!(!unsafe { (*subsumed).garbage() });
-        assert!(!unsafe { (*subsuming).garbage() });
-        assert!(subsuming != subsumed);
-        assert!(unsafe { (*subsuming).size } <= unsafe { (*subsumed).size });
+        debug_assert!(!unsafe { (*subsumed).garbage() });
+        debug_assert!(!unsafe { (*subsuming).garbage() });
+        debug_assert!(subsuming != subsumed);
+        debug_assert!(unsafe { (*subsuming).size } <= unsafe { (*subsumed).size });
 
         self.stats.subsume_checks += 1;
         if unsafe { (*subsuming).size } == 2 {
@@ -352,8 +352,9 @@ impl Internal {
                 // clause and reads marks; it never pushes to this
                 // `bins` list (pushes elsewhere cannot reallocate it).
                 let bins_len = self.bins(sign * lit).len();
+                let bins_ptr = self.bins(sign * lit).as_ptr();
                 for bi in 0..bins_len {
-                    let bin = self.bins(sign * lit)[bi];
+                    let bin = unsafe { *bins_ptr.add(bi) };
                     let other = bin.lit;
                     let tmp = self.marked_lit(other);
                     if tmp == 0 {
@@ -406,8 +407,9 @@ impl Internal {
                 // the candidate subsuming clause's literals in place
                 // but never pushes to this `occs` list.
                 let occs_len = self.occs(sign * lit).len();
+                let occs_ptr = self.occs(sign * lit).as_ptr();
                 for oi in 0..occs_len {
-                    let e = self.occs(sign * lit)[oi];
+                    let e = unsafe { *occs_ptr.add(oi) };
                     if unsafe { (*e).garbage() } {
                         continue; // defensive: not needed
                     }
@@ -558,7 +560,7 @@ impl Internal {
         // increments `noccs` and pushes to the local schedule.
         let clauses_len = self.clauses.len();
         for ci in 0..clauses_len {
-            let c = self.clauses[ci];
+            let c = unsafe { *self.clauses.get_unchecked(ci) };
             if self.terminated_asynchronously() {
                 break;
             }

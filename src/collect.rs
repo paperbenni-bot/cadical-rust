@@ -112,7 +112,7 @@ impl Internal {
 
         let n = self.clauses.len();
         for i in 0..n {
-            let c = self.clauses[i];
+            let c = unsafe { *self.clauses.get_unchecked(i) };
             if unsafe { (*c).garbage() } {
                 continue;
             }
@@ -197,11 +197,16 @@ impl Internal {
         let mut j = 0usize;
         let mut res = 0usize;
         for i in 0..os.len() {
-            let c = os[i];
+            // 'i < len' by the loop bound and 'j <= i' by compaction,
+            // as in upstream's unchecked vector access.
+            let c = unsafe { *os.get_unchecked(i) };
             if unsafe { (*c).collect() } {
                 continue;
             }
-            os[j] = if unsafe { (*c).moved() } { unsafe { (*c).copy() } } else { c };
+            unsafe {
+                *os.get_unchecked_mut(j) =
+                    if (*c).moved() { (*c).copy() } else { c };
+            }
             // assert (!c->redundant); // -> not true in sweeping
             j += 1;
             res += 1;
@@ -222,7 +227,9 @@ impl Internal {
         let ws = &mut self.wtab[idx];
         let mut j = 0usize;
         for i in 0..ws.len() {
-            let mut w = ws[i];
+            // 'i < len' by the loop bound and 'j <= i' by compaction,
+            // as in upstream's unchecked vector access.
+            let mut w = unsafe { *ws.get_unchecked(i) };
             let mut c = w.clause;
             if unsafe { (*c).collect() } {
                 continue;
@@ -232,12 +239,17 @@ impl Internal {
                 w.clause = c;
             }
             w.size = unsafe { (*c).size };
-            let new_blit_pos = (unsafe { (*c).lits()[0] } == lit) as usize;
+            let lits = unsafe { (*c).lits() };
+            debug_assert!(lits.len() >= 2);
+            // Watched clauses have at least two literals (as in
+            // upstream's unchecked 'literals[0]'/'literals[1]' access).
+            let first_lit = unsafe { *lits.get_unchecked(0) };
+            let new_blit_pos = (first_lit == lit) as usize;
             crate::LOG!(c, "clause in flush_watch starting from {}", lit);
-            assert!(unsafe { (*c).lits()[1 - new_blit_pos] } == lit); /*FW1*/
-            w.blit = unsafe { (*c).lits()[new_blit_pos] };
+            debug_assert!(unsafe { *lits.get_unchecked(1 - new_blit_pos) } == lit); /*FW1*/
+            w.blit = unsafe { *lits.get_unchecked(new_blit_pos) };
             if w.binary() {
-                ws[j] = w;
+                unsafe { *ws.get_unchecked_mut(j) = w };
                 j += 1;
             } else {
                 saved.push(w);
@@ -386,7 +398,10 @@ impl Internal {
         //
         let n = self.clauses.len();
         for i in 0..n {
-            let c = self.clauses[i];
+            // 'i < n' by the loop bound; none of the passes below
+            // resize 'clauses' (compaction truncates only at the end),
+            // as in upstream's unchecked vector access.
+            let c = unsafe { *self.clauses.get_unchecked(i) };
             if !unsafe { (*c).collect() } {
                 moved_bytes += unsafe { (*c).bytes_instance() };
                 moved_arena_bytes += arena_clause_slot_bytes(unsafe { (*c).size } as usize);
@@ -417,7 +432,7 @@ impl Internal {
         //
         if self.opts.arenacompact != 0 {
             for i in 0..n {
-                let c = self.clauses[i];
+                let c = unsafe { *self.clauses.get_unchecked(i) };
                 if !unsafe { (*c).collect() } && self.arena.contains(c as *const std::ffi::c_void) {
                     self.copy_clause(c);
                 }
@@ -439,7 +454,7 @@ impl Internal {
             // the largest benefit due to better cache locality.
 
             for i in 0..n {
-                let c = self.clauses[i];
+                let c = unsafe { *self.clauses.get_unchecked(i) };
                 if !unsafe { (*c).moved() } && !unsafe { (*c).collect() } {
                     self.copy_clause(c);
                 }
@@ -461,8 +476,9 @@ impl Internal {
                     // and the watch entry is copied out before the call
                     // so no borrow is held across it.
                     let ws_len = self.watches(lit).len();
+                    let ws_ptr = self.watches(lit).as_ptr();
                     for i in 0..ws_len {
-                        let wc = self.watches(lit)[i].clause;
+                        let wc = unsafe { *ws_ptr.add(i) }.clause;
                         if !unsafe { (*wc).moved() } && !unsafe { (*wc).collect() } {
                             self.copy_clause(wc);
                         }
@@ -488,8 +504,9 @@ impl Internal {
                     // are flushed after all copying, and no borrow of
                     // the watch list is held across 'copy_clause'.
                     let ws_len = self.watches(lit).len();
+                    let ws_ptr = self.watches(lit).as_ptr();
                     for i in 0..ws_len {
-                        let wc = self.watches(lit)[i].clause;
+                        let wc = unsafe { *ws_ptr.add(i) }.clause;
                         if !unsafe { (*wc).moved() } && !unsafe { (*wc).collect() } {
                             self.copy_clause(wc);
                         }
@@ -503,7 +520,7 @@ impl Internal {
         // in a rare situation, and now is only left as defensive code.
         //
         for i in 0..n {
-            let c = self.clauses[i];
+            let c = unsafe { *self.clauses.get_unchecked(i) };
             if !unsafe { (*c).collect() } && !unsafe { (*c).moved() } {
                 self.copy_clause(c);
             }
@@ -516,13 +533,13 @@ impl Internal {
         //
         let mut j = 0usize;
         for i in 0..n {
-            let c = self.clauses[i];
+            let c = unsafe { *self.clauses.get_unchecked(i) };
             if unsafe { (*c).collect() } {
                 self.delete_clause(c);
             } else {
                 assert!(unsafe { (*c).moved() });
                 let copy = unsafe { (*c).copy() };
-                self.clauses[j] = copy;
+                unsafe { *self.clauses.get_unchecked_mut(j) = copy };
                 j += 1;
                 self.deallocate_clause(c);
             }

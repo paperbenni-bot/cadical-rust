@@ -456,24 +456,33 @@ impl Internal {
 
     #[inline(always)]
     pub fn var(&self, lit: i32) -> &Var {
-        &self.vtab[self.vidx(lit) as usize]
+        // Unchecked like upstream's raw-array access; the tables are
+        // sized past 'max_var' by 'resize_var_tables' before use
+        // (see 'marked_lit' below for the same pattern).
+        let idx = self.vidx(lit) as usize;
+        debug_assert!(idx < self.vtab.len());
+        unsafe { self.vtab.get_unchecked(idx) }
     }
 
     #[inline(always)]
     pub fn var_mut(&mut self, lit: i32) -> &mut Var {
         let idx = self.vidx(lit) as usize;
-        &mut self.vtab[idx]
+        debug_assert!(idx < self.vtab.len());
+        unsafe { self.vtab.get_unchecked_mut(idx) }
     }
 
     #[inline(always)]
     pub fn flags(&self, lit: i32) -> &Flags {
-        &self.ftab[self.vidx(lit) as usize]
+        let idx = self.vidx(lit) as usize;
+        debug_assert!(idx < self.ftab.len());
+        unsafe { self.ftab.get_unchecked(idx) }
     }
 
     #[inline(always)]
     pub fn flags_mut(&mut self, lit: i32) -> &mut Flags {
         let idx = self.vidx(lit) as usize;
-        &mut self.ftab[idx]
+        debug_assert!(idx < self.ftab.len());
+        unsafe { self.ftab.get_unchecked_mut(idx) }
     }
 
     pub fn watching(&self) -> bool {
@@ -482,7 +491,8 @@ impl Internal {
 
     pub fn watches(&mut self, lit: i32) -> &mut Watches {
         let idx = self.vlit(lit);
-        &mut self.wtab[idx]
+        debug_assert!(idx < self.wtab.len());
+        unsafe { self.wtab.get_unchecked_mut(idx) }
     }
 
     /// The solver currently uses occurrence lists ('occurring' in C++).
@@ -493,7 +503,8 @@ impl Internal {
     /// Occurrence lists of a literal ('occs' in C++).
     pub fn occs(&mut self, lit: i32) -> &mut Occs {
         let idx = self.vlit(lit);
-        &mut self.otab[idx]
+        debug_assert!(idx < self.otab.len());
+        unsafe { self.otab.get_unchecked_mut(idx) }
     }
 
     /// As 'val' but restricted to the root-level value of a literal.  It is

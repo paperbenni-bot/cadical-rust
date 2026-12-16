@@ -3020,10 +3020,8 @@ impl Closure {
         let size_limit = arity_limit + 1;
         let mut max_negbincount = 0usize;
         self.lits.clear();
-        let clits = unsafe { (*c).lits().to_vec() };
         let mut size = 0usize;
-        for lit in clits.iter() {
-            let lit = *lit;
+        for &lit in unsafe { (*c).lits() } {
             let v = internal.val(lit);
             if v < 0 {
                 continue;
@@ -3225,20 +3223,25 @@ impl Closure {
         let size_limit = arity_limit + 1;
         let max_var = internal.max_var as usize;
         let need = 2 * max_var + 3;
-        self.glargecounts = vec![0u64; need];
-        let clauses = internal.clauses.clone();
-        for &c in clauses.iter() {
+        // Resize in place (capacity retained across rounds), as in
+        // upstream ('glargecounts.resize (2*vsize, 0)'); the clause
+        // list and literal slices are scanned in place below instead
+        // of cloned/copied per round.
+        self.glargecounts.clear();
+        self.glargecounts.resize(need, 0);
+        let nclauses = internal.clauses.len();
+        for idx in 0..nclauses {
+            let c = internal.clauses[idx];
             crate::LOG!(c, "considering clause for XOR");
             let (redundant, garbage, size) =
                 unsafe { ((*c).redundant(), (*c).garbage(), (*c).size) };
             if redundant || garbage || size < 3 {
                 continue;
             }
-            let lits = unsafe { (*c).lits().to_vec() };
             let mut size_unassigned = 0u32;
             let mut skip = false;
-            for lit in lits.iter() {
-                let v = internal.val(*lit);
+            for &lit in unsafe { (*c).lits() } {
+                let v = internal.val(lit);
                 if v < 0 {
                     continue;
                 }
@@ -3257,9 +3260,9 @@ impl Closure {
             if skip || size_unassigned < 3 {
                 continue;
             }
-            for lit in lits.iter() {
-                if internal.val(*lit) == 0 {
-                    *self.largecount(*lit) += 1;
+            for &lit in unsafe { (*c).lits() } {
+                if internal.val(lit) == 0 {
+                    *self.largecount(lit) += 1;
                 }
             }
             crate::LOG!(c, "considering clause for XOR as candidate");
@@ -3273,15 +3276,15 @@ impl Closure {
         };
         for _round in 0..rounds {
             let mut removed = 0usize;
-            self.gnew_largecounts = vec![0u64; need];
+            self.gnew_largecounts.clear();
+            self.gnew_largecounts.resize(need, 0);
             let cand_len = candidates.len();
             let mut j = 0usize;
             for i in 0..cand_len {
                 let c = candidates[i];
-                let lits = unsafe { (*c).lits().to_vec() };
                 let mut size_unassigned = 0u32;
-                for lit in lits.iter() {
-                    if internal.val(*lit) == 0 {
+                for &lit in unsafe { (*c).lits() } {
+                    if internal.val(lit) == 0 {
                         size_unassigned += 1;
                     }
                 }
@@ -3290,8 +3293,8 @@ impl Closure {
                 let arity = size_unassigned - 1;
                 let needed_clauses = 1u64 << (arity - 1);
                 let mut enough = true;
-                for lit in lits.iter() {
-                    if self.largecount_val(*lit) < needed_clauses {
+                for &lit in unsafe { (*c).lits() } {
+                    if self.largecount_val(lit) < needed_clauses {
                         enough = false;
                         break;
                     }
@@ -3300,9 +3303,9 @@ impl Closure {
                     removed += 1;
                     continue;
                 }
-                for lit in lits.iter() {
-                    if internal.val(*lit) == 0 {
-                        *self.new_largecounts_ref(*lit) += 1;
+                for &lit in unsafe { (*c).lits() } {
+                    if internal.val(lit) == 0 {
+                        *self.new_largecounts_ref(lit) += 1;
                     }
                 }
                 candidates[j] = c;
@@ -3314,14 +3317,13 @@ impl Closure {
                 break;
             }
         }
-        let candidates_snapshot = candidates.clone();
-        for &c in candidates_snapshot.iter() {
+        for i in 0..candidates.len() {
+            let c = candidates[i];
             if internal.terminated_asynchronously() {
                 return;
             }
-            let lits = unsafe { (*c).lits().to_vec() };
-            for lit in lits.iter() {
-                internal.occs(*lit).push(c);
+            for &lit in unsafe { (*c).lits() } {
+                internal.occs(lit).push(c);
             }
         }
         crate::LOG!("connected {} large clauses for XOR", candidates.len());
@@ -3899,20 +3901,24 @@ impl Closure {
         let internal = unsafe { &mut *internal_ptr };
         let max_var = internal.max_var as usize;
         let need = 2 * max_var + 3;
-        self.glargecounts = vec![0u64; need];
+        // As in 'init_xor_gate_extraction': resize in place and scan
+        // the clause list/literals in place (upstream iterates
+        // 'internal->clauses' and '*c' directly).
+        self.glargecounts.clear();
+        self.glargecounts.resize(need, 0);
         let mut ternary: Vec<*mut Clause> = Vec::new();
-        let clauses = internal.clauses.clone();
-        for &c in clauses.iter() {
+        let nclauses = internal.clauses.len();
+        for idx in 0..nclauses {
+            let c = internal.clauses[idx];
             let (garbage, redundant, size) =
                 unsafe { ((*c).garbage(), (*c).redundant(), (*c).size) };
             if garbage || redundant || size < 3 {
                 continue;
             }
-            let lits = unsafe { (*c).lits().to_vec() };
             let mut size_unassigned = 0u32;
             let mut skip = false;
-            for lit in lits.iter() {
-                let v = internal.val(*lit);
+            for &lit in unsafe { (*c).lits() } {
+                let v = internal.val(lit);
                 if v < 0 {
                     continue;
                 }
@@ -3934,9 +3940,9 @@ impl Closure {
             debug_assert_eq!(size_unassigned, 3);
             ternary.push(c);
             crate::LOG!(c, "counting original ITE gate base");
-            for lit in lits.iter() {
-                if internal.val(*lit) == 0 {
-                    *self.largecount(*lit) += 1;
+            for &lit in unsafe { (*c).lits() } {
+                if internal.val(lit) == 0 {
+                    *self.largecount(lit) += 1;
                 }
             }
         }
@@ -3947,26 +3953,25 @@ impl Closure {
             if internal.terminated_asynchronously() {
                 break;
             }
-            let lits = unsafe { (*c).lits().to_vec() };
             let mut positive = 0u32;
             let mut negative = 0u32;
             let mut twice = 0u32;
             let mut skip = false;
-            for lit in lits.iter() {
-                if internal.val(*lit) != 0 {
+            for &lit in unsafe { (*c).lits() } {
+                if internal.val(lit) != 0 {
                     continue;
                 }
-                let count_not_lit = self.largecount_val(-*lit);
+                let count_not_lit = self.largecount_val(-lit);
                 if count_not_lit == 0 {
                     skip = true;
                     break;
                 }
-                let count_lit = self.largecount_val(*lit);
+                let count_lit = self.largecount_val(lit);
                 debug_assert!(count_lit > 0);
                 if count_lit > 1 && count_not_lit > 1 {
                     twice += 1;
                 }
-                if *lit < 0 {
+                if lit < 0 {
                     negative += 1;
                 } else {
                     positive += 1;
@@ -3976,8 +3981,8 @@ impl Closure {
                 continue;
             }
             debug_assert_ne!(unsafe { (*c).size }, 2);
-            for lit in lits.iter() {
-                internal.occs(*lit).push(c);
+            for &lit in unsafe { (*c).lits() } {
+                internal.occs(lit).push(c);
             }
             if positive > 0 && negative > 0 {
                 candidates.push(ClauseSize::from_clause(c));
@@ -4172,14 +4177,12 @@ impl Closure {
         debug_assert!(condbin.is_empty());
         let internal_ptr = self.internal;
         let internal = unsafe { &mut *internal_ptr };
-        let occs = internal.occs(lit).clone();
-        for &c in occs.iter() {
+        for oidx in 0..internal.occs(lit).len() {
+            let c = internal.occs(lit)[oidx];
             debug_assert_ne!(unsafe { (*c).size }, 2);
-            let clits = unsafe { (*c).lits().to_vec() };
             let (mut first, mut second) = (0i32, 0i32);
             let mut valid = true;
-            for other in clits.iter() {
-                let other = *other;
+            for &other in unsafe { (*c).lits() } {
                 if internal.val(other) != 0 {
                     continue;
                 }
@@ -8889,8 +8892,9 @@ impl Closure {
             matchable[repr.abs() as usize] = 1;
         }
         let mut candidates: Vec<*mut Clause> = Vec::new();
-        let clauses = unsafe { (*self.internal).clauses.clone() };
-        for &c in clauses.iter() {
+        let nclauses = unsafe { (*self.internal).clauses.len() };
+        for cidx in 0..nclauses {
+            let c = unsafe { (&(*self.internal).clauses)[cidx] };
             if unsafe { (*c).garbage() } {
                 continue;
             }
@@ -8902,9 +8906,7 @@ impl Closure {
             }
             debug_assert!(unsafe { (*self.internal).analyzed.is_empty() });
             let mut contains_matchable = false;
-            let clits = unsafe { (*c).lits().to_vec() };
-            for lit in clits.iter() {
-                let lit = *lit;
+            for &lit in unsafe { (*c).lits() } {
                 let v = unsafe { (*self.internal).val(lit) };
                 if v < 0 {
                     continue;
@@ -8930,9 +8932,9 @@ impl Closure {
                 *self.marked(repr) = 1;
                 unsafe { (*self.internal).analyzed.push(repr) };
             }
-            let analyzed_snapshot = unsafe { (*self.internal).analyzed.clone() };
-            for lit in analyzed_snapshot.iter() {
-                *self.marked(*lit) = 0;
+            for aidx in 0..unsafe { (*self.internal).analyzed.len() } {
+                let lit = unsafe { (&(*self.internal).analyzed)[aidx] };
+                *self.marked(lit) = 0;
             }
             unsafe { (*self.internal).analyzed.clear() };
             if unsafe { (*c).garbage() } {
@@ -8999,9 +9001,8 @@ impl Closure {
     pub fn find_subsuming_clause(&mut self, subsumed: *mut Clause) -> bool {
         debug_assert!(!unsafe { (*subsumed).garbage() });
         let internal_ptr = self.internal;
-        let subsumed_lits = unsafe { (*subsumed).lits().to_vec() };
-        for lit in subsumed_lits.iter() {
-            let repr_lit = self.find_representative_already_compressed(*lit);
+        for &lit in unsafe { (*subsumed).lits() } {
+            let repr_lit = self.find_representative_already_compressed(lit);
             let repr_val = unsafe { (*internal_ptr).val(repr_lit) };
             debug_assert!(repr_val <= 0);
             if repr_val < 0 {
@@ -9016,34 +9017,37 @@ impl Closure {
         let mut least_occurring_lit = 0i32;
         let mut count_least = usize::MAX;
         let mut subsuming: *mut Clause = std::ptr::null_mut();
-        'outer: for lit in subsumed_lits.iter() {
-            let repr_lit = self.find_representative_already_compressed(*lit);
-            let occs_snapshot = {
+        'outer: for &lit in unsafe { (*subsumed).lits() } {
+            let repr_lit = self.find_representative_already_compressed(lit);
+            let occs_len = {
                 let internal = unsafe { &mut *internal_ptr };
-                internal.occs(repr_lit).clone()
+                internal.occs(repr_lit).len()
             };
-            let count = occs_snapshot.len();
+            let count = occs_len;
             if count < count_least {
                 count_least = count;
                 least_occurring_lit = repr_lit;
             }
-            for &d in occs_snapshot.iter() {
+            for oidx in 0..occs_len {
+                let d = {
+                    let internal = unsafe { &mut *internal_ptr };
+                    internal.occs(repr_lit)[oidx]
+                };
                 if d == subsumed || unsafe { (*d).garbage() } {
                     continue;
                 }
                 if !unsafe { (*subsumed).redundant() } && unsafe { (*d).redundant() } {
                     continue;
                 }
-                let dlits = unsafe { (*d).lits().to_vec() };
                 let mut all_marked = true;
-                for other in dlits.iter() {
-                    let v = unsafe { (*internal_ptr).val(*other) };
+                for &other in unsafe { (*d).lits() } {
+                    let v = unsafe { (*internal_ptr).val(other) };
                     if v < 0 {
                         continue;
                     }
                     debug_assert_eq!(v, 0);
                     let repr_other =
-                        self.find_representative_already_compressed(*other);
+                        self.find_representative_already_compressed(other);
                     if self.marked_val(repr_other) == 0 {
                         all_marked = false;
                         break;
@@ -9056,9 +9060,9 @@ impl Closure {
             }
         }
         debug_assert_ne!(least_occurring_lit, 0);
-        for lit in subsumed_lits.iter() {
-            let repr_lit = self.find_representative_already_compressed(*lit);
-            let v = unsafe { (*internal_ptr).val(*lit) };
+        for &lit in unsafe { (*subsumed).lits() } {
+            let repr_lit = self.find_representative_already_compressed(lit);
+            let v = unsafe { (*internal_ptr).val(lit) };
             if v == 0 {
                 *self.marked(repr_lit) = 0;
             }

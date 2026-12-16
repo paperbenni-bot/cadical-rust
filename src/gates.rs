@@ -51,8 +51,7 @@ impl Internal {
     ) -> i32 {
         assert!(!unsafe { (*c).garbage() });
         let mut second: i32 = 0;
-        let lits = unsafe { (*c).lits().to_vec() };
-        for &lit in lits.iter() {
+        for &lit in unsafe { (*c).lits() } {
             if lit == first {
                 continue;
             }
@@ -95,8 +94,7 @@ impl Internal {
             return 0;
         }
         let mut second: i32 = 0;
-        let lits = unsafe { (*c).lits().to_vec() };
-        for &lit in lits.iter() {
+        for &lit in unsafe { (*c).lits() } {
             if lit == first {
                 continue;
             }
@@ -395,8 +393,8 @@ impl Internal {
 
         self.mark_binary_literals(eliminator, pivot);
         if !self.unsat && self.val(pivot) == 0 {
-            let os = self.occs(-pivot).clone();
-            for &c in os.iter() {
+            for oidx in 0..self.occs(-pivot).len() {
+                let c = self.occs(-pivot)[oidx];
                 if unsafe { (*c).garbage() } {
                     continue;
                 }
@@ -408,8 +406,7 @@ impl Internal {
                 let mut arity: u32 = 0;
                 let mut satisfied: i32 = 0;
 
-                let clits = unsafe { (*c).lits().to_vec() };
-                for &lit in clits.iter() {
+                for &lit in unsafe { (*c).lits() } {
                     if lit == -pivot {
                         continue;
                     }
@@ -452,7 +449,7 @@ impl Internal {
                 assert!(!unsafe { (*c).gate() });
                 unsafe { (*c).set_gate(true) };
                 eliminator.gates.push(c);
-                for &lit in clits.iter() {
+                for &lit in unsafe { (*c).lits() } {
                     if lit == -pivot {
                         continue;
                     }
@@ -517,8 +514,7 @@ impl Internal {
         *a = 0;
         *b = 0;
         *c = 0;
-        let lits = unsafe { (*d).lits().to_vec() };
-        for &lit in lits.iter() {
+        for &lit in unsafe { (*d).lits() } {
             if self.val(lit) != 0 {
                 continue;
             }
@@ -543,8 +539,7 @@ impl Internal {
             return false;
         }
         let mut found = 0;
-        let lits = unsafe { (*d).lits().to_vec() };
-        for &lit in lits.iter() {
+        for &lit in unsafe { (*d).lits() } {
             if self.val(lit) != 0 {
                 continue;
             }
@@ -676,8 +671,7 @@ impl Internal {
             return false;
         }
         l.clear();
-        let lits = unsafe { (*c).lits().to_vec() };
-        for &lit in lits.iter() {
+        for &lit in unsafe { (*c).lits() } {
             let tmp = self.val(lit);
             if tmp < 0 {
                 continue;
@@ -702,8 +696,7 @@ impl Internal {
             return false;
         }
         let mut found = 0;
-        let clits = unsafe { (*c).lits().to_vec() };
-        for &lit in clits.iter() {
+        for &lit in unsafe { (*c).lits() } {
             let tmp = self.val(lit);
             if tmp < 0 {
                 continue;
@@ -736,8 +729,8 @@ impl Internal {
         if best == 0 {
             return std::ptr::null_mut();
         }
-        let os = self.occs(best).clone();
-        for &c in os.iter() {
+        for oidx in 0..self.occs(best).len() {
+            let c = self.occs(best)[oidx];
             if self.is_clause(c, lits) {
                 return c;
             }

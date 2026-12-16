@@ -397,8 +397,9 @@ impl Internal {
                         let mut new_min = unsafe { dfs_min(dfs, parent_idx) };
 
                         let ws_len = self.watches(-parent).len();
+                        let ws_ptr = self.watches(-parent).as_ptr();
                         for wi in 0..ws_len {
-                            let w = self.watches(-parent)[wi];
+                            let w = unsafe { *ws_ptr.add(wi) };
                             if !w.binary() {
                                 continue;
                             }
@@ -456,8 +457,9 @@ impl Internal {
                                 }
                                 while let Some(next) = to_justify.pop() {
                                     let next_ws_len = self.watches(-next).len();
+                                    let next_ws_ptr = self.watches(-next).as_ptr();
                                     for wi in 0..next_ws_len {
-                                        let w = self.watches(-next)[wi];
+                                        let w = unsafe { *next_ws_ptr.add(wi) };
                                         if !w.binary() {
                                             continue;
                                         }
@@ -581,8 +583,9 @@ impl Internal {
                         // graph but keep 'parent' on the stack for 'post-fix' work.
                         //
                         let ws_len = self.watches(-parent).len();
+                        let ws_ptr = self.watches(-parent).as_ptr();
                         for wi in 0..ws_len {
-                            let w = self.watches(-parent)[wi];
+                            let w = unsafe { *ws_ptr.add(wi) };
                             if !w.binary() {
                                 continue;
                             }
