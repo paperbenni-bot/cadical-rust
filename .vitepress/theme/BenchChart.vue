@@ -101,7 +101,7 @@ onUnmounted(() => {
     </figcaption>
     <figcaption v-else>
       Wall time per instance (lower is better), from
-      <code>bench/results-final2.csv</code> (202 instances; chart shows
+      <code>bench/results-final3.csv</code> (202 instances; chart shows
       the slowest baseline instances).
     </figcaption>
   </figure>

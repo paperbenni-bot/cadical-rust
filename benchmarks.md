@@ -1,10 +1,10 @@
 # Benchmarks: Rust port vs upstream C++
 
 **The Rust port is at parity with upstream CaDiCaL 3.1.0 on
-sustained instances (1.010× geomean time for C++ ≥ 0.1 s,
-tightly clustered in [0.978×, 1.026×]), slightly ahead overall
-(0.951×, driven by sub-0.1 s instances at the startup floor),
-using less memory (0.76× geomean RSS), with identical verdicts
+sustained instances (1.011× geomean time for C++ ≥ 0.1 s,
+tightly clustered around 1.02×), slightly ahead overall
+(0.955×, driven by sub-0.1 s instances at the startup floor),
+using less memory (0.77× geomean RSS), with identical verdicts
 on all 202 instances.** Trajectories (conflicts, ticks, report
 timelines) now match C++ exactly on the instances we diffed, so
 there is no lucky-trajectory variance left in either direction.
@@ -22,24 +22,25 @@ alternating runs, 60 s timeout, verdicts must agree:
 
 | Family | n | Solved both | Geomean | Median |
 |---|---:|---:|---:|---:|
-| rand3-sat | 50 | 50 | 0.985× | 0.995× |
-| pigeonhole | 9 | 6 | 0.972× | 0.996× |
-| test/cnf | 85 | 85 | 0.940× | 0.944× |
-| graph-coloring | 45 | 45 | 0.939× | 0.948× |
-| tseitin-grid | 8 | 8 | 0.919× | 0.921× |
-| adder | 5 | 5 | 0.958× | 0.959× |
-| **All** | **202** | **199** | **0.951×** | **0.953×** |
+| rand3-sat | 50 | 50 | 0.982× | 0.998× |
+| pigeonhole | 9 | 6 | 0.982× | 0.995× |
+| test/cnf | 85 | 85 | 0.949× | 0.952× |
+| graph-coloring | 45 | 45 | 0.939× | 0.939× |
+| tseitin-grid | 8 | 8 | 0.911× | 0.933× |
+| adder | 5 | 5 | 0.949× | 0.957× |
+| **All** | **202** | **199** | **0.955×** | **0.958×** |
 
-- Nontrivial subset (C++ ≥ 0.1 s, n = 19): **1.010×** geomean,
-  every instance within [0.978×, 1.026×] — parity, with no
+- Nontrivial subset (C++ ≥ 0.1 s, n = 19): **1.011×** geomean
+  (worst single instance 1.03×) — parity, with no
   outliers in either direction (earlier apparent wins/losses
   on this subset were trajectory luck from parity bugs that
   have since been fixed; trajectories now match C++ exactly).
-- Totals on solved runs: 50.52 s Rust vs 50.80 s C++.
+- Totals on solved runs: 50.78 s Rust vs 50.79 s C++.
 - Verdicts agree on **202/202** (115 SAT, 84 UNSAT jointly
   solved; 3 pigeonholes timeout on both — no one-sided timeouts).
-- Memory: peak-RSS geomean ratio **0.76×** (jointly solved),
-  max 1.03× — no instance approaches 2× C++ memory.
+- Memory: peak-RSS geomean ratio **0.766×** (all rows), max
+  1.17× (a timeout row; 1.04× among jointly solved) — no
+  instance approaches 2× C++ memory.
 - Worst ratio at any size is prime65537 at 1.096× (0.095 s vs
   0.087 s, startup-floor territory). The slowest Rust run
   overall (rand3_n250_s1, 16.5 s) matches C++ (16.9 s).
@@ -104,7 +105,7 @@ solves in evaluation, so it stays off.
 
 ## Data
 
-- Final: `bench/results-final2.csv` (202 rows, with RSS; supersedes
+- Final: `bench/results-final3.csv` (202 rows, with RSS; supersedes
   `bench/results-final.csv`, measured before the parity-fix rounds)
 - Baseline (before optimization): `bench/results-baseline-testcnf-php.csv`
 - Intermediate rounds: `bench/results-optimized*.csv`
