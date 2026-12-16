@@ -1,6 +1,6 @@
 // Ported from legacy/src/analyze.cpp and legacy/src/analyze.hpp
 
-use crate::clause::{Clause, MAX_USED};
+use crate::clause::{Clause, ClauseRef, MAX_USED};
 use crate::internal::Internal;
 use crate::watch::{remove_watch, update_watch_size};
 
@@ -233,15 +233,11 @@ impl Internal {
         let mut res = 0;
         self.stats.clause_recompute_glue += 1;
         let stamp = self.stats.clause_recompute_glue;
-        // Snapshot ptr+len instead of cloning the literals 'Vec': this
-        // loop makes no call that mutates (or shrinks) the clause, it
-        // only reads variable levels and writes 'gtab'.
-        let (lits_ptr, lits_len) = unsafe {
-            let lits = (*c).lits();
-            (lits.as_ptr(), lits.len())
-        };
-        for i in 0..lits_len {
-            let lit = unsafe { *lits_ptr.add(i) };
+        // SAFETY: 'c' is a live clause; this loop makes no call that
+        // mutates (or shrinks) the clause, it only reads variable levels
+        // and writes 'gtab'.
+        let c = unsafe { ClauseRef::from_raw(c) };
+        for lit in c.lits_iter() {
             assert!(self.val(lit) != 0);
             let level = self.var(lit).level;
             assert!(self.gtab[level as usize] <= stamp);
@@ -267,8 +263,11 @@ impl Internal {
     // to find the proper tier-1 limit.
     pub fn bump_clause(&mut self, c: *mut Clause) {
         crate::LOG!(c, "bumping");
+        // SAFETY: 'c' is a live clause exclusively accessed here.
         unsafe { (*c).used = MAX_USED };
-        let (hyper, redundant) = unsafe { ((*c).hyper(), (*c).redundant()) };
+        // SAFETY: 'c' is a live clause; the reads below do not mutate it.
+        let clause = unsafe { ClauseRef::from_raw(c) };
+        let (hyper, redundant) = (clause.hyper(), clause.redundant());
         if hyper {
             return;
         }
@@ -276,7 +275,7 @@ impl Internal {
             return;
         }
         let tier_limit = std::cmp::min(self.tier1[0], self.tier1[1]);
-        let c_glue = unsafe { (*c).glue };
+        let c_glue = clause.glue();
         let recompute = self.opts.recomputetier > 1
             || (self.opts.recomputetier == 1 && c_glue > (tier_limit + 1) / 2)
             || (self.opts.recomputetier == 0 && c_glue > tier_limit);
@@ -289,7 +288,7 @@ impl Internal {
 
         let stable = self.stable as usize;
         let glue_idx = std::cmp::min(
-            unsafe { (*c).glue } as usize,
+            clause.glue() as usize,
             self.stats.used[stable].len() - 1,
         );
         self.stats.used[stable][glue_idx] += 1;
@@ -401,23 +400,18 @@ impl Internal {
         assert!(!reason.is_null());
         assert!(reason != self.external_reason);
         self.bump_clause(reason);
-        let id = unsafe { (*reason).id };
-        // Snapshot ptr+len instead of cloning the literals 'Vec'.
-        // 'analyze_literal' on the other literals cannot shrink this
-        // clause: it only marks literals seen, pushes to 'clause' /
-        // 'analyzed', or (for a literal whose reason is the external
-        // reason) learns that literal's external reason -- a clause
-        // different from this one, since a clause is the reason of
-        // exactly its one implied literal ('lit', which is skipped).
-        let (lits_ptr, lits_len) = unsafe {
-            let lits = (*reason).lits();
-            (lits.as_ptr(), lits.len())
-        };
+        // SAFETY: 'reason' is a live reason clause.  'analyze_literal'
+        // on the other literals cannot shrink this clause: it only marks
+        // literals seen, pushes to 'clause'/'analyzed', or (for a literal
+        // whose reason is the external reason) learns that literal's
+        // external reason -- a clause different from this one, since a
+        // clause is the reason of exactly its one implied literal
+        // ('lit', which is skipped).
+        let reason = unsafe { ClauseRef::from_raw(reason) };
         if self.lrat {
-            self.lrat_chain.push(id);
+            self.lrat_chain.push(reason.id());
         }
-        for i in 0..lits_len {
-            let other = unsafe { *lits_ptr.add(i) };
+        for other in reason.lits_iter() {
             if other != lit {
                 self.analyze_literal(other, open, resolvent_size, antecedent_size);
             }
@@ -469,17 +463,13 @@ impl Internal {
             self.stats.ticks_search_unstable += 1;
         }
         self.stats.ticks += 1;
-        // Snapshot ptr+len instead of cloning: the nested calls below
-        // ('bump_also_reason_literal' and the recursion on '-other')
-        // only mark literals seen and push to 'analyzed'; they never
-        // shrink any clause, and the recursion walks the reason of
+        // SAFETY: 'reason' is a live reason clause.  The nested calls
+        // below ('bump_also_reason_literal' and the recursion on
+        // '-other') only mark literals seen and push to 'analyzed'; they
+        // never shrink any clause, and the recursion walks the reason of
         // 'other' (a different implied literal), not this clause.
-        let (lits_ptr, lits_len) = unsafe {
-            let lits = (*reason).lits();
-            (lits.as_ptr(), lits.len())
-        };
-        for i in 0..lits_len {
-            let other = unsafe { *lits_ptr.add(i) };
+        let reason = unsafe { ClauseRef::from_raw(reason) };
+        for other in reason.lits_iter() {
             if other == lit {
                 continue;
             }
@@ -522,14 +512,13 @@ impl Internal {
         let depth_limit = self.opts.bumpreasondepth + self.stable as i32;
         let saved_analyzed = self.analyzed.len();
         let analyzed_limit = saved_analyzed * self.opts.bumpreasonlimit as usize;
-        // Snapshot ptr+len of 'self.clause' instead of cloning it:
         // 'bump_also_reason_literals' only marks literals seen and
         // pushes to 'analyzed'; it never pushes to, truncates or
-        // reallocates 'clause', so the snapshot stays valid and the
-        // iterated literals are exactly those present at entry.
-        let (clause_ptr, clause_len) = (self.clause.as_ptr(), self.clause.len());
+        // reallocates 'clause', so indexing it by position here iterates
+        // exactly the literals present at entry.
+        let clause_len = self.clause.len();
         for i in 0..clause_len {
-            let lit = unsafe { *clause_ptr.add(i) };
+            let lit = self.clause[i];
             if self.analyzed.len() <= analyzed_limit {
                 self.bump_also_reason_literals(-lit, depth_limit, analyzed_limit);
             } else {
@@ -668,15 +657,10 @@ impl Internal {
         assert!(self.opts.otfs != 0 || self.external_prop);
         let mut res = 0;
 
-        let conflict = self.conflict;
-        // Snapshot ptr+len instead of cloning: the loop only reads
-        // variable levels, so the conflict cannot be shrunk here.
-        let (lits_ptr, lits_len) = unsafe {
-            let lits = (*conflict).lits();
-            (lits.as_ptr(), lits.len())
-        };
-        for i in 0..lits_len {
-            let lit = unsafe { *lits_ptr.add(i) };
+        // SAFETY: 'conflict' is a live conflict clause.  The loop only
+        // reads variable levels, so the conflict cannot be shrunk here.
+        let conflict = unsafe { ClauseRef::from_raw(self.conflict) };
+        for lit in conflict.lits_iter() {
             let tmp = self.var(lit).level;
             if tmp == self.level {
                 *forced = lit;
@@ -704,16 +688,12 @@ impl Internal {
 
         *forced = 0;
 
-        // Snapshot ptr+len instead of cloning: this counting loop
-        // only reads levels.  The literal reordering below (which
-        // mutates the conflict in place) starts only after it ends,
-        // and re-reads the literals through its own raw pointer.
-        let (lits_ptr, lits_len) = unsafe {
-            let lits = (*conflict).lits();
-            (lits.as_ptr(), lits.len())
-        };
-        for i in 0..lits_len {
-            let lit = unsafe { *lits_ptr.add(i) };
+        // SAFETY: 'conflict' is a live conflict clause.  This counting
+        // loop only reads levels; the literal reordering below (which
+        // mutates the conflict in place) starts only after it ends, and
+        // re-reads the literals through its own raw pointer.
+        let conflict_ref = unsafe { ClauseRef::from_raw(conflict) };
+        for lit in conflict_ref.lits_iter() {
             let tmp = self.var(lit).level;
             if tmp > res {
                 res = tmp;
@@ -729,13 +709,13 @@ impl Internal {
 
         crate::LOG!(conflict, "{} literals on actual conflict level {}", count, res);
 
-        let size = unsafe { (*conflict).size } as usize;
+        let size = conflict_ref.size() as usize;
         let lits: *mut i32 = unsafe { (*conflict).lits_mut().as_mut_ptr() };
 
         // Move the two highest level literals to the front.
         //
         for i in 0..2usize {
-            let lit = unsafe { *lits.add(i) };
+            let lit = conflict_ref.lit(i);
             assert!(self.val(lit) < 0);
             let mut highest_position = i;
             let mut highest_literal = lit;
@@ -743,7 +723,7 @@ impl Internal {
 
             let mut j = i + 1;
             while j < size {
-                let other = unsafe { *lits.add(j) };
+                let other = conflict_ref.lit(j);
                 let tmp = self.var(other).level;
                 if highest_level >= tmp {
                     j += 1;
@@ -776,7 +756,7 @@ impl Internal {
             }
 
             if highest_position > 1 {
-                let blit = unsafe { *lits.add(1 - i) };
+                let blit = conflict_ref.lit(1 - i);
                 self.watch_literal(highest_literal, blit, conflict);
             }
         }
@@ -914,6 +894,9 @@ impl Internal {
         assert!(self.opts.eagersubsume != 0);
         crate::LOG!(c, "trying eager subsumption with");
         self.mark_clause_literals(c);
+        // SAFETY: 'c' is a live clause and stays alive until the
+        // 'unmark_clause_literals' below.
+        let c_ref = unsafe { ClauseRef::from_raw(c) };
         let lim = self.stats.eager_subsumptions + self.opts.eagersubsumelim as i64;
         let mut i = self.clauses.len();
         loop {
@@ -930,25 +913,19 @@ impl Internal {
             if c == d {
                 continue;
             }
-            let (garbage, redundant) =
-                unsafe { ((*d).garbage(), (*d).redundant()) };
-            if garbage {
+            // SAFETY: 'd' is a live clause of 'self.clauses'.
+            let d_ref = unsafe { ClauseRef::from_raw(d) };
+            if d_ref.garbage() {
                 continue;
             }
-            if !redundant {
+            if !d_ref.redundant() {
                 continue;
             }
-            // Snapshot ptr+len of the candidate instead of cloning:
-            // the inner loop only reads marks, and 'mark_garbage(d)'
+            // The inner loop only reads marks; 'mark_garbage(d)'
             // below runs only after it has finished (it does not
             // shrink literal lists in any case).
-            let (d_ptr, d_len) = unsafe {
-                let lits = (*d).lits();
-                (lits.as_ptr(), lits.len())
-            };
-            let mut needed = unsafe { (*c).size };
-            for i in 0..d_len {
-                let lit = unsafe { *d_ptr.add(i) };
+            let mut needed = c_ref.size();
+            for lit in d_ref.lits_iter() {
                 if self.marked_lit(lit) <= 0 {
                     continue;
                 }
@@ -972,24 +949,27 @@ impl Internal {
 
     pub fn on_the_fly_strengthen(&mut self, new_conflict: *mut Clause, uip: i32) -> *mut Clause {
         assert!(!new_conflict.is_null());
-        assert!(unsafe { (*new_conflict).size } > 2);
+        // SAFETY: 'new_conflict' is a live clause; the header is only
+        // read here (the shrinking happens in 'otfs_strengthen_clause').
+        let conflict_ref = unsafe { ClauseRef::from_raw(new_conflict) };
+        assert!(conflict_ref.size() > 2);
         crate::LOG!(new_conflict, "applying OTFS on lit {}", uip);
-        let mut sorted: Vec<i32> = Vec::with_capacity(unsafe { (*new_conflict).size } as usize);
+        let mut sorted: Vec<i32> = Vec::with_capacity(conflict_ref.size() as usize);
         self.stats.otfs_strengthened += 1;
 
         let lits: *mut i32 = unsafe { (*new_conflict).lits_mut().as_mut_ptr() };
 
-        assert!(unsafe { *lits == uip || *lits.add(1) == uip });
-        let other_init = unsafe { *lits } ^ unsafe { *lits.add(1) } ^ uip;
+        assert!(conflict_ref.lit(0) == uip || conflict_ref.lit(1) == uip);
+        let other_init = conflict_ref.lit(0) ^ conflict_ref.lit(1) ^ uip;
 
         assert!(self.mini_chain.is_empty());
 
-        let old_size = unsafe { (*new_conflict).size } as usize;
+        let old_size = conflict_ref.size() as usize;
         let mut new_size: usize = 0;
         let mut best: i32 = 0;
         let mut second_best: i32 = 0;
         for i in 0..old_size {
-            let other = unsafe { *lits.add(i) };
+            let other = conflict_ref.lit(i);
             sorted.push(other);
             if self.var(other).level != 0 {
                 unsafe { *lits.add(new_size) = other };
@@ -1008,21 +988,22 @@ impl Internal {
 
         crate::LOG!(new_conflict, "removing all units in");
 
-        assert!(unsafe { *lits == uip || *lits.add(1) == uip });
+        assert!(conflict_ref.lit(0) == uip || conflict_ref.lit(1) == uip);
         assert!(new_size >= 2);
-        let mut other = unsafe { *lits } ^ unsafe { *lits.add(1) } ^ uip;
+        let mut other = conflict_ref.lit(0) ^ conflict_ref.lit(1) ^ uip;
         unsafe { *lits = other };
         new_size -= 1;
-        unsafe { *lits.add(1) = *lits.add(new_size) };
+        let last = conflict_ref.lit(new_size);
+        unsafe { *lits.add(1) = last };
         crate::LOG!(new_conflict, "putting uip at pos 1");
 
-        if unsafe { *lits } != best {
-            let repl = unsafe { *lits };
+        if conflict_ref.lit(0) != best {
+            let repl = conflict_ref.lit(0);
             other = best;
             unsafe { *lits = best };
             let mut i = 1usize;
             while i < new_size {
-                if unsafe { *lits.add(i) } != best {
+                if conflict_ref.lit(i) != best {
                     i += 1;
                     continue;
                 }
@@ -1030,12 +1011,12 @@ impl Internal {
                 break;
             }
         }
-        if unsafe { *lits.add(1) } != second_best {
-            let repl = unsafe { *lits.add(1) };
+        if conflict_ref.lit(1) != second_best {
+            let repl = conflict_ref.lit(1);
             unsafe { *lits.add(1) = second_best };
             let mut i = 2usize;
             while i < new_size {
-                if unsafe { *lits.add(i) } != second_best {
+                if conflict_ref.lit(i) != second_best {
                     i += 1;
                     continue;
                 }
@@ -1054,7 +1035,7 @@ impl Internal {
 
         if self.lrat {
             assert!(
-                *self.lrat_chain.last().expect("lrat_chain empty") == unsafe { (*new_conflict).id }
+                *self.lrat_chain.last().expect("lrat_chain empty") == conflict_ref.id()
             );
             let unit_chain = std::mem::take(&mut self.unit_chain);
             for id in unit_chain {
@@ -1074,7 +1055,7 @@ impl Internal {
             let mut highest_level = 0;
             let mut i = 1usize;
             while i < new_size {
-                let o = unsafe { *lits.add(i) };
+                let o = conflict_ref.lit(i);
                 assert!(self.val(o) < 0);
                 let level = self.var(o).level;
                 assert!(level != 0);
@@ -1087,13 +1068,13 @@ impl Internal {
                 highest_level = level;
                 i += 1;
             }
-            crate::LOG!("highest lit is {}", unsafe { *lits.add(highest_pos) });
+            crate::LOG!("highest lit is {}", conflict_ref.lit(highest_pos));
             if highest_pos != 1 {
                 unsafe { std::ptr::swap(lits.add(1), lits.add(highest_pos)) };
             }
             crate::LOG!(
                 "removing {} literals",
-                unsafe { (*new_conflict).size } - new_size as i32
+                conflict_ref.size() - new_size as i32
             );
 
             if new_size == 1 {
@@ -1102,19 +1083,18 @@ impl Internal {
                 return std::ptr::null_mut();
             } else {
                 self.otfs_strengthen_clause(new_conflict, uip, new_size as i32, &sorted);
-                assert!(new_size as i32 == unsafe { (*new_conflict).size });
+                assert!(new_size as i32 == conflict_ref.size());
             }
         }
 
+        let blit = conflict_ref.lit(1);
         if other_init != other {
-            let blit = unsafe { *lits.add(1) };
             self.watch_literal(other, blit, new_conflict);
         } else {
-            let blit = unsafe { *lits.add(1) };
             let ws = self.watches(other);
             update_watch_size(ws, blit, new_conflict);
         }
-        let l1 = unsafe { *lits.add(1) };
+        let l1 = conflict_ref.lit(1);
         self.watch_literal(l1, other, new_conflict);
 
         crate::LOG!(new_conflict, "strengthened clause by OTFS");
@@ -1126,10 +1106,13 @@ impl Internal {
 
     pub fn otfs_subsume_clause(&mut self, subsuming: *mut Clause, subsumed: *mut Clause) {
         self.stats.subsumed += 1;
-        assert!(unsafe { (*subsuming).size } <= unsafe { (*subsumed).size });
+        // SAFETY: both pointers are live clauses.
+        let subsuming_ref = unsafe { ClauseRef::from_raw(subsuming) };
+        let subsumed_ref = unsafe { ClauseRef::from_raw(subsumed) };
+        assert!(subsuming_ref.size() <= subsumed_ref.size());
         crate::LOG!(subsumed, "subsumed");
         let (subsumed_redundant, subsuming_redundant) =
-            unsafe { ((*subsumed).redundant(), (*subsuming).redundant()) };
+            (subsumed_ref.redundant(), subsuming_ref.redundant());
         if subsumed_redundant {
             self.stats.subsumed_redundant += 1;
         } else {
@@ -1145,16 +1128,17 @@ impl Internal {
         // branch.  The inline logic below is the pre-3.1 code; keep the
         // 'mark_garbage' until 'make_irredundant' exists in 'clause.rs'.
         crate::LOG!("turning redundant subsuming clause into irredundant clause");
+        // SAFETY: 'subsuming' is a live clause exclusively accessed here.
         unsafe { (*subsuming).set_redundant(false) };
         if self.proof != 0 {
             let proof = self.proof as *mut crate::proof::Proof;
-            let id = unsafe { (*subsuming).id };
+            let id = subsuming_ref.id();
             unsafe { (*proof).strengthen(id) };
         }
         self.mark_garbage(subsumed);
         self.stats.clauses_now_irr += 1;
         self.stats.clauses_irredundant += 1;
-        self.stats.irredundant_literals += unsafe { (*subsuming).size } as i64;
+        self.stats.irredundant_literals += subsuming_ref.size() as i64;
         assert!(self.stats.clauses_now_red > 0);
         self.stats.clauses_now_red -= 1;
         assert!(self.stats.clauses_redundant > 0);
@@ -1168,23 +1152,27 @@ impl Internal {
     //
     pub fn otfs_strengthen_clause(&mut self, c: *mut Clause, lit: i32, new_size: i32, old: &Vec<i32>) {
         self.stats.strengthened += 1;
-        assert!(unsafe { (*c).size } > 2);
+        // SAFETY: 'c' is a live clause; 'size' is re-read after the
+        // header update below.
+        let c_ref = unsafe { ClauseRef::from_raw(c) };
+        assert!(c_ref.size() > 2);
         self.shrink_clause(c, new_size);
         if self.proof != 0 {
             let proof = self.proof as *mut crate::proof::Proof;
             let chain = self.mini_chain.clone();
             unsafe { (*proof).otfs_strengthen_clause(c, old, &chain) };
         }
-        if !unsafe { (*c).redundant() } {
+        if !c_ref.redundant() {
             self.mark_removed(lit);
         }
         self.mini_chain.clear();
+        // SAFETY: 'c' is a live clause exclusively accessed here.
         unsafe { (*c).used = MAX_USED };
         crate::LOG!(c, "strengthened");
         if self.external != 0 {
             // TODO: external->check_shrunken_clause (c);
         }
-        if unsafe { (*c).size } == 2 {
+        if c_ref.binary() {
             self.new_binary_since_dedup = true;
         }
     }
@@ -1223,15 +1211,11 @@ impl Internal {
 
             let mut res = 0;
 
-            // Snapshot ptr+len instead of cloning: this inner loop
-            // only reads levels.  'learn_unit_clause' /
+            // SAFETY: 'reason' is a live reason clause.  This inner loop
+            // only reads levels; 'learn_unit_clause' /
             // 'mark_garbage(reason)' below run after it finishes.
-            let (lits_ptr, lits_len) = unsafe {
-                let lits = (*reason).lits();
-                (lits.as_ptr(), lits.len())
-            };
-            for i in 0..lits_len {
-                let other = unsafe { *lits_ptr.add(i) };
+            let reason_ref = unsafe { ClauseRef::from_raw(reason) };
+            for other in reason_ref.lits_iter() {
                 if other == lit {
                     continue;
                 }
@@ -1426,10 +1410,10 @@ impl Internal {
                 // pre-call-copy semantics the old clone provided for
                 // the only later use, 'other'); no pointer into the
                 // clause is held across the call.
-                let (first, second) = unsafe {
-                    let lits = (*reason).lits();
-                    (*lits.as_ptr(), *lits.as_ptr().add(1))
-                };
+                // SAFETY: 'reason' is a live reason clause; only its
+                // first two literals are read before it is strengthened.
+                let reason_ref = unsafe { ClauseRef::from_raw(reason) };
+                let (first, second) = (reason_ref.lit(0), reason_ref.lit(1));
                 let other = first ^ second ^ uip;
                 assert!(other != uip);
                 reason = self.on_the_fly_strengthen(reason, uip);
@@ -1459,7 +1443,8 @@ impl Internal {
                     self.otfs_subsume_clause(reason, old_conflict);
                     crate::LOG!(reason, "changing conflict to");
                     conflict_size -= 1;
-                    assert!(conflict_size == unsafe { (*reason).size });
+                    // SAFETY: 'reason' is a live clause (checked non-null above).
+                    assert!(conflict_size == unsafe { ClauseRef::from_raw(reason) }.size());
                     self.stats.otfs_subsumed += 1;
                     self.stats.subsumed += 1;
                 }
@@ -1841,7 +1826,7 @@ mod tests {
         internal.new_binary_since_dedup = false;
         let c = redundant_clause(1, 2, vec![1, 2, 3]);
         internal.otfs_strengthen_clause(c, 3, 2, &vec![1, 2, 3]);
-        assert_eq!(unsafe { (*c).size }, 2);
+        assert_eq!(unsafe { ClauseRef::from_raw(c) }.size(), 2);
         assert!(internal.new_binary_since_dedup);
         unsafe { crate::clause::Clause::free_alloc(c) };
     }
@@ -1871,7 +1856,7 @@ mod tests {
         internal.new_binary_since_dedup = false;
         let c = redundant_clause(1, 3, vec![1, 2, 3, 4]);
         internal.otfs_strengthen_clause(c, 4, 3, &vec![1, 2, 3, 4]);
-        assert_eq!(unsafe { (*c).size }, 3);
+        assert_eq!(unsafe { ClauseRef::from_raw(c) }.size(), 3);
         assert!(!internal.new_binary_since_dedup);
         unsafe { crate::clause::Clause::free_alloc(c) };
     }

@@ -1179,13 +1179,13 @@ fn solver_read_input_bytes(path: &str, error: &str) -> Result<Vec<u8>, String> {
 /// irredundant clauses (upstream 'Internal::restore_clauses' in
 /// 'Solver::write_dimacs'; the Rust port asserts the preconditions
 /// of the direct call, so guard it as in 'cadical.rs').
-fn solver_restore_clauses_if_needed(solver: &Solver) {
+fn solver_restore_clauses_if_needed(solver: &mut Solver) {
     let needed = {
         let internal = solver.internal_ref();
         internal.opts.restoreall != 0 || !internal.tainted.is_empty()
     };
     if needed {
-        let _ = solver.internal_mut_from_ref().restore_clauses();
+        let _ = solver.internal_mut().restore_clauses();
     }
 }
 
@@ -2012,10 +2012,19 @@ impl Solver {
         unsafe { &mut *ptr }
     }
 
-    fn internal_mut_from_ref(&self) -> &mut Internal {
+    /// Raw pointer to the merged `Internal`.
+    ///
+    /// Upstream declares most `Solver` members non-`const`: they mutate
+    /// the solver state.  A few ported methods keep a `&self` receiver
+    /// for API compatibility (their callers, often the C ABI wrappers,
+    /// only hold a shared borrow), so they mutate through the raw
+    /// `Internal` pointer like interior mutability.  This returns the
+    /// pointer (not a `&mut` reference) so that every exclusive access
+    /// stays a visible, documented `unsafe` dereference at the use site
+    /// instead of a `&self -> &mut` helper (`clippy::mut_from_ref`).
+    fn internal_ptr(&self) -> *mut Internal {
         assert!(!self.internal.is_null());
-        let ptr = self.internal;
-        unsafe { &mut *ptr }
+        self.internal
     }
 
     fn state_in(&self, mask: i32) -> bool {
@@ -2529,7 +2538,11 @@ impl Solver {
                 "lit of undeclare variable"
             );
         }
-        let internal = self.internal_mut_from_ref();
+        // SAFETY: upstream non-`const` member (`extend`/`conclude_sat`
+        // mutate the extension stack) behind the `&self` API the C ABI
+        // wrappers expect; no shared borrow of `*self.internal` is live
+        // here (the `internal_ref()` reads above end before this point).
+        let internal = unsafe { &mut *self.internal_ptr() };
         if !internal.extended {
             internal.extend();
         }
@@ -2564,7 +2577,7 @@ impl Solver {
         if ilit == 0 {
             return false;
         }
-        let internal = self.internal_mut_from_ref();
+        let internal = self.internal_mut();
         let res = internal.flip(ilit);
         if res && internal.extended {
             internal.extended = false;
@@ -2597,7 +2610,9 @@ impl Solver {
         if ilit == 0 {
             return false;
         }
-        self.internal_mut_from_ref().flippable(ilit)
+        // SAFETY: as in `val`: upstream non-`const` member behind the
+        // `&self` API; the shared borrows above have ended.
+        unsafe { &mut *self.internal_ptr() }.flippable(ilit)
     }
 
     pub fn failed(&self, lit: i32) -> bool {
@@ -2623,9 +2638,10 @@ impl Solver {
         } else {
             ilit_unsigned
         };
-        let internal = self.internal_mut_from_ref();
-        let res = internal.failed(ilit);
-        res
+        // SAFETY: as in `val`: upstream non-`const` member behind the
+        // `&self` API; the shared borrows above have ended.
+        let internal = unsafe { &mut *self.internal_ptr() };
+        internal.failed(ilit)
     }
 
     pub fn state(&self) -> State {
@@ -2733,7 +2749,10 @@ impl Solver {
 
     pub fn get(&self, name: &str) -> i32 {
         self.require_valid_or_solving();
-        self.internal_mut_from_ref().opts.get(name)
+        // SAFETY: `Options::get` takes `&mut` in this port although it
+        // only reads; upstream non-`const` member behind the `&self`
+        // API, no shared borrow of `*self.internal` is live here.
+        unsafe { &mut *self.internal_ptr() }.opts.get(name)
     }
 
     pub fn set(&mut self, name: &str, val: i32) -> bool {
@@ -3615,8 +3634,10 @@ impl Solver {
         // 'Solver::traverse_witnesses_forward').
         self.trace_api_call("traverse_witnesses_forward");
         let mut collector = SolverWitnessCollector::default();
-        self.internal_mut_from_ref()
-            .traverse_witnesses_forward(&mut collector);
+        // SAFETY: as in `val`: upstream non-`const` member behind the
+        // `&self` API (the C++ member is non-`const`); the shared
+        // borrows above have ended and `collector` is a separate object.
+        unsafe { &mut *self.internal_ptr() }.traverse_witnesses_forward(&mut collector);
         {
             let internal = self.internal_ref();
             if !internal.unsat {
@@ -4105,7 +4126,9 @@ impl Solver {
         if !solver_traverse_non_frozen_units(self.internal_ref(), it) {
             return false;
         }
-        self.internal_mut_from_ref().traverse_witnesses_backward(it)
+        // SAFETY: as in `val`: upstream non-`const` member behind the
+        // `&self` API; the shared borrow above has ended.
+        unsafe { &mut *self.internal_ptr() }.traverse_witnesses_backward(it)
     }
 
     /// Traverse extension-stack witnesses forward, including the
@@ -4120,10 +4143,9 @@ impl Solver {
     ) -> bool {
         self.trace_api_call("traverse_witnesses_forward");
         self.require_valid();
-        if !self
-            .internal_mut_from_ref()
-            .traverse_witnesses_forward(it)
-        {
+        // SAFETY: as in `val`: upstream non-`const` member behind the
+        // `&self` API; no shared borrow of `*self.internal` is live.
+        if !unsafe { &mut *self.internal_ptr() }.traverse_witnesses_forward(it) {
             return false;
         }
         solver_traverse_non_frozen_units(self.internal_ref(), it)
@@ -4350,7 +4372,7 @@ impl Solver {
             return Some(format!("writing to DIMACS file '{}' failed", path));
         }
         if !self
-            .internal_mut_from_ref()
+            .internal_mut()
             .traverse_witnesses_backward(&mut writer)
         {
             return Some(format!("writing to DIMACS file '{}' failed", path));
@@ -4409,7 +4431,7 @@ impl Solver {
         let mut ch: i32;
 
         loop {
-            if self.internal_mut_from_ref().terminated_asynchronously() {
+            if self.internal_mut().terminated_asynchronously() {
                 return Some("parsing solution interrupted by signal".to_string());
             }
             ch = input.get();

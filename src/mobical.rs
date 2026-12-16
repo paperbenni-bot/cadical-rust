@@ -4388,7 +4388,7 @@ struct MockPropagator {
 }
 
 impl MockPropagator {
-    fn solver_mut(&self) -> &mut Solver {
+    fn solver_mut(&mut self) -> &mut Solver {
         unsafe { &mut *self.solver }
     }
 }
@@ -4405,49 +4405,67 @@ impl MockPropagator {
     }
 }
 
+impl MockPropagator {
+    /// The shared mock state, detached from `self` so that it can be
+    /// passed alongside the `&mut Solver` returned by `solver_mut`
+    /// (the two live in distinct fields; `Rc::clone` splits the borrow).
+    fn shared_state(&self) -> MockShared {
+        Rc::clone(&self.shared)
+    }
+}
+
 impl ExternalPropagator for MockPropagator {
     fn notify_assignment(&mut self, lits: &[i32]) {
-        mock_notify_assignment(&self.shared, self.solver_mut(), lits);
+        let shared = self.shared_state();
+        mock_notify_assignment(&shared, self.solver_mut(), lits);
         if !lits.is_empty() {
             self.trace_ext(format!("notify_assignment_batch {}", lits.len()));
         }
     }
     fn notify_new_decision_level(&mut self) {
-        mock_notify_new_decision_level(&self.shared, self.solver_mut());
-        let level = self.shared.borrow().level;
+        let shared = self.shared_state();
+        mock_notify_new_decision_level(&shared, self.solver_mut());
+        let level = shared.borrow().level;
         self.trace_ext(format!("notify_new_decision_level {}", level));
     }
     fn notify_backtrack(&mut self, new_level: usize) {
-        mock_notify_backtrack(&self.shared, self.solver_mut(), new_level);
+        let shared = self.shared_state();
+        mock_notify_backtrack(&shared, self.solver_mut(), new_level);
         self.trace_ext(format!("notify_backtrack {}", new_level));
     }
     fn cb_check_found_model(&mut self, _model: &[i32]) -> bool {
-        let res = mock_cb_check_found_model(&self.shared, self.solver_mut());
+        let shared = self.shared_state();
+        let res = mock_cb_check_found_model(&shared, self.solver_mut());
         self.trace_ext(format!("cb_check_found_model {}", res as i32));
         res
     }
     fn cb_decide(&mut self) -> i32 {
-        let res = mock_cb_decide(&self.shared, self.solver_mut());
+        let shared = self.shared_state();
+        let res = mock_cb_decide(&shared, self.solver_mut());
         self.trace_ext(format!("cb_decide {}", res));
         res
     }
     fn cb_propagate(&mut self) -> i32 {
-        let res = mock_cb_propagate(&self.shared, self.solver_mut());
+        let shared = self.shared_state();
+        let res = mock_cb_propagate(&shared, self.solver_mut());
         self.trace_ext(format!("cb_propagate {}", res));
         res
     }
     fn cb_add_reason_clause_lit(&mut self, propagated_lit: i32) -> i32 {
-        let res = mock_cb_add_reason_clause_lit(&self.shared, self.solver_mut(), propagated_lit);
+        let shared = self.shared_state();
+        let res = mock_cb_add_reason_clause_lit(&shared, self.solver_mut(), propagated_lit);
         self.trace_ext(format!("cb_add_reason_clause_lit {} {}", propagated_lit, res));
         res
     }
     fn cb_has_external_clause(&mut self, is_forgettable: &mut bool) -> bool {
-        let res = mock_cb_has_external_clause(&self.shared, self.solver_mut(), is_forgettable);
+        let shared = self.shared_state();
+        let res = mock_cb_has_external_clause(&shared, self.solver_mut(), is_forgettable);
         self.trace_ext(format!("cb_has_external_clause {} {}", res as i32, *is_forgettable as i32));
         res
     }
     fn cb_add_external_clause_lit(&mut self) -> i32 {
-        let res = mock_cb_add_external_clause_lit(&self.shared, self.solver_mut());
+        let shared = self.shared_state();
+        let res = mock_cb_add_external_clause_lit(&shared, self.solver_mut());
         self.trace_ext(format!("cb_add_external_clause_lit {}", res));
         res
     }

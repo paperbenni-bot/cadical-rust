@@ -1,6 +1,6 @@
 // Ported from legacy/src/collect.cpp
 
-use crate::clause::Clause;
+use crate::clause::{Clause, ClauseRef};
 use crate::internal::Internal;
 use crate::watch::Watches;
 
@@ -22,9 +22,9 @@ impl Internal {
     pub fn clause_contains_fixed_literal(&mut self, c: *mut Clause) -> i32 {
         let mut satisfied = 0;
         let mut falsified = 0;
-        let size = unsafe { (*c).size } as usize;
-        for i in 0..size {
-            let lit = unsafe { (*c).lits()[i] };
+        // SAFETY: 'c' is a live clause.
+        let clause = unsafe { ClauseRef::from_raw(c) };
+        for lit in clause.lits_iter() {
             let tmp = self.fixed(lit);
             if tmp > 0 {
                 crate::LOG!(c, "root level satisfied literal {} in", lit);
@@ -52,13 +52,15 @@ impl Internal {
     /// is adjusted accordingly after flushing out root level falsified
     /// literals ('remove_falsified_literals' in C++).
     pub fn remove_falsified_literals(&mut self, c: *mut Clause) {
-        let size = unsafe { (*c).size } as usize;
+        // SAFETY: 'c' is a live clause.
+        let clause = unsafe { ClauseRef::from_raw(c) };
+        let size = clause.size() as usize;
         let mut num_non_false = 0;
         for i in 0..size {
             if num_non_false >= 2 {
                 break;
             }
-            let lit = unsafe { (*c).lits()[i] };
+            let lit = clause.lit(i);
             if self.fixed(lit) >= 0 {
                 num_non_false += 1;
             }
@@ -69,7 +71,7 @@ impl Internal {
         if self.proof != 0 {
             // Flush changes the clause id, external forgettables need to be
             // marked here (or the new id could be used instead of old one)
-            let id = unsafe { (*c).id };
+            let id = clause.id();
             if self.opts.check != 0 && self.is_external_forgettable(id) {
                 self.mark_garbage_external_forgettable(id);
             }
@@ -78,7 +80,7 @@ impl Internal {
         }
         let mut j = 0usize;
         for i in 0..size {
-            let lit = unsafe { (*c).lits()[i] };
+            let lit = clause.lit(i);
             unsafe {
                 (*c).lits_mut()[j] = lit;
             }
@@ -92,7 +94,7 @@ impl Internal {
             j -= 1;
         }
         self.stats.collected += self.shrink_clause(c, j as i32) as i64;
-        if unsafe { (*c).size } == 2 {
+        if clause.binary() {
             self.new_binary_since_dedup = true;
         }
     }
@@ -112,8 +114,9 @@ impl Internal {
 
         let n = self.clauses.len();
         for i in 0..n {
-            let c = unsafe { *self.clauses.get_unchecked(i) };
-            if unsafe { (*c).garbage() } {
+            let c = self.clauses[i];
+            // SAFETY: 'c' is a live clause of 'self.clauses'.
+            if unsafe { ClauseRef::from_raw(c) }.garbage() {
                 continue;
             }
             let tmp = self.clause_contains_fixed_literal(c);
@@ -152,8 +155,11 @@ impl Internal {
                 continue;
             }
             crate::LOG!(reason, "protecting assigned {} reason {:p}", lit, reason);
-            assert!(!unsafe { (*reason).reason() });
-            unsafe { (*reason).set_reason(true) };
+            // SAFETY: 'reason' is a live reason clause exclusively
+            // accessed here.
+            let reason = unsafe { &mut *reason };
+            assert!(!reason.reason());
+            reason.set_reason(true);
         }
         crate::LOG!("protected reason clauses referenced on trail");
         self.protected_reasons = true;
@@ -180,8 +186,11 @@ impl Internal {
                 continue;
             }
             crate::LOG!(reason, "unprotecting assigned {} reason {:p}", lit, reason);
-            assert!(unsafe { (*reason).reason() });
-            unsafe { (*reason).set_reason(false) };
+            // SAFETY: 'reason' is a live reason clause exclusively
+            // accessed here.
+            let reason = unsafe { &mut *reason };
+            assert!(reason.reason());
+            reason.set_reason(false);
         }
         crate::LOG!("unprotected reason clauses referenced on trail");
         self.protected_reasons = false;
@@ -200,13 +209,13 @@ impl Internal {
             // 'i < len' by the loop bound and 'j <= i' by compaction,
             // as in upstream's unchecked vector access.
             let c = unsafe { *os.get_unchecked(i) };
-            if unsafe { (*c).collect() } {
+            // SAFETY: 'c' is a live clause of the occurrence list.
+            let clause = unsafe { ClauseRef::from_raw(c) };
+            if clause.collect() {
                 continue;
             }
-            unsafe {
-                *os.get_unchecked_mut(j) =
-                    if (*c).moved() { (*c).copy() } else { c };
-            }
+            let kept = if clause.moved() { clause.copy().as_ptr() } else { c };
+            unsafe { *os.get_unchecked_mut(j) = kept };
             // assert (!c->redundant); // -> not true in sweeping
             j += 1;
             res += 1;
@@ -231,23 +240,24 @@ impl Internal {
             // as in upstream's unchecked vector access.
             let mut w = unsafe { *ws.get_unchecked(i) };
             let mut c = w.clause;
-            if unsafe { (*c).collect() } {
+            // SAFETY: 'c' is a live watched clause.
+            let mut clause = unsafe { ClauseRef::from_raw(c) };
+            if clause.collect() {
                 continue;
             }
-            if unsafe { (*c).moved() } {
-                c = unsafe { (*c).copy() };
+            if clause.moved() {
+                clause = clause.copy();
+                c = clause.as_ptr();
                 w.clause = c;
             }
-            w.size = unsafe { (*c).size };
-            let lits = unsafe { (*c).lits() };
-            debug_assert!(lits.len() >= 2);
-            // Watched clauses have at least two literals (as in
-            // upstream's unchecked 'literals[0]'/'literals[1]' access).
-            let first_lit = unsafe { *lits.get_unchecked(0) };
+            w.size = clause.size();
+            debug_assert!(clause.size() >= 2);
+            // Watched clauses have at least two literals.
+            let first_lit = clause.lit(0);
             let new_blit_pos = (first_lit == lit) as usize;
             crate::LOG!(c, "clause in flush_watch starting from {}", lit);
-            debug_assert!(unsafe { *lits.get_unchecked(1 - new_blit_pos) } == lit); /*FW1*/
-            w.blit = unsafe { *lits.get_unchecked(new_blit_pos) };
+            debug_assert!(clause.lit(1 - new_blit_pos) == lit); /*FW1*/
+            w.blit = clause.lit(new_blit_pos);
             if w.binary() {
                 unsafe { *ws.get_unchecked_mut(j) = w };
                 j += 1;
@@ -295,10 +305,12 @@ impl Internal {
                 continue;
             }
             crate::LOG!(c, "updating assigned {} reason", lit);
-            assert!(unsafe { (*c).reason() });
-            assert!(unsafe { (*c).moved() });
-            let d = unsafe { (*c).copy() };
-            self.var_mut(lit).reason = d as usize;
+            // SAFETY: 'c' is a live reason clause.
+            let clause = unsafe { ClauseRef::from_raw(c) };
+            assert!(clause.reason());
+            assert!(clause.moved());
+            let d = clause.copy();
+            self.var_mut(lit).reason = d.as_ptr() as usize;
         }
         crate::LOG!("updated assigned reason references");
     }
@@ -320,10 +332,12 @@ impl Internal {
             let c = self.clauses[i];
             self.clauses[j] = c;
             j += 1;
-            if !unsafe { (*c).collect() } {
+            // SAFETY: 'c' is a live clause of 'self.clauses'.
+            let clause = unsafe { ClauseRef::from_raw(c) };
+            if !clause.collect() {
                 continue;
             }
-            collected_bytes += unsafe { (*c).bytes_instance() } as i64;
+            collected_bytes += clause.bytes_instance() as i64;
             collected_clauses += 1;
             self.delete_clause(c);
             j -= 1;
@@ -347,7 +361,10 @@ impl Internal {
     /// ('copy_clause' in C++).
     pub fn copy_clause(&mut self, c: *mut Clause) {
         crate::LOG!(c, "moving");
-        assert!(!unsafe { (*c).moved() });
+        // SAFETY: 'c' is a live clause (arena copies keep it alive until
+        // the end of the collection).
+        let clause = unsafe { ClauseRef::from_raw(c) };
+        assert!(!clause.moved());
         // Physical arena slot: the header plus the live literals
         // inline, 8-byte aligned.  This is deliberately *not*
         // 'Clause::bytes(size)' (the C++ accounting measure, 32 bytes
@@ -355,12 +372,12 @@ impl Internal {
         // the C++ layout plus 'cap').  'copy_non_garbage_clauses'
         // sizes the arena with this stride, per clause, by its
         // current size.
-        let size = unsafe { (*c).size } as usize;
+        let size = clause.size() as usize;
         let slot_bytes = arena_clause_slot_bytes(size);
         unsafe {
             let q = self.arena.alloc_bytes(slot_bytes);
             let dst = q as *mut Clause;
-            crate::LOG!("copied clause[{}] from {:p} to {:p}", (*c).id, c, dst);
+            crate::LOG!("copied clause[{}] from {:p} to {:p}", clause.id(), c, dst);
             // Copy the header verbatim, then the live literals inline
             // behind it.  Literals beyond 'size' (up to the source
             // 'cap') are dead, so the copy's capacity is reset to
@@ -368,7 +385,7 @@ impl Internal {
             std::ptr::copy_nonoverlapping(c as *const u8, q, Clause::HEADER_SIZE);
             if size > 0 {
                 std::ptr::copy_nonoverlapping(
-                    (*c).lits().as_ptr(),
+                    clause.lits_ptr() as *const i32,
                     q.add(Clause::HEADER_SIZE) as *mut i32,
                     size,
                 );
@@ -378,6 +395,27 @@ impl Internal {
             // after the header memcpy above preserved dst's own id.
             (*c).set_copy(dst);
             (*c).set_moved(true);
+        }
+    }
+
+    /// Copy the clauses watched by 'lit' in watch-list order.
+    /// 'copy_clause' does not mutate watch lists (it only steals
+    /// literals and sets moved/copy; watches are flushed to the copies by
+    /// 'flush_all_occs_and_watches' after all copying), and the watch
+    /// entry is copied out before the call, so no borrow is held across
+    /// it.
+    fn copy_watched_clauses(&mut self, lit: i32) {
+        let ws_len = self.watches(lit).len();
+        let ws_ptr = self.watches(lit).as_ptr();
+        for i in 0..ws_len {
+            // SAFETY: 'i < ws_len' and 'copy_clause' does not mutate watch
+            // lists (they are flushed to the copies afterwards).
+            let wc = unsafe { *ws_ptr.add(i) }.clause;
+            // SAFETY: 'wc' is a live watched clause.
+            let clause = unsafe { ClauseRef::from_raw(wc) };
+            if !clause.moved() && !clause.collect() {
+                self.copy_clause(wc);
+            }
         }
     }
 
@@ -398,16 +436,17 @@ impl Internal {
         //
         let n = self.clauses.len();
         for i in 0..n {
-            // 'i < n' by the loop bound; none of the passes below
-            // resize 'clauses' (compaction truncates only at the end),
-            // as in upstream's unchecked vector access.
-            let c = unsafe { *self.clauses.get_unchecked(i) };
-            if !unsafe { (*c).collect() } {
-                moved_bytes += unsafe { (*c).bytes_instance() };
-                moved_arena_bytes += arena_clause_slot_bytes(unsafe { (*c).size } as usize);
+            // None of the passes below resize 'clauses' (compaction
+            // truncates only at the end).
+            let c = self.clauses[i];
+            // SAFETY: 'c' is a live clause of 'self.clauses'.
+            let clause = unsafe { ClauseRef::from_raw(c) };
+            if !clause.collect() {
+                moved_bytes += clause.bytes_instance();
+                moved_arena_bytes += arena_clause_slot_bytes(clause.size() as usize);
                 moved_clauses += 1;
             } else {
-                collected_bytes += unsafe { (*c).bytes_instance() };
+                collected_bytes += clause.bytes_instance();
                 collected_clauses += 1;
             }
         }
@@ -432,8 +471,11 @@ impl Internal {
         //
         if self.opts.arenacompact != 0 {
             for i in 0..n {
-                let c = unsafe { *self.clauses.get_unchecked(i) };
-                if !unsafe { (*c).collect() } && self.arena.contains(c as *const std::ffi::c_void) {
+                let c = self.clauses[i];
+                // SAFETY: 'c' is a live clause of 'self.clauses'.
+                if !unsafe { ClauseRef::from_raw(c) }.collect()
+                    && self.arena.contains(c as *const std::ffi::c_void)
+                {
                     self.copy_clause(c);
                 }
             }
@@ -454,8 +496,10 @@ impl Internal {
             // the largest benefit due to better cache locality.
 
             for i in 0..n {
-                let c = unsafe { *self.clauses.get_unchecked(i) };
-                if !unsafe { (*c).moved() } && !unsafe { (*c).collect() } {
+                let c = self.clauses[i];
+                // SAFETY: 'c' is a live clause of 'self.clauses'.
+                let clause = unsafe { ClauseRef::from_raw(c) };
+                if !clause.moved() && !clause.collect() {
                     self.copy_clause(c);
                 }
             }
@@ -468,21 +512,7 @@ impl Internal {
             for sign in [-1i32, 1i32] {
                 for idx in 1..=self.max_var {
                     let lit = sign * self.likely_phase(idx);
-                    // Snapshot-length index loop instead of cloning the
-                    // watch list: 'copy_clause' does not mutate watch
-                    // lists (it only steals literals and sets
-                    // moved/copy; watches are flushed to the copies by
-                    // 'flush_all_occs_and_watches' after all copying),
-                    // and the watch entry is copied out before the call
-                    // so no borrow is held across it.
-                    let ws_len = self.watches(lit).len();
-                    let ws_ptr = self.watches(lit).as_ptr();
-                    for i in 0..ws_len {
-                        let wc = unsafe { *ws_ptr.add(i) }.clause;
-                        if !unsafe { (*wc).moved() } && !unsafe { (*wc).collect() } {
-                            self.copy_clause(wc);
-                        }
-                    }
+                    self.copy_watched_clauses(lit);
                 }
             }
         } else {
@@ -499,18 +529,7 @@ impl Internal {
                 let mut idx = self.queue.last;
                 while idx != 0 {
                     let lit = sign * self.likely_phase(idx);
-                    // Snapshot-length index loop (see arenatype 2 above):
-                    // 'copy_clause' does not mutate watch lists, watches
-                    // are flushed after all copying, and no borrow of
-                    // the watch list is held across 'copy_clause'.
-                    let ws_len = self.watches(lit).len();
-                    let ws_ptr = self.watches(lit).as_ptr();
-                    for i in 0..ws_len {
-                        let wc = unsafe { *ws_ptr.add(i) }.clause;
-                        if !unsafe { (*wc).moved() } && !unsafe { (*wc).collect() } {
-                            self.copy_clause(wc);
-                        }
-                    }
+                    self.copy_watched_clauses(lit);
                     idx = self.link(idx).prev;
                 }
             }
@@ -520,8 +539,10 @@ impl Internal {
         // in a rare situation, and now is only left as defensive code.
         //
         for i in 0..n {
-            let c = unsafe { *self.clauses.get_unchecked(i) };
-            if !unsafe { (*c).collect() } && !unsafe { (*c).moved() } {
+            let c = self.clauses[i];
+            // SAFETY: 'c' is a live clause of 'self.clauses'.
+            let clause = unsafe { ClauseRef::from_raw(c) };
+            if !clause.collect() && !clause.moved() {
                 self.copy_clause(c);
             }
         }
@@ -533,13 +554,15 @@ impl Internal {
         //
         let mut j = 0usize;
         for i in 0..n {
-            let c = unsafe { *self.clauses.get_unchecked(i) };
-            if unsafe { (*c).collect() } {
+            let c = self.clauses[i];
+            // SAFETY: 'c' is a live clause of 'self.clauses'.
+            let clause = unsafe { ClauseRef::from_raw(c) };
+            if clause.collect() {
                 self.delete_clause(c);
             } else {
-                assert!(unsafe { (*c).moved() });
-                let copy = unsafe { (*c).copy() };
-                unsafe { *self.clauses.get_unchecked_mut(j) = copy };
+                assert!(clause.moved());
+                let copy = clause.copy();
+                self.clauses[j] = copy.as_ptr();
                 j += 1;
                 self.deallocate_clause(c);
             }
@@ -583,8 +606,10 @@ impl Internal {
             let n = self.clauses.len();
             for i in 0..n {
                 let c = self.clauses[i];
+                // SAFETY: 'c' is a live clause of 'self.clauses'.
+                let clause = unsafe { ClauseRef::from_raw(c) };
                 let (garbage, redundant_c, size) =
-                    unsafe { ((*c).garbage(), (*c).redundant(), (*c).size) };
+                    (clause.garbage(), clause.redundant(), clause.size());
                 if garbage {
                     continue;
                 }
@@ -633,16 +658,18 @@ impl Internal {
                     if !w.binary() {
                         continue;
                     }
-                    if unsafe { (*c).reason() } && unsafe { (*c).garbage() } {
+                    // SAFETY: 'c' is a live watched clause.
+                    let clause = unsafe { ClauseRef::from_raw(c) };
+                    if clause.reason() && clause.garbage() {
                         // COVER (true);
-                        assert!(unsafe { (*c).size } == 2);
-                        let first = unsafe { (*c).lits()[0] };
+                        assert!(clause.size() == 2);
+                        let first = clause.lit(0);
                         backtrack_level = std::cmp::min(backtrack_level, self.var(first).level);
                         crate::LOG!("need to backtrack to before level {}", backtrack_level);
                         j -= 1;
                         continue;
                     }
-                    if !unsafe { (*c).collect() } {
+                    if !clause.collect() {
                         continue;
                     }
                     crate::LOG!(c, "removing from watch list");

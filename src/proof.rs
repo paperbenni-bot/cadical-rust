@@ -16,7 +16,7 @@
 // present in the internal database (see drattracer.rs); the other
 // tracers do not.
 
-use crate::clause::Clause;
+use crate::clause::{Clause, ClauseRef};
 use crate::internal::Internal;
 use crate::tracer::{AnyTracer, ConclusionType};
 
@@ -249,17 +249,16 @@ impl Proof {
     pub fn add_derived_clause_clause(&mut self, c: *mut Clause, chain: &[i64]) {
         assert!(self.clause.is_empty());
         assert!(self.proof_chain.is_empty());
-        let lits = unsafe { (*c).lits().to_vec() };
-        for lit in lits {
+        // SAFETY: 'c' is a live clause.
+        let clause = unsafe { ClauseRef::from_raw(c) };
+        for lit in clause.lits_iter() {
             self.add_literal(lit);
         }
         for &cid in chain {
             self.proof_chain.push(cid);
         }
-        unsafe {
-            self.clause_id = (*c).id;
-            self.redundant = (*c).redundant();
-        }
+        self.clause_id = clause.id();
+        self.redundant = clause.redundant();
         self.notify_add_derived_clause();
     }
 
@@ -280,17 +279,16 @@ impl Proof {
     pub fn add_derived_rat_clause_clause(&mut self, c: *mut Clause, w: i32, chain: &[i64]) {
         assert!(self.clause.is_empty());
         assert!(self.proof_chain.is_empty());
-        let lits = unsafe { (*c).lits().to_vec() };
-        for lit in lits {
+        // SAFETY: 'c' is a live clause.
+        let clause = unsafe { ClauseRef::from_raw(c) };
+        for lit in clause.lits_iter() {
             self.add_literal(lit);
         }
         for &cid in chain {
             self.proof_chain.push(cid);
         }
-        unsafe {
-            self.clause_id = (*c).id;
-            self.redundant = (*c).redundant();
-        }
+        self.clause_id = clause.id();
+        self.redundant = clause.redundant();
         self.witness = w;
         self.notify_add_derived_clause();
     }
@@ -366,14 +364,13 @@ impl Proof {
 
     pub fn delete_clause_ptr(&mut self, c: *mut Clause) {
         self.clause.clear();
-        let lits = unsafe { (*c).lits().to_vec() };
-        for lit in lits {
+        // SAFETY: 'c' is a live clause.
+        let clause = unsafe { ClauseRef::from_raw(c) };
+        for lit in clause.lits_iter() {
             self.add_literal(lit);
         }
-        unsafe {
-            self.clause_id = (*c).id;
-            self.redundant = (*c).redundant();
-        }
+        self.clause_id = clause.id();
+        self.redundant = clause.redundant();
         self.notify_delete_clause();
     }
 
@@ -388,13 +385,12 @@ impl Proof {
 
     pub fn weaken_minus_clause(&mut self, c: *mut Clause) {
         assert!(self.clause.is_empty());
-        let lits = unsafe { (*c).lits().to_vec() };
-        for lit in lits {
+        // SAFETY: 'c' is a live clause.
+        let clause = unsafe { ClauseRef::from_raw(c) };
+        for lit in clause.lits_iter() {
             self.add_literal(lit);
         }
-        unsafe {
-            self.clause_id = (*c).id;
-        }
+        self.clause_id = clause.id();
         self.notify_weaken_minus();
     }
 
@@ -441,13 +437,12 @@ impl Proof {
 
     pub fn finalize_clause_ptr(&mut self, c: *mut Clause) {
         assert!(self.clause.is_empty());
-        let lits = unsafe { (*c).lits().to_vec() };
-        for lit in lits {
+        // SAFETY: 'c' is a live clause.
+        let clause = unsafe { ClauseRef::from_raw(c) };
+        for lit in clause.lits_iter() {
             self.add_literal(lit);
         }
-        unsafe {
-            self.clause_id = (*c).id;
-        }
+        self.clause_id = clause.id();
         self.notify_finalize_clause();
     }
 
@@ -487,12 +482,11 @@ impl Proof {
     pub fn flush_clause(&mut self, c: *mut Clause) {
         assert!(self.clause.is_empty());
         let mut new_id = 0i64;
+        // SAFETY: 'c' is a live clause.
+        let clause = unsafe { ClauseRef::from_raw(c) };
         unsafe {
             let antecedents = (*self.internal).lrat || (*self.internal).frat;
-            let size = (*c).size as usize;
-            let lits = (*c).lits().to_vec();
-            for i in 0..size {
-                let internal_lit = lits[i];
+            for internal_lit in clause.lits_iter() {
                 if (*self.internal).fixed(internal_lit) < 0 {
                     if antecedents {
                         let id = (*self.internal).unit_id(-internal_lit);
@@ -502,8 +496,8 @@ impl Proof {
                 }
                 self.add_literal(internal_lit);
             }
-            self.proof_chain.push((*c).id);
-            self.redundant = (*c).redundant();
+            self.proof_chain.push(clause.id());
+            self.redundant = clause.redundant();
             new_id = (*self.internal).clause_id + 1;
             (*self.internal).clause_id = new_id;
             self.clause_id = new_id;
@@ -511,16 +505,13 @@ impl Proof {
         self.notify_add_derived_clause();
         // delete_clause (c)
         self.clause.clear();
-        unsafe {
-            let size = (*c).size as usize;
-            let lits = (*c).lits().to_vec();
-            for i in 0..size {
-                self.add_literal(lits[i]);
-            }
-            self.clause_id = (*c).id;
-            self.redundant = (*c).redundant();
+        for lit in clause.lits_iter() {
+            self.add_literal(lit);
         }
+        self.clause_id = clause.id();
+        self.redundant = clause.redundant();
         self.notify_delete_clause();
+        // SAFETY: 'c' is a live clause, exclusively accessed here.
         unsafe {
             (*c).id = new_id;
         }
@@ -528,39 +519,33 @@ impl Proof {
 
     pub fn strengthen_clause(&mut self, c: *mut Clause, remove: i32, chain: &[i64]) {
         assert!(self.clause.is_empty());
-        unsafe {
-            let size = (*c).size as usize;
-            let lits = (*c).lits().to_vec();
-            for i in 0..size {
-                let internal_lit = lits[i];
-                if internal_lit == remove {
-                    continue;
-                }
-                self.add_literal(internal_lit);
+        // SAFETY: 'c' is a live clause.
+        let clause = unsafe { ClauseRef::from_raw(c) };
+        for internal_lit in clause.lits_iter() {
+            if internal_lit == remove {
+                continue;
             }
+            self.add_literal(internal_lit);
         }
         let new_id = unsafe { (*self.internal).clause_id + 1 };
         unsafe {
             (*self.internal).clause_id = new_id;
         }
         self.clause_id = new_id;
-        self.redundant = unsafe { (*c).redundant() };
+        self.redundant = clause.redundant();
         for &cid in chain {
             self.proof_chain.push(cid);
         }
         self.notify_add_derived_clause();
         // delete_clause (c)
         self.clause.clear();
-        unsafe {
-            let size = (*c).size as usize;
-            let lits = (*c).lits().to_vec();
-            for i in 0..size {
-                self.add_literal(lits[i]);
-            }
-            self.clause_id = (*c).id;
-            self.redundant = (*c).redundant();
+        for lit in clause.lits_iter() {
+            self.add_literal(lit);
         }
+        self.clause_id = clause.id();
+        self.redundant = clause.redundant();
         self.notify_delete_clause();
+        // SAFETY: 'c' is a live clause, exclusively accessed here.
         unsafe {
             (*c).id = new_id;
         }
@@ -568,26 +553,25 @@ impl Proof {
 
     pub fn otfs_strengthen_clause(&mut self, c: *mut Clause, old: &[i32], chain: &[i64]) {
         assert!(self.clause.is_empty());
-        unsafe {
-            let size = (*c).size as usize;
-            let lits = (*c).lits().to_vec();
-            for i in 0..size {
-                self.add_literal(lits[i]);
-            }
+        // SAFETY: 'c' is a live clause.
+        let clause = unsafe { ClauseRef::from_raw(c) };
+        for lit in clause.lits_iter() {
+            self.add_literal(lit);
         }
         let new_id = unsafe { (*self.internal).clause_id + 1 };
         unsafe {
             (*self.internal).clause_id = new_id;
         }
         self.clause_id = new_id;
-        self.redundant = unsafe { (*c).redundant() };
+        self.redundant = clause.redundant();
         for &cid in chain {
             self.proof_chain.push(cid);
         }
         self.notify_add_derived_clause();
-        let c_id = unsafe { (*c).id };
-        let c_red = unsafe { (*c).redundant() };
+        let c_id = clause.id();
+        let c_red = clause.redundant();
         self.delete_clause(c_id, c_red, old);
+        // SAFETY: 'c' is a live clause, exclusively accessed here.
         unsafe {
             (*c).id = new_id;
         }

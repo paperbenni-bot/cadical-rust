@@ -1,6 +1,6 @@
 // Ported from legacy/src/propagate.cpp and legacy/src/propagate.hpp
 
-use crate::clause::Clause;
+use crate::clause::{Clause, ClauseRef};
 use crate::internal::{Internal, Mode};
 use crate::watch::Watch;
 
@@ -24,7 +24,121 @@ fn prefetch_t0(ptr: usize) {
     let _ = ptr;
 }
 
+/// Cursor over one watch list during in-place compaction.
+///
+/// The propagation loops compact `wtab[widx]` in place while calling
+/// `&mut self` methods (`watch_literal`, `search_assign`, `val`, ...),
+/// so they cannot hold a `&mut Watches` borrow.  This cursor owns the raw
+/// slot pointer instead and exposes only safe operations on it.
+///
+/// # Invariant (established by `new`, maintained by the callers)
+/// * `base` points to the first of `len` initialized watches of one
+///   `wtab` list, and that allocation is neither resized nor
+///   reallocated while the cursor is live: no variable is imported
+///   during propagation, and the list never grows because every
+///   `watch_literal` push in these loops targets the list of a
+///   *replacement* literal different from the propagated one (see the
+///   `r != lit` / `s != lit` arguments at the call sites), i.e. another
+///   `Vec` allocation.
+/// * Slots outside `[0, len)` are never read or written; `j <= i <= len`
+///   at all times.
+struct WatchCursor {
+    base: std::ptr::NonNull<Watch>,
+    len: usize,
+    /// Read position.
+    i: usize,
+    /// Write position: the watches in `[0, j)` are kept.
+    j: usize,
+}
+
+impl WatchCursor {
+    /// # Safety
+    /// `base` must point to `len` initialized watches of a watch list
+    /// that is not resized or reallocated while the cursor is used.
+    #[inline(always)]
+    unsafe fn new(base: *mut Watch, len: usize) -> Self {
+        WatchCursor {
+            base: std::ptr::NonNull::new_unchecked(base),
+            len,
+            i: 0,
+            j: 0,
+        }
+    }
+
+    /// Read the watch at the read position and tentatively keep it
+    /// (copy it down to the write position).  `drop_current` undoes the
+    /// keep for the returned watch.
+    #[inline(always)]
+    fn next(&mut self) -> Option<Watch> {
+        if self.i == self.len {
+            return None;
+        }
+        unsafe {
+            // SAFETY: `i < len` (invariant).
+            let w = *self.base.as_ptr().add(self.i);
+            if self.j != self.i {
+                // SAFETY: `j < i < len`.
+                *self.base.as_ptr().add(self.j) = w;
+            }
+            self.i += 1;
+            self.j += 1;
+            Some(w)
+        }
+    }
+
+    /// Drop the watch last returned by `next` from the compacted list.
+    #[inline(always)]
+    fn drop_current(&mut self) {
+        debug_assert!(self.j > 0);
+        self.j -= 1;
+    }
+
+    /// Set the blocking literal of the watch last returned by `next`.
+    #[inline(always)]
+    fn set_blit(&mut self, blit: i32) {
+        debug_assert!(self.j > 0);
+        // SAFETY: the last kept watch lives at `j - 1 < len`.
+        unsafe { (*self.base.as_ptr().add(self.j - 1)).blit = blit }
+    }
+
+    /// Move the tail down after an early `break` and return the final list
+    /// length.  Without a dropped watch (`j == i`) the list is unchanged
+    /// and keeps its full length, even after an early `break`; otherwise
+    /// the tail is copied down and the result is the compacted length.
+    #[inline(always)]
+    fn finish(&mut self) -> usize {
+        if self.j == self.i {
+            return self.len;
+        }
+        while self.i != self.len {
+            unsafe {
+                // SAFETY: `j < i < len`.
+                *self.base.as_ptr().add(self.j) = *self.base.as_ptr().add(self.i);
+            }
+            self.i += 1;
+            self.j += 1;
+        }
+        self.j
+    }
+}
+
 impl Internal {
+    /// Start a [`WatchCursor`] over the watch list at index `widx`.
+    ///
+    /// The caller must not resize or reallocate that watch list while the
+    /// cursor is used (the propagation loops guarantee this; see
+    /// [`WatchCursor`]).
+    #[inline(always)]
+    fn watch_cursor(&mut self, widx: usize) -> WatchCursor {
+        // SAFETY: `widx < wtab.len()` for every internal literal (the
+        // same invariant the previous checked `wtab[widx]` relied on),
+        // and the caller keeps the list's allocation stable.
+        unsafe {
+            let slot = self.wtab.as_mut_ptr().add(widx);
+            WatchCursor::new((*slot).as_mut_ptr(), (*slot).len())
+        }
+    }
+
     // If chronological backtracking is used the actual assignment level
     // might be lower than the current decision level. In this case the
     // assignment level is defined as the maximum level of the literals in
@@ -43,9 +157,11 @@ impl Internal {
             return self.level;
         }
 
+        // SAFETY: non-null reason clause of a propagated literal.
+        let reason = unsafe { ClauseRef::from_raw(reason) };
         let mut res = 0;
 
-        for &other in unsafe { (*reason).lits().iter() } {
+        for other in reason.lits_iter() {
             if other == lit {
                 continue;
             }
@@ -69,7 +185,9 @@ impl Internal {
             return;
         }
         assert!(self.lrat_chain.is_empty());
-        for &reason_lit in unsafe { (*reason).lits().iter() } {
+        // SAFETY: non-null reason clause of a propagated literal.
+        let reason = unsafe { ClauseRef::from_raw(reason) };
+        for reason_lit in reason.lits_iter() {
             if lit == reason_lit {
                 continue;
             }
@@ -78,8 +196,7 @@ impl Internal {
             let id = self.unit_id(signed_reason_lit);
             self.lrat_chain.push(id);
         }
-        let id = unsafe { (*reason).id };
-        self.lrat_chain.push(id);
+        self.lrat_chain.push(reason.id());
     }
 
     // same code as above but reason is assumed to be conflict and lit is not
@@ -94,13 +211,14 @@ impl Internal {
         assert!(!self.conflict.is_null());
         let conflict = self.conflict;
         crate::LOG!(conflict, "lrat for global empty clause with conflict");
-        for &lit in unsafe { (*conflict).lits().iter() } {
+        // SAFETY: 'conflict' is a non-null live conflict clause.
+        let conflict = unsafe { ClauseRef::from_raw(conflict) };
+        for lit in conflict.lits_iter() {
             debug_assert!(self.val(lit) < 0);
             let id = self.unit_id(-lit);
             self.lrat_chain.push(id);
         }
-        let id = unsafe { (*conflict).id };
-        self.lrat_chain.push(id);
+        self.lrat_chain.push(conflict.id());
     }
 
     /*------------------------------------------------------------------------*/
@@ -292,9 +410,10 @@ impl Internal {
             crate::LOG!("propagating {}", -lit);
             let widx = self.vlit(lit);
 
-            // Compact the watch list of `lit` in place through `base`.
-            // Invariants keeping `base` valid for the whole compaction,
-            // including across the `&mut self` calls below:
+            // Compact the watch list of `lit` in place through a
+            // `WatchCursor`.  Invariants keeping its slot pointer valid
+            // for the whole compaction, including across the `&mut self`
+            // calls below:
             //  - `wtab` itself never resizes during propagation (no new
             //    variables or watch tables are created here), and
             //    `widx < wtab.len()` for every internal literal (same
@@ -308,28 +427,11 @@ impl Internal {
             //  - `search_assign` (binary/unit assignments) and
             //    `build_chain_for_units` touch values/`trail`/LRAT state
             //    only, never `wtab`.
-            // `eow` is the list length at entry; slots are only read and
-            // written within `[0, eow)`.
-            // Raw slot pointer only: no `&mut` into `wtab` is held across
-            // the `&mut self` calls in the loop below.
-            let slot = unsafe { self.wtab.as_mut_ptr().add(widx) };
-            let base = unsafe { (*slot).as_mut_ptr() };
-            let eow = unsafe { (*slot).len() };
-            let mut j: usize = 0;
-            let mut i: usize = j;
+            let eow = self.wtab[widx].len();
             ticks += 1 + self.cache_lines(eow * std::mem::size_of::<Watch>());
+            let mut ws = self.watch_cursor(widx);
 
-            while i != eow {
-                // `j <= i < eow`, so both accesses are in bounds. Copy
-                // `w` out first: `&mut self` calls below may compact
-                // other lists but never rewrite this slot while in use.
-                // Skip the self-copy when `j == i` (no watch dropped yet).
-                let w = unsafe { *base.add(i) };
-                if j != i {
-                    unsafe { *base.add(j) = w; }
-                }
-                i += 1;
-                j += 1;
+            while let Some(w) = ws.next() {
                 let b = self.val(w.blit);
                 crate::LOG!(w.clause, "checking");
 
@@ -351,7 +453,9 @@ impl Internal {
                         ticks += 1;
                     }
                 } else {
-                    debug_assert!(unsafe { (*w.clause).size } > 2);
+                    // SAFETY: a non-binary watch points to a live clause.
+                    let clause = unsafe { ClauseRef::from_raw(w.clause) };
+                    debug_assert!(clause.size() > 2);
 
                     if !self.conflict.is_null() {
                         break; // Stop if there was a binary conflict already.
@@ -365,15 +469,13 @@ impl Internal {
 
                     ticks += 1;
 
-                    let clause = w.clause;
-
-                    if unsafe { (*clause).garbage() } {
-                        j -= 1;
+                    if clause.garbage() {
+                        ws.drop_current();
                         continue;
                     }
 
-                    let lits: *mut i32 = unsafe { (*clause).lits_mut().as_mut_ptr() };
-                    debug_assert!(unsafe { *lits == lit || *lits.add(1) == lit });
+                    let lits: *mut i32 = clause.lits_ptr();
+                    debug_assert!(clause.lit(0) == lit || clause.lit(1) == lit);
 
                     // Simplify code by forcing 'lit' to be the second literal
                     // in the clause.  This goes back to MiniSAT.  We use a
@@ -385,12 +487,12 @@ impl Internal {
                     //
                     // which achieves the same effect, but needs a branch.
                     //
-                    let other = unsafe { *lits } ^ unsafe { *lits.add(1) } ^ lit;
+                    let other = clause.lit(0) ^ clause.lit(1) ^ lit;
                     let u = self.val(other); // value of the other watch
 
                     if u > 0 {
-                        // `j >= 1`: `j` was incremented for `w` above.
-                        unsafe { (*base.add(j - 1)).blit = other; } // satisfied, just replace blit
+                        // The watch was kept: replace its blocking literal.
+                        ws.set_blit(other); // satisfied, just replace blit
                     } else {
                         // This follows Ian Gent's (JAIR'13) idea of saving the
                         // position of the last watch replacement.  In essence
@@ -402,19 +504,19 @@ impl Internal {
                         // another one starting at the first non-watched
                         // literal until the saved position.
 
-                        let size = unsafe { (*clause).size } as usize;
-                        let middle = unsafe { (*clause).pos } as usize;
+                        let size = clause.size() as usize;
+                        let middle = clause.pos() as usize;
                         let mut k = middle;
 
                         // Find replacement watch 'r' at position 'k' with
                         // value 'v'.
                         debug_assert!(2 <= k);
-                        crate::LOG!(clause, "search starting at {}", unsafe { (*clause).pos });
+                        crate::LOG!(w.clause, "search starting at {}", clause.pos());
                         let mut r: i32 = 0;
                         let mut v: i8 = -1;
 
                         while k < size {
-                            r = unsafe { *lits.add(k) };
+                            r = clause.lit(k);
                             v = self.val(r);
                             if v < 0 {
                                 k += 1;
@@ -427,9 +529,9 @@ impl Internal {
                             // need second search starting at the head?
 
                             k = 2;
-                            debug_assert!((unsafe { (*clause).pos } as usize) <= size);
+                            debug_assert!((clause.pos() as usize) <= size);
                             while k < middle {
-                                r = unsafe { *lits.add(k) };
+                                r = clause.lit(k);
                                 v = self.val(r);
                                 if v < 0 {
                                     k += 1;
@@ -439,25 +541,26 @@ impl Internal {
                             }
                         }
 
-                        unsafe { (*clause).pos = k as i32 }; // always save position
+                        clause.set_pos(k as i32); // always save position
 
                         debug_assert!(2 <= k);
                         debug_assert!(k <= size);
 
                         if v > 0 {
                             // Replacement satisfied, so just replace 'blit'.
-                            // `j >= 1` as above; replacement `r` has
-                            // `val(r) > 0` while `val(lit) < 0`, so
-                            // `r != lit` (used by the `base` invariant).
+                            // Replacement `r` has `val(r) > 0` while
+                            // `val(lit) < 0`, so `r != lit` (used by the
+                            // cursor invariant).
 
-                            unsafe { (*base.add(j - 1)).blit = r; }
+                            ws.set_blit(r);
                         } else if v == 0 {
                             // Found new unassigned replacement literal to be
                             // watched. Here `val(r) == 0` while `val(lit) < 0`,
                             // hence `r != lit`: `watch_literal` pushes to a
-                            // different list than the one compacted via `base`.
+                            // different list than the one compacted by the
+                            // cursor.
 
-                            crate::LOG!(clause, "unwatch {} in", lit);
+                            crate::LOG!(w.clause, "unwatch {} in", lit);
 
                             unsafe {
                                 *lits.add(0) = other;
@@ -465,9 +568,9 @@ impl Internal {
                                 *lits.add(k) = lit;
                             }
 
-                            self.watch_literal(r, lit, clause);
+                            self.watch_literal(r, lit, w.clause);
 
-                            j -= 1; // Drop this watch from the watch list of 'lit'.
+                            ws.drop_current(); // Drop this watch from the list of 'lit'.
 
                             ticks += 1;
                         } else if u == 0 {
@@ -477,8 +580,8 @@ impl Internal {
                             // other literals assigned to false (still
                             // 'v < 0'), thus we found a unit.
                             //
-                            self.build_chain_for_units(other, clause, false);
-                            self.search_assign(other, clause);
+                            self.build_chain_for_units(other, w.clause, false);
+                            self.search_assign(other, w.clause);
                             // lrat_chain.clear (); done in search_assign
                             ticks += 1;
 
@@ -507,7 +610,7 @@ impl Internal {
                                     let mut pos: usize = 2;
 
                                     while pos < size {
-                                        s = unsafe { *lits.add(pos) };
+                                        s = clause.lit(pos);
                                         if self.var(s).level == other_level {
                                             break;
                                         }
@@ -520,16 +623,17 @@ impl Internal {
                                     // `level(s) == other_level > lit_level`
                                     // excludes `s == ±lit` (same variable
                                     // would share `lit_level`), so this push
-                                    // targets a different list than `base`'s.
-                                    crate::LOG!(clause, "unwatch {} in", lit);
+                                    // targets a different list than the
+                                    // cursor's.
+                                    crate::LOG!(w.clause, "unwatch {} in", lit);
                                     unsafe {
                                         *lits.add(pos) = lit;
                                         *lits.add(0) = other;
                                         *lits.add(1) = s;
                                     }
-                                    self.watch_literal(s, lit, clause);
+                                    self.watch_literal(s, lit, w.clause);
 
-                                    j -= 1; // Drop this watch from the watch list of 'lit'.
+                                    ws.drop_current(); // Drop this watch from the list of 'lit'.
                                 }
                             }
                         } else {
@@ -540,23 +644,19 @@ impl Internal {
                             // all other literals as well (still 'v < 0'),
                             // thus we found a conflict.
 
-                            self.conflict = clause;
+                            self.conflict = w.clause;
                             break;
                         }
                     }
                 }
             }
 
-            // Truncate only inside this guard (watch-truncation bug fix):
-            // on an early `break`, `j == i < eow` means the tail is
-            // already in place at its final length and must be kept.
-            if j != i {
-                while i != eow {
-                    unsafe { *base.add(j) = *base.add(i); }
-                    j += 1;
-                    i += 1;
-                }
-                unsafe { self.wtab.get_unchecked_mut(widx) }.truncate(j);
+            // Truncate only when watches were dropped (watch-truncation
+            // bug fix): on an early `break`, `j == i < eow` means the tail
+            // is already in place at its final length and must be kept.
+            let final_len = ws.finish();
+            if final_len != eow {
+                self.wtab[widx].truncate(final_len);
             }
         }
 
@@ -628,34 +728,26 @@ impl Internal {
             // grows -- the only push below is `watch_literal(r, ..)` with
             // `val(r) > 0` (asserted) vs `val(lit) < 0`, hence `r != lit`,
             // so it targets another list. This loop makes no assignments.
-            let slot = unsafe { self.wtab.as_mut_ptr().add(widx) };
-            let base = unsafe { (*slot).as_mut_ptr() };
-            let eow = unsafe { (*slot).len() };
-            let mut j: usize = 0;
-            let mut i: usize = j;
+            let eow = self.wtab[widx].len();
+            // Same invariants as in `propagate` (see there).
+            let mut ws = self.watch_cursor(widx);
 
-            while i != eow {
-                // `j <= i < eow`; skip the self-copy when `j == i`.
-                let w = unsafe { *base.add(i) };
-                if j != i {
-                    unsafe { *base.add(j) = w; }
-                }
-                i += 1;
-                j += 1;
+            while let Some(w) = ws.next() {
                 crate::LOG!(w.clause, "propergate");
                 if w.binary() {
                     debug_assert!(self.val(w.blit) > 0);
                     continue;
                 }
-                let clause = w.clause;
-                if unsafe { (*clause).garbage() } {
-                    j -= 1;
+                // SAFETY: a non-binary watch points to a live clause.
+                let clause = unsafe { ClauseRef::from_raw(w.clause) };
+                if clause.garbage() {
+                    ws.drop_current();
                     continue;
                 }
 
-                let lits: *mut i32 = unsafe { (*clause).lits_mut().as_mut_ptr() };
+                let lits: *mut i32 = clause.lits_ptr();
 
-                let other = unsafe { *lits } ^ unsafe { *lits.add(1) } ^ lit;
+                let other = clause.lit(0) ^ clause.lit(1) ^ lit;
                 let u = self.val(other);
 
                 // TODO: check if u == 0 can happen.
@@ -664,15 +756,15 @@ impl Internal {
                 }
                 debug_assert!(u < 0);
 
-                let size = unsafe { (*clause).size } as usize;
-                let middle = unsafe { (*clause).pos } as usize;
+                let size = clause.size() as usize;
+                let middle = clause.pos() as usize;
                 let mut k = middle;
 
                 let mut r: i32 = 0;
                 let mut v: i8 = -1;
 
                 while k < size {
-                    r = unsafe { *lits.add(k) };
+                    r = clause.lit(k);
                     v = self.val(r);
                     if v < 0 {
                         k += 1;
@@ -683,9 +775,9 @@ impl Internal {
 
                 if v < 0 {
                     k = 2;
-                    debug_assert!((unsafe { (*clause).pos } as usize) <= size);
+                    debug_assert!((clause.pos() as usize) <= size);
                     while k < middle {
-                        r = unsafe { *lits.add(k) };
+                        r = clause.lit(k);
                         v = self.val(r);
                         if v < 0 {
                             k += 1;
@@ -697,11 +789,11 @@ impl Internal {
 
                 debug_assert!(2 <= k);
                 debug_assert!(k <= size);
-                unsafe { (*clause).pos = k as i32; }
+                clause.set_pos(k as i32);
 
                 debug_assert!(v > 0);
 
-                crate::LOG!(clause, "unwatch {} in", lit);
+                crate::LOG!(w.clause, "unwatch {} in", lit);
 
                 unsafe {
                     *lits.add(0) = other;
@@ -709,19 +801,15 @@ impl Internal {
                     *lits.add(k) = lit;
                 }
 
-                self.watch_literal(r, lit, clause);
+                self.watch_literal(r, lit, w.clause);
 
-                j -= 1;
+                ws.drop_current();
             }
 
-            // Truncate only inside this guard, as in `propagate`.
-            if j != i {
-                while i != eow {
-                    unsafe { *base.add(j) = *base.add(i); }
-                    j += 1;
-                    i += 1;
-                }
-                unsafe { self.wtab.get_unchecked_mut(widx) }.truncate(j);
+            // Truncate only when watches were dropped, as in `propagate`.
+            let final_len = ws.finish();
+            if final_len != eow {
+                self.wtab[widx].truncate(final_len);
             }
         }
     }

@@ -340,6 +340,222 @@ impl Clause {
     }
 }
 
+/// Non-owning, non-null handle to a `Clause` (the Rust analogue of a
+/// C++ `Clause *`).
+///
+/// The solver passes clause pointers around everywhere (clause vectors,
+/// arenas, watch lists, reasons), so this newtype is the safe facade for
+/// accessing one once its validity is established:
+///
+/// * `from_raw` is `unsafe`: the caller vouches that the pointer is
+///   non-null, aligned and points to a live `Clause`, and that the access
+///   rights of the operations performed through the handle are held.
+/// * Every accessor is safe and `#[inline(always)]`; the dereference is
+///   hidden here instead of at each call site.  Accessors are
+///   index-based (`lit`, `lits_iter`) or return scalars: no reference
+///   with an invented `'static` lifetime is exposed.
+///
+/// It deliberately carries no lifetime: clause lifetimes are managed
+/// manually (arena plus garbage collection), exactly as in the C++ code.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct ClauseRef(std::ptr::NonNull<Clause>);
+
+impl ClauseRef {
+    /// # Safety
+    /// `ptr` must be non-null, aligned and point to a live `Clause`.
+    #[inline(always)]
+    pub unsafe fn from_raw(ptr: *mut Clause) -> Self {
+        debug_assert!(!ptr.is_null());
+        ClauseRef(std::ptr::NonNull::new_unchecked(ptr))
+    }
+
+    /// # Safety
+    /// Same requirements as `from_raw`.
+    #[inline(always)]
+    pub unsafe fn from_const(ptr: *const Clause) -> Self {
+        debug_assert!(!ptr.is_null());
+        ClauseRef(std::ptr::NonNull::new_unchecked(ptr as *mut Clause))
+    }
+
+    #[inline(always)]
+    pub fn as_ptr(self) -> *mut Clause {
+        self.0.as_ptr()
+    }
+
+    #[inline(always)]
+    pub fn as_const_ptr(self) -> *const Clause {
+        self.0.as_ptr() as *const Clause
+    }
+
+    /// The clause header for immediate field access.
+    ///
+    /// # Invariant
+    /// The returned reference must not be held across a solver call: the
+    /// clause can be moved or freed by garbage collection while a
+    /// `ClauseRef` handle still exists.  This is private; only the short
+    /// accessors below use it.
+    #[inline(always)]
+    fn header<'a>(self) -> &'a Clause {
+        // SAFETY: `ClauseRef` points to a live clause (type invariant);
+        // the borrow is confined to the accessor that calls this.
+        unsafe { &*self.0.as_ptr() }
+    }
+
+    #[inline(always)]
+    pub fn size(self) -> i32 {
+        self.header().size
+    }
+
+    #[inline(always)]
+    pub fn binary(self) -> bool {
+        self.size() == 2
+    }
+
+    #[inline(always)]
+    pub fn id(self) -> i64 {
+        self.header().id
+    }
+
+    #[inline(always)]
+    pub fn glue(self) -> i32 {
+        self.header().glue
+    }
+
+    #[inline(always)]
+    pub fn pos(self) -> i32 {
+        self.header().pos
+    }
+
+    /// Save the watch-replacement position (the only header field the
+    /// propagation loop writes; like the C++ raw pointer write it does
+    /// not create a `&mut Clause` that could invalidate a live literal
+    /// pointer).
+    #[inline(always)]
+    pub fn set_pos(self, pos: i32) {
+        // SAFETY: `ClauseRef` points to a live clause (type invariant).
+        unsafe { (*self.0.as_ptr()).pos = pos }
+    }
+
+    #[inline(always)]
+    pub fn garbage(self) -> bool {
+        self.header().garbage()
+    }
+
+    #[inline(always)]
+    pub fn redundant(self) -> bool {
+        self.header().redundant()
+    }
+
+    #[inline(always)]
+    pub fn hyper(self) -> bool {
+        self.header().hyper()
+    }
+
+    #[inline(always)]
+    pub fn reason(self) -> bool {
+        self.header().reason()
+    }
+
+    #[inline(always)]
+    pub fn moved(self) -> bool {
+        self.header().moved()
+    }
+
+    #[inline(always)]
+    pub fn flushed(self) -> bool {
+        self.header().flushed()
+    }
+
+    #[inline(always)]
+    pub fn collect(self) -> bool {
+        self.header().collect()
+    }
+
+    #[inline(always)]
+    pub fn bytes_instance(self) -> usize {
+        self.header().bytes_instance()
+    }
+
+    /// The arena copy of a moved clause ('copy' in the C++ union; only
+    /// valid while `moved()`).
+    #[inline(always)]
+    pub fn copy(self) -> ClauseRef {
+        // SAFETY: `copy()` is only valid while `moved()` (caller
+        // invariant); the arena copy is a live clause as well.
+        unsafe { ClauseRef::from_raw(self.header().copy()) }
+    }
+
+    /// Raw pointer to the first live literal (the FAM base).  Using the
+    /// pointer is unsafe: the caller must stay within `size()` and keep
+    /// the clause alive, and must not hold it across a mutation of the
+    /// clause's header.
+    #[inline(always)]
+    pub fn lits_ptr(self) -> *mut i32 {
+        // SAFETY: the header is followed by at least `size` literal
+        // slots in the same allocation.
+        unsafe { (self.0.as_ptr() as *mut u8).add(Clause::HEADER_SIZE) as *mut i32 }
+    }
+
+    /// The `i`-th live literal.
+    ///
+    /// The bounds check is a `debug_assert` (as in `var`/`var_mut`): the
+    /// callers are solver-internal loops that already establish
+    /// `i < size()`; release builds get the plain FAM load the raw
+    /// pointer access had.
+    #[inline(always)]
+    pub fn lit(self, i: usize) -> i32 {
+        debug_assert!(i < self.size().max(0) as usize, "clause literal out of bounds");
+        // SAFETY: `i < size` (debug-asserted invariant) and exactly `size`
+        // literals are live.
+        unsafe { *self.header().lits().as_ptr().add(i) }
+    }
+
+    /// Iterator over the live literals.  It snapshots the literal range
+    /// (like the C++ `begin()`/`end()` pair) instead of borrowing, so it
+    /// stays valid while the solver is mutated, provided the clause is
+    /// not freed in between (a `ClauseRef` invariant).
+    #[inline(always)]
+    pub fn lits_iter(self) -> ClauseLits {
+        let range = self.header().lits().as_ptr_range();
+        ClauseLits { next: range.start, end: range.end }
+    }
+}
+
+/// Iterator over the live literals of a clause, see
+/// [`ClauseRef::lits_iter`].
+#[derive(Clone, Copy)]
+pub struct ClauseLits {
+    next: *const i32,
+    end: *const i32,
+}
+
+impl Iterator for ClauseLits {
+    type Item = i32;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<i32> {
+        if self.next == self.end {
+            return None;
+        }
+        unsafe {
+            // SAFETY: `next < end` and `[next, end)` are live literals of
+            // the clause the iterator was created from.
+            let lit = *self.next;
+            self.next = self.next.add(1);
+            Some(lit)
+        }
+    }
+
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = (self.end as usize - self.next as usize) / std::mem::size_of::<i32>();
+        (remaining, Some(remaining))
+    }
+}
+
+impl ExactSizeIterator for ClauseLits {}
+
 // Helpers mirroring C++ functors.
 pub fn clause_smaller_size(a: &Clause, b: &Clause) -> bool {
     a.size < b.size
@@ -363,20 +579,20 @@ pub const MAX_USED: u32 = 31;
 impl Internal {
     /// Signed marking of all literals of a clause ('mark (Clause *)' in C++).
     pub fn mark_clause_literals(&mut self, c: *mut Clause) {
-        // Index loop over the inline literals: 'mark_lit' does not
-        // mutate (or reallocate) this clause.
-        let size = unsafe { (*c).size } as usize;
-        for i in 0..size {
-            let lit = unsafe { (*c).lits()[i] };
+        // SAFETY: 'c' is a live clause owned by the solver.  Iteration
+        // does not create a reference across 'mark_lit' (which does not
+        // mutate or reallocate this clause).
+        let c = unsafe { ClauseRef::from_raw(c) };
+        for lit in c.lits_iter() {
             self.mark_lit(lit);
         }
     }
 
     /// ('unmark (Clause *)' in C++)
     pub fn unmark_clause_literals(&mut self, c: *mut Clause) {
-        let size = unsafe { (*c).size } as usize;
-        for i in 0..size {
-            let lit = unsafe { (*c).lits()[i] };
+        // SAFETY: as in 'mark_clause_literals'.
+        let c = unsafe { ClauseRef::from_raw(c) };
+        for lit in c.lits_iter() {
             self.unmark_lit(lit);
         }
     }
@@ -386,9 +602,9 @@ impl Internal {
     /// is via the signed 'unmark_clause_literals' above, whose write of
     /// 0 to the 'marks' byte also clears the 'mark2' bits.)
     pub fn mark2_clause_literals(&mut self, c: *mut Clause) {
-        let size = unsafe { (*c).size } as usize;
-        for i in 0..size {
-            let lit = unsafe { (*c).lits()[i] };
+        // SAFETY: as in 'mark_clause_literals'.
+        let c = unsafe { ClauseRef::from_raw(c) };
+        for lit in c.lits_iter() {
             self.mark2_lit(lit);
         }
     }
@@ -397,19 +613,19 @@ impl Internal {
     /// thus can predict if a redundant extended clause is likely to be kept
     /// in the next 'reduce' phase ('likely_to_be_kept_clause' in C++).
     pub fn likely_to_be_kept_clause(&self, c: *const Clause) -> bool {
-        unsafe {
-            if !(*c).redundant() {
-                return true;
-            }
-            if (*c).glue <= self.tier2[0] {
-                return true;
-            }
-            if (*c).glue > self.lim.keptglue {
-                return false;
-            }
-            if (*c).size > self.lim.keptsize {
-                return false;
-            }
+        // SAFETY: 'c' is a live clause (upstream takes 'Clause *').
+        let c = unsafe { ClauseRef::from_const(c) };
+        if !c.redundant() {
+            return true;
+        }
+        if c.glue() <= self.tier2[0] {
+            return true;
+        }
+        if c.glue() > self.lim.keptglue {
+            return false;
+        }
+        if c.size() > self.lim.keptsize {
+            return false;
         }
         true
     }
@@ -431,18 +647,14 @@ impl Internal {
 
     /// ('mark_added (Clause *)' in C++)
     pub fn mark_added_clause(&mut self, c: *mut Clause) {
-        let (size, redundant) = unsafe { ((*c).size, (*c).redundant()) };
-        // Snapshot ptr+len instead of cloning the literals 'Vec':
+        // SAFETY: 'c' is a live clause owned by the solver;
         // 'mark_added_literal' only marks variables, it does not mutate
         // (or reallocate) this clause's literals.
-        let (lits_ptr, lits_len) = unsafe {
-            let lits = (*c).lits();
-            (lits.as_ptr(), lits.len())
-        };
-        crate::LOG!(c, "marking added");
-        assert!(self.likely_to_be_kept_clause(c));
-        for i in 0..lits_len {
-            let lit = unsafe { *lits_ptr.add(i) };
+        let c = unsafe { ClauseRef::from_raw(c) };
+        let (size, redundant) = (c.size(), c.redundant());
+        crate::LOG!(c.as_ptr(), "marking added");
+        assert!(self.likely_to_be_kept_clause(c.as_const_ptr()));
+        for lit in c.lits_iter() {
             self.mark_added_literal(lit, size, redundant);
         }
     }
@@ -522,18 +734,21 @@ impl Internal {
     /// Makes a redundant clause irredundant and update the statistics
     /// ('make_irredundant' in legacy/src/clause.cpp).
     pub fn make_irredundant(&mut self, subsuming: *mut Clause) {
-        assert!(unsafe { (*subsuming).redundant() });
-        assert!(!unsafe { (*subsuming).garbage() });
+        // SAFETY: 'subsuming' is a live clause owned by the solver and
+        // exclusively accessed here for the header update.
+        let subsuming = unsafe { &mut *subsuming };
+        assert!(subsuming.redundant());
+        assert!(!subsuming.garbage());
         crate::LOG!("turning redundant subsuming clause into irredundant clause");
-        unsafe { (*subsuming).set_redundant(false) };
+        subsuming.set_redundant(false);
         if self.proof != 0 {
             let proof = self.proof as *mut crate::proof::Proof;
-            let id = unsafe { (*subsuming).id };
+            let id = subsuming.id;
             unsafe { (*proof).strengthen(id) };
         }
         self.stats.clauses_now_irr += 1;
         self.stats.clauses_irredundant += 1;
-        self.stats.irredundant_literals += unsafe { (*subsuming).size } as i64;
+        self.stats.irredundant_literals += subsuming.size as i64;
         assert!(self.stats.clauses_now_red > 0);
         self.stats.clauses_now_red -= 1;
         assert!(self.stats.clauses_redundant > 0);
@@ -832,14 +1047,16 @@ impl Internal {
         // Same 'Clause::bytes(size)' measure 'mark_garbage' added to
         // 'garbage_bytes' (clause size does not change while garbage),
         // so the assertion/subtraction below stays consistent.
-        let bytes = unsafe { (*c).bytes_instance() } as i64;
+        // SAFETY: 'c' is a live clause until 'deallocate_clause' below.
+        let clause = unsafe { ClauseRef::from_raw(c) };
+        let bytes = clause.bytes_instance() as i64;
         self.stats.collected += bytes;
-        if unsafe { (*c).garbage() } {
+        if clause.garbage() {
             assert!(self.stats.garbage_bytes >= bytes);
             self.stats.garbage_bytes -= bytes;
             assert!(self.stats.garbage_clauses > 0);
             self.stats.garbage_clauses -= 1;
-            let size = unsafe { (*c).size } as i64;
+            let size = clause.size() as i64;
             assert!(self.stats.garbage_literals >= size);
             self.stats.garbage_literals -= size;
 
@@ -852,7 +1069,7 @@ impl Internal {
             // that the deletion of these binary clauses occurs later in the
             // proof file.
             //
-            if self.proof != 0 && unsafe { (*c).size == 2 && !(*c).flushed() } {
+            if self.proof != 0 && clause.binary() && !clause.flushed() {
                 let proof = self.proof as *mut crate::proof::Proof;
                 unsafe { (*proof).delete_clause_ptr(c) };
             }
