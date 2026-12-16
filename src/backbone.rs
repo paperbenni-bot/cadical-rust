@@ -24,6 +24,7 @@
 
 use crate::clause::{Clause, ClauseRef};
 use crate::internal::{Internal, Mode};
+use crate::var::Reason;
 use crate::watch::Watch;
 
 impl Internal {
@@ -84,7 +85,7 @@ impl Internal {
                     } else {
                         *ticks += 1;
                         self.build_chain_for_units(w.blit, w.clause, false);
-                        self.backbone_assign(w.blit, w.clause);
+                        self.backbone_assign(w.blit, Reason::from_ptr(w.clause));
                         self.lrat_chain.clear();
                     }
                 }
@@ -173,7 +174,7 @@ impl Internal {
                             *ticks += 1;
                             assert!(v < 0);
                             self.build_chain_for_units(other, clause, false);
-                            self.backbone_assign_any(other, clause);
+                            self.backbone_assign_any(other, Reason::from_ptr(clause));
                             self.lrat_chain.clear();
                         } else {
                             if clause == self.ignore {
@@ -237,7 +238,7 @@ impl Internal {
                 } else {
                     assert!(self.lrat_chain.is_empty());
                     self.backbone_lrat_for_units(w.blit, w.clause);
-                    self.backbone_assign(w.blit, w.clause);
+                    self.backbone_assign(w.blit, Reason::from_ptr(w.clause));
                     self.lrat_chain.clear();
                 }
             }
@@ -312,13 +313,13 @@ impl Internal {
             if !self.flags(lit).seen {
                 continue;
             }
-            let reason = self.var(lit).reason as *mut Clause;
-            assert!(!reason.is_null());
-            assert!(reason != self.decision_reason);
+            let reason = self.var(lit).reason;
+            assert!(!reason.is_unit());
+            assert!(!reason.is_decision());
             *ticks += 1;
             // SAFETY: 'reason' is a live reason clause of an assigned
             // literal; only its header and first two literals are read.
-            let reason_ref = unsafe { ClauseRef::from_raw(reason) };
+            let reason_ref = unsafe { ClauseRef::from_raw(reason.as_ptr()) };
             let other = reason_ref.lit(0) ^ reason_ref.lit(1) ^ lit;
             if self.lrat {
                 self.lrat_chain.push(reason_ref.id());
@@ -358,7 +359,7 @@ impl Internal {
         }
         assert!((self.num_assigned as i64) < self.max_var as i64);
         self.num_assigned += 1;
-        self.var_mut(idx).reason = 0;
+        self.var_mut(idx).reason = Reason::UNIT;
         self.learn_unit_clause(lit);
         self.lrat_chain.clear();
         let tmp = crate::util::sign(lit) as i8;
@@ -368,12 +369,12 @@ impl Internal {
         self.trail.push(lit);
     }
 
-    pub fn backbone_assign_any(&mut self, lit: i32, reason: *mut Clause) {
+    pub fn backbone_assign_any(&mut self, lit: i32, reason: Reason) {
         self.require_mode(Mode::Backbone);
         let idx = self.vidx(lit);
         assert!(self.val(idx) == 0);
-        assert!(!self.flags(idx).eliminated() || reason.is_null());
-        assert!(reason == self.decision_reason || reason.is_null() || unsafe { ClauseRef::from_raw(reason) }.size() >= 2);
+        assert!(!self.flags(idx).eliminated() || reason.is_unit());
+        assert!(reason.is_decision() || reason.is_unit() || unsafe { ClauseRef::from_raw(reason.as_ptr()) }.size() >= 2);
         let level = self.level;
         let trail_size = self.trail.len() as i32;
         {
@@ -383,7 +384,7 @@ impl Internal {
         }
         assert!((self.num_assigned as i64) < self.max_var as i64);
         self.num_assigned += 1;
-        self.var_mut(idx).reason = if self.level != 0 { reason as usize } else { 0 };
+        self.var_mut(idx).reason = if self.level != 0 { reason } else { Reason::UNIT };
         if self.level == 0 {
             self.learn_unit_clause(lit);
         }
@@ -392,15 +393,15 @@ impl Internal {
         assert!(self.val(lit) > 0);
         assert!(self.val(-lit) < 0);
         self.trail.push(lit);
-        crate::LOG!(reason, "backbone assign {}", lit);
+        crate::LOG!(reason.as_ptr(), "backbone assign {}", lit);
     }
 
-    pub fn backbone_assign(&mut self, lit: i32, reason: *mut Clause) {
+    pub fn backbone_assign(&mut self, lit: i32, reason: Reason) {
         self.require_mode(Mode::Backbone);
         let idx = self.vidx(lit);
         assert!(self.val(idx) == 0);
-        assert!(!self.flags(idx).eliminated() || reason.is_null());
-        assert!(reason == self.decision_reason || reason.is_null() || unsafe { ClauseRef::from_raw(reason) }.size() == 2);
+        assert!(!self.flags(idx).eliminated() || reason.is_unit());
+        assert!(reason.is_decision() || reason.is_unit() || unsafe { ClauseRef::from_raw(reason.as_ptr()) }.size() == 2);
         let level = self.level;
         let trail_size = self.trail.len() as i32;
         {
@@ -410,7 +411,7 @@ impl Internal {
         }
         assert!((self.num_assigned as i64) < self.max_var as i64);
         self.num_assigned += 1;
-        self.var_mut(idx).reason = if self.level != 0 { reason as usize } else { 0 };
+        self.var_mut(idx).reason = if self.level != 0 { reason } else { Reason::UNIT };
         if self.level == 0 {
             self.learn_unit_clause(lit);
         }
@@ -419,7 +420,7 @@ impl Internal {
         assert!(self.val(lit) > 0);
         assert!(self.val(-lit) < 0);
         self.trail.push(lit);
-        crate::LOG!(reason, "backbone assign {}", lit);
+        crate::LOG!(reason.as_ptr(), "backbone assign {}", lit);
     }
 
     pub fn backbone_decision(&mut self, lit: i32) {
@@ -427,8 +428,7 @@ impl Internal {
         assert!(self.propagated2 == self.trail.len());
         self.new_trail_level(lit);
         self.notify_decision();
-        let decision_reason = self.decision_reason;
-        self.backbone_assign(lit, decision_reason);
+        self.backbone_assign(lit, Reason::DECISION);
     }
 
     pub fn compute_backbone_round(&mut self, candidates: &mut Vec<i32>, units: &mut Vec<i32>, ticks_limit: i64, ticks: &mut i64, mut inconsistent: u32) -> u32 {
@@ -801,7 +801,7 @@ mod tests {
     #[test]
     fn test_schedule_backbone_cands_skips_assigned() {
         let mut internal = new_internal(2);
-        internal.backbone_assign(1, std::ptr::null_mut());
+        internal.backbone_assign(1, Reason::UNIT);
         assert!(internal.flags(1).fixed());
         internal.flags_mut(1).status = Flags::ACTIVE;
         let mut candidates: Vec<i32> = Vec::new();
@@ -824,12 +824,12 @@ mod tests {
     fn test_backbone_assign_at_level_zero() {
         let mut internal = new_internal(3);
         let c = add_clause(&mut internal, vec![2, 3]);
-        internal.backbone_assign(2, c);
+        internal.backbone_assign(2, Reason::from_ptr(c));
         assert_eq!(internal.trail, vec![2]);
         assert!(internal.val(2) > 0);
         assert!(internal.flags(2).fixed());
         assert_eq!(internal.var(2).level, 0);
-        assert_eq!(internal.var(2).reason, 0);
+        assert_eq!(internal.var(2).reason, Reason::UNIT);
         internal.backbone_unit_assign(-1);
         assert_eq!(internal.trail, vec![2, -1]);
         assert!(internal.val(-1) > 0);

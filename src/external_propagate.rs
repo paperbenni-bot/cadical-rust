@@ -3,6 +3,7 @@
 use crate::clause::Clause;
 use crate::internal::Internal;
 use crate::solver::ExternalPropagator;
+use crate::var::Reason;
 
 /// A callback notification which could not be delivered immediately
 /// because the propagator was taken out for an enclosing callback.
@@ -222,7 +223,7 @@ impl Internal {
             if self.val(lit) == 0 {
                 continue;
             }
-            if self.var(lit).reason as usize != self.external_reason as usize {
+            if !self.var(lit).reason.is_external() {
                 continue;
             }
             if changed == 0 {
@@ -331,7 +332,7 @@ impl Internal {
         }
         let idx = self.vidx(ilit);
         let v = &self.vtab[idx as usize];
-        if v.level == 0 || v.reason as usize != 0 {
+        if v.level == 0 || !v.reason.is_unit() {
             return false;
         }
         true
@@ -765,11 +766,11 @@ impl Internal {
             }
             assert!(self.val(other) < 0);
             assert!(vlevel <= self.level);
-            if self.var(other).reason as usize == self.external_reason as usize {
+            if self.var(other).reason.is_external() {
                 let r = self.learn_external_reason_clause(-other, 0, true);
-                self.var_mut(other).reason = r as usize;
+                self.var_mut(other).reason = Reason::from_ptr(r);
             }
-            if self.var(other).level != 0 && self.var(other).reason as usize != 0 {
+            if self.var(other).level != 0 && !self.var(other).reason.is_unit() {
                 self.flags_mut(other).seen = true;
                 *open += 1;
             }
@@ -795,9 +796,9 @@ impl Internal {
             if vlevel == 0 {
                 continue;
             }
-            if self.var(lit).reason as usize != 0 {
+            if !self.var(lit).reason.is_unit() {
                 open -= 1;
-                self.explain_reason(lit, self.var(lit).reason as *mut Clause, &mut open);
+                self.explain_reason(lit, self.var(lit).reason.as_ptr(), &mut open);
             }
             if open == 0 {
                 break;
@@ -812,9 +813,9 @@ impl Internal {
         } else {
             for lit in seen_lits.iter().rev() {
                 let lit = *lit;
-                if self.var(lit).reason as usize != 0 {
+                if !self.var(lit).reason.is_unit() {
                     let mut real_level = 0i32;
-                    let reason_ptr = self.var(lit).reason as *mut Clause;
+                    let reason_ptr = self.var(lit).reason.as_ptr();
                     if !reason_ptr.is_null() {
                         let lits = unsafe { std::slice::from_raw_parts((*reason_ptr).lits().as_ptr(), (*reason_ptr).size as usize) };
                         for &other in lits {
@@ -827,7 +828,7 @@ impl Internal {
                         self.build_chain_for_units(lit, reason_ptr, true);
                         self.learn_unit_clause(lit);
                         self.lrat_chain.clear();
-                        self.var_mut(lit).reason = 0;
+                        self.var_mut(lit).reason = Reason::UNIT;
                     }
                     if self.var(lit).level > real_level {
                         self.var_mut(lit).level = real_level;
@@ -839,7 +840,7 @@ impl Internal {
     }
 
     pub fn handle_external_clause(&mut self, res: *mut Clause, new_id: i64) {
-        if res.is_null() && (self.force_no_backtrack || (self.val(self.clause[0]) > 0 && self.opts.elevate > 0 && (self.opts.elevate > 1 || self.var(self.clause[0]).reason as usize != 0))) {
+        if res.is_null() && (self.force_no_backtrack || (self.val(self.clause[0]) > 0 && self.opts.elevate > 0 && (self.opts.elevate > 1 || !self.var(self.clause[0]).reason.is_unit()))) {
             if self.force_no_backtrack {
                 self.did_external_prop = true;
             }
@@ -850,7 +851,7 @@ impl Internal {
             assert!(self.val(self.clause[0]) != 0);
             let v = &mut self.vtab[idx as usize];
             v.level = 0;
-            v.reason = 0;
+            v.reason = Reason::UNIT;
             let uidx = self.vlit(self.clause[0]);
             if self.lrat || self.frat {
                 *self.unit_clauses(uidx) = new_id;
@@ -939,9 +940,9 @@ impl Internal {
             }
             return;
         }
-        if v.trail > m_trail && self.opts.elevate > 0 && (self.opts.elevate > 1 || v.reason as usize != 0) {
+        if v.trail > m_trail && self.opts.elevate > 0 && (self.opts.elevate > 1 || !v.reason.is_unit()) {
             v.level = l1;
-            v.reason = res as usize;
+            v.reason = Reason::from_clause(res);
             if self.out_of_order_level == -1 || l1 < self.out_of_order_level {
                 self.out_of_order_level = l1;
             }
@@ -1280,7 +1281,7 @@ impl Internal {
         let v = &mut self.vtab[idx as usize];
         v.level = 0;
         v.trail = self.trail.len() as i32;
-        v.reason = 0;
+        v.reason = Reason::UNIT;
         let tmp = if lit > 0 { 1i8 } else { -1i8 };
         self.set_val(idx, tmp);
         self.trail.push(lit);

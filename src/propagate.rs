@@ -2,6 +2,7 @@
 
 use crate::clause::{Clause, ClauseRef};
 use crate::internal::{Internal, Mode};
+use crate::var::Reason;
 use crate::watch::Watch;
 
 /// `__builtin_prefetch (ptr, 0, 1)` hint (upstream propagate.cpp:158):
@@ -152,13 +153,18 @@ impl Internal {
     // In case of external propagation, it is implicitly assumed that the
     // assignment level is the level of the literal (since the reason
     // clause, i.e., the set of other literals, is unknown).
-    pub fn assignment_level(&self, lit: i32, reason: *mut Clause) -> i32 {
-        if reason.is_null() || reason == self.external_reason {
+    pub fn assignment_level(&self, lit: i32, reason: Reason) -> i32 {
+        if reason.is_unit() || reason.is_external() {
             return self.level;
         }
+        let Some(reason) = reason.clause() else {
+            // Pseudo reason of a decision: upstream's empty pseudo clause
+            // yields level 0 (it is normally handled before this point).
+            return 0;
+        };
 
         // SAFETY: non-null reason clause of a propagated literal.
-        let reason = unsafe { ClauseRef::from_raw(reason) };
+        let reason = unsafe { ClauseRef::from_raw(reason.as_ptr()) };
         let mut res = 0;
 
         for other in reason.lits_iter() {
@@ -181,7 +187,7 @@ impl Internal {
         if !self.lrat {
             return;
         }
-        if self.assignment_level(lit, reason) != 0 && !forced {
+        if self.assignment_level(lit, Reason::from_ptr(reason)) != 0 && !forced {
             return;
         }
         assert!(self.lrat_chain.is_empty());
@@ -224,7 +230,7 @@ impl Internal {
     /*------------------------------------------------------------------------*/
 
     #[inline(always)]
-    pub fn search_assign(&mut self, lit: i32, reason: *mut Clause) {
+    pub fn search_assign(&mut self, lit: i32, reason: Reason) {
         if self.level != 0 {
             self.require_mode(Mode::Search);
         }
@@ -237,22 +243,20 @@ impl Internal {
         // In-function asserts mirror upstream C++ 'assert's, which
         // vanish under 'NDEBUG'; hence 'debug_assert!' in this hot path.
         debug_assert!(!self.ftab[iu].unused());
-        let from_external = reason == self.external_reason;
+        let from_external = reason.is_external();
         debug_assert!(self.val(idx) == 0);
         debug_assert!(
-            !self.ftab[iu].eliminated()
-                || reason == self.decision_reason
-                || reason == self.external_reason
+            !self.ftab[iu].eliminated() || reason.is_decision() || reason.is_external()
         );
         debug_assert!(
             !self.lrat
                 || self.level != 0
-                || reason == self.external_reason
-                || reason == self.decision_reason
+                || reason.is_external()
+                || reason.is_decision()
                 || !self.lrat_chain.is_empty()
         );
-        // The following cases are explained in the two comments above before
-        // 'decision_reason' and 'assignment_level'.
+        // The following cases are explained in the comments of
+        // 'Reason' ('var.rs') and before 'assignment_level'.
         //
         // External decision reason means that the propagation was done by
         // an external propagation and the reason clause not known (yet).
@@ -263,16 +267,16 @@ impl Internal {
         // level to literals with external reason.
         let mut reason = reason;
         let lit_level;
-        if reason.is_null() {
+        if reason.is_unit() {
             lit_level = 0; // unit
-        } else if reason == self.decision_reason {
+        } else if reason.is_decision() {
             lit_level = self.level;
-            reason = std::ptr::null_mut();
+            reason = Reason::UNIT;
         } else {
             lit_level = self.assignment_level(lit, reason);
         }
         if lit_level == 0 {
-            reason = std::ptr::null_mut();
+            reason = Reason::UNIT;
         }
 
         let trail_size = self.trail.len() as i32;
@@ -280,7 +284,7 @@ impl Internal {
             let v = &mut self.vtab[iu];
             v.level = lit_level;
             v.trail = trail_size;
-            v.reason = reason as usize;
+            v.reason = reason;
         }
         debug_assert!((self.num_assigned as i64) < self.max_var as i64);
         debug_assert!(self.num_assigned == self.trail.len());
@@ -332,7 +336,7 @@ impl Internal {
 
     pub fn assign_unit(&mut self, lit: i32) {
         assert!(self.level == 0);
-        self.search_assign(lit, std::ptr::null_mut());
+        self.search_assign(lit, Reason::UNIT);
     }
 
     // Just assume the given literal as decision (increase decision level
@@ -344,20 +348,18 @@ impl Internal {
         self.new_trail_level(decision);
         self.notify_decision();
         crate::LOG!("search decide {}", decision);
-        let decision_reason = self.decision_reason;
-        self.search_assign(decision, decision_reason);
+        self.search_assign(decision, Reason::DECISION);
     }
 
     pub fn search_assign_driving(&mut self, lit: i32, c: *mut Clause) {
         self.require_mode(Mode::Search);
-        self.search_assign(lit, c);
+        self.search_assign(lit, Reason::from_ptr(c));
         self.notify_assignments();
     }
 
     pub fn search_assign_external(&mut self, lit: i32) {
         self.require_mode(Mode::Search);
-        let external_reason = self.external_reason;
-        self.search_assign(lit, external_reason);
+        self.search_assign(lit, Reason::EXTERNAL);
         self.notify_assignments();
     }
 
@@ -448,7 +450,7 @@ impl Internal {
                         self.conflict = w.clause; // but continue ...
                     } else {
                         self.build_chain_for_units(w.blit, w.clause, false);
-                        self.search_assign(w.blit, w.clause);
+                        self.search_assign(w.blit, Reason::from_ptr(w.clause));
                         // lrat_chain.clear (); done in search_assign
                         ticks += 1;
                     }
@@ -581,7 +583,7 @@ impl Internal {
                             // 'v < 0'), thus we found a unit.
                             //
                             self.build_chain_for_units(other, w.clause, false);
-                            self.search_assign(other, w.clause);
+                            self.search_assign(other, Reason::from_ptr(w.clause));
                             // lrat_chain.clear (); done in search_assign
                             ticks += 1;
 

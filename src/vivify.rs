@@ -38,6 +38,7 @@
 use crate::clause::{Clause, ClauseRef};
 use crate::internal::{Internal, Mode};
 use crate::level::Level;
+use crate::var::Reason;
 use std::cmp::Ordering;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -537,18 +538,18 @@ impl Internal {
     // routine needs to ignore (large) clauses which are currently
     // vivified.
 
-    pub fn vivify_assign(&mut self, lit: i32, reason: *mut Clause) {
+    pub fn vivify_assign(&mut self, lit: i32, reason: Reason) {
         self.require_mode(Mode::Vivify);
         let idx = self.vidx(lit);
         assert!(self.val(lit) == 0);
-        assert!(!self.flags(idx).eliminated() || reason.is_null());
+        assert!(!self.flags(idx).eliminated() || reason.is_unit());
         let level = self.level;
         let trail_size = self.trail.len() as i32;
         {
             let v = self.var_mut(idx);
             v.level = level;
             v.trail = trail_size;
-            v.reason = if level != 0 { reason as usize } else { 0 };
+            v.reason = if level != 0 { reason } else { Reason::UNIT };
         }
         assert!((self.num_assigned as i64) < self.max_var as i64);
         self.num_assigned += 1;
@@ -573,7 +574,7 @@ impl Internal {
         crate::LOG!("vivify decide {}", lit);
         assert!(self.level > 0);
         assert!(self.propagated == self.trail.len());
-        self.vivify_assign(lit, std::ptr::null_mut());
+        self.vivify_assign(lit, Reason::UNIT);
     }
 
     // calculate lrat_chain (for units at decision level 0)
@@ -633,7 +634,7 @@ impl Internal {
                     } else {
                         *ticks += 1;
                         self.build_chain_for_units(w.blit, w.clause, false);
-                        self.vivify_assign(w.blit, w.clause);
+                        self.vivify_assign(w.blit, Reason::from_ptr(w.clause));
                         self.lrat_chain.clear();
                     }
                 }
@@ -725,7 +726,7 @@ impl Internal {
                             *ticks += 1;
                             debug_assert!(v < 0);
                             self.vivify_chain_for_units(other, clause);
-                            self.vivify_assign(other, clause);
+                            self.vivify_assign(other, Reason::from_ptr(clause));
                             self.lrat_chain.clear();
                         } else {
                             if clause == self.ignore {
@@ -1137,9 +1138,9 @@ impl Internal {
                 break;
             }
             crate::LOG!("uip is {}", uip);
-            let w_reason = self.var(uip).reason as *mut Clause;
-            reason = w_reason;
-            if self.lrat && !reason.is_null() {
+            let w_reason = self.var(uip).reason;
+            reason = w_reason.as_ptr();
+            if self.lrat && w_reason.clause().is_some() {
                 // SAFETY: 'reason' is a live reason clause; only its id is
                 // read.
                 let id = unsafe { ClauseRef::from_raw(reason) }.id();
@@ -1282,7 +1283,7 @@ impl Internal {
                     crate::LOG!("vivification non-analyzed {}", lit);
                     return true;
                 }
-                if v.reason != 0 {
+                if !v.reason.is_unit() {
                     crate::LOG!("vivification implied falsified {}", lit);
                     return true;
                 }
@@ -1320,7 +1321,7 @@ impl Internal {
         self.conflict = std::ptr::null_mut();
         let lit = *sorted.last().unwrap();
         crate::LOG!("vivify instantiation");
-        assert!(self.var(lit).reason == 0);
+        assert!(self.var(lit).reason.is_unit());
         assert!(self.var(lit).level != 0);
         assert!(self.val(lit) != 0);
         self.backtrack_without_updating_phases(self.level - 1);
@@ -1416,10 +1417,10 @@ impl Internal {
                     self.analyzed.push(other);
                     continue;
                 }
-                let v_reason = self.var(other).reason as *mut Clause;
-                if v_reason != std::ptr::null_mut() {
+                let v_reason = self.var(other).reason;
+                if let Some(v_reason) = v_reason.clause() {
                     crate::LOG!("VIVIFY LRAT pushing {}", other);
-                    stack.push((other, v_reason, false));
+                    stack.push((other, v_reason.as_ptr(), false));
                 }
             }
         }
@@ -1489,7 +1490,7 @@ impl Internal {
                 if tmp < 0 {
                     continue;
                 }
-                if tmp > 0 && self.var(lit).reason == c as usize {
+                if tmp > 0 && self.var(lit).reason == Reason::from_clause(c) {
                     forced = lit;
                 }
                 break;
@@ -1549,7 +1550,7 @@ impl Internal {
             let tmp = self.val(lit);
             if tmp != 0 {
                 assert!(self.var(lit).level != 0);
-                if self.var(lit).reason == 0 {
+                if self.var(lit).reason.is_unit() {
                     crate::LOG!("skipping decision {}", lit);
                     continue;
                 }

@@ -2,6 +2,7 @@
 
 use crate::clause::{Clause, ClauseRef, MAX_USED};
 use crate::internal::Internal;
+use crate::var::Reason;
 use crate::watch::{remove_watch, update_watch_size};
 
 impl Internal {
@@ -334,11 +335,11 @@ impl Internal {
 
         assert!(self.val(lit) < 0);
         assert!(vlevel <= self.level);
-        let mut reason = self.var(lit).reason as *mut Clause;
-        if reason == self.external_reason {
+        let mut reason = self.var(lit).reason;
+        if reason.is_external() {
             assert!(self.opts.exteagerreasons == 0);
             let r = self.learn_external_reason_clause(-lit, 0, true);
-            self.var_mut(lit).reason = r as usize;
+            self.var_mut(lit).reason = Reason::from_ptr(r);
             if r.is_null() {
                 // actually a unit
                 *antecedent_size -= 1;
@@ -355,7 +356,7 @@ impl Internal {
                 self.unit_chain.push(id);
                 return;
             }
-            reason = r;
+            reason = Reason::from_ptr(r);
         }
 
         // Upstream holds 'Var &v' and thus re-reads 'v.level' after
@@ -368,7 +369,7 @@ impl Internal {
         self.flags_mut(lit).seen = true;
         self.analyzed.push(lit);
 
-        assert!(reason != self.external_reason);
+        assert!(!reason.is_external());
         if vlevel < self.level {
             self.clause.push(lit);
         }
@@ -398,7 +399,6 @@ impl Internal {
         antecedent_size: &mut i32,
     ) {
         assert!(!reason.is_null());
-        assert!(reason != self.external_reason);
         self.bump_clause(reason);
         // SAFETY: 'reason' is a live reason clause.  'analyze_literal'
         // on the other literals cannot shrink this clause: it only marks
@@ -453,8 +453,8 @@ impl Internal {
         if vlevel == 0 {
             return;
         }
-        let reason = self.var(lit).reason as *mut Clause;
-        if reason.is_null() || reason == self.external_reason {
+        let reason = self.var(lit).reason;
+        if reason.is_unit() || reason.is_decision() || reason.is_external() {
             return;
         }
         if self.stable {
@@ -468,7 +468,7 @@ impl Internal {
         // '-other') only mark literals seen and push to 'analyzed'; they
         // never shrink any clause, and the recursion walks the reason of
         // 'other' (a different implied literal), not this clause.
-        let reason = unsafe { ClauseRef::from_raw(reason) };
+        let reason = unsafe { ClauseRef::from_raw(reason.as_ptr()) };
         for other in reason.lits_iter() {
             if other == lit {
                 continue;
@@ -1204,31 +1204,33 @@ impl Internal {
         while i < self.trail.len() {
             let lit = self.trail[i];
             i += 1;
-            let reason = self.var(lit).reason as *mut Clause;
-            if reason.is_null() || reason == self.external_reason {
+            let reason = self.var(lit).reason;
+            if reason.is_unit() || reason.is_external() {
                 continue;
             }
 
             let mut res = 0;
 
-            // SAFETY: 'reason' is a live reason clause.  This inner loop
-            // only reads levels; 'learn_unit_clause' /
-            // 'mark_garbage(reason)' below run after it finishes.
-            let reason_ref = unsafe { ClauseRef::from_raw(reason) };
-            for other in reason_ref.lits_iter() {
-                if other == lit {
-                    continue;
-                }
-                assert!(self.val(other) != 0);
-                let tmp = self.var(other).level;
-                if tmp > res {
-                    res = tmp;
+            if let Some(reason) = reason.clause() {
+                // SAFETY: 'reason' is a live reason clause.  This inner loop
+                // only reads levels; 'learn_unit_clause' /
+                // 'mark_garbage(reason)' below run after it finishes.
+                let reason_ref = unsafe { ClauseRef::from_raw(reason.as_ptr()) };
+                for other in reason_ref.lits_iter() {
+                    if other == lit {
+                        continue;
+                    }
+                    assert!(self.val(other) != 0);
+                    let tmp = self.var(other).level;
+                    if tmp > res {
+                        res = tmp;
+                    }
                 }
             }
             let old_level = self.var(lit).level;
             if old_level != res {
                 crate::LOG!(
-                    reason,
+                    reason.as_ptr(),
                     "update level of {} from {} to {} with",
                     lit,
                     old_level,
@@ -1240,14 +1242,18 @@ impl Internal {
             if res == 0 {
                 if self.lrat {
                     let tmp = std::mem::take(&mut self.lrat_chain);
-                    self.build_chain_for_units(lit, reason, false);
+                    if let Some(reason) = reason.clause() {
+                        self.build_chain_for_units(lit, reason.as_ptr(), false);
+                    }
                     self.learn_unit_clause(lit);
                     self.lrat_chain = tmp;
                 } else {
                     self.learn_unit_clause(lit);
                 }
-                self.mark_garbage(reason);
-                self.var_mut(lit).reason = 0;
+                if let Some(reason) = reason.clause() {
+                    self.mark_garbage(reason.as_ptr());
+                }
+                self.var_mut(lit).reason = Reason::UNIT;
             }
         }
         self.out_of_order_level = -1;
@@ -1531,14 +1537,16 @@ impl Internal {
             if open == 0 {
                 break;
             }
-            reason = self.var(uip).reason as *mut Clause;
-            if reason == self.external_reason {
+            let uip_reason = self.var(uip).reason;
+            reason = if uip_reason.is_external() {
                 assert!(self.opts.exteagerreasons == 0);
                 let r = self.learn_external_reason_clause(-uip, 0, true);
-                self.var_mut(uip).reason = r as usize;
-                reason = r;
-            }
-            assert!(reason != self.external_reason);
+                self.var_mut(uip).reason = Reason::from_ptr(r);
+                r
+            } else {
+                uip_reason.as_ptr()
+            };
+            assert!(!self.var(uip).reason.is_external());
             crate::LOG!(reason, "analyzing {} reason", uip);
             assert!(resolvent_size != 0);
             resolvent_size -= 1;

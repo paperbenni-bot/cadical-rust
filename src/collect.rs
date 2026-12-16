@@ -2,6 +2,7 @@
 
 use crate::clause::{Clause, ClauseRef};
 use crate::internal::Internal;
+use crate::var::Reason;
 use crate::watch::Watches;
 
 /// Physical arena slot for a clause with the given live 'size': the
@@ -147,13 +148,10 @@ impl Internal {
             assert!(self.val(lit) != 0);
             let v = self.var(lit);
             assert!(v.level > 0);
-            let reason = v.reason as *mut Clause;
-            if reason.is_null() {
+            if v.reason.is_unit() || v.reason.is_decision() || v.reason.is_external() {
                 continue;
             }
-            if reason == self.external_reason {
-                continue;
-            }
+            let reason = v.reason.as_ptr();
             crate::LOG!(reason, "protecting assigned {} reason {:p}", lit, reason);
             // SAFETY: 'reason' is a live reason clause exclusively
             // accessed here.
@@ -178,13 +176,10 @@ impl Internal {
             assert!(self.val(lit) != 0);
             let v = self.var(lit);
             assert!(v.level > 0);
-            let reason = v.reason as *mut Clause;
-            if reason.is_null() {
+            if v.reason.is_unit() || v.reason.is_decision() || v.reason.is_external() {
                 continue;
             }
-            if reason == self.external_reason {
-                continue;
-            }
+            let reason = v.reason.as_ptr();
             crate::LOG!(reason, "unprotecting assigned {} reason {:p}", lit, reason);
             // SAFETY: 'reason' is a live reason clause exclusively
             // accessed here.
@@ -297,20 +292,18 @@ impl Internal {
             if !self.active(lit) {
                 continue;
             }
-            let c = self.var(lit).reason as *mut Clause;
-            if c.is_null() {
+            let reason = self.var(lit).reason;
+            if reason.is_unit() || reason.is_decision() || reason.is_external() {
                 continue;
             }
-            if c == self.external_reason {
-                continue;
-            }
+            let c = reason.as_ptr();
             crate::LOG!(c, "updating assigned {} reason", lit);
             // SAFETY: 'c' is a live reason clause.
             let clause = unsafe { ClauseRef::from_raw(c) };
             assert!(clause.reason());
             assert!(clause.moved());
             let d = clause.copy();
-            self.var_mut(lit).reason = d.as_ptr() as usize;
+            self.var_mut(lit).reason = Reason::from_clause(d.as_ptr());
         }
         crate::LOG!("updated assigned reason references");
     }

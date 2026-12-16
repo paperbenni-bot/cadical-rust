@@ -3,6 +3,7 @@
 use crate::clause::Clause;
 use crate::internal::Internal;
 use crate::tracer::ConclusionType;
+use crate::var::Reason;
 
 impl Internal {
     pub fn assume(&mut self, lit: i32) {
@@ -54,24 +55,29 @@ impl Internal {
         self.analyzed.push(lit);
         let v = self.var(lit);
         assert!(self.val(lit) < 0);
-        if v.reason as usize == self.external_reason as usize {
+        if v.reason.is_external() {
             let r = self.wrapped_learn_external_reason_clause(-lit);
-            self.var_mut(lit).reason = r as usize;
+            self.var_mut(lit).reason = Reason::from_ptr(r);
             assert!(r != std::ptr::null_mut() || self.var(lit).level == 0);
         }
-        assert!(self.var(lit).reason as usize != self.external_reason as usize);
+        assert!(!self.var(lit).reason.is_external());
         if self.var(lit).level == 0 {
             let id = self.unit_id(-lit);
             self.lrat_chain.push(id);
             return;
         }
-        if self.var(lit).reason as usize != 0 {
-            let reason = self.var(lit).reason as *mut Clause;
+        if let Some(reason) = self.var(lit).reason.clause() {
+            let reason = reason.as_ptr();
             let r_lits = unsafe { (*reason).lits().to_vec() };
             for &other in &r_lits {
                 self.assume_analyze_literal(other);
             }
             self.lrat_chain.push(unsafe { (*reason).id });
+            return;
+        }
+        if self.var(lit).reason.is_decision() {
+            // Upstream's empty decision pseudo clause has id 0 and no
+            // literals: nothing to analyze (nor to justify).
             return;
         }
         assert!(self.assumed(-lit));
@@ -81,7 +87,7 @@ impl Internal {
 
     pub fn assume_analyze_reason(&mut self, lit: i32, reason: *mut Clause) {
         assert!(!reason.is_null());
-        assert!(reason != self.external_reason);
+        assert!(!self.var(lit).reason.is_external());
         assert!(self.lrat);
         assert!(self.lrat_chain.is_empty());
         let r_lits = unsafe { (*reason).lits().to_vec() };
@@ -125,10 +131,10 @@ impl Internal {
                 if failed_clashing != 0 {
                     continue;
                 }
-                if self.var(lit).reason as usize == self.external_reason as usize {
+                if self.var(lit).reason.is_external() {
                     let ev_var_level = self.var(lit).level;
                     let r = self.learn_external_reason_clause(-lit, 0, false);
-                    self.var_mut(lit).reason = r as usize;
+                    self.var_mut(lit).reason = Reason::from_ptr(r);
                     if r.is_null() {
                         self.var_mut(lit).level = 0;
                         failed_unit = lit;
@@ -154,8 +160,8 @@ impl Internal {
                     }
                     let _ = ev_var_level;
                 }
-                assert!(self.var(lit).reason as usize != self.external_reason as usize);
-                if self.var(lit).reason as usize == 0 {
+                assert!(!self.var(lit).reason.is_external());
+                if self.var(lit).reason.is_unit() {
                     failed_clashing = lit;
                     efailed = self.externalize(lit);
                 } else if first_failed == 0 || self.var(lit).level < failed_level {
@@ -299,17 +305,17 @@ impl Internal {
                 if vlevel == 0 {
                     continue;
                 }
-                if self.var(lit).reason as usize == self.external_reason as usize {
+                if self.var(lit).reason.is_external() {
                     let r = self.wrapped_learn_external_reason_clause(lit);
-                    self.var_mut(lit).reason = r as usize;
+                    self.var_mut(lit).reason = Reason::from_ptr(r);
                     if r.is_null() {
                         self.var_mut(lit).level = 0;
                         continue;
                     }
                 }
-                assert!(self.var(lit).reason as usize != self.external_reason as usize);
-                if self.var(lit).reason as usize != 0 {
-                    let reason = self.var(lit).reason as *mut Clause;
+                assert!(!self.var(lit).reason.is_external());
+                if let Some(reason) = self.var(lit).reason.clause() {
+                    let reason = reason.as_ptr();
                     assert!(vlevel != 0);
                     crate::LOG!(reason, "analyze reason");
                     let r_lits = unsafe { (*reason).lits().to_vec() };
@@ -322,6 +328,8 @@ impl Internal {
                         assert!(self.val(other) < 0);
                         self.analyzed.push(-other);
                     }
+                } else if self.var(lit).reason.is_decision() {
+                    // Empty decision pseudo reason: nothing to expand.
                 } else {
                     assert!(self.assumed(lit));
                     crate::LOG!("failed assumption {}", lit);
@@ -336,16 +344,16 @@ impl Internal {
         } else if !self.unsat_constraint {
             assert!(self.clause.len() == 1);
             let lit = self.clause[0];
-            let mut reason = self.var(lit).reason as *mut Clause;
-            if self.var(lit).reason as usize == self.external_reason as usize {
+            let mut reason = self.var(lit).reason;
+            if reason.is_external() {
                 let r = self.wrapped_learn_external_reason_clause(lit);
-                self.var_mut(lit).reason = r as usize;
-                reason = r;
+                self.var_mut(lit).reason = Reason::from_ptr(r);
+                reason = Reason::from_ptr(r);
             }
-            assert!(self.var(lit).reason as usize != self.external_reason as usize);
-            if self.var(lit).reason as usize != 0 {
-                self.assume_analyze_reason(lit, reason);
-            } else {
+            assert!(!reason.is_external());
+            if let Some(reason) = reason.clause() {
+                self.assume_analyze_reason(lit, reason.as_ptr());
+            } else if !reason.is_decision() {
                 let id = self.unit_id(lit);
                 self.lrat_chain.push(id);
             }

@@ -1,7 +1,7 @@
 // Ported from legacy/src/shrink.cpp
 
-use crate::clause::Clause;
 use crate::internal::Internal;
+use crate::var::Reason;
 
 impl Internal {
     pub fn reset_shrinkable(&mut self) {
@@ -74,11 +74,10 @@ impl Internal {
             return 0;
         }
 
-        let reason = self.var(lit).reason as *mut Clause;
-        if reason == self.external_reason {
+        if self.var(lit).reason.is_external() {
             assert!(self.opts.exteagerreasons == 0);
             let r = self.learn_external_reason_clause(-lit, 0, true);
-            self.var_mut(lit).reason = r as usize;
+            self.var_mut(lit).reason = Reason::from_ptr(r);
             if r.is_null() {
                 assert!(self.var(lit).level == 0);
                 return 0;
@@ -88,7 +87,7 @@ impl Internal {
         // 'learn_external_reason_clause' (through
         // 'handle_external_clause') may have made for this literal.
         let vlevel = self.var(lit).level;
-        assert!(self.var(lit).reason as *mut Clause != self.external_reason);
+        assert!(!self.var(lit).reason.is_external());
         if self.flags(lit).shrinkable {
             return 0;
         }
@@ -243,7 +242,7 @@ impl Internal {
 
         assert!(self.flags(uip).shrinkable);
         assert!(self.var(uip).level == blevel);
-        assert!(self.var(uip).reason != 0);
+        assert!(!self.var(uip).reason.is_unit());
 
         if self.opts.minimizeticks != 0 {
             if self.stable {
@@ -254,32 +253,37 @@ impl Internal {
             self.stats.ticks += 1;
         }
 
-        let reason = self.var(uip).reason as *mut Clause;
-        if resolve_large_clauses || unsafe { (*reason).size == 2 } {
-            crate::LOG!(reason, "resolving with reason");
-            // Snapshot ptr+len instead of cloning: 'shrink_literal'
-            // on the other literals only sets flags, pushes to
-            // 'shrinkable' / 'reap', or (recursively, via
-            // 'minimize_literal' / external-reason learning for that
-            // literal) touches that literal's own, different reason
-            // clause -- it never shrinks this reason clause.
-            let (lits_ptr, lits_len) = unsafe {
-                let lits = (*reason).lits();
-                (lits.as_ptr(), lits.len())
-            };
-            for i in 0..lits_len {
-                let lit = unsafe { *lits_ptr.add(i) };
-                if lit == uip {
-                    continue;
-                }
-                assert!(self.val(lit) < 0);
-                let tmp = self.shrink_literal(lit, blevel, max_trail);
-                if tmp < 0 {
-                    *failed_ptr = true;
-                    break;
-                }
-                if tmp > 0 {
-                    open += 1;
+        let reason = self.var(uip).reason;
+        let reason_clause = reason.clause();
+        if resolve_large_clauses
+            || reason_clause.is_some_and(|reason| unsafe { (*reason.as_ptr()).size == 2 })
+        {
+            if let Some(reason) = reason_clause {
+                crate::LOG!(reason.as_ptr(), "resolving with reason");
+                // Snapshot ptr+len instead of cloning: 'shrink_literal'
+                // on the other literals only sets flags, pushes to
+                // 'shrinkable' / 'reap', or (recursively, via
+                // 'minimize_literal' / external-reason learning for that
+                // literal) touches that literal's own, different reason
+                // clause -- it never shrinks this reason clause.
+                let (lits_ptr, lits_len) = unsafe {
+                    let lits = (*reason.as_ptr()).lits();
+                    (lits.as_ptr(), lits.len())
+                };
+                for i in 0..lits_len {
+                    let lit = unsafe { *lits_ptr.add(i) };
+                    if lit == uip {
+                        continue;
+                    }
+                    assert!(self.val(lit) < 0);
+                    let tmp = self.shrink_literal(lit, blevel, max_trail);
+                    if tmp < 0 {
+                        *failed_ptr = true;
+                        break;
+                    }
+                    if tmp > 0 {
+                        open += 1;
+                    }
                 }
             }
         } else {

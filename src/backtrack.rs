@@ -173,7 +173,7 @@ impl Internal {
                     assert!(!self.lrat || self.unit_id(lit) != 0);
                 } else {
                     crate::LOG!(
-                        self.var(lit).reason as *mut crate::clause::Clause,
+                        self.var(lit).reason.as_ptr(),
                         "reassign {} @ {}",
                         lit,
                         lit_level

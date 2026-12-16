@@ -35,6 +35,7 @@
 use crate::clause::Clause;
 use crate::internal::{Internal, Mode};
 use crate::random::Random;
+use crate::var::Reason;
 
 /// One entry of the lucky schedule of 'lucky_phases' (the
 /// 'std::function<int ()>' array in C++).
@@ -73,7 +74,7 @@ impl Internal {
         res
     }
 
-    pub fn lucky_search_assign(&mut self, lit: i32, reason_in: *mut Clause) {
+    pub fn lucky_search_assign(&mut self, lit: i32, reason_in: Reason) {
         assert!(self.searching_lucky_phases);
         if self.level != 0 {
             self.require_mode(Mode::Search);
@@ -82,33 +83,31 @@ impl Internal {
 
         let idx = self.vidx(lit);
         let mut reason = reason_in;
-        assert!(reason != self.external_reason);
+        assert!(!reason.is_external());
         assert!(self.val(idx) == 0);
         assert!(
-            !self.flags(idx).eliminated()
-                || reason == self.decision_reason
-                || reason == self.external_reason
+            !self.flags(idx).eliminated() || reason.is_decision() || reason.is_external()
         );
         debug_assert!(
             !self.lrat
                 || self.level == 0
-                || reason == self.external_reason
-                || reason == self.decision_reason
+                || reason.is_external()
+                || reason.is_decision()
                 || !self.lrat_chain.is_empty()
         );
         // See the comment in 'search_assign' ('propagate.rs') for the
         // decision/unit reason cases.
         let lit_level;
-        if reason.is_null() {
+        if reason.is_unit() {
             lit_level = 0; // unit
-        } else if reason == self.decision_reason {
+        } else if reason.is_decision() {
             lit_level = self.level;
-            reason = std::ptr::null_mut();
+            reason = Reason::UNIT;
         } else {
             lit_level = self.level;
         }
         if lit_level == 0 {
-            reason = std::ptr::null_mut();
+            reason = Reason::UNIT;
         }
 
         {
@@ -116,7 +115,7 @@ impl Internal {
             let v = self.var_mut(idx);
             v.level = lit_level;
             v.trail = trail_size;
-            v.reason = reason as usize;
+            v.reason = reason;
         }
         assert!((self.num_assigned as i64) < self.max_var as i64);
         assert_eq!(self.num_assigned, self.trail.len());
@@ -134,7 +133,7 @@ impl Internal {
             if lit_level == 0 {
                 crate::LOG!("root-level unit assign {} @ 0", lit);
             } else {
-                crate::LOG!(reason, "search assign {} @ {}", lit, lit_level);
+                crate::LOG!(reason.as_ptr(), "search assign {} @ {}", lit, lit_level);
             }
         }
 
@@ -149,8 +148,7 @@ impl Internal {
         assert_eq!(self.propagated, self.trail.len());
         self.new_trail_level(lit);
         crate::LOG!("lucky decide {}", lit);
-        let decision_reason = self.decision_reason;
-        self.lucky_search_assign(lit, decision_reason);
+        self.lucky_search_assign(lit, Reason::DECISION);
     }
 
     /*------------------------------------------------------------------------*/

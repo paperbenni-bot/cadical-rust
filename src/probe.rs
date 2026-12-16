@@ -3,6 +3,7 @@
 use crate::clause::{Clause, ClauseRef};
 use crate::internal::{Internal, Mode};
 use crate::level::Level;
+use crate::var::Reason;
 
 /*------------------------------------------------------------------------*/
 
@@ -209,11 +210,11 @@ impl Internal {
             self.analyzed.push(other);
             let u = *self.var(other);
             if u.level != 0 {
-                if u.reason == 0 {
+                let Some(u_reason) = u.reason.clause() else {
                     crate::LOG!("this may be a problem {}", other);
                     continue;
-                }
-                self.probe_dominator_lrat(dom, u.reason as *mut Clause);
+                };
+                self.probe_dominator_lrat(dom, u_reason.as_ptr());
                 continue;
             }
             let id = self.unit_id(other);
@@ -375,9 +376,9 @@ impl Internal {
         debug_assert!(parent == 0 || self.val(parent) > 0);
 
         let reason = if self.level != 0 {
-            self.probe_reason as usize
+            Reason::from_ptr(self.probe_reason)
         } else {
-            0
+            Reason::UNIT
         };
         {
             let level = self.level;

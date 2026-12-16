@@ -19,37 +19,8 @@ use crate::stats::Stats;
 use crate::var::Var;
 use crate::watch::{Watch, Watches};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-// We are using the address of 'decision_reason' as pseudo reason for
-// decisions to distinguish assignment decisions from other assignments.
-// Before we added chronological backtracking all learned units were
-// assigned at decision level zero ('Internal.level == 0') and we just used
-// a zero pointer as reason.  After allowing chronological backtracking
-// units were also assigned at higher decision level (but with assignment
-// level zero), and it was not possible anymore to just distinguish the
-// case 'unit' versus 'decision' by just looking at the current level.
-// Both had a zero pointer as reason.  Now only units have a zero reason
-// and decisions need to use the pseudo reason 'decision_reason'.
-//
-// External propagation steps use the pseudo reason 'external_reason'.
-// The corresponding actual reason clauses are learned only when they are
-// relevant in conflict analysis or in root-level fixing steps.
-
-static DECISION_REASON_CLAUSE: OnceLock<usize> = OnceLock::new();
-static EXTERNAL_REASON_CLAUSE: OnceLock<usize> = OnceLock::new();
-
-pub fn decision_reason_clause() -> *mut Clause {
-    *DECISION_REASON_CLAUSE
-        .get_or_init(|| Clause::new_alloc(0, false, 0, &Vec::new()) as usize)
-        as *mut Clause
-}
-
-pub fn external_reason_clause() -> *mut Clause {
-    *EXTERNAL_REASON_CLAUSE
-        .get_or_init(|| Clause::new_alloc(0, false, 0, &Vec::new()) as usize)
-        as *mut Clause
-}
 // Donald Knuth's reluctant doubling sequence ('Reluctant' in
 // legacy/src/reluctant.hpp).
 #[derive(Clone, Copy, Default)]
@@ -375,8 +346,6 @@ pub struct Internal {
     pub conflict: *mut Clause,
     pub ignore: *mut Clause,
     pub dummy_binary: *mut Clause,
-    pub external_reason: *mut Clause,
-    pub decision_reason: *mut Clause,
     pub newest_clause: *mut Clause,
     pub force_no_backtrack: bool,
     pub from_propagator: bool,
@@ -1649,8 +1618,6 @@ impl Default for Internal {
             conflict: std::ptr::null_mut(),
             ignore: std::ptr::null_mut(),
             dummy_binary: std::ptr::null_mut(),
-            external_reason: external_reason_clause(),
-            decision_reason: decision_reason_clause(),
             newest_clause: std::ptr::null_mut(),
             force_no_backtrack: false,
             from_propagator: false,

@@ -1,15 +1,115 @@
 // Ported from legacy/src/var.hpp and var.cpp
 
-// Opaque clause pointer placeholder.
 #![forbid(unsafe_code)]
 
-pub struct Clause;
+use crate::clause::Clause;
+
+/// Reason for the assignment of a literal.
+///
+/// Upstream (C++) uses a `Clause*` plus two pseudo clauses for decisions and
+/// external propagations.  We encode the same information in a single
+/// pointer-sized value so that `Var` keeps its 16-byte layout:
+///
+/// * `0`          unit (root-level assignment, no reason clause),
+/// * `1`          decision literal,
+/// * `2`          external propagator (reason clause not known yet),
+/// * otherwise    a live reason `Clause` pointer.
+///
+/// Real clauses are heap allocations and thus never at addresses `0..=2`.
+/// The encoding is fully safe Rust: the sentinels are only compared and never
+/// dereferenced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Reason(usize);
+
+impl Default for Reason {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::UNIT
+    }
+}
+
+impl Reason {
+    /// No reason (root-level assignment).
+    pub const UNIT: Reason = Reason(0);
+    /// Pseudo reason of a decision literal.
+    pub const DECISION: Reason = Reason(1);
+    /// Pseudo reason of an external propagation step.
+    pub const EXTERNAL: Reason = Reason(2);
+
+    /// Wrap a raw encoded value (`0`, `1`, `2` or a clause address).
+    #[inline(always)]
+    pub fn from_raw(raw: usize) -> Self {
+        Reason(raw)
+    }
+
+    /// Reason pointing at a live (non-null) clause.
+    #[inline(always)]
+    pub fn from_clause(clause: *mut Clause) -> Self {
+        debug_assert!(!clause.is_null());
+        let raw = clause as usize;
+        debug_assert!(raw > Self::EXTERNAL.0);
+        Self::from_raw(raw)
+    }
+
+    /// Legacy conversion: a null pointer means 'unit', everything else is
+    /// treated as a clause pointer.
+    #[inline(always)]
+    pub fn from_ptr(clause: *mut Clause) -> Self {
+        if clause.is_null() {
+            Self::UNIT
+        } else {
+            Self::from_clause(clause)
+        }
+    }
+
+    /// Raw encoded value (see the type documentation).
+    #[inline(always)]
+    pub fn raw(self) -> usize {
+        self.0
+    }
+
+    #[inline(always)]
+    pub fn is_unit(self) -> bool {
+        self.0 == Self::UNIT.0
+    }
+
+    #[inline(always)]
+    pub fn is_decision(self) -> bool {
+        self.0 == Self::DECISION.0
+    }
+
+    #[inline(always)]
+    pub fn is_external(self) -> bool {
+        self.0 == Self::EXTERNAL.0
+    }
+
+    /// The reason clause, if this is a real clause reason.
+    #[inline(always)]
+    pub fn clause(self) -> Option<std::ptr::NonNull<Clause>> {
+        if self.0 > Self::EXTERNAL.0 {
+            std::ptr::NonNull::new(self.0 as *mut Clause)
+        } else {
+            None
+        }
+    }
+
+    /// Legacy accessor: the clause pointer, or null for all pseudo reasons.
+    #[inline(always)]
+    pub fn as_ptr(self) -> *mut Clause {
+        if self.0 > Self::EXTERNAL.0 {
+            self.0 as *mut Clause
+        } else {
+            std::ptr::null_mut()
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct Var {
     pub level: i32,
     pub trail: i32,
-    pub reason: usize, // 0 means null
+    pub reason: Reason,
 }
 
 use crate::internal::Internal;

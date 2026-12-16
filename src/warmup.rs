@@ -1,17 +1,17 @@
 // Ported from legacy/src/warmup.cpp
 
-use crate::clause::Clause;
 use crate::internal::{Internal, Mode};
 use crate::util;
+use crate::var::Reason;
 
 impl Internal {
-    pub fn warmup_assign(&mut self, lit: i32, reason: *mut Clause) {
+    pub fn warmup_assign(&mut self, lit: i32, reason: Reason) {
         assert!(self.level != 0);
         self.require_mode(Mode::Search);
         let idx = self.vidx(lit);
-        assert!(reason != self.external_reason);
+        assert!(!reason.is_external());
         assert!(self.val(idx) == 0);
-        assert!(!self.flags(idx).eliminated() || reason == self.decision_reason);
+        assert!(!self.flags(idx).eliminated() || reason.is_decision());
         assert!(!self.searching_lucky_phases);
         assert!(self.lrat_chain.is_empty());
         let lit_level = self.level;
@@ -20,7 +20,7 @@ impl Internal {
             let v = self.var_mut(idx);
             v.level = lit_level;
             v.trail = trail_len;
-            v.reason = reason as usize;
+            v.reason = reason;
         }
         assert!((self.num_assigned as i64) < self.max_var as i64);
         assert!(self.num_assigned == self.trail.len());
@@ -58,7 +58,7 @@ impl Internal {
                     if b < 0 {
                         self.stats.walk_warmup_conflicts += 1;
                     } else {
-                        self.warmup_assign(w.blit, w.clause);
+                        self.warmup_assign(w.blit, Reason::from_ptr(w.clause));
                     }
                     continue;
                 }
@@ -114,7 +114,7 @@ impl Internal {
                         j -= 1;
                     } else if u == 0 {
                         self.build_chain_for_units(other, clause, false);
-                        self.warmup_assign(other, clause);
+                        self.warmup_assign(other, Reason::from_ptr(clause));
                     } else {
                         self.stats.walk_warmup_conflicts += 1;
                     }
@@ -193,7 +193,7 @@ impl Internal {
             }
             let decision = self.decide_phase(idx, target);
             self.new_trail_level(decision);
-            self.warmup_assign(decision, self.decision_reason);
+            self.warmup_assign(decision, Reason::DECISION);
             self.notify_decision();
         }
         if res != 0 {

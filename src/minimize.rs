@@ -1,7 +1,7 @@
 // Ported from legacy/src/minimize.cpp
 
-use crate::clause::Clause;
 use crate::internal::Internal;
+use crate::var::Reason;
 
 impl Internal {
     // Functions for learned clause minimization. We only have the recursive
@@ -21,7 +21,7 @@ impl Internal {
         if self.var(lit).level == 0 || self.flags(lit).removable || self.flags(lit).keep {
             return true;
         }
-        if self.var(lit).reason == 0
+        if self.var(lit).reason.is_unit()
             || self.flags(lit).poison
             || self.var(lit).level == self.level
         {
@@ -40,7 +40,7 @@ impl Internal {
             return false;
         }
         let mut res = true;
-        assert!(self.var(lit).reason != 0);
+        assert!(!self.var(lit).reason.is_unit());
         if self.opts.minimizeticks != 0 {
             if self.stable {
                 self.stats.ticks_search_stable += 1;
@@ -49,26 +49,30 @@ impl Internal {
             }
             self.stats.ticks += 1;
         }
-        let mut reason = self.var(lit).reason as *mut Clause;
-        if reason == self.external_reason {
+        let mut reason = self.var(lit).reason;
+        if reason.is_external() {
             assert!(self.opts.exteagerreasons == 0);
             let r = self.learn_external_reason_clause(lit, 0, true);
-            self.var_mut(lit).reason = r as usize;
+            self.var_mut(lit).reason = Reason::from_ptr(r);
             if r.is_null() {
                 assert!(self.var(lit).level == 0);
                 return true;
             }
-            reason = r;
+            reason = Reason::from_ptr(r);
         }
-        assert!(reason != self.external_reason);
+        assert!(!reason.is_external());
         // Snapshot ptr+len instead of cloning: the recursive call
         // only sets removable/poison flags and pushes to 'minimized';
         // a nested literal's reason is a different clause (a clause
         // is the reason of exactly its one implied literal, 'lit',
         // which is skipped), and nothing here shrinks clauses.
-        let (lits_ptr, lits_len) = unsafe {
-            let lits = (*reason).lits();
-            (lits.as_ptr(), lits.len())
+        let (lits_ptr, lits_len) = match reason.clause() {
+            Some(reason) => unsafe {
+                let lits = (*reason.as_ptr()).lits();
+                (lits.as_ptr(), lits.len())
+            },
+            // A decision's pseudo reason is empty upstream.
+            None => (std::ptr::null(), 0),
         };
         for i in 0..lits_len {
             let other = unsafe { *lits_ptr.add(i) };
@@ -178,9 +182,10 @@ impl Internal {
             assert!(idx != 0);
             stack.pop();
             if idx < 0 {
-                let reason = self.var(idx).reason as *mut Clause;
-                let id = unsafe { (*reason).id };
-                self.mini_chain.push(id);
+                if let Some(reason) = self.var(idx).reason.clause() {
+                    let id = unsafe { (*reason.as_ptr()).id };
+                    self.mini_chain.push(id);
+                }
                 continue;
             }
             assert!(idx != 0);
@@ -199,18 +204,22 @@ impl Internal {
                 continue;
             }
             self.flags_mut(idx).added = true;
-            let reason = self.var(idx).reason as *mut Clause;
-            assert!(!reason.is_null() && self.flags(idx).removable);
+            let reason = self.var(idx).reason;
+            assert!(!reason.is_unit() && self.flags(idx).removable);
+            let Some(reason_clause) = reason.clause() else {
+                // Decision pseudo reason: empty upstream, nothing to walk.
+                continue;
+            };
             // Snapshot ptr+len instead of cloning: this loop only
             // pushes onto the external 'stack'; no clause is mutated
             // or shrunk while walking the reason graph (proof-
             // critical ids below are read from the clause itself).
             let (lits_ptr, lits_len) = unsafe {
-                let lits = (*reason).lits();
+                let lits = (*reason_clause.as_ptr()).lits();
                 (lits.as_ptr(), lits.len())
             };
             crate::LOG!(
-                reason,
+                reason.as_ptr(),
                 "LRAT chain for lit {} at depth {} by going over",
                 lit,
                 stack.len()

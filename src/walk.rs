@@ -93,7 +93,7 @@ use crate::options::Options;
 use crate::phases::Phases;
 use crate::random::Random;
 use crate::stats::Stats;
-use crate::var::Var;
+use crate::var::{Reason, Var};
 use crate::watch::Watch;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -2413,8 +2413,6 @@ struct WalkSnapshot {
     conflict_id: i64,
     saved_decisions: i64,
     base_seed: i32,
-    decision_reason_ptr: usize,
-    external_reason_ptr: usize,
     conflict_ptr: usize,
     newest_clause_ptr: usize,
     probe_reason_ptr: usize,
@@ -2546,20 +2544,19 @@ fn walk_snapshot_build(src: &Internal) -> Option<WalkSnapshot> {
             lits: c_ref.lits_iter().collect(),
         });
     }
-    let decision_reason_ptr = src.decision_reason as usize;
-    let external_reason_ptr = src.external_reason as usize;
-    let reason_ok = |p: usize| {
-        p == 0 || p == decision_reason_ptr || p == external_reason_ptr || known_ptrs.contains(&p)
+    let reason_ok = |r: Reason| {
+        r.is_unit() || r.is_decision() || r.is_external() || known_ptrs.contains(&r.raw())
     };
     for v in &src.vtab {
         if !reason_ok(v.reason) {
             return None;
         }
     }
-    if !reason_ok(src.conflict as usize)
-        || !reason_ok(src.newest_clause as usize)
-        || !reason_ok(src.probe_reason as usize)
-        || !reason_ok(src.ignore as usize)
+    let clause_ok = |p: usize| p == 0 || known_ptrs.contains(&p);
+    if !clause_ok(src.conflict as usize)
+        || !clause_ok(src.newest_clause as usize)
+        || !clause_ok(src.probe_reason as usize)
+        || !clause_ok(src.ignore as usize)
     {
         return None;
     }
@@ -2600,8 +2597,6 @@ fn walk_snapshot_build(src: &Internal) -> Option<WalkSnapshot> {
         conflict_id: src.conflict_id,
         saved_decisions: src.saved_decisions,
         base_seed: src.opts.seed,
-        decision_reason_ptr,
-        external_reason_ptr,
         conflict_ptr: src.conflict as usize,
         newest_clause_ptr: src.newest_clause as usize,
         probe_reason_ptr: src.probe_reason as usize,
@@ -2789,23 +2784,22 @@ fn walk_build_worker(snap: &WalkSnapshot, thread_id: usize) -> Box<Internal> {
     let resolve = |old: usize| -> *mut Clause {
         if old == 0 {
             std::ptr::null_mut()
-        } else if old == snap.decision_reason_ptr {
-            crate::internal::decision_reason_clause()
-        } else if old == snap.external_reason_ptr {
-            crate::internal::external_reason_clause()
         } else {
             remap.get(&old).copied().unwrap_or(std::ptr::null_mut())
         }
     };
     for v in boxed.vtab.iter_mut() {
-        v.reason = resolve(v.reason) as usize;
+        if let Some(reason) = v.reason.clause() {
+            v.reason = match remap.get(&(reason.as_ptr() as usize)) {
+                Some(&c) => Reason::from_clause(c),
+                None => Reason::UNIT,
+            };
+        }
     }
     boxed.conflict = resolve(snap.conflict_ptr);
     boxed.newest_clause = resolve(snap.newest_clause_ptr);
     boxed.probe_reason = resolve(snap.probe_reason_ptr);
     boxed.ignore = resolve(snap.ignore_ptr);
-    boxed.decision_reason = crate::internal::decision_reason_clause();
-    boxed.external_reason = crate::internal::external_reason_clause();
     boxed.dummy_binary = std::ptr::null_mut();
     boxed.wtab = vec![Vec::new(); snap.wtab_len];
     boxed.otab = vec![Vec::new(); snap.otab_len];
