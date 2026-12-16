@@ -858,7 +858,10 @@ fn solver_add_original_lit(internal: &mut Internal, lit: i32) {
         internal.clause_id
     };
     if internal.proof != 0 {
-        assert!(!internal.original.is_empty() || !internal.eclause.is_empty());
+        // Upstream 'assert (!original.size () || !external->eclause.empty ())'
+        // (internal.cpp) is compiled out under 'NDEBUG'; an empty original
+        // clause legitimately has neither literal buffer filled.
+        debug_assert!(!internal.original.is_empty() || !internal.eclause.is_empty());
         let proof = internal.proof as *mut crate::proof::Proof;
         let eclause = internal.eclause.clone();
         unsafe {
@@ -870,7 +873,7 @@ fn solver_add_original_lit(internal: &mut Internal, lit: i32) {
     {
         let forgettable = internal.from_propagator && internal.ext_clause_forgettable;
         if forgettable {
-            assert!(!internal.original.is_empty() || !internal.eclause.is_empty());
+            debug_assert!(!internal.original.is_empty() || !internal.eclause.is_empty());
             let mut saved: Vec<i32> = vec![1];
             saved.extend(internal.eclause.iter().copied());
             internal.forgettable_original.insert(id, saved);
