@@ -153,13 +153,14 @@ impl Drop for Eliminator {
 impl Internal {
     /*------------------------------------------------------------------------*/
 
-    // 'mark_eliminated' is canonical in 'flags.rs' and
-    // 'new_resolved_irredundant_clause' is canonical in 'clause.rs';
-    // the only remaining private copy here is 'elim_scale' below.
-    // 'mark_redundant_clauses_with_eliminated_variables_as_garbage'
+    // 'mark_eliminated' is canonical in 'flags.rs',
+    // 'new_resolved_irredundant_clause' is canonical in 'clause.rs' and
+    // 'scale' ('Internal::scale' of 'limit.cpp') is canonical in
+    // 'internal.rs' (formerly the identical private 'elim_scale' copy
+    // here).  'mark_redundant_clauses_with_eliminated_variables_as_garbage'
     // is 'elim.cpp'-internal upstream, so its single canonical copy
-    // lives here and is shared with 'elimfast.rs' (formerly identical
-    // 'elim_'/'elimfast_' private copies in both modules).
+    // lives here and is shared with 'elimfast.rs' and 'block.rs'
+    // (formerly identical private copies in those modules).
 
     /// Mark all redundant clauses with eliminated (or pure) variables as
     /// garbage ('mark_redundant_clauses_with_eliminated_variables_as_garbage'
@@ -190,16 +191,6 @@ impl Internal {
                 self.mark_garbage(c);
             }
         }
-    }
-
-    /// 'Internal::scale' of 'limit.cpp', which is not provided as a method
-    /// in the port yet: scale 'v' relative to the clause/variable ratio.
-    fn elim_scale(&self, v: f64) -> f64 {
-        let ratio = crate::util::relative(
-            self.stats.clauses_now_irr as f64,
-            self.stats.vars_active as f64,
-        );
-        crate::limit::scale(v, ratio)
     }
 
     /*------------------------------------------------------------------------*/
@@ -1487,7 +1478,7 @@ impl Internal {
             return;
         }
 
-        let delta = self.elim_scale(
+        let delta = self.scale(
             self.opts.elimint as f64 * (self.stats.eliminate_phases + 1) as f64,
         ) as i64;
         self.lim.elim = self.stats.conflicts + delta;

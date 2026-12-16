@@ -46,11 +46,9 @@ impl Internal {
     // ('propfixed'/'set_propfixed'/'ensure_ptab'/'ensure_parents');
     // 'new_hyper_binary_resolved_clause' is canonical in 'clause.rs'.
     // All were formerly private copies here / in 'lookahead.rs'.
-
-    /// Number of currently active variables ('active ()' in C++).
-    fn probe_active_count(&self) -> i32 {
-        self.stats.vars_active as i32
-    }
+    // The number of currently active variables ('active ()' in C++)
+    // is read directly as 'stats.vars_active' at its call sites
+    // (formerly the trivial private 'probe_active_count' wrapper).
 
     // Compute the effort limit of the probe phase.  This is the Rust
     // counterpart of the 'SET_EFFORT_LIMIT (limit, probe, true)' macro in
@@ -1118,7 +1116,7 @@ impl Internal {
             assert!(self.level == 0);
             self.private_steps = true;
         }
-        let before = self.probe_active_count();
+        let before = self.stats.vars_active as i32;
         let before_extended = self.stats.variables_extension;
 
         // Schedule of inprobing techniques.
@@ -1157,7 +1155,7 @@ impl Internal {
             return;
         }
 
-        let after = self.probe_active_count();
+        let after = self.stats.vars_active as i32;
         let after_extended = self.stats.variables_extension;
         let diff_extended = (after_extended - before_extended) as i32;
         assert!(diff_extended >= 0);

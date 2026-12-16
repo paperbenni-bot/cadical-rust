@@ -381,6 +381,18 @@ impl Internal {
         }
     }
 
+    /// ('mark2 (Clause *)' in legacy/src/clause.cpp; canonical home,
+    /// formerly identical private 'block_'/'vivify_' copies.  Clearing
+    /// is via the signed 'unmark_clause_literals' above, whose write of
+    /// 0 to the 'marks' byte also clears the 'mark2' bits.)
+    pub fn mark2_clause_literals(&mut self, c: *mut Clause) {
+        let size = unsafe { (*c).size } as usize;
+        for i in 0..size {
+            let lit = unsafe { (*c).lits()[i] };
+            self.mark2_lit(lit);
+        }
+    }
+
     /// We monitor the maximum size and glue of clauses during 'reduce' and
     /// thus can predict if a redundant extended clause is likely to be kept
     /// in the next 'reduce' phase ('likely_to_be_kept_clause' in C++).
@@ -590,6 +602,25 @@ impl Internal {
         }
         assert!(self.watching());
         self.watch_clause(res);
+        res
+    }
+
+    /// Add hyper ternary resolved clause during 'ternary'
+    /// ('new_hyper_ternary_resolved_clause' in legacy/src/clause.cpp;
+    /// formerly a private copy in 'ternary.rs').  Deliberately distinct
+    /// from 'new_hyper_binary_resolved_clause' above: the glue is the
+    /// resolvent size and the clause is not watched here (ternary
+    /// resolution runs on occurrence lists and watches are reconnected
+    /// by 'ternary' afterwards).
+    pub fn new_hyper_ternary_resolved_clause(&mut self, red: bool) -> *mut Clause {
+        let size = self.clause.len() as i32;
+        let res = self.new_clause(red, size);
+        if self.proof != 0 {
+            let proof = self.proof as *mut crate::proof::Proof;
+            let chain = self.lrat_chain.clone();
+            unsafe { (*proof).add_derived_clause_clause(res, &chain) };
+        }
+        assert!(!self.watching());
         res
     }
 

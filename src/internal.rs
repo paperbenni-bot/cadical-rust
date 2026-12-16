@@ -701,6 +701,21 @@ impl Internal {
         debug_assert!(self.marks[idx] == 0);
     }
 
+    /// ('marked2 (int)' in legacy/src/internal.hpp): unsigned bit of
+    /// 'lit' in the 'marks' byte of its variable (canonical home;
+    /// formerly identical private 'block_'/'vivify_' copies).
+    pub fn marked2_lit(&self, lit: i32) -> bool {
+        let res = self.marks[self.vidx(lit) as usize] as u8;
+        (res as u32 & crate::util::bign(lit)) != 0
+    }
+
+    /// ('mark2 (int)' in legacy/src/internal.hpp; see 'marked2_lit'.)
+    pub fn mark2_lit(&mut self, lit: i32) {
+        let idx = self.vidx(lit) as usize;
+        self.marks[idx] |= crate::util::bign(lit) as i8;
+        assert!(self.marked2_lit(lit));
+    }
+
     // Marking of individual literals as 'subsumption' or 'ternary'
     // resolution candidates ('mark_subsume'/'mark_ternary' in C++).
     pub fn mark_subsume(&mut self, lit: i32) {
@@ -1649,9 +1664,11 @@ impl Internal {
         crate::limit::reset_limits(&mut self.lim, &mut self.inc);
     }
 
-    /// 'Internal::scale' of 'limit.cpp' (private copy; 'elim.rs' has its
-    /// own 'elim_scale'): scale 'v' relative to the clause/variable ratio.
-    fn scale_for_limits(&self, v: f64) -> f64 {
+    /// 'Internal::scale' of 'limit.cpp' (canonical home; formerly the
+    /// identical private 'elim_scale' copy in 'elim.rs' and the
+    /// 'scale_for_limits' copy here): scale 'v' relative to the
+    /// clause/variable ratio (via the free 'limit::scale').
+    pub(crate) fn scale(&self, v: f64) -> f64 {
         let ratio = crate::util::relative(
             self.stats.clauses_now_irr as f64,
             self.stats.vars_active as f64,
@@ -1842,7 +1859,7 @@ impl Internal {
         if !incremental {
             self.last.elim.marked = -1;
             self.lim.elim =
-                self.stats.conflicts + self.scale_for_limits(self.opts.elimint as f64) as i64;
+                self.stats.conflicts + self.scale(self.opts.elimint as f64) as i64;
         }
         crate::LOG!(
             "elim limit {} after {} conflicts",
@@ -2390,8 +2407,8 @@ impl Internal {
     }
 
     /// ('decay_clauses_upon_incremental_clauses' in
-    /// legacy/src/clause.cpp; private copy in this solve section, as no
-    /// 'Internal' method for it exists in 'clause.rs' yet.)
+    /// legacy/src/clause.cpp; kept in this solve section of
+    /// 'internal.rs' rather than in 'clause.rs'.)
     pub fn decay_clauses_upon_incremental_clauses(&mut self) {
         if self.opts.incdecay == 0 {
             return;

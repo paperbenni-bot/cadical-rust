@@ -201,22 +201,10 @@ impl Internal {
 
     /*------------------------------------------------------------------------*/
 
-    // Add a hyper ternary resolved clause during 'ternary'.  This is the
-    // Rust counterpart of 'Internal::new_hyper_ternary_resolved_clause' in
-    // legacy/src/clause.cpp, which is kept here to avoid touching the
-    // 'clause' module.
-
-    fn new_ternary_resolved_clause(&mut self, red: bool) -> *mut Clause {
-        let size = self.clause.len() as i32;
-        let res = self.new_clause(red, size);
-        if self.proof != 0 {
-            let proof = self.proof as *mut crate::proof::Proof;
-            let chain = self.lrat_chain.clone();
-            unsafe { (*proof).add_derived_clause_clause(res, &chain) };
-        }
-        assert!(!self.watching());
-        res
-    }
+    // Adding a hyper ternary resolved clause during 'ternary' uses the
+    // canonical 'new_hyper_ternary_resolved_clause' in 'clause.rs'
+    // (distinct from 'new_hyper_binary_resolved_clause' there: glue is
+    // the resolvent size and the clause is not watched here).
 
     /*------------------------------------------------------------------------*/
 
@@ -302,7 +290,7 @@ impl Internal {
                         self.lrat_chain.push(unsafe { (*c).id });
                         self.lrat_chain.push(unsafe { (*d).id });
                     }
-                    let r = self.new_ternary_resolved_clause(red);
+                    let r = self.new_hyper_ternary_resolved_clause(red);
                     if red {
                         unsafe { (*r).set_hyper(true) };
                     }

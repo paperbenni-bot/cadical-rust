@@ -6,13 +6,18 @@
 //    were formerly private `vivify_` copies here; they were identical
 //    in body to the canonical versions and the callers below now use
 //    the canonical 'Internal' methods directly.
-//  * `vivify_unwatch_clause` copies `unwatch_clause`
-//    (legacy/src/internal.hpp); the copy in `instantiate.rs` is private
-//    to that module.
-//  * `vivify_mark2_*`/`vivify_marked2_lit`/`vivify_unmark_clause`
-//    copy the signed/`mark2` marking helpers from
-//    legacy/src/internal.hpp and clause.cpp; `block.rs` has private
-//    `block_*` copies only.
+//  * `unwatch_clause` (legacy/src/internal.hpp) has no canonical
+//    `Internal` method in this port (`watch.rs` provides only the
+//    free `remove_watch`); its sole vivify call site inlines the two
+//    `remove_watch` calls on the watched literals.  The identical
+//    private copy in `instantiate.rs` remains there (an inherent
+//    method of that name in `internal.rs`/`clause.rs` would collide
+//    with it).
+//  * The signed/`mark2` marking helpers are canonical:
+//    `mark2_lit`/`marked2_lit` in `internal.rs`,
+//    `mark2_clause_literals`/`unmark_clause_literals` in `clause.rs`
+//    (formerly identical private `vivify_` copies here, and private
+//    `block_` copies in `block.rs`).
 //  * `vivify_recompute_glue` is used only by the demote branch; it is
 //    the `recompute_glue` logic of `analyze.rs` without the
 //    `val(lit) != 0` assertion (a vivify candidate may still contain
@@ -414,43 +419,9 @@ fn vivify_create_ref(internal: &Internal, c: *mut Clause) -> VivifyRef {
 
 impl Internal {
     /*--------------------------------------------------------------------*/
-    // Private copies of helpers that are not (yet) available elsewhere
-    // in the Rust port; see the header comment.
-
-    /// ('marked2 (int)' in legacy/src/internal.hpp)
-    fn vivify_marked2_lit(&self, lit: i32) -> bool {
-        let res = self.marks[self.vidx(lit) as usize] as u8;
-        (res as u32 & crate::util::bign(lit)) != 0
-    }
-
-    /// ('mark2 (int)' in legacy/src/internal.hpp)
-    fn vivify_mark2_lit(&mut self, lit: i32) {
-        let idx = self.vidx(lit) as usize;
-        self.marks[idx] |= crate::util::bign(lit) as i8;
-        assert!(self.vivify_marked2_lit(lit));
-    }
-
-    /// ('mark2 (Clause *)' in legacy/src/clause.cpp)
-    fn vivify_mark2_clause(&mut self, c: *mut Clause) {
-        for &lit in unsafe { (*c).lits() } {
-            self.vivify_mark2_lit(lit);
-        }
-    }
-
-    /// ('unmark (Clause *)' in legacy/src/clause.cpp): signed unmarking,
-    /// which also clears the 'mark2' bits.
-    fn vivify_unmark_clause(&mut self, c: *mut Clause) {
-        for &lit in unsafe { (*c).lits() } {
-            self.unmark_lit(lit);
-        }
-    }
-
-    /// ('unwatch_clause' in legacy/src/internal.hpp)
-    fn vivify_unwatch_clause(&mut self, c: *mut Clause) {
-        let (l0, l1) = unsafe { ((*c).lits()[0], (*c).lits()[1]) };
-        crate::watch::remove_watch(self.watches(l0), c);
-        crate::watch::remove_watch(self.watches(l1), c);
-    }
+    // The only remaining private helper not available canonically
+    // elsewhere is 'vivify_recompute_glue' below; see the header
+    // comment.
 
     /// Glue recomputation for the demote branch (see header comment):
     /// like 'recompute_glue' in analyze.rs, but without requiring all
@@ -1066,7 +1037,7 @@ impl Internal {
                 crate::LOG!(reason, "resolving on {} with", uip);
                 for &other in unsafe { (*reason).lits() } {
                     let v_level = self.var(other).level;
-                    if !self.vivify_marked2_lit(other) && v_level != 0 {
+                    if !self.marked2_lit(other) && v_level != 0 {
                         crate::LOG!("not subsuming due to lit {}", other);
                         *subsumes = false;
                     }
@@ -1164,7 +1135,7 @@ impl Internal {
         assert!(self.clause.is_empty());
         if implied != 0 {
             reason = candidate;
-            self.vivify_mark2_clause(candidate);
+            self.mark2_clause_literals(candidate);
             let not_implied = -implied;
             assert!(self.var(not_implied).level != 0);
             self.flags_mut(not_implied).seen = true;
@@ -1175,7 +1146,7 @@ impl Internal {
             reason = if !conflict.is_null() { conflict } else { candidate };
             assert!(!reason.is_null());
             assert!(!unsafe { (*reason).garbage() } || unsafe { (*reason).size } == 2);
-            self.vivify_mark2_clause(candidate);
+            self.mark2_clause_literals(candidate);
             subsumes = candidate != reason;
             *redundant = unsafe { (*reason).redundant() };
             crate::LOG!(reason, "resolving with");
@@ -1201,7 +1172,7 @@ impl Internal {
                     continue;
                 }
                 assert!(v_level != 0);
-                if !self.vivify_marked2_lit(lit) {
+                if !self.marked2_lit(lit) {
                     crate::LOG!("lit {} is not marked", lit);
                     subsumes = false;
                 }
@@ -1221,7 +1192,7 @@ impl Internal {
                 crate::LOG!(candidate, "vivify subsumed 0");
                 crate::LOG!(reason, "vivify subsuming 0");
                 *subsuming = reason;
-                self.vivify_unmark_clause(candidate);
+                self.unmark_clause_literals(candidate);
                 if self.lrat {
                     self.lrat_chain.clear();
                 }
@@ -1230,7 +1201,7 @@ impl Internal {
         }
 
         self.vivify_analyze(reason, &mut subsumes, subsuming, candidate, implied, redundant);
-        self.vivify_unmark_clause(candidate);
+        self.unmark_clause_literals(candidate);
         if subsumes {
             assert!(!subsuming.is_null());
             crate::LOG!(candidate, "vivify subsumed");
@@ -1335,7 +1306,11 @@ impl Internal {
             }
             let remove = lit;
             self.conflict = std::ptr::null_mut();
-            self.vivify_unwatch_clause(c);
+            // 'unwatch_clause' (see the header comment): remove the
+            // watches on the two watched literals of 'c'.
+            let (l0, l1) = unsafe { ((*c).lits()[0], (*c).lits()[1]) };
+            crate::watch::remove_watch(self.watches(l0), c);
+            crate::watch::remove_watch(self.watches(l1), c);
             self.backtrack_without_updating_phases(self.level - 2);
             if removed_units {
                 self.strengthen_clause_and_remove_units(c, remove);

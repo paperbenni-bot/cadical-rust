@@ -25,11 +25,16 @@
 //    elsewhere are given a 'block_' prefix (like 'elim_' in 'elim.rs')
 //    to avoid colliding with a canonical version added later:
 //    'mark_skip'/'marked_skip', 'marked_block'/'unmark_block'
-//    (from 'internal.hpp'), 'mark_pure' (from 'flags.cpp'),
-//    'mark2'/'marked2' for literals and clauses (from
-//    'internal.hpp'/'clause.cpp', operating on the 'marks' bytes),
-//    and 'mark_redundant_clauses_with_eliminated_variables_as_garbage'
-//    (from 'elim.cpp').
+//    (from 'internal.hpp') and 'mark_pure' (from 'flags.cpp').
+//    The remaining helpers use their canonical homes:
+//    'mark2'/'marked2' for literals and clauses are
+//    'Internal::mark2_lit'/'marked2_lit' in 'internal.rs' and
+//    'mark2_clause_literals' in 'clause.rs' (operating on the 'marks'
+//    bytes; formerly identical private 'block_' copies here), and
+//    'mark_redundant_clauses_with_eliminated_variables_as_garbage'
+//    is the canonical copy in 'elim.rs' (formerly a private copy
+//    here whose extra 'ticks' accounting its sole caller discarded,
+//    exactly as upstream 'block.cpp' leaves 'ticks' uncounted).
 //  * The schedule is a 'Heap' ordered by 'BlockMoreOccsSize' (the
 //    'block_more_occs_size' functor of 'block.hpp'/'block.cpp'),
 //    stored like the elimination schedule in 'elim.rs'.  The stub's
@@ -238,57 +243,6 @@ impl Internal {
         self.stats.vars_active -= 1;
         assert!(!self.active(lit));
         assert!(self.flags(lit).pure());
-    }
-
-    /// ('marked2 (int)' in legacy/src/internal.hpp): unsigned bit of
-    /// 'lit' in the 'marks' byte of its variable.
-    fn block_marked2_lit(&self, lit: i32) -> bool {
-        let res = self.marks[self.vidx(lit) as usize] as u8;
-        (res as u32 & crate::util::bign(lit)) != 0
-    }
-
-    /// ('mark2 (int)' in legacy/src/internal.hpp)
-    fn block_mark2_lit(&mut self, lit: i32) {
-        let idx = self.vidx(lit) as usize;
-        self.marks[idx] |= crate::util::bign(lit) as i8;
-        assert!(self.block_marked2_lit(lit));
-    }
-
-    /// ('mark2 (Clause *)' in legacy/src/clause.cpp)
-    fn block_mark2_clause(&mut self, c: *mut Clause) {
-        let lits = unsafe { (*c).lits().to_vec() };
-        for lit in lits {
-            self.block_mark2_lit(lit);
-        }
-    }
-
-    /// Mark all redundant clauses with eliminated (or pure) variables as
-    /// garbage ('mark_redundant_clauses_with_eliminated_variables_as_garbage'
-    /// in legacy/src/elim.cpp; private copy, see 'elimfast.rs').
-    fn block_mark_redundant_clauses_with_eliminated_variables_as_garbage(
-        &mut self,
-        ticks: &mut i64,
-    ) {
-        *ticks += 1
-            + self.cache_lines_of(self.clauses.len(), std::mem::size_of::<*mut Clause>());
-        let clauses = self.clauses.clone();
-        for &c in clauses.iter() {
-            *ticks += 1;
-            if unsafe { (*c).garbage() } || !unsafe { (*c).redundant() } {
-                continue;
-            }
-            let mut clean = true;
-            for &lit in unsafe { (*c).lits().to_vec() }.iter() {
-                let f = self.flags(lit);
-                if f.eliminated() || f.pure() {
-                    clean = false;
-                    break;
-                }
-            }
-            if !clean {
-                self.mark_garbage(c);
-            }
-        }
     }
 
     /*--------------------------------------------------------------------*/
@@ -706,7 +660,7 @@ impl Internal {
         // uses separate bits for 'lit' and '-lit'.
         let nos = self.otab[nos_idx].clone();
         for &c in nos.iter() {
-            self.block_mark2_clause(c);
+            self.mark2_clause_literals(c);
         }
 
         let eop = self.otab[pos_idx].len();
@@ -735,7 +689,7 @@ impl Internal {
                 assert!(other != -lit);
                 assert!(self.active(other));
                 assert!(self.val(other) == 0);
-                if self.block_marked2_lit(-other) {
+                if self.marked2_lit(-other) {
                     candidate = true;
                     break;
                 }
@@ -772,7 +726,7 @@ impl Internal {
 
         let candidates = blocker.candidates.clone();
         for &c in candidates.iter() {
-            self.block_mark2_clause(c);
+            self.mark2_clause_literals(c);
         }
 
         let nos_idx = self.vlit(-lit);
@@ -792,7 +746,7 @@ impl Internal {
                 assert!(other != lit);
                 assert!(self.active(other));
                 assert!(self.val(other) == 0);
-                if self.block_marked2_lit(-other) {
+                if self.marked2_lit(-other) {
                     found = true;
                     break;
                 }
@@ -1123,12 +1077,12 @@ impl Internal {
 
         let pured = self.stats.blocked_pure_clauses - pured_before;
         let purelits = self.stats.blocked_pure_literals - purelits_before;
-        let mut ticks: i64 = 0; // currently not counted here
-
+        // Upstream 'block.cpp' passes a local 'ticks' that is currently
+        // not counted anywhere; the canonical 'elim.rs' copy omits that
+        // accounting, with no observable difference.
         if pured != 0 {
-            self.block_mark_redundant_clauses_with_eliminated_variables_as_garbage(&mut ticks);
+            self.mark_redundant_clauses_with_eliminated_variables_as_garbage();
         }
-        let _ = ticks;
 
         if purelits != 0 {
             crate::PHASE!(
@@ -1357,7 +1311,7 @@ mod tests {
         assert_eq!(blocker.candidates, vec![c1]);
         // mark2 marks cleared by unmarking the negative clauses.
         for lit in [1, -1, 2, -2, 3, -3] {
-            assert!(!internal.block_marked2_lit(lit), "lit {}", lit);
+            assert!(!internal.marked2_lit(lit), "lit {}", lit);
         }
         assert_eq!(internal.occs(1).as_slice(), &[c1, c2]);
 
@@ -1369,7 +1323,7 @@ mod tests {
         assert_eq!(impossible, d2);
         assert!(blocker.candidates.is_empty());
         for lit in [1, -1, 2, -2, 4, -4] {
-            assert!(!internal.block_marked2_lit(lit), "lit {}", lit);
+            assert!(!internal.marked2_lit(lit), "lit {}", lit);
         }
         drop_clauses(&mut internal);
     }
