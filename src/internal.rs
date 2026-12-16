@@ -195,6 +195,12 @@ pub struct Internal {
     pub vals: *mut i8,
     pub marks: Vec<i8>,
     pub frozentab: Vec<u32>,
+    /// External frozen counters ('External::frozentab' in C++), indexed
+    /// by external variable.  Kept separate from the internal
+    /// 'frozentab' above: internal assume/constrain freezes must not
+    /// be visible through the API 'frozen' query, and API 'freeze'/
+    /// 'melt' must not disturb the internal counters.
+    pub ext_frozentab: Vec<u32>,
     pub i2e: Vec<i32>,
     pub relevanttab: Vec<u32>,
     pub e2i: Vec<i32>,
@@ -1497,6 +1503,7 @@ impl Default for Internal {
             vals: std::ptr::null_mut(),
             marks: Vec::new(),
             frozentab: Vec::new(),
+            ext_frozentab: Vec::new(),
             i2e: Vec::new(),
             relevanttab: Vec::new(),
             e2i: Vec::new(),

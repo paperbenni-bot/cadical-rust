@@ -108,6 +108,13 @@
 //    'init_enqueue' in 'internal.rs'.
 //  * 'checkfrozen'/'moltentab' (the 'External' molten-literal table)
 //    is kept on 'Solver' itself instead of on 'Internal'.
+//  * The external frozen counter ('External::frozentab' in C++) is
+//    kept as 'Internal::ext_frozentab', separate from the internal
+//    'frozentab', exactly as upstream: API 'freeze'/'melt'/'frozen'
+//    (and the observed-variable freeze/melt) update and consult
+//    both counters via 'solver_ext_freeze'/'solver_ext_melt', while
+//    internal assume/constrain freezes touch only the internal
+//    counter and stay invisible to 'Solver::frozen'.
 //  * 'External::original' (the saved external clauses used only for
 //    'opts.check' witness checking) is not kept; checking is skipped
 //    in 'call_external_solve_and_check_results', as in the other
@@ -579,19 +586,76 @@ fn solver_is_valid_input(internal: &Internal, elit: i32) -> bool {
         || !internal.ervars[eidx]
 }
 
-/// ('External::frozen' in legacy/src/external.hpp, on the merged
-/// internal frozen counter.)
+/// ('External::frozen' in legacy/src/external.hpp:302-311, on the
+/// separate external frozen counter 'Internal::ext_frozentab' --
+/// NOT the internal 'frozentab' consulted by 'Internal::frozen'
+/// for assume/constrain freezes, which upstream keeps invisible
+/// to this API query.)
 fn solver_frozen_elit(internal: &Internal, elit: i32) -> bool {
     assert!(elit != 0 && elit != i32::MIN);
     let eidx = elit.unsigned_abs() as i32;
     if eidx > internal.ext_max_var {
         return false;
     }
-    let ilit = solver_internal_lit_unsigned(internal, eidx);
-    if ilit == 0 {
+    if (eidx as usize) >= internal.ext_frozentab.len() {
         return false;
     }
-    internal.frozen(ilit)
+    internal.ext_frozentab[eidx as usize] > 0
+}
+
+/// ('External::freeze' in legacy/src/external.cpp:782-796, external
+/// half; the caller has internalized 'elit' to 'ilit' as upstream
+/// 'External::freeze' does internally.)  Grows the external table
+/// on demand to 'eidx + 1' entries (upstream sizing), saturates at
+/// 'u32::MAX', then passes the freeze on to the internal solver,
+/// which keeps its own counter.  Unlike the internal
+/// 'Internal::freeze' (legacy/src/internal.hpp), there is no
+/// 'relevanttab' check here (upstream 'External::freeze' has none;
+/// the observed-variable protection lives in 'solver_ext_melt').
+fn solver_ext_freeze(internal: &mut Internal, elit: i32, ilit: i32) {
+    let eidx = elit.unsigned_abs() as usize;
+    if eidx >= internal.ext_frozentab.len() {
+        internal.ext_frozentab.resize(eidx + 1, 0);
+    }
+    {
+        let r = &mut internal.ext_frozentab[eidx];
+        if *r < u32::MAX {
+            *r += 1;
+        }
+    }
+    internal.freeze(ilit);
+}
+
+/// ('External::melt' in legacy/src/external.cpp:798-821, external
+/// half; the caller has internalized 'elit' to 'ilit'.)  Upstream
+/// asserts the external counter exists and is positive (the
+/// 'Solver::melt' API contract is enforced by its 'REQUIRE' check
+/// before this is reached, and the observed-variable paths keep
+/// the counter balanced).  Saturates at 'u32::MAX' (never melts),
+/// decrements otherwise, and an observed variable can not be
+/// completely molten at the external layer either (its counter
+/// is bumped back to 1 when it would reach 0 while observed).
+/// The melt is then passed on to the internal solver, whose own
+/// counter (with its 'relevanttab' guard) is decremented
+/// independently.  Note there is no 'relevanttab' check at this
+/// external layer upstream -- only the 'is_observed' check.
+fn solver_ext_melt(internal: &mut Internal, elit: i32, ilit: i32) {
+    let eidx = elit.unsigned_abs() as usize;
+    assert!(eidx < internal.ext_frozentab.len());
+    assert!(internal.ext_frozentab[eidx] > 0);
+    {
+        let r = &mut internal.ext_frozentab[eidx];
+        if *r < u32::MAX {
+            *r -= 1;
+            if *r == 0
+                && eidx < internal.is_observed.len()
+                && internal.is_observed[eidx]
+            {
+                *r += 1;
+            }
+        }
+    }
+    internal.melt(ilit);
 }
 
 /// ('External::fixed' in legacy/src/internal.hpp.)
@@ -2935,7 +2999,9 @@ impl Solver {
                 elit,
                 false,
             );
-            internal.freeze(ilit);
+            // 'External::freeze' upstream: external counter plus the
+            // internal freeze.
+            solver_ext_freeze(internal, elit, ilit);
             if eidx >= internal.is_observed.len() {
                 internal.is_observed.resize(eidx + 1, false);
             }
@@ -2994,7 +3060,9 @@ impl Solver {
         let internal = self.internal_mut();
         internal.remove_observed_var(ilit);
         internal.is_observed[eidx as usize] = false;
-        internal.melt(ilit);
+        // 'External::melt' upstream (the observed flag is already
+        // cleared, so the external counter can reach zero here).
+        solver_ext_melt(internal, elit, ilit);
     }
 
     /// ('External::reset_observed_vars' in legacy/src/external.cpp.)
@@ -3010,7 +3078,9 @@ impl Solver {
                     let internal = self.internal_mut();
                     internal.remove_observed_var(ilit_unsigned);
                     internal.is_observed[eidx as usize] = false;
-                    internal.melt(ilit_unsigned);
+                    // 'External::melt' upstream (see
+                    // 'external_remove_observed_var').
+                    solver_ext_melt(internal, eidx, ilit_unsigned);
                 } else {
                     self.internal_mut().is_observed[eidx as usize] = false;
                 }
@@ -3379,8 +3449,8 @@ impl Solver {
         self.require_ready();
         self.require_valid_molten_lit(lit);
         self.transition_to_steady_state();
-        // 'External::freeze' in legacy/src/external.cpp (on the merged
-        // frozen counter, see the header comment).
+        // 'External::freeze' in legacy/src/external.cpp: external
+        // counter ('Internal::ext_frozentab') plus internal freeze.
         self.reset_extended_external();
         let ptr = self.internal;
         let ilit = {
@@ -3393,7 +3463,7 @@ impl Solver {
                 false,
             )
         };
-        self.internal_mut().freeze(ilit);
+        solver_ext_freeze(self.internal_mut(), lit, ilit);
     }
 
     pub fn melt(&mut self, lit: i32) {
@@ -3418,7 +3488,12 @@ impl Solver {
                 false,
             )
         };
-        self.internal_mut().melt(ilit);
+        // 'External::melt' in legacy/src/external.cpp: the 'REQUIRE'
+        // check above consults the external counter only, so an
+        // assume/constrain-only internal freeze does not make this
+        // call legal (upstream aborts; the Rust port panics, as at
+        // the other API contract checks).
+        solver_ext_melt(self.internal_mut(), lit, ilit);
     }
 
     pub fn fixed(&self, lit: i32) -> i32 {
@@ -4962,6 +5037,84 @@ mod tests {
         solver.clause(&[1, 2]);
         assert_eq!(solver.solve(), 10);
         assert_eq!(solver.val(1, true), 1);
+    }
+
+    #[test]
+    fn test_external_frozen_separate_from_internal_assume() {
+        // Upstream 'External::frozen' consults only the external
+        // counter: an internal freeze from 'assume' must not be
+        // visible through the API (fuzzapi finding F1).
+        let mut solver = Solver::new();
+        solver.assume(5);
+        assert!(!solver.frozen(5), "assume-only freeze leaked into API");
+        // ... although the variable is internally frozen.
+        let ilit = solver.internal_ref().e2i[5];
+        assert!(ilit != 0);
+        assert!(solver.internal_ref().frozen(ilit));
+
+        // API freeze/melt now drives the external counter only.
+        solver.freeze(5);
+        assert!(solver.frozen(5));
+        assert!(solver.frozen(-5));
+        solver.melt(5);
+        assert!(!solver.frozen(5), "balanced freeze/melt must melt");
+        // The internal assume freeze is untouched by all of this.
+        assert!(solver.internal_ref().frozen(ilit));
+        assert_eq!(solver.internal_ref().ext_frozentab[5], 0);
+    }
+
+    #[test]
+    fn test_external_frozen_separate_from_internal_constrain() {
+        // Finishing a 'constrain' freezes its literals internally
+        // only (fuzzapi finding F1, seed 770 repro).
+        let mut solver = Solver::new();
+        solver.constrain(-4);
+        solver.constrain(0);
+        assert!(!solver.frozen(4), "constrain-only freeze leaked into API");
+        assert!(!solver.frozen(-4));
+        let ilit = solver.internal_ref().e2i[4];
+        assert!(ilit != 0);
+        assert!(solver.internal_ref().frozen(ilit));
+
+        // API freeze + balanced melt leaves the API unfrozen while
+        // the internal constrain freeze remains (fuzzapi repro
+        // 'freeze 8; constrain 8; constrain 0; melt 8; frozen 8').
+        solver.freeze(4);
+        assert!(solver.frozen(4));
+        solver.melt(4);
+        assert!(!solver.frozen(4));
+        assert!(solver.internal_ref().frozen(ilit));
+    }
+
+    #[test]
+    fn test_melt_without_external_freeze_after_assume_panics() {
+        // Upstream 'Solver::melt' REQUIREs an externally frozen
+        // literal and aborts otherwise (fuzzapi finding F1); the
+        // Rust port panics at the same contract check, and the
+        // internal assume freeze must not be disturbed.
+        let mut solver = Solver::new();
+        solver.assume(5);
+        let ilit = solver.internal_ref().e2i[5];
+        assert!(ilit != 0);
+        assert!(solver.internal_ref().frozen(ilit));
+        let internal_count = solver.internal_ref().frozentab[ilit as usize];
+        assert!(internal_count > 0);
+
+        let melted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            solver.melt(5);
+        }));
+        assert!(melted.is_err(), "melt after assume-only freeze must abort");
+
+        // Internal freeze undisturbed, external counter still zero.
+        assert!(solver.internal_ref().frozen(ilit));
+        assert_eq!(
+            solver.internal_ref().frozentab[ilit as usize],
+            internal_count
+        );
+        assert!(!solver.frozen(5));
+        // The solver is still usable and the assumption still holds.
+        assert_eq!(solver.solve(), 10);
+        assert_eq!(solver.val(5, true), 5);
     }
 
     #[test]

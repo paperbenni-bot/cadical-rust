@@ -82,6 +82,11 @@ impl Internal {
     }
 
     // Explicit freezing and melting of variables (ported from internal.hpp).
+    // NOTE: this is the INTERNAL freeze counter only.  The API-visible
+    // external counter ('External::frozentab') lives in
+    // 'Internal::ext_frozentab' and is maintained by 'solver.rs'
+    // ('solver_ext_freeze'/'solver_ext_melt'); freezes from 'assume'
+    // and from finishing a 'constrain' here affect only this table.
     pub fn freeze(&mut self, lit: i32) {
         let idx = self.vidx(lit) as usize;
         if idx >= self.frozentab.len() {
@@ -133,7 +138,10 @@ impl Internal {
         }
     }
 
-    /// Whether the variable of the given literal is frozen ('frozen' in C++).
+    /// Whether the variable of the given (internal) literal is
+    /// INTERNALLY frozen ('frozen' in C++ 'internal.hpp').  This is
+    /// not the API 'Solver::frozen' query, which consults the
+    /// separate external counter ('ext_frozentab').
     pub fn frozen(&self, lit: i32) -> bool {
         let idx = self.vidx(lit) as usize;
         idx < self.frozentab.len() && self.frozentab[idx] > 0
