@@ -14,6 +14,10 @@ pub struct Eliminator {
     pub gates: Vec<*mut Clause>,
     pub marked: Vec<i32>,
     pub definition_unit: i32,
+    /// Tick accumulator ('ticks' in 'elim.hpp'), credited to
+    /// 'stats.ticks_elim' (or 'stats.ticks_fastelim') and 'stats.ticks'
+    /// at the end of an elimination round.
+    pub ticks: i64,
     pub gatetype: i32,
     /// The schedule of the variables to eliminate ('ElimSchedule' in
     /// 'elim.hpp').
@@ -102,6 +106,7 @@ impl Eliminator {
             gates: Vec::new(),
             marked: Vec::new(),
             definition_unit: 0,
+            ticks: 0,
             gatetype: 0,
             schedule,
         }
@@ -164,13 +169,22 @@ impl Internal {
 
     /// Mark all redundant clauses with eliminated (or pure) variables as
     /// garbage ('mark_redundant_clauses_with_eliminated_variables_as_garbage'
-    /// in 'elim.cpp').  Note that, as in the former private copies, the
-    /// upstream 'ticks' accounting is not done here.
-    pub(crate) fn mark_redundant_clauses_with_eliminated_variables_as_garbage(&mut self) {
+    /// in 'elim.cpp'), charging 'ticks' as upstream does: one plus the
+    /// cache lines of the clause-pointer array, plus one per clause.
+    /// Callers in 'elim_round'/'elimfast_round' pass the eliminator
+    /// ticks; the 'block' caller passes a discarded local, exactly as
+    /// upstream 'block.cpp' leaves its local 'ticks' uncounted.
+    pub(crate) fn mark_redundant_clauses_with_eliminated_variables_as_garbage(
+        &mut self,
+        ticks: &mut i64,
+    ) {
         // Snapshot-length index loop: `mark_garbage` neither adds
         // clauses nor mutates literals; the inner scan only reads flags.
         let clauses_len = self.clauses.len();
+        *ticks += 1
+            + self.cache_lines_of(clauses_len, std::mem::size_of::<*mut Clause>());
         for ci in 0..clauses_len {
+            *ticks += 1;
             let c = self.clauses[ci];
             if unsafe { (*c).garbage() } || !unsafe { (*c).redundant() } {
                 continue;
@@ -263,6 +277,7 @@ impl Internal {
 
     pub fn elim_update_added_clause(&mut self, eliminator: &mut Eliminator, c: *mut Clause) {
         assert!(!unsafe { (*c).redundant() });
+        eliminator.ticks += 1;
         // Slice snapshot: pushing to `occs(lit)` reallocates that
         // occurrence Vec, never this clause's `literals`.
         for &lit in unsafe { (*c).lits() } {
@@ -307,6 +322,7 @@ impl Internal {
         except: i32,
     ) {
         assert!(!unsafe { (*c).redundant() });
+        eliminator.ticks += 1;
         for &lit in unsafe { (*c).lits() } {
             if lit == except {
                 continue;
@@ -337,11 +353,14 @@ impl Internal {
             // units (`assign_unit` pushes no occurrence list) and
             // push to the local `work` Vec, never to `occs(±lit)`.
             let ns_len = self.occs(-lit).len();
+            eliminator.ticks += 1
+                + self.cache_lines_of(ns_len, std::mem::size_of::<*mut Clause>());
             for ni in 0..ns_len {
                 let c = self.occs(-lit)[ni];
                 if unsafe { (*c).garbage() } {
                     continue;
                 }
+                eliminator.ticks += 1;
                 let mut unit: i32 = 0;
                 let mut satisfied: i32 = 0;
                 for &other in unsafe { (*c).lits() } {
@@ -389,6 +408,8 @@ impl Internal {
                 break;
             }
             let ps_len = self.occs(lit).len();
+            eliminator.ticks += 1
+                + self.cache_lines_of(ps_len, std::mem::size_of::<*mut Clause>());
             for pi in 0..ps_len {
                 let c = self.occs(lit)[pi];
                 if unsafe { (*c).garbage() } {
@@ -416,6 +437,7 @@ impl Internal {
         self.stats.eliminate_otf_str += 1;
         self.stats.strengthened += 1;
         assert!(self.clause.is_empty());
+        eliminator.ticks += 1;
         for &lit in unsafe { (*c).lits() } {
             if lit == pivot {
                 continue;
@@ -454,6 +476,7 @@ impl Internal {
     ) -> bool {
         assert!(!unsafe { (*c_in).redundant() });
         assert!(!unsafe { (*d_in).redundant() });
+        eliminator.ticks += 2; // access of the 2 clauses
 
         self.stats.eliminate_resolved += 1;
 
@@ -697,14 +720,22 @@ impl Internal {
 
         let mut resolvents: i64 = 0;
 
+        // loose assumption: stays in cache
+        eliminator.ticks += 1
+            + self.cache_lines_of(ps_len, std::mem::size_of::<*mut Clause>());
+        eliminator.ticks += 1
+            + self.cache_lines_of(ns_len, std::mem::size_of::<*mut Clause>());
+
         for pi in 0..ps_len {
             let c = self.occs(pivot)[pi];
+            eliminator.ticks += 1;
             assert!(!unsafe { (*c).redundant() });
             if unsafe { (*c).garbage() } {
                 continue;
             }
             for di in 0..ns_len {
                 let d = self.occs(-pivot)[di];
+                eliminator.ticks += 1;
                 assert!(!unsafe { (*d).redundant() });
                 if unsafe { (*d).garbage() } {
                     continue;
@@ -787,9 +818,14 @@ impl Internal {
         // only to `occs` lists of other literals, never to these two.
         let ps_len = self.occs(pivot).len();
         let ns_len = self.occs(-pivot).len();
+        eliminator.ticks += 1
+            + self.cache_lines_of(ps_len, std::mem::size_of::<*mut Clause>());
+        eliminator.ticks += 1
+            + self.cache_lines_of(ns_len, std::mem::size_of::<*mut Clause>());
         let mut resolvents: i64 = 0;
         for pi in 0..ps_len {
             let c = self.occs(pivot)[pi];
+            eliminator.ticks += 1;
             if self.unsat {
                 break;
             }
@@ -849,8 +885,11 @@ impl Internal {
         // Snapshot-length index loop: the body marks garbage and
         // updates noccs/schedule, then the list is erased below.
         let ps_len = self.occs(pivot).len();
+        eliminator.ticks += 1
+            + self.cache_lines_of(ps_len, std::mem::size_of::<*mut Clause>());
         for pi in 0..ps_len {
             let c = self.occs(pivot)[pi];
+            eliminator.ticks += 1;
             if unsafe { (*c).garbage() } {
                 continue;
             }
@@ -876,8 +915,11 @@ impl Internal {
         crate::LOG!("marking irredundant clauses with {} as garbage", -pivot);
 
         let ns_len = self.occs(-pivot).len();
+        eliminator.ticks += 1
+            + self.cache_lines_of(ns_len, std::mem::size_of::<*mut Clause>());
         for di in 0..ns_len {
             let d = self.occs(-pivot)[di];
+            eliminator.ticks += 1;
             if unsafe { (*d).garbage() } {
                 continue;
             }
@@ -975,6 +1017,14 @@ impl Internal {
                 }
             });
         }
+
+        // loose approximation of ticks for sorting
+        let ps_len = self.occs(pivot).len();
+        let ns_len = self.occs(-pivot).len();
+        eliminator.ticks += 1
+            + self.cache_lines_of(ps_len, std::mem::size_of::<*mut Clause>());
+        eliminator.ticks += 1
+            + self.cache_lines_of(ns_len, std::mem::size_of::<*mut Clause>());
 
         if pos != 0 {
             self.find_gate_clauses(eliminator, pivot);
@@ -1169,7 +1219,9 @@ impl Internal {
             if self.stats.garbage_literals <= garbage_limit {
                 continue;
             }
-            self.mark_redundant_clauses_with_eliminated_variables_as_garbage();
+            self.mark_redundant_clauses_with_eliminated_variables_as_garbage(
+                &mut eliminator.ticks,
+            );
             self.garbage_collection();
         }
 
@@ -1203,8 +1255,13 @@ impl Internal {
 
         // Mark all redundant clauses with eliminated variables as garbage.
         if !self.unsat {
-            self.mark_redundant_clauses_with_eliminated_variables_as_garbage();
+            self.mark_redundant_clauses_with_eliminated_variables_as_garbage(
+                &mut eliminator.ticks,
+            );
         }
+
+        self.stats.ticks_elim += eliminator.ticks;
+        self.stats.ticks += eliminator.ticks;
 
         let eliminated = self.stats.vars_all_elim - old_eliminated;
 
@@ -1737,5 +1794,65 @@ mod tests {
         for clause in internal.clauses.clone() {
             unsafe { crate::clause::Clause::free_alloc(clause) };
         }
+    }
+
+    #[test]
+    fn test_eliminator_ticks_charged_at_upstream_sites() {
+        // Upstream 'elim.cpp': 'elim_update_added_clause' and
+        // 'elim_update_removed_clause' charge one tick each, and
+        // 'resolve_clauses' charges two ('access of the 2 clauses').
+        let mut internal = new_internal(2);
+        internal.init_occs();
+        internal.init_noccs();
+        let c = add_clause(&mut internal, vec![1, 2]);
+        let d = add_clause(&mut internal, vec![-1, 2]);
+        let mut eliminator = Eliminator::new(&mut internal as *mut Internal);
+        assert_eq!(eliminator.ticks, 0);
+        internal.elim_update_added_clause(&mut eliminator, c);
+        assert_eq!(eliminator.ticks, 1);
+        internal.elim_update_removed_clause(&mut eliminator, c, 1);
+        assert_eq!(eliminator.ticks, 2);
+        // Resolving [1,2] with [-1,2] is a single self-subsuming
+        // resolution; the two-tick clause-access charge is made at entry.
+        assert!(!internal.resolve_clauses(&mut eliminator, c, 1, d, true));
+        assert!(eliminator.ticks > 2);
+        for clause in internal.clauses.clone() {
+            unsafe { crate::clause::Clause::free_alloc(clause) };
+        }
+    }
+
+    #[test]
+    fn test_mark_redundant_ticks_charge() {
+        // Upstream 'mark_redundant_clauses_with_eliminated_variables_
+        // as_garbage' ('elim.cpp:771-773'): '1 + cache_lines(clauses,
+        // sizeof(Clause*))' plus one per clause.  For two clauses that
+        // is '1 + 1 + 2 = 4'.
+        let mut internal = new_internal(2);
+        let _c = add_clause(&mut internal, vec![1, 2]);
+        let _d = add_clause(&mut internal, vec![-1, 2]);
+        let mut ticks: i64 = 0;
+        internal.mark_redundant_clauses_with_eliminated_variables_as_garbage(&mut ticks);
+        assert_eq!(ticks, 4);
+        for clause in internal.clauses.clone() {
+            unsafe { crate::clause::Clause::free_alloc(clause) };
+        }
+    }
+
+    #[test]
+    fn test_elim_round_credits_ticks_elim_and_total() {
+        // Upstream 'elim_round' ends with 'stats.ticks_elim +=
+        // eliminator.ticks; stats.ticks += eliminator.ticks;'.
+        let mut internal = new_internal(3);
+        let c = add_clause(&mut internal, vec![1, 2, 3]);
+        let d = add_clause(&mut internal, vec![-1, 2, 3]);
+        let mut completed = false;
+        let mut deleted_binary_clause = false;
+        internal.elim_round(&mut completed, &mut deleted_binary_clause);
+        assert!(internal.stats.ticks_elim > 0);
+        assert_eq!(internal.stats.ticks, internal.stats.ticks_elim);
+        for clause in internal.clauses.clone() {
+            unsafe { crate::clause::Clause::free_alloc(clause) };
+        }
+        let _ = (c, d);
     }
 }

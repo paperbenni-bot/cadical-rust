@@ -728,7 +728,13 @@ impl Internal {
         {
             // Simply go over all unsatisfied (broken) clauses.
             let broken_size = walker.broken.len();
-            ticks += 1 + self.cache_lines_of(broken_size, std::mem::size_of::<ClauseOrBinary>());
+            // Upstream charges 'cache_lines(broken_size, sizeof(*i))'
+            // where 'i' is a 'ClauseOrBinary *', and 'ClauseOrBinary'
+            // is exactly 8 bytes in release builds ('walk.hpp'
+            // static_assert).  The Rust enum is 24 bytes (its
+            // 'TaggedBinary' keeps a debug clause pointer), so charge
+            // the upstream release size, as for 'DDFWTagged' below.
+            ticks += 1 + self.cache_lines_of(broken_size, 8);
 
             let mut j = 0usize;
             let mut i = 0usize;
@@ -3554,6 +3560,30 @@ mod tests {
         assert!(!cob3.is_binary());
         assert_eq!(cob3.clause(), long);
         assert_eq!(ClauseOrBinary::from_clause(long).clause(), long);
+    }
+
+    #[test]
+    fn walk_flip_broken_cache_charge_uses_upstream_clause_or_binary_size() {
+        // Upstream 'walk_flip_lit' charges
+        // '1 + cache_lines(broken_size, sizeof(*i))' with
+        // 'sizeof(ClauseOrBinary) == 8' in release builds
+        // ('walk.hpp' static_assert), not the 24 bytes of the Rust
+        // enum.  With ten broken clauses that charge is
+        // '1 + cache_lines(10, 8) = 2'; the flip below spends ten
+        // further ticks (one per broken clause scan) plus one tick
+        // for the empty watch list of '-lit', i.e. 13 in total.
+        let mut internal = walk_test_internal(4);
+        for idx in 1..=4 {
+            internal.set_val(idx, -1);
+        }
+        let mut walker = Walker::new(&mut internal as *mut Internal, 1_000_000_000);
+        for _ in 0..10 {
+            let c = walk_add_clause(&mut internal, vec![2, 3, 4]);
+            walker.broken.push(ClauseOrBinary::from_clause(c));
+        }
+        assert!(internal.walk_flip_lit(&mut walker, 1));
+        assert_eq!(walker.ticks, 13);
+        walk_drop_clauses(&mut internal);
     }
 
     #[test]

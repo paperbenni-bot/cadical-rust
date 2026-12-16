@@ -97,6 +97,7 @@ impl Internal {
                         assert!(self.minimize_chain.is_empty());
                         assert!(self.analyzed.is_empty());
                         assert!(self.lrat_chain.is_empty());
+                        eliminator.ticks += 1;
                         let mut satisfied2: bool = false;
                         for &lit in &d_lits {
                             let tmp = self.val(lit);

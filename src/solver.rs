@@ -3648,7 +3648,10 @@ impl Solver {
         let prefix = internal.prefix.clone();
         let stats = &internal.stats;
         println!("{}statistics", prefix);
-        let ticks = stats.ticks_search_unstable + stats.ticks_search_stable;
+        // The printed 'ticks' counter is the total 'stats.ticks'
+        // (level-0 statistic in upstream 'statistics.hpp'), not the
+        // search-tick sum returned by 'get_statistic_value("ticks")'.
+        let ticks = stats.ticks;
         let propagations = stats.propagations_search;
         println!("{}searches:               {:15}", prefix, stats.searches);
         println!("{}conflicts:              {:15}", prefix, stats.conflicts);

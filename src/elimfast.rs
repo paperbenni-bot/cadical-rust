@@ -1,6 +1,5 @@
 // Ported from legacy/src/elimfast.cpp
 
-#[cfg(test)]
 use crate::clause::Clause;
 use crate::elim::Eliminator;
 use crate::internal::Internal;
@@ -84,6 +83,13 @@ impl Internal {
         let ps_len = self.occs(pivot).len();
         let ns_len = self.occs(-pivot).len();
 
+        // loose assumption: stays in cache (charged before the
+        // zero-occurrence return, as upstream 'elimfast.cpp:68-69')
+        eliminator.ticks += 1
+            + self.cache_lines_of(ps_len, std::mem::size_of::<*mut Clause>());
+        eliminator.ticks += 1
+            + self.cache_lines_of(ns_len, std::mem::size_of::<*mut Clause>());
+
         let pos = ps_len as i64;
         let neg = ns_len as i64;
 
@@ -125,12 +131,14 @@ impl Internal {
             if self.terminated_asynchronously() {
                 return false;
             }
+            eliminator.ticks += 1;
             assert!(!unsafe { (*c).redundant() });
             if unsafe { (*c).garbage() } {
                 continue;
             }
             for di in 0..ns_len {
                 let d = self.occs(-pivot)[di];
+                eliminator.ticks += 1;
                 assert!(!unsafe { (*d).redundant() });
                 if unsafe { (*d).garbage() } {
                     continue;
@@ -195,11 +203,16 @@ impl Internal {
 
         let ps_len = self.occs(pivot).len();
         let ns_len = self.occs(-pivot).len();
+        eliminator.ticks += 1
+            + self.cache_lines_of(ps_len, std::mem::size_of::<*mut Clause>());
+        eliminator.ticks += 1
+            + self.cache_lines_of(ns_len, std::mem::size_of::<*mut Clause>());
 
         let mut resolvents: i64 = 0;
 
         for pi in 0..ps_len {
             let c = self.occs(pivot)[pi];
+            eliminator.ticks += 1;
             if self.unsat {
                 break;
             }
@@ -208,6 +221,7 @@ impl Internal {
             }
             for di in 0..ns_len {
                 let d = self.occs(-pivot)[di];
+                eliminator.ticks += 1;
                 if self.unsat {
                     break;
                 }
@@ -329,6 +343,14 @@ impl Internal {
                 }
             });
         }
+
+        // loose approximation of ticks for sorting
+        let ps_len = self.occs(pivot).len();
+        let ns_len = self.occs(-pivot).len();
+        eliminator.ticks += 1
+            + self.cache_lines_of(ps_len, std::mem::size_of::<*mut Clause>());
+        eliminator.ticks += 1
+            + self.cache_lines_of(ns_len, std::mem::size_of::<*mut Clause>());
 
         if !self.unsat && self.val(pivot) == 0 {
             if product <= bound || self.elimfast_resolvents_are_bounded(eliminator, pivot) {
@@ -530,7 +552,9 @@ impl Internal {
             if self.stats.garbage_literals <= garbage_limit {
                 continue;
             }
-            self.mark_redundant_clauses_with_eliminated_variables_as_garbage();
+            self.mark_redundant_clauses_with_eliminated_variables_as_garbage(
+                &mut eliminator.ticks,
+            );
             self.garbage_collection();
         }
 
@@ -557,11 +581,15 @@ impl Internal {
         // Mark all redundant clauses with eliminated variables as garbage.
 
         if !self.unsat {
-            self.mark_redundant_clauses_with_eliminated_variables_as_garbage();
+            self.mark_redundant_clauses_with_eliminated_variables_as_garbage(
+                &mut eliminator.ticks,
+            );
         }
 
         let eliminated = self.stats.vars_all_elim - old_eliminated;
         self.stats.vars_all_elim_fast += eliminated;
+        self.stats.ticks_fastelim += eliminator.ticks;
+        self.stats.ticks += eliminator.ticks;
 
         let resolutions = self.stats.eliminate_resolved - old_resolutions;
 
@@ -926,5 +954,37 @@ mod tests {
         assert_eq!(eliminator.schedule.front(), 1);
         assert_eq!(eliminator.schedule.pop_front(), 1);
         assert_eq!(eliminator.schedule.front(), 2);
+    }
+
+    #[test]
+    fn test_elimfast_ticks_charged_at_upstream_sites() {
+        // Upstream 'elimfast.cpp:68-69' charges the occurrence-list
+        // cache lines in 'elimfast_resolvents_are_bounded' before the
+        // zero-occurrence early return: empty lists charge
+        // '(1 + 0) + (1 + 0) = 2' ticks.
+        let mut internal = new_internal(2);
+        for f in internal.ftab.iter_mut() {
+            f.status = Flags::ACTIVE;
+        }
+        internal.init_occs();
+        let mut eliminator = Eliminator::new(&mut internal as *mut Internal);
+        let _ = internal.elimfast_resolvents_are_bounded(&mut eliminator, 1);
+        assert_eq!(eliminator.ticks, 2);
+
+        // 'elimfast_add_resolvents' ('elimfast.cpp:160-173') charges
+        // both cache lines, then one tick for the (garbage) outer
+        // clause before continuing: '(1 + 1) + (1 + 1) + 1 = 5'.
+        let c = new_clause(vec![1, 2]);
+        unsafe { (*c).set_garbage(true) };
+        let d = new_clause(vec![-1, 2]);
+        internal.occs(1).push(c);
+        internal.occs(-1).push(d);
+        let mut eliminator2 = Eliminator::new(&mut internal as *mut Internal);
+        internal.elimfast_add_resolvents(&mut eliminator2, 1);
+        assert_eq!(eliminator2.ticks, 5);
+        unsafe {
+            crate::clause::Clause::free_alloc(c);
+            crate::clause::Clause::free_alloc(d);
+        }
     }
 }

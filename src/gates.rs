@@ -51,6 +51,7 @@ impl Internal {
     ) -> i32 {
         assert!(!unsafe { (*c).garbage() });
         let mut second: i32 = 0;
+        eliminator.ticks += 1;
         for &lit in unsafe { (*c).lits() } {
             if lit == first {
                 continue;

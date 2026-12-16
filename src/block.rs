@@ -1077,11 +1077,12 @@ impl Internal {
 
         let pured = self.stats.blocked_pure_clauses - pured_before;
         let purelits = self.stats.blocked_pure_literals - purelits_before;
-        // Upstream 'block.cpp' passes a local 'ticks' that is currently
-        // not counted anywhere; the canonical 'elim.rs' copy omits that
-        // accounting, with no observable difference.
+        // Upstream 'block.cpp:823-826' passes a local 'ticks' that is
+        // currently not counted anywhere, so pass a discarded local
+        // here too (the canonical 'elim.rs' copy charges into it).
         if pured != 0 {
-            self.mark_redundant_clauses_with_eliminated_variables_as_garbage();
+            let mut ticks: i64 = 0; // currently not counted here
+            self.mark_redundant_clauses_with_eliminated_variables_as_garbage(&mut ticks);
         }
 
         if purelits != 0 {
