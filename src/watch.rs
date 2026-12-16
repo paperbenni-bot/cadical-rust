@@ -70,7 +70,16 @@ impl crate::internal::Internal {
     /// Initialize the watch table ('init_watches' in C++).
     pub fn init_watches(&mut self) {
         assert!(self.wtab.is_empty());
-        let vsize = 2 * (self.max_var as usize + 1);
+        // Upstream 'init_watches' sizes the watch table by the reserved
+        // variable space 'vsize' (legacy/src/watch.cpp:7-10), not by the
+        // currently used 'max_var': after preprocessing 'vsize' can be
+        // much larger than 'max_var', and new variables imported later
+        // are already covered by the reservation.  Sizing by 'max_var'
+        // here left the watches of such later variables out of bounds.
+        // The solver always maintains 'vsize > max_var'; minimal unit-test
+        // setups do not, hence the fallback (which still covers every
+        // literal of a variable up to 'max_var').
+        let vsize = self.vsize.max(self.max_var as usize + 1);
         if self.wtab.len() < 2 * vsize {
             self.wtab.resize(2 * vsize, Vec::new());
         }
@@ -203,5 +212,54 @@ impl crate::internal::Internal {
                 *ws = binary;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression test for 'init_watches': the watch table has to cover
+    /// the *reserved* variable space 'vsize' (legacy/src/watch.cpp:7-10),
+    /// not just the currently used 'max_var'.  After preprocessing,
+    /// 'max_var' can be much smaller than 'vsize'; sizing by 'max_var'
+    /// left the watches of variables imported later out of bounds (the
+    /// pushes went into unallocated slots and were lost when the table was
+    /// rebuilt at the next search).
+    #[test]
+    fn init_watches_sizes_by_reserved_variables() {
+        let mut internal = crate::internal::Internal::default();
+        internal.max_var = 1;
+        internal.vsize = 16;
+        internal.init_watches();
+        assert_eq!(internal.wtab.len(), 2 * 16);
+    }
+
+    /// Minimized API sequence from seed 357 of the differential fuzzer,
+    /// which exposed the undersized watch table above: after
+    /// 'simplify' only variable 1 (external 11, frozen) exists, then
+    /// variables up to 5 are imported.  The binary clause (-10 -6) is
+    /// watched on internal literal -5; the watch was lost, so the unit
+    /// clause (6) did not propagate (-10) at the root and the solver
+    /// returned a different (still valid) model: external 1 was false
+    /// instead of true.
+    #[test]
+    fn watches_cover_variable_imported_after_preprocessing() {
+        let mut solver = crate::solver::Solver::new();
+        assert!(solver.set("quiet", 1));
+        solver.freeze(-11);
+        assert_eq!(solver.simplify(3), 0);
+        solver.add(-1);
+        solver.add(-10);
+        solver.add(0);
+        solver.constrain(5);
+        solver.constrain(0);
+        solver.add(-10);
+        solver.add(-6);
+        solver.add(0);
+        solver.add(6);
+        solver.add(0);
+        assert_eq!(solver.solve(), 10);
+        assert_eq!(solver.val(1, true), 1);
     }
 }
