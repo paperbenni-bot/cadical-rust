@@ -1056,8 +1056,8 @@ impl Default for BinarySet {
 // Gates are referenced by their index in `gates`; `table` maps
 // (gate type, rhs) to that index and `gatetab` (the 'goccs' of the
 // C++ code) maps a literal (by 'vlit') to the gates containing it.
-pub struct Closure {
-    pub internal: *mut Internal,
+pub struct Closure<'a> {
+    pub internal: &'a mut Internal,
     pub dummy_search_gate: Gate,
     pub dummy_search_gate_capacity: usize,
     pub extra_clauses: Vec<*mut Clause>,
@@ -1127,8 +1127,8 @@ pub fn binary_key(internal: &Internal, a: i32, b: i32) -> (i32, i32) {
     if internal.vlit(a) < internal.vlit(b) { (a, b) } else { (b, a) }
 }
 
-impl Closure {
-    pub fn new(internal: *mut Internal) -> Self {
+impl<'a> Closure<'a> {
+    pub fn new(internal: &'a mut Internal) -> Self {
         Closure {
             internal,
             dummy_search_gate: Gate::default(),
@@ -1173,7 +1173,7 @@ impl Closure {
     }
 
     fn vlit(&self, lit: i32) -> usize {
-        unsafe { (*self.internal).vlit(lit) }
+        self.internal.vlit(lit)
     }
 
     /*--------------------------------------------------------------------*/
@@ -1183,8 +1183,7 @@ impl Closure {
     // convention used by 'analyze.rs'/'decompose.rs'.
 
     pub fn lrat_mode(&self) -> bool {
-        let internal_ptr = self.internal;
-        unsafe { (*internal_ptr).lrat || (*internal_ptr).frat }
+        self.internal.lrat || self.internal.frat
     }
 
     // Pure DRAT proof mode (this port): a proof is traced
@@ -1195,10 +1194,7 @@ impl Closure {
     // (e.g. in 'new_tmp_clause', 'check_and_add_to_proof_chain'
     // and 'reset_closure').
     pub fn drat_mode(&self) -> bool {
-        let internal_ptr = self.internal;
-        unsafe {
-            (*internal_ptr).proof != 0 && !(*internal_ptr).lrat && !(*internal_ptr).frat
-        }
+        self.internal.proof != 0 && !self.internal.lrat && !self.internal.frat
     }
 
     // Simulation-verified derivation mode: LRAT/FRAT (chains
@@ -1273,8 +1269,7 @@ impl Closure {
                 return unsafe { (*c).lits().to_vec() };
             }
         }
-        let internal_ptr = self.internal;
-        let internal = unsafe { &*internal_ptr };
+        let internal = &*self.internal;
         for &c in internal.clauses.iter() {
             if unsafe { (*c).id } == id {
                 return unsafe { (*c).lits().to_vec() };
@@ -1313,8 +1308,7 @@ impl Closure {
         if !self.sim_mode() {
             return 0;
         }
-        let internal_ptr = self.internal;
-        let internal = unsafe { &*internal_ptr };
+        let internal = &*self.internal;
         if internal.val(lit) <= 0 {
             return 0;
         }
@@ -1338,7 +1332,7 @@ impl Closure {
         let mut res = Vec::new();
         let mut cur = lit;
         // Bound the walk by the number of variables.
-        let max_var = unsafe { (*self.internal).max_var };
+        let max_var = self.internal.max_var;
         for _ in 0..(max_var + 2) {
             let nxt = self.representative_val(cur);
             if nxt == cur {
@@ -1374,8 +1368,7 @@ impl Closure {
     // to the clause database, not watched, no stats), derived by
     // the stored LRAT 'chain' (reverse resolution order).
     pub fn new_tmp_clause_lits(&mut self, lits: &[i32], chain: &[i64]) -> *mut Clause {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         internal.clause_id += 1;
         let id = internal.clause_id;
         let c = Clause::new_alloc(id, false, lits.len() as i32, lits);
@@ -1583,7 +1576,7 @@ impl Closure {
             let mut ok = sim.is_valid();
             if ok {
                 for &lit in lits.iter() {
-                    let v = unsafe { (*self.internal).val(lit) };
+                    let v = self.internal.val(lit);
                     if v < 0 {
                         let uid = self.unit_clause_id(-lit);
                         if uid == 0 || !sim.resolve(uid, &[-lit]) {
@@ -1600,7 +1593,7 @@ impl Closure {
                 // Remove falsified literals appearing after rewriting.
                 let current = sim.resolvent().to_vec();
                 for lit in current.iter() {
-                    if unsafe { (*self.internal).val(*lit) } < 0 {
+                    if self.internal.val(*lit) < 0 {
                         let uid = self.unit_clause_id(-*lit);
                         if uid == 0 || !sim.resolve(uid, &[-*lit]) {
                             ok = false;
@@ -1730,8 +1723,7 @@ impl Closure {
         unit: i32,
         extra: &[i32],
     ) -> bool {
-        let internal_ptr = self.internal;
-        if unsafe { (*internal_ptr).val(unit) } > 0 {
+        if self.internal.val(unit) > 0 {
             return true;
         }
         if !self.sim_mode() {
@@ -1746,7 +1738,7 @@ impl Closure {
             Some(chain) if self.verify_stored_chain(&[unit], &chain) => {
                 self.lrat_chain = chain;
                 self.learn_congruence_unit(unit);
-                (unsafe { (*internal_ptr).val(unit) }) > 0 || unsafe { (*internal_ptr).unsat }
+                (self.internal.val(unit)) > 0 || self.internal.unsat
             }
             _ => {
                 self.lrat_chain.clear();
@@ -1834,14 +1826,12 @@ impl Closure {
     }
 
     pub fn unmark_all(&mut self) {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
-        let analyzed = internal.analyzed.clone();
+        let analyzed = self.internal.analyzed.clone();
         for lit in analyzed {
             debug_assert!(self.marked_val(lit) != 0);
             *self.marked(lit) = 0;
         }
-        internal.analyzed.clear();
+        self.internal.analyzed.clear();
     }
 
     pub fn set_mu1_reason(&mut self, lit: i32, c: *mut Clause) {
@@ -1854,7 +1844,7 @@ impl Closure {
 
     pub fn set_mu2_reason(&mut self, lit: i32, c: *mut Clause) {
         debug_assert!(self.marked_val(lit) & 2 != 0);
-        if !unsafe { (*self.internal).lrat } {
+        if !self.internal.lrat {
             return;
         }
         let idx = self.vlit(lit);
@@ -1865,7 +1855,7 @@ impl Closure {
 
     pub fn set_mu4_reason(&mut self, lit: i32, c: *mut Clause) {
         debug_assert!(self.marked_val(lit) & 4 != 0);
-        if !unsafe { (*self.internal).lrat } {
+        if !self.internal.lrat {
             return;
         }
         let idx = self.vlit(lit);
@@ -1893,19 +1883,16 @@ impl Closure {
     // Sorting literals by variable ('vlit' order)
 
     pub fn sort_literals_by_var(&self, lits: &mut [i32]) {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &*internal_ptr };
+        let internal = &*self.internal;
         lits.sort_by_key(|&a| internal.vlit(a));
     }
 
     pub fn sort_literals_by_var_gate(&mut self, idx: usize) {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &*internal_ptr };
+        let internal = &*self.internal;
         self.gates[idx].rhs.sort_by_key(|&a| internal.vlit(a));
     }
 
-    pub fn sort_lits_by_var(internal_ptr: *mut Internal, lits: &mut [i32]) {
-        let internal = unsafe { &*internal_ptr };
+    pub fn sort_lits_by_var(internal: &Internal, lits: &mut [i32]) {
         lits.sort_by_key(|&a| internal.vlit(a));
     }
 
@@ -1943,8 +1930,7 @@ impl Closure {
     }
 
     pub fn lazy_propagated(&mut self, lit: i32) -> &mut i8 {
-        let internal_ptr = self.internal;
-        let idx = unsafe { (*internal_ptr).vidx(lit) } as usize;
+        let idx = self.internal.vidx(lit) as usize;
         &mut self.lazy_propagated_idx[idx]
     }
 
@@ -2032,7 +2018,7 @@ impl Closure {
     }
 
     pub fn find_eager_representative(&mut self, lit: i32) -> i32 {
-        if !unsafe { (*self.internal).lrat } {
+        if !self.internal.lrat {
             return self.find_representative(lit);
         }
         let mut res = lit;
@@ -2296,7 +2282,7 @@ impl Closure {
     }
 }
 
-impl Closure {
+impl<'a> Closure<'a> {
     /*--------------------------------------------------------------------*/
     // Initialization ('init_closure')
 
@@ -2304,25 +2290,23 @@ impl Closure {
         // Representative-id tables are needed by the
         // simulation-verified derivations in LRAT mode (as
         // upstream) and equally in pure DRAT mode (the ids
-        // are internal bookkeeping there; the corresponding
+        // are self.internal bookkeeping there; the corresponding
         // temporary/binary clauses are emitted to the DRAT
         // checker).  FRAT-only mode keeps the previous
         // allocation behavior.
         let drat_alloc = self.drat_mode();
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
-        let max_var = internal.max_var;
+        let max_var = self.internal.max_var;
         debug_assert!(max_var >= 0);
         let need = 2 * max_var as usize + 3;
         self.representant.resize(need, 0);
         self.eager_representant.resize(need, 0);
-        if internal.lrat || drat_alloc {
+        if self.internal.lrat || drat_alloc {
             self.eager_representative_id.resize(need, 0);
             self.representant_id.resize(need, 0);
             self.lazy_propagated_idx.resize(max_var as usize + 1, 0);
-            let trail = internal.trail.clone();
+            let trail = self.internal.trail.clone();
             for lit in trail {
-                let idx = internal.vidx(lit) as usize;
+                let idx = self.internal.vidx(lit) as usize;
                 self.lazy_propagated_idx[idx] = 1;
             }
         }
@@ -2342,12 +2326,12 @@ impl Closure {
             *self.eager_representative(v) = v;
             *self.eager_representative(-v) = -v;
         }
-        self.units = internal.propagated;
+        self.units = self.internal.propagated;
         // Deterministic pseudo-random nonces seeded by the round
         // counter, as in the C++ code (the hash table there is keyed
         // by these nonces; here they are kept for parity only).
         let mut state =
-            (internal.stats.congruence_rounds as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            (self.internal.stats.congruence_rounds as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         for n in self.nonces.iter_mut() {
             state ^= state << 13;
             state ^= state >> 7;
@@ -2360,13 +2344,13 @@ impl Closure {
         // through its slice (no clause-database or literal clones);
         // keys are 'binary_key' pairs packed into 'u64's.
         self.binary_set.clear();
-        for &c in internal.clauses.iter() {
+        for &c in self.internal.clauses.iter() {
             if unsafe { (*c).garbage() } || unsafe { (*c).size } != 2 {
                 continue;
             }
             let lits: &[i32] = unsafe { (*c).lits() };
             if lits.len() >= 2 {
-                let key = pack_binary_key(binary_key(internal, lits[0], lits[1]));
+                let key = pack_binary_key(binary_key(self.internal, lits[0], lits[1]));
                 self.binary_set.insert(key);
             }
         }
@@ -2374,22 +2358,22 @@ impl Closure {
         // 'init_noccs' only allocate (and 'init_noccs' asserts the
         // table is empty), so clear any stale contents left over
         // from a previous technique instead of asserting.
-        let need_occ = 2 * std::cmp::max(internal.vsize, max_var as usize + 1);
-        if !internal.occurring() {
-            internal.init_occs();
+        let need_occ = 2 * std::cmp::max(self.internal.vsize, max_var as usize + 1);
+        if !self.internal.occurring() {
+            self.internal.init_occs();
         } else {
-            if internal.otab.len() < need_occ {
-                internal.otab.resize(need_occ, Vec::new());
+            if self.internal.otab.len() < need_occ {
+                self.internal.otab.resize(need_occ, Vec::new());
             }
-            internal.clear_occs();
+            self.internal.clear_occs();
         }
-        if internal.ntab.is_empty() {
-            internal.init_noccs();
+        if self.internal.ntab.is_empty() {
+            self.internal.init_noccs();
         } else {
-            if internal.ntab.len() < need_occ {
-                internal.ntab.resize(need_occ, 0);
+            if self.internal.ntab.len() < need_occ {
+                self.internal.ntab.resize(need_occ, 0);
             }
-            internal.clear_noccs();
+            self.internal.clear_noccs();
         }
         crate::LOG!("congruence closure initialized");
     }
@@ -2398,14 +2382,12 @@ impl Closure {
     // Binary extraction and ternary strengthening ('extract_binaries')
 
     fn binary_rank(&self, b: &CompactBinary) -> u64 {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &*internal_ptr };
+        let internal = &*self.internal;
         ((internal.vlit(b.lit1) as u64) << 32) | internal.vlit(b.lit2) as u64
     }
 
     pub fn find_binary(&self, lit: i32, other: i32) -> bool {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &*internal_ptr };
+        let internal = &*self.internal;
         let (lit, other) = if internal.vlit(lit) > internal.vlit(other) {
             (other, lit)
         } else {
@@ -2425,20 +2407,18 @@ impl Closure {
     }
 
     pub fn extract_binaries(&mut self) {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
-        if internal.opts.congruencebinaries == 0 {
+        if self.internal.opts.congruencebinaries == 0 {
             return;
         }
-        if internal.terminated_asynchronously() {
+        if self.internal.terminated_asynchronously() {
             return;
         }
-        let max_var = internal.max_var as usize;
+        let max_var = self.internal.max_var as usize;
         self.offsetsize = vec![(0usize, 0usize); 2 * max_var + 3];
         self.binaries.clear();
-        let clauses_snapshot = internal.clauses.clone();
+        let clauses_snapshot = self.internal.clauses.clone();
         for &c in clauses_snapshot.iter() {
-            if internal.terminated_asynchronously() {
+            if self.internal.terminated_asynchronously() {
                 return;
             }
             let (garbage, size, redundant) =
@@ -2456,7 +2436,7 @@ impl Closure {
             }
             let lits = unsafe { (*c).lits().to_vec() };
             let (lit, other) = (lits[0], lits[1]);
-            let (a, b) = if internal.vlit(lit) < internal.vlit(other) {
+            let (a, b) = if self.internal.vlit(lit) < self.internal.vlit(other) {
                 (lit, other)
             } else {
                 (other, lit)
@@ -2464,10 +2444,10 @@ impl Closure {
             let id = unsafe { (*c).id };
             self.binaries.push(CompactBinary::new(c, id, a, b));
         }
-        if internal.terminated_asynchronously() {
+        if self.internal.terminated_asynchronously() {
             return;
         }
-        self.binaries.sort_by_key(|b| ((internal.vlit(b.lit1) as u64) << 32) | internal.vlit(b.lit2) as u64);
+        self.binaries.sort_by_key(|b| ((self.internal.vlit(b.lit1) as u64) << 32) | self.internal.vlit(b.lit2) as u64);
         {
             let n = self.binaries.len();
             let mut i = 0usize;
@@ -2477,7 +2457,7 @@ impl Closure {
                 while j < n && self.binaries[j].lit1 == lit {
                     j += 1;
                 }
-                let idx = internal.vlit(lit);
+                let idx = self.internal.vlit(lit);
                 self.offsetsize[idx] = (i, j);
                 i = j;
             }
@@ -2487,12 +2467,12 @@ impl Closure {
         let mut duplicated = 0usize;
         // Strengthen ternary clauses: from '(a b c)' and a binary
         // '(-a b)' (say) the resolvent '(b c)' is implied.
-        let size_snapshot = internal.clauses.len();
+        let size_snapshot = self.internal.clauses.len();
         for i in 0..size_snapshot {
-            if internal.terminated_asynchronously() {
+            if self.internal.terminated_asynchronously() {
                 return;
             }
-            let d = internal.clauses[i];
+            let d = self.internal.clauses[i];
             let (garbage, redundant, size) =
                 unsafe { ((*d).garbage(), (*d).redundant(), (*d).size) };
             if garbage || redundant || size != 3 {
@@ -2503,7 +2483,7 @@ impl Closure {
                 continue;
             }
             let (a, b, c) = (lits[0], lits[1], lits[2]);
-            if internal.val(a) != 0 || internal.val(b) != 0 || internal.val(c) != 0 {
+            if self.internal.val(a) != 0 || self.internal.val(b) != 0 || self.internal.val(c) != 0 {
                 continue;
             }
             crate::LOG!(d, "strengthening");
@@ -2533,10 +2513,7 @@ impl Closure {
                                 &unsafe { (*d).lits().to_vec() },
                             );
                             if sim.resolve(bid, &blits) && sim.set_eq(&[l, k]) {
-                                let internal_ptr = self.internal;
-                                unsafe {
-                                    (*internal_ptr).lrat_chain = sim.stored_chain();
-                                }
+                                self.internal.lrat_chain = sim.stored_chain();
                                 self.add_binary_clause(l, k);
                                 extracted += 1;
                                 done = true;
@@ -2555,12 +2532,12 @@ impl Closure {
         }
         // 'erase_vector(offsetsize)' in the C++ code.
         self.offsetsize = Vec::new();
-        if internal.terminated_asynchronously() {
+        if self.internal.terminated_asynchronously() {
             return;
         }
         // Remove duplicate binary clauses (the later copy is
         // subsumed by the earlier one).
-        self.binaries.sort_by_key(|b| ((internal.vlit(b.lit1) as u64) << 32) | internal.vlit(b.lit2) as u64);
+        self.binaries.sort_by_key(|b| ((self.internal.vlit(b.lit1) as u64) << 32) | self.internal.vlit(b.lit2) as u64);
         {
             let n = self.binaries.len();
             let mut i = 0usize; // index of last kept element
@@ -2606,29 +2583,27 @@ impl Closure {
         if a == -b || a == 0 || b == 0 {
             return None;
         }
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
-        if internal.unsat {
+        if self.internal.unsat {
             return None;
         }
-        let key = pack_binary_key(binary_key(internal, a, b));
+        let key = pack_binary_key(binary_key(self.internal, a, b));
         if self.binary_set.contains(key) {
             if self.sim_mode() {
-                internal.lrat_chain.clear();
+                self.internal.lrat_chain.clear();
             }
             return None;
         }
-        debug_assert!(internal.clause.is_empty());
+        debug_assert!(self.internal.clause.is_empty());
         // In simulation-verified derivation mode (LRAT/FRAT,
         // and pure DRAT) the caller must have placed the
-        // derivation chain in 'internal.lrat_chain' (as
+        // derivation chain in 'self.internal.lrat_chain' (as
         // upstream); take it so it cannot leak into a later
         // clause.  In pure DRAT mode a binary without a
         // verified derivation chain is not emitted/learned
         // at all (the documented sound-skip); the LRAT/FRAT
         // path keeps its previous assertion exactly.
         let lrat_chain_local: Vec<i64> = if self.sim_mode() {
-            std::mem::take(&mut internal.lrat_chain)
+            std::mem::take(&mut self.internal.lrat_chain)
         } else {
             Vec::new()
         };
@@ -2638,29 +2613,29 @@ impl Closure {
         if self.drat_mode() && lrat_chain_local.is_empty() {
             return None;
         }
-        internal.clause.push(a);
-        internal.clause.push(b);
+        self.internal.clause.push(a);
+        self.internal.clause.push(b);
         crate::LOG!("learning binary clause {} {}", a, b);
-        let res = internal.new_clause(false, 2);
-        if internal.proof != 0 {
-            let proof = internal.proof as *mut crate::proof::Proof;
+        let res = self.internal.new_clause(false, 2);
+        if self.internal.proof != 0 {
+            let proof = self.internal.proof as *mut crate::proof::Proof;
             let chain = if self.sim_mode() {
                 lrat_chain_local.clone()
             } else {
-                internal.lrat_chain.clone()
+                self.internal.lrat_chain.clone()
             };
             unsafe { (*proof).add_derived_clause_clause(res, &chain) };
         }
         if self.sim_mode() {
             self.record_lrat(&[a, b], &lrat_chain_local);
         }
-        internal.clause.clear();
+        self.internal.clause.clear();
         self.binary_set.insert(key);
-        let (lo, hi) = if internal.vlit(a) < internal.vlit(b) { (a, b) } else { (b, a) };
+        let (lo, hi) = if self.internal.vlit(a) < self.internal.vlit(b) { (a, b) } else { (b, a) };
         let id = unsafe { (*res).id };
         self.binaries.push(CompactBinary::new(res, id, lo, hi));
         if self.full_watching {
-            internal.watch_clause(res);
+            self.internal.watch_clause(res);
         }
         Some(res)
     }
@@ -2668,8 +2643,7 @@ impl Closure {
     // Learn the binary clause '(a b)' unless it is already satisfied
     // or reduces to a unit ('maybe_add_binary_clause', non-LRAT).
     pub fn maybe_add_binary_clause(&mut self, a: i32, b: i32) -> Option<*mut Clause> {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         if internal.unsat {
             return None;
         }
@@ -2707,8 +2681,7 @@ impl Closure {
         if c.is_null() || !unsafe { (*c).redundant() } {
             return;
         }
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         unsafe {
             (*c).set_redundant(false);
         }
@@ -2728,8 +2701,7 @@ impl Closure {
     // 'congruence' is too early to reuse the version from 'subsume'.
     pub fn subsume_clause(&mut self, subsuming: *mut Clause, subsumed: *mut Clause) {
         debug_assert!(unsafe { (*subsuming).size } <= unsafe { (*subsumed).size });
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         internal.stats.subsumed += 1;
         crate::LOG!(subsumed, "subsumed");
         if unsafe { (*subsumed).redundant() } || !unsafe { (*subsuming).redundant() } {
@@ -2739,20 +2711,18 @@ impl Closure {
         // Turn the redundant subsuming clause irredundant instead.
         let _ = internal;
         self.promote_clause(subsuming);
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         internal.mark_garbage(subsumed);
     }
 }
 
-impl Closure {
+impl<'a> Closure<'a> {
     /*--------------------------------------------------------------------*/
     // AND gate extraction
 
     pub fn init_and_gate_extraction(&mut self) {
         crate::LOG!("[gate-extraction]");
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         let need = 2 * internal.max_var as usize + 3;
         if self.marks.len() < need {
             self.marks.resize(need, 0);
@@ -2781,8 +2751,7 @@ impl Closure {
     }
 
     pub fn reset_and_gate_extraction(&mut self) {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         internal.clear_noccs();
         internal.clear_watches();
     }
@@ -2859,12 +2828,10 @@ impl Closure {
             };
             if merged {
                 crate::LOG!("found merged literals");
-                let internal_ptr = self.internal;
-                unsafe { (*internal_ptr).stats.congruence_ands += 1 };
+                self.internal.stats.congruence_ands += 1;
             }
             self.lrat_chain_and_gate.clear();
-            let internal_ptr = self.internal;
-            unsafe { (*internal_ptr).stats.congruence_gates_and += 1 };
+            self.internal.stats.congruence_gates_and += 1;
             return None;
         }
         let mut g = Gate::new(rhs_sorted.clone());
@@ -2876,16 +2843,14 @@ impl Closure {
         let idx = self.gates.len() - 1;
         self.index_gate(idx);
         {
-            let internal_ptr = self.internal;
-            let internal = unsafe { &mut *internal_ptr };
+            let internal = &mut *self.internal;
             internal.stats.congruence_gates += 1;
         }
         crate::LOG!("creating new AND gate in congruence");
         for lit in rhs_sorted.iter() {
             self.connect_goccs(idx, *lit);
         }
-        let internal_ptr = self.internal;
-        unsafe { (*internal_ptr).stats.congruence_gates_and += 1 };
+        self.internal.stats.congruence_gates_and += 1;
         Some(idx)
     }
 
@@ -2896,13 +2861,11 @@ impl Closure {
     // the 'analyzed' candidate list for the incremental filtering
     // in 'find_remaining_and_gate'; that filtering is ported below.
     pub fn find_first_and_gate(&mut self, base_clause: *mut Clause, lhs: i32) -> Option<usize> {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
-        debug_assert!(internal.analyzed.is_empty());
+        debug_assert!(self.internal.analyzed.is_empty());
         let not_lhs = -lhs;
         let mut matched = 0usize;
         let arity = self.lits.len() - 1;
-        let ws = internal.watches(not_lhs).clone();
+        let ws = self.internal.watches(not_lhs).clone();
         for w in ws.iter() {
             if !w.binary() {
                 continue;
@@ -2916,12 +2879,12 @@ impl Closure {
                 matched += 1;
                 debug_assert!(self.marked_val(other) & 2 == 0);
                 *self.marked(other) |= 2;
-                internal.analyzed.push(other);
+                self.internal.analyzed.push(other);
                 self.set_mu2_reason(other, w.clause);
                 self.lrat_chain_and_gate.push(LitClausePair::new(other, w.clause));
             }
         }
-        crate::LOG!("found {} initial LHS candidates", internal.analyzed.len());
+        crate::LOG!("found {} initial LHS candidates", self.internal.analyzed.len());
         if matched < arity {
             self.lrat_chain_and_gate.clear();
             return None;
@@ -2936,8 +2899,6 @@ impl Closure {
     // LHS candidate) are filtered to those also matched by this LHS
     // (mu4 marks), and a gate is created if all inputs are matched.
     pub fn find_remaining_and_gate(&mut self, base_clause: *mut Clause, lhs: i32) -> Option<usize> {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
         let not_lhs = -lhs;
         if self.marked_val(not_lhs) < 2 {
             crate::LOG!("skipping no-candidate LHS {}", lhs);
@@ -2946,7 +2907,7 @@ impl Closure {
         let arity = self.lits.len() - 1;
         debug_assert!(arity > 1);
         let mut matched = 0usize;
-        let ws = internal.watches(not_lhs).clone();
+        let ws = self.internal.watches(not_lhs).clone();
         for w in ws.iter() {
             if !w.binary() {
                 continue;
@@ -2971,7 +2932,7 @@ impl Closure {
             self.set_mu4_reason(other, w.clause);
         }
         {
-            let analyzed_snapshot = internal.analyzed.clone();
+            let analyzed_snapshot = self.internal.analyzed.clone();
             debug_assert!(!analyzed_snapshot.is_empty());
             debug_assert_eq!(self.marked_val(not_lhs), 3);
             let mut q = 0usize;
@@ -2985,7 +2946,7 @@ impl Closure {
                 debug_assert!(mark & 3 == 3);
                 if mark & 4 != 0 {
                     *self.marked(lit) = 3;
-                    internal.analyzed[q] = lit;
+                    self.internal.analyzed[q] = lit;
                     q += 1;
                     crate::LOG!("keeping LHS candidate {}", -lit);
                 } else {
@@ -2997,8 +2958,8 @@ impl Closure {
             // itself is never kept, so 'q' never reaches the end).
             debug_assert!(q < analyzed_snapshot.len());
             debug_assert_eq!(self.marked_val(not_lhs), 1);
-            internal.analyzed.truncate(q);
-            crate::LOG!("after filtering {} LHS candidate remain", internal.analyzed.len());
+            self.internal.analyzed.truncate(q);
+            crate::LOG!("after filtering {} LHS candidate remain", self.internal.analyzed.len());
         }
         if matched < arity {
             self.lrat_chain_and_gate.clear();
@@ -3010,8 +2971,7 @@ impl Closure {
     }
 
     pub fn extract_and_gates_with_base_clause(&mut self, c: *mut Clause) {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         debug_assert!(!unsafe { (*c).garbage() });
         debug_assert!(self.lrat_chain.is_empty());
         crate::LOG!(c, "extracting and gates with clause");
@@ -3075,8 +3035,7 @@ impl Closure {
             self.set_mu1_reason(-lit, c);
         }
         {
-            let internal_ptr2 = self.internal;
-            let internal2 = unsafe { &*internal_ptr2 };
+            let internal2 = &*self.internal;
             self.lits.sort_by_key(|&a| {
                 ((internal2.noccs_of(-a) as u64) << 32) | internal2.vlit(a) as u64
             });
@@ -3087,22 +3046,22 @@ impl Closure {
         let lits_snapshot = self.lits.clone();
         for lhs in lits_snapshot.iter() {
             let lhs = *lhs;
-            if unsafe { (*self.internal).unsat } {
+            if self.internal.unsat {
                 break;
             }
             if unsafe { (*c).garbage() } {
                 break;
             }
-            if unsafe { (*self.internal).terminated_asynchronously() } {
+            if self.internal.terminated_asynchronously() {
                 break;
             }
             if first {
                 first = false;
-                debug_assert!(unsafe { (*self.internal).analyzed.is_empty() });
+                debug_assert!(self.internal.analyzed.is_empty());
                 if self.find_first_and_gate(c, lhs).is_some() {
                     extracted += 1;
                 }
-            } else if unsafe { (*self.internal).analyzed.is_empty() } {
+            } else if self.internal.analyzed.is_empty() {
                 crate::LOG!("early abort AND gate search");
                 break;
             } else if self.find_remaining_and_gate(c, lhs).is_some() {
@@ -3122,8 +3081,7 @@ impl Closure {
     }
 
     pub fn extract_and_gates(&mut self) {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         debug_assert!(!self.full_watching);
         if internal.opts.congruenceand == 0 {
             return;
@@ -3134,13 +3092,13 @@ impl Closure {
         crate::LOG!("extracting AND gates");
         let _gates_before = internal.stats.congruence_gates_and;
         self.init_and_gate_extraction();
-        let size_snapshot = unsafe { (*self.internal).clauses.len() };
+        let size_snapshot = self.internal.clauses.len();
         for i in 0..size_snapshot {
-            if unsafe { (*self.internal).terminated_asynchronously() } {
+            if self.internal.terminated_asynchronously() {
                 break;
             }
             debug_assert!(self.lrat_chain.is_empty());
-            let c = unsafe { (&(*self.internal).clauses)[i] };
+            let c = (&self.internal.clauses)[i];
             let (garbage, size, hyper, redundant) =
                 unsafe { ((*c).garbage(), (*c).size, (*c).hyper(), (*c).redundant()) };
             if garbage {
@@ -3160,7 +3118,7 @@ impl Closure {
         }
         crate::LOG!(
             "found {} AND gates",
-            unsafe { (*self.internal).stats.congruence_gates_and } - _gates_before
+            self.internal.stats.congruence_gates_and - _gates_before
         );
         self.reset_and_gate_extraction();
     }
@@ -3190,7 +3148,7 @@ pub fn inc_lits(lits: &mut [i32]) {
     }
 }
 
-impl Closure {
+impl<'a> Closure<'a> {
     /*--------------------------------------------------------------------*/
     // XOR gate extraction
 
@@ -3216,12 +3174,10 @@ impl Closure {
     }
 
     pub fn init_xor_gate_extraction(&mut self, candidates: &mut Vec<*mut Clause>) {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
-        let arity_limit = internal.opts.congruencexorarity as u32;
+        let arity_limit = self.internal.opts.congruencexorarity as u32;
         debug_assert!(arity_limit < 32);
         let size_limit = arity_limit + 1;
-        let max_var = internal.max_var as usize;
+        let max_var = self.internal.max_var as usize;
         let need = 2 * max_var + 3;
         // Resize in place (capacity retained across rounds), as in
         // upstream ('glargecounts.resize (2*vsize, 0)'); the clause
@@ -3229,9 +3185,9 @@ impl Closure {
         // of cloned/copied per round.
         self.glargecounts.clear();
         self.glargecounts.resize(need, 0);
-        let nclauses = internal.clauses.len();
+        let nclauses = self.internal.clauses.len();
         for idx in 0..nclauses {
-            let c = internal.clauses[idx];
+            let c = self.internal.clauses[idx];
             crate::LOG!(c, "considering clause for XOR");
             let (redundant, garbage, size) =
                 unsafe { ((*c).redundant(), (*c).garbage(), (*c).size) };
@@ -3241,13 +3197,13 @@ impl Closure {
             let mut size_unassigned = 0u32;
             let mut skip = false;
             for &lit in unsafe { (*c).lits() } {
-                let v = internal.val(lit);
+                let v = self.internal.val(lit);
                 if v < 0 {
                     continue;
                 }
                 if v > 0 {
                     crate::LOG!(c, "satisfied by {}", lit);
-                    internal.mark_garbage(c);
+                    self.internal.mark_garbage(c);
                     skip = true;
                     break;
                 }
@@ -3261,7 +3217,7 @@ impl Closure {
                 continue;
             }
             for &lit in unsafe { (*c).lits() } {
-                if internal.val(lit) == 0 {
+                if self.internal.val(lit) == 0 {
                     *self.largecount(lit) += 1;
                 }
             }
@@ -3269,10 +3225,10 @@ impl Closure {
             candidates.push(c);
         }
         crate::LOG!("considering {} XOR candidates", candidates.len());
-        let rounds = if internal.opts.congruencexorcounts < 0 {
+        let rounds = if self.internal.opts.congruencexorcounts < 0 {
             0
         } else {
-            internal.opts.congruencexorcounts as u32
+            self.internal.opts.congruencexorcounts as u32
         };
         for _round in 0..rounds {
             let mut removed = 0usize;
@@ -3284,7 +3240,7 @@ impl Closure {
                 let c = candidates[i];
                 let mut size_unassigned = 0u32;
                 for &lit in unsafe { (*c).lits() } {
-                    if internal.val(lit) == 0 {
+                    if self.internal.val(lit) == 0 {
                         size_unassigned += 1;
                     }
                 }
@@ -3304,7 +3260,7 @@ impl Closure {
                     continue;
                 }
                 for &lit in unsafe { (*c).lits() } {
-                    if internal.val(lit) == 0 {
+                    if self.internal.val(lit) == 0 {
                         *self.new_largecounts_ref(lit) += 1;
                     }
                 }
@@ -3319,33 +3275,30 @@ impl Closure {
         }
         for i in 0..candidates.len() {
             let c = candidates[i];
-            if internal.terminated_asynchronously() {
+            if self.internal.terminated_asynchronously() {
                 return;
             }
             for &lit in unsafe { (*c).lits() } {
-                internal.occs(lit).push(c);
+                self.internal.occs(lit).push(c);
             }
         }
         crate::LOG!("connected {} large clauses for XOR", candidates.len());
     }
 
     pub fn reset_xor_gate_extraction(&mut self) {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         internal.clear_occs();
         self.glargecounts.clear();
     }
 
     pub fn find_large_xor_side_clause(&mut self) -> Option<*mut Clause> {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
         let lits = self.lits.clone();
         let size_lits = lits.len();
         debug_assert!(size_lits >= 3);
         let mut least_occurring_literal = 0i32;
         let mut count_least = u64::MAX;
         for lit in lits.iter() {
-            debug_assert_eq!(internal.val(*lit), 0);
+            debug_assert_eq!(self.internal.val(*lit), 0);
             *self.marked(*lit) = 1;
             let count = self.largecount_val(*lit);
             if count >= count_least {
@@ -3357,7 +3310,7 @@ impl Closure {
         let mut res: Option<*mut Clause> = None;
         debug_assert_ne!(least_occurring_literal, 0);
         crate::LOG!("searching XOR side clause watched by {}", least_occurring_literal);
-        let occs = internal.occs(least_occurring_literal).clone();
+        let occs = self.internal.occs(least_occurring_literal).clone();
         for &c in occs.iter() {
             if unsafe { (*c).garbage() } {
                 continue;
@@ -3370,13 +3323,13 @@ impl Closure {
             let mut bad = false;
             for other in clits.iter() {
                 let other = *other;
-                let value = internal.val(other);
+                let value = self.internal.val(other);
                 if value < 0 {
                     continue;
                 }
                 if value > 0 {
                     crate::LOG!(c, "found satisfied {} in side clause", other);
-                    internal.mark_garbage(c);
+                    self.internal.mark_garbage(c);
                     bad = true;
                     break;
                 }
@@ -3441,12 +3394,10 @@ impl Closure {
                 self.merge_literals(h_lhs, lhs)
             };
             if merged {
-                let internal_ptr = self.internal;
-                unsafe { (*internal_ptr).stats.congruence_xors += 1 };
+                self.internal.stats.congruence_xors += 1;
             }
             self.delete_proof_chain();
-            let internal_ptr = self.internal;
-            unsafe { (*internal_ptr).stats.congruence_gates_xor += 1 };
+            self.internal.stats.congruence_gates_xor += 1;
             return Some(h);
         }
         let mut g = Gate::new(rhs_sorted.clone());
@@ -3457,21 +3408,18 @@ impl Closure {
         let idx = self.gates.len() - 1;
         self.index_gate(idx);
         {
-            let internal_ptr = self.internal;
-            unsafe { (*internal_ptr).stats.congruence_gates += 1 };
+            self.internal.stats.congruence_gates += 1;
         }
         crate::LOG!("creating new XOR gate in congruence");
         for lit in rhs_sorted.iter() {
             self.connect_goccs(idx, *lit);
         }
-        let internal_ptr = self.internal;
-        unsafe { (*internal_ptr).stats.congruence_gates_xor += 1 };
+        self.internal.stats.congruence_gates_xor += 1;
         Some(idx)
     }
 
     pub fn extract_xor_gates_with_base_clause(&mut self, c: *mut Clause) {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         crate::LOG!(c, "checking clause");
         self.lits.clear();
         let arity_limit = internal.opts.congruencexorarity as u32;
@@ -3576,7 +3524,7 @@ impl Closure {
             if self.new_xor_gate(&glauses, lhs).is_some() {
                 extracted += 1;
             }
-            if unsafe { (*self.internal).unsat } {
+            if self.internal.unsat {
                 break;
             }
         }
@@ -3587,8 +3535,7 @@ impl Closure {
     }
 
     pub fn extract_xor_gates(&mut self) {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         debug_assert!(!self.full_watching);
         if internal.opts.congruencexor == 0 {
             return;
@@ -3601,10 +3548,10 @@ impl Closure {
         let mut candidates: Vec<*mut Clause> = Vec::new();
         self.init_xor_gate_extraction(&mut candidates);
         for &c in candidates.iter() {
-            if unsafe { (*self.internal).unsat } {
+            if self.internal.unsat {
                 break;
             }
-            if unsafe { (*self.internal).terminated_asynchronously() } {
+            if self.internal.terminated_asynchronously() {
                 self.reset_xor_gate_extraction();
                 return;
             }
@@ -3615,13 +3562,13 @@ impl Closure {
         }
         crate::LOG!(
             "found {} XOR gates",
-            unsafe { (*self.internal).stats.congruence_gates_xor } - _gates_before
+            self.internal.stats.congruence_gates_xor - _gates_before
         );
         self.reset_xor_gate_extraction();
     }
 }
 
-impl Closure {
+impl<'a> Closure<'a> {
     /*--------------------------------------------------------------------*/
     // ITE gate extraction
     //
@@ -3684,8 +3631,7 @@ impl Closure {
     // 'gates.rs', additionally rejecting satisfied clauses as the
     // C++ ITE extraction does by dropping them in its init phase).
     pub fn get_ternary_clause_cong(&mut self, d: *mut Clause) -> Option<(i32, i32, i32)> {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &*internal_ptr };
+        let internal = &*self.internal;
         if unsafe { (*d).garbage() } || unsafe { (*d).size } < 3 {
             return None;
         }
@@ -3715,8 +3661,7 @@ impl Closure {
     }
 
     pub fn match_ternary_clause_cong(&mut self, d: *mut Clause, a: i32, b: i32, c: i32) -> bool {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &*internal_ptr };
+        let internal = &*self.internal;
         if unsafe { (*d).garbage() } {
             return false;
         }
@@ -3739,8 +3684,7 @@ impl Closure {
     }
 
     pub fn find_ternary_clause_cong(&mut self, a0: i32, b0: i32, c0: i32) -> Option<*mut Clause> {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         let (mut a, mut b, mut c) = (a0, b0, c0);
         if internal.occs(b).len() > internal.occs(c).len() {
             std::mem::swap(&mut b, &mut c);
@@ -3802,8 +3746,7 @@ impl Closure {
                 self.merge_literals(lhs_in, then_lit)
             };
             if merged {
-                let internal_ptr = self.internal;
-                unsafe { (*internal_ptr).stats.congruence_trite += 1 };
+                self.internal.stats.congruence_trite += 1;
             }
             return None;
         }
@@ -3862,12 +3805,10 @@ impl Closure {
                 self.merge_literals(h_lhs, lhs)
             };
             if merged {
-                let internal_ptr = self.internal;
-                unsafe { (*internal_ptr).stats.congruence_ites += 1 };
+                self.internal.stats.congruence_ites += 1;
                 crate::LOG!("found merged ITE literals");
             }
-            let internal_ptr = self.internal;
-            unsafe { (*internal_ptr).stats.congruence_gates_ite += 1 };
+            self.internal.stats.congruence_gates_ite += 1;
             return Some(h_idx);
         }
         update_ite_flags(&mut g);
@@ -3876,15 +3817,13 @@ impl Closure {
         let idx = self.gates.len() - 1;
         self.index_gate(idx);
         {
-            let internal_ptr = self.internal;
-            unsafe { (*internal_ptr).stats.congruence_gates += 1 };
+            self.internal.stats.congruence_gates += 1;
         }
         crate::LOG!("creating new ITE gate in congruence");
         for lit in rhs_saved.iter() {
             self.connect_goccs(idx, *lit);
         }
-        let internal_ptr = self.internal;
-        unsafe { (*internal_ptr).stats.congruence_gates_ite += 1 };
+        self.internal.stats.congruence_gates_ite += 1;
         Some(idx)
     }
 
@@ -3897,19 +3836,17 @@ impl Closure {
     }
 
     pub fn init_ite_gate_extraction(&mut self, candidates: &mut Vec<ClauseSize>) {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
-        let max_var = internal.max_var as usize;
+        let max_var = self.internal.max_var as usize;
         let need = 2 * max_var + 3;
         // As in 'init_xor_gate_extraction': resize in place and scan
         // the clause list/literals in place (upstream iterates
-        // 'internal->clauses' and '*c' directly).
+        // 'self.internal->clauses' and '*c' directly).
         self.glargecounts.clear();
         self.glargecounts.resize(need, 0);
         let mut ternary: Vec<*mut Clause> = Vec::new();
-        let nclauses = internal.clauses.len();
+        let nclauses = self.internal.clauses.len();
         for idx in 0..nclauses {
-            let c = internal.clauses[idx];
+            let c = self.internal.clauses[idx];
             let (garbage, redundant, size) =
                 unsafe { ((*c).garbage(), (*c).redundant(), (*c).size) };
             if garbage || redundant || size < 3 {
@@ -3918,13 +3855,13 @@ impl Closure {
             let mut size_unassigned = 0u32;
             let mut skip = false;
             for &lit in unsafe { (*c).lits() } {
-                let v = internal.val(lit);
+                let v = self.internal.val(lit);
                 if v < 0 {
                     continue;
                 }
                 if v > 0 {
                     crate::LOG!(c, "deleting as satisfied due to {}", lit);
-                    internal.mark_garbage(c);
+                    self.internal.mark_garbage(c);
                     skip = true;
                     break;
                 }
@@ -3941,7 +3878,7 @@ impl Closure {
             ternary.push(c);
             crate::LOG!(c, "counting original ITE gate base");
             for &lit in unsafe { (*c).lits() } {
-                if internal.val(lit) == 0 {
+                if self.internal.val(lit) == 0 {
                     *self.largecount(lit) += 1;
                 }
             }
@@ -3950,7 +3887,7 @@ impl Closure {
         for &c in ternary.iter() {
             debug_assert!(!unsafe { (*c).garbage() });
             debug_assert!(!unsafe { (*c).redundant() });
-            if internal.terminated_asynchronously() {
+            if self.internal.terminated_asynchronously() {
                 break;
             }
             let mut positive = 0u32;
@@ -3958,7 +3895,7 @@ impl Closure {
             let mut twice = 0u32;
             let mut skip = false;
             for &lit in unsafe { (*c).lits() } {
-                if internal.val(lit) != 0 {
+                if self.internal.val(lit) != 0 {
                     continue;
                 }
                 let count_not_lit = self.largecount_val(-lit);
@@ -3982,7 +3919,7 @@ impl Closure {
             }
             debug_assert_ne!(unsafe { (*c).size }, 2);
             for &lit in unsafe { (*c).lits() } {
-                internal.occs(lit).push(c);
+                self.internal.occs(lit).push(c);
             }
             if positive > 0 && negative > 0 {
                 candidates.push(ClauseSize::from_clause(c));
@@ -3997,8 +3934,7 @@ impl Closure {
         self.condeq[0].clear();
         self.condeq[1].clear();
         self.glargecounts.clear();
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         internal.clear_occs();
     }
 
@@ -4010,15 +3946,13 @@ impl Closure {
     pub fn extract_ite_gates_of_literal_scan(&mut self, pivot: i32) {
         crate::LOG!("search for ITE for literal {}", pivot);
         {
-            let internal_ptr = self.internal;
-            let internal = unsafe { &*internal_ptr };
+            let internal = &*self.internal;
             if internal.val(pivot) != 0 {
                 return;
             }
         }
         let os = {
-            let internal_ptr = self.internal;
-            let internal = unsafe { &mut *internal_ptr };
+            let internal = &mut *self.internal;
             internal.occs(pivot).clone()
         };
         for i in 0..os.len() {
@@ -4122,8 +4056,7 @@ impl Closure {
         let lit = idx;
         let not_lit = -idx;
         let (size_lit, size_not) = {
-            let internal_ptr = self.internal;
-            let internal = unsafe { &mut *internal_ptr };
+            let internal = &mut *self.internal;
             (internal.occs(lit).len(), internal.occs(not_lit).len())
         };
         if size_lit <= size_not {
@@ -4136,8 +4069,7 @@ impl Closure {
     }
 
     pub fn extract_ite_gates(&mut self) {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         debug_assert!(!self.full_watching);
         if internal.opts.congruenceite == 0 {
             return;
@@ -4149,12 +4081,12 @@ impl Closure {
         let _gates_before = internal.stats.congruence_gates_ite;
         let mut candidates: Vec<ClauseSize> = Vec::new();
         self.init_ite_gate_extraction(&mut candidates);
-        let max_var = unsafe { (*self.internal).max_var };
+        let max_var = self.internal.max_var;
         for idx in 1..=max_var {
-            if unsafe { (*self.internal).active(idx) } {
+            if self.internal.active(idx) {
                 self.extract_ite_gates_of_variable(idx);
-                if unsafe { (*self.internal).unsat }
-                    || unsafe { (*self.internal).terminated_asynchronously() }
+                if self.internal.unsat
+                    || self.internal.terminated_asynchronously()
                 {
                     break;
                 }
@@ -4162,7 +4094,7 @@ impl Closure {
         }
         crate::LOG!(
             "found {} ITE clauses",
-            unsafe { (*self.internal).stats.congruence_gates_ite } - _gates_before
+            self.internal.stats.congruence_gates_ite - _gates_before
         );
         self.reset_ite_gate_extraction();
     }
@@ -4175,8 +4107,7 @@ impl Closure {
 
     pub fn copy_conditional_equivalences(&mut self, lit: i32, condbin: &mut LitImplications) {
         debug_assert!(condbin.is_empty());
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         for oidx in 0..internal.occs(lit).len() {
             let c = internal.occs(lit)[oidx];
             debug_assert_ne!(unsafe { (*c).size }, 2);
@@ -4214,8 +4145,7 @@ impl Closure {
     }
 
     pub fn find_lit_implication_second_literal(&self, lit: i32, imps: &[LitImplication]) -> Option<usize> {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &*internal_ptr };
+        let internal = &*self.internal;
         let pos = imps.partition_point(|p| internal.vlit(p.second) < internal.vlit(lit));
         if pos < imps.len() && imps[pos].second == lit {
             Some(pos)
@@ -4233,13 +4163,12 @@ pub fn less_litpair(p: &LitEquivalence, q: &LitEquivalence) -> bool {
     }
 }
 
-impl Closure {
+impl<'a> Closure<'a> {
     /*--------------------------------------------------------------------*/
     // Units and literal merging
 
     pub fn fully_propagate(&mut self) -> bool {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         if internal.unsat {
             return false;
         }
@@ -4265,26 +4194,24 @@ impl Closure {
     // is sound and only delays the propagation to the reconnect
     // point (where 'propagate' runs anyway).
     pub fn learn_congruence_unit(&mut self, lit: i32) -> bool {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
-        if internal.unsat {
+        if self.internal.unsat {
             return false;
         }
-        let v = internal.val(lit);
+        let v = self.internal.val(lit);
         if v > 0 {
             crate::LOG!("already set lit {}", lit);
             self.lrat_chain.clear();
             return true;
         }
         crate::LOG!("adding unit {}", lit);
-        internal.stats.congruence_units += 1;
+        self.internal.stats.congruence_units += 1;
         if v < 0 {
             if self.drat_mode() && self.lrat_chain.is_empty() {
                 // Defensive (unreachable on the derivation
                 // paths, which always set a chain first): never
                 // emit an empty DRAT clause without a verified
                 // derivation of 'lit' (sound skip, as below).
-                internal.stats.congruence_units -= 1;
+                self.internal.stats.congruence_units -= 1;
                 self.lrat_chain.clear();
                 return false;
             }
@@ -4295,38 +4222,38 @@ impl Closure {
                 if uid != 0 {
                     let mut chain = vec![uid];
                     chain.extend_from_slice(&self.lrat_chain);
-                    internal.lrat_chain = chain;
+                    self.internal.lrat_chain = chain;
                 }
                 self.lrat_chain.clear();
             }
-            internal.learn_empty_clause();
+            self.internal.learn_empty_clause();
             return false;
         }
         if self.sim_mode() {
             if self.lrat_chain.is_empty() {
                 // No derivation available: do not learn the unit
                 // without a proof (sound skip; undo the count).
-                internal.stats.congruence_units -= 1;
+                self.internal.stats.congruence_units -= 1;
                 return false;
             }
-            debug_assert!(internal.lrat_chain.is_empty());
-            std::mem::swap(&mut self.lrat_chain, &mut internal.lrat_chain);
-            let chain_snapshot = internal.lrat_chain.clone();
+            debug_assert!(self.internal.lrat_chain.is_empty());
+            std::mem::swap(&mut self.lrat_chain, &mut self.internal.lrat_chain);
+            let chain_snapshot = self.internal.lrat_chain.clone();
             self.record_lrat(&[lit], &chain_snapshot);
-            internal.assign_unit(lit);
+            self.internal.assign_unit(lit);
             debug_assert!(self.lrat_chain.is_empty());
-            debug_assert!(internal.lrat_chain.is_empty());
+            debug_assert!(self.internal.lrat_chain.is_empty());
         } else {
-            debug_assert!(internal.lrat_chain.is_empty());
-            internal.assign_unit(lit);
+            debug_assert!(self.internal.lrat_chain.is_empty());
+            self.internal.assign_unit(lit);
             debug_assert!(self.lrat_chain.is_empty());
         }
         if !self.full_watching {
             // Defer: make sure the new trail literal is (re)processed
             // by the next full propagation.
-            let trail_len = internal.trail.len();
-            if trail_len > 0 && internal.propagated > trail_len - 1 {
-                internal.propagated = trail_len - 1;
+            let trail_len = self.internal.trail.len();
+            if trail_len > 0 && self.internal.propagated > trail_len - 1 {
+                self.internal.propagated = trail_len - 1;
             }
             return true;
         }
@@ -4336,8 +4263,7 @@ impl Closure {
     // Learn the unit if it is not already assigned; returns whether
     // the assignment state changed (a new unit or a conflict).
     fn learn_unit_if_new(&mut self, lit: i32) -> bool {
-        let internal_ptr = self.internal;
-        let v = unsafe { (*internal_ptr).val(lit) };
+        let v = self.internal.val(lit);
         if v > 0 {
             return false;
         }
@@ -4367,8 +4293,7 @@ impl Closure {
     // Id of an existing non-garbage binary clause (a, b) in the
     // clause database, if any (private LRAT helper).
     pub fn real_binary_id(&self, a: i32, b: i32) -> Option<i64> {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &*internal_ptr };
+        let internal = &*self.internal;
         for &c in internal.clauses.iter() {
             if unsafe { (*c).garbage() } || unsafe { (*c).size } != 2 {
                 continue;
@@ -4391,7 +4316,7 @@ impl Closure {
             return None;
         }
         for &lit in start_lits.iter() {
-            let v = unsafe { (*self.internal).val(lit) };
+            let v = self.internal.val(lit);
             if v < 0 {
                 let uid = self.unit_clause_id(-lit);
                 if uid == 0 || !sim.resolve(uid, &[-lit]) {
@@ -4403,7 +4328,7 @@ impl Closure {
         }
         let current = sim.resolvent().to_vec();
         for lit in current.iter() {
-            if unsafe { (*self.internal).val(*lit) } < 0 {
+            if self.internal.val(*lit) < 0 {
                 let uid = self.unit_clause_id(-*lit);
                 if uid == 0 || !sim.resolve(uid, &[-*lit]) {
                     return None;
@@ -4438,9 +4363,8 @@ impl Closure {
         if repr_lit == repr_other {
             return false;
         }
-        let internal_ptr = self.internal;
         let (val_lit, val_other) = {
-            let internal = unsafe { &*internal_ptr };
+            let internal = &*self.internal;
             (internal.val(lit), internal.val(other))
         };
         if val_lit != 0 && val_lit == val_other {
@@ -4455,7 +4379,7 @@ impl Closure {
         {
             if let Some(chain) = self.prove_from_pool(&pool, &[], 4) {
                 self.record_lrat(&[], &chain);
-                let internal = unsafe { &mut *internal_ptr };
+                let internal = &mut *self.internal;
                 internal.lrat_chain = chain;
                 internal.learn_empty_clause();
             }
@@ -4500,7 +4424,7 @@ impl Closure {
         let id1 = match self.real_binary_id(r1[0], r1[1]) {
             Some(id) => id,
             None => {
-                let internal = unsafe { &mut *internal_ptr };
+                let internal = &mut *self.internal;
                 internal.lrat_chain = chain1;
                 match self.add_binary_clause(r1[0], r1[1]) {
                     Some(c) => unsafe { (*c).id },
@@ -4514,7 +4438,7 @@ impl Closure {
         let id2 = match self.real_binary_id(r2[0], r2[1]) {
             Some(id) => id,
             None => {
-                let internal = unsafe { &mut *internal_ptr };
+                let internal = &mut *self.internal;
                 internal.lrat_chain = chain2;
                 match self.add_binary_clause(r2[0], r2[1]) {
                     Some(c) => unsafe { (*c).id },
@@ -4538,9 +4462,7 @@ impl Closure {
         *self.representative(larger_repr) = smaller_repr;
         *self.representative(-larger_repr) = -smaller_repr;
         self.schedule_literal(larger_repr);
-        unsafe {
-            (*internal_ptr).stats.congruent += 1;
-        }
+        self.internal.stats.congruent += 1;
         crate::LOG!("merge {} -> {} (lrat)", larger_repr, smaller_repr);
         true
     }
@@ -4628,9 +4550,8 @@ impl Closure {
         repr_lit: i32,
         repr_other: i32,
     ) -> bool {
-        let internal_ptr = self.internal;
         let (val_lit, val_other) = {
-            let internal = unsafe { &*internal_ptr };
+            let internal = &*self.internal;
             (internal.val(lit), internal.val(other))
         };
         let mut pool: Vec<(i64, Vec<i32>)> = vec![
@@ -4641,7 +4562,7 @@ impl Closure {
         if repr_lit == -repr_other || (val_lit != 0 && val_other != 0 && val_lit == -val_other) {
             if let Some(chain) = self.prove_from_pool(&pool, &[], 4) {
                 self.record_lrat(&[], &chain);
-                let internal = unsafe { &mut *internal_ptr };
+                let internal = &mut *self.internal;
                 internal.lrat_chain = chain;
                 internal.learn_empty_clause();
             }
@@ -4694,7 +4615,7 @@ impl Closure {
             let ida = match self.real_binary_id(target_a[0], target_a[1]) {
                 Some(id) => id,
                 None => {
-                    let internal = unsafe { &mut *internal_ptr };
+                    let internal = &mut *self.internal;
                     internal.lrat_chain = chain_a;
                     match self.add_binary_clause(target_a[0], target_a[1]) {
                         Some(c) => unsafe { (*c).id },
@@ -4708,7 +4629,7 @@ impl Closure {
             let idb = match self.real_binary_id(target_b[0], target_b[1]) {
                 Some(id) => id,
                 None => {
-                    let internal = unsafe { &mut *internal_ptr };
+                    let internal = &mut *self.internal;
                     internal.lrat_chain = chain_b;
                     match self.add_binary_clause(target_b[0], target_b[1]) {
                         Some(c) => unsafe { (*c).id },
@@ -4745,9 +4666,7 @@ impl Closure {
         *self.representative(larger_repr) = smaller_repr;
         *self.representative(-larger_repr) = -smaller_repr;
         self.schedule_literal(larger_repr);
-        unsafe {
-            (*internal_ptr).stats.congruent += 1;
-        }
+        self.internal.stats.congruent += 1;
         true
     }
 
@@ -4762,10 +4681,8 @@ impl Closure {
         repr_lit: i32,
         repr_other: i32,
     ) -> bool {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
-        let val_lit = internal.val(lit);
-        let val_other = internal.val(other);
+        let val_lit = self.internal.val(lit);
+        let val_other = self.internal.val(other);
         if val_lit != 0 && val_lit == val_other {
             crate::LOG!("not merging lits {} and {} assigned to same value", lit, other);
             self.lrat_chain.clear();
@@ -4781,25 +4698,24 @@ impl Closure {
         debug_assert_eq!(self.find_representative(larger_repr), larger_repr);
         if lit == -other {
             crate::LOG!("merging clashing {} and {}", lit, other);
-            internal.learn_empty_clause();
+            self.internal.learn_empty_clause();
             self.delete_proof_chain();
             return false;
         }
         if repr_lit == -repr_other {
             crate::LOG!("merging clashing representatives {} and {}", repr_lit, repr_other);
-            internal.learn_empty_clause();
+            self.internal.learn_empty_clause();
             return false;
         }
         if val_lit != 0 {
             debug_assert_ne!(val_lit, val_other);
             if val_other != 0 && val_lit == -val_other {
                 crate::LOG!("merging lits {} and {} assigned inconsistently", lit, other);
-                internal.learn_empty_clause();
+                self.internal.learn_empty_clause();
                 return false;
             }
             debug_assert_eq!(val_other, 0);
             let unit = if val_lit < 0 { -other } else { other };
-            let _ = internal;
             self.learn_congruence_unit(unit);
             self.lrat_chain.clear();
             return false;
@@ -4807,22 +4723,19 @@ impl Closure {
         if val_other != 0 {
             debug_assert_eq!(val_lit, 0);
             let unit = if val_other < 0 { -lit } else { lit };
-            let _ = internal;
             self.learn_congruence_unit(unit);
             self.lrat_chain.clear();
             return false;
         }
         // Both unassigned: learn the equivalence of the
         // representatives (two binary clauses) and merge them.
-        let _ = internal;
         let _ = self.maybe_add_binary_clause(-larger_repr, smaller_repr);
         let _ = self.maybe_add_binary_clause(larger_repr, -smaller_repr);
         self.lrat_chain.clear();
         *self.representative(larger_repr) = smaller_repr;
         *self.representative(-larger_repr) = -smaller_repr;
         self.schedule_literal(larger_repr);
-        let internal_ptr = self.internal;
-        unsafe { (*internal_ptr).stats.congruent += 1 };
+        self.internal.stats.congruent += 1;
         crate::LOG!("merge {} -> {}", larger_repr, smaller_repr);
         true
     }
@@ -4830,8 +4743,7 @@ impl Closure {
     // Merge two literals known to be equivalent, without gates
     // ('merge_literals(int, int, ...)', non-LRAT part).
     pub fn merge_literals(&mut self, lit: i32, other: i32) -> bool {
-        let internal_ptr = self.internal;
-        debug_assert!(!unsafe { (*internal_ptr).unsat });
+        debug_assert!(!self.internal.unsat);
         crate::LOG!("merging literals {} and {}", lit, other);
         if self.sim_mode() {
             // Derive the equivalence from the gate currently being
@@ -4878,15 +4790,14 @@ impl Closure {
             || self.gates[h_idx].degenerated_gate == SPECIAL_DEGENERATED_AND_LHS_FALSE
         {
             crate::LOG!("merging special AND case with both side < 0");
-            let internal_ptr = self.internal;
             let lhs_g = self.gates[g_idx].lhs;
             let lhs_h = self.gates[h_idx].lhs;
             debug_assert!(
-                unsafe { (*internal_ptr).val(lhs_g) } != unsafe { (*internal_ptr).val(lhs_h) }
-                    || unsafe { (*internal_ptr).val(lhs_g) } < 0
-                    || unsafe { (*internal_ptr).val(lhs_h) } < 0
+                self.internal.val(lhs_g) != self.internal.val(lhs_h)
+                    || self.internal.val(lhs_g) < 0
+                    || self.internal.val(lhs_h) < 0
             );
-            let unass = if unsafe { (*internal_ptr).val(lhs_g) } < 0 { lhs_h } else { lhs_g };
+            let unass = if self.internal.val(lhs_g) < 0 { lhs_h } else { lhs_g };
             if self.sim_mode() {
                 let mut pool = self.gate_pool(g_idx);
                 pool.extend(self.gate_pool(h_idx));
@@ -4925,8 +4836,7 @@ impl Closure {
         c1: *mut Clause,
         c2: *mut Clause,
     ) -> bool {
-        let internal_ptr = self.internal;
-        debug_assert!(!unsafe { (*internal_ptr).unsat });
+        debug_assert!(!self.internal.unsat);
         let repr_lit = self.find_representative(lit);
         let repr_other = self.find_representative(other);
         self.find_representative_and_compress_both(lit);
@@ -4939,7 +4849,7 @@ impl Closure {
         if self.sim_mode() {
             return self.merge_from_clauses_lrat(lit, other, c1, c2, repr_lit, repr_other);
         }
-        if unsafe { (*internal_ptr).val(lit) } != 0 || unsafe { (*internal_ptr).val(other) } != 0 {
+        if self.internal.val(lit) != 0 || self.internal.val(other) != 0 {
             // The C++ code asserts both literals are unassigned
             // here; use the general merge in that case instead.
             return self.merge_literals(lit, other);
@@ -4953,11 +4863,10 @@ impl Closure {
         debug_assert_eq!(self.find_representative(larger_repr), larger_repr);
         if repr_lit == -repr_other {
             crate::LOG!("merging clashing {} [={}] and {} [={}]", lit, repr_lit, other, repr_other);
-            if unsafe { (*internal_ptr).val(repr_lit) } == 0 {
-                unsafe { (*internal_ptr).assign_unit(repr_lit) };
+            if self.internal.val(repr_lit) == 0 {
+                self.internal.assign_unit(repr_lit);
             }
-            let internal_ptr2 = self.internal;
-            unsafe { (*internal_ptr2).learn_empty_clause() };
+            self.internal.learn_empty_clause();
             return false;
         }
         crate::LOG!("merging {} [={}] and {} [={}]", lit, repr_lit, other, repr_other);
@@ -4971,8 +4880,7 @@ impl Closure {
         *self.representative(larger_repr) = smaller_repr;
         *self.representative(-larger_repr) = -smaller_repr;
         self.schedule_literal(larger_repr);
-        let internal_ptr = self.internal;
-        unsafe { (*internal_ptr).stats.congruent += 1 };
+        self.internal.stats.congruent += 1;
         true
     }
 
@@ -4980,29 +4888,25 @@ impl Closure {
     // Finding units and equivalences from binary clauses
 
     pub fn find_units(&mut self) {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
-        if internal.terminated_asynchronously() {
+        if self.internal.terminated_asynchronously() {
             return;
         }
         let mut units_found = 0usize;
-        let max_var = internal.max_var;
+        let max_var = self.internal.max_var;
         for idx in 1..=max_var {
             // RESTART in the C++ code: after learning a unit for
             // this variable, restart scanning it.
             loop {
-                let internal_ptr = self.internal;
-                let internal = unsafe { &mut *internal_ptr };
-                if internal.unsat {
+                if self.internal.unsat {
                     return;
                 }
-                if !internal.active(idx) {
+                if !self.internal.active(idx) {
                     break;
                 }
                 let mut restart = false;
                 for sign in [-1i32, 1i32] {
                     let lit = idx * sign;
-                    let ws = internal.watches(lit).clone();
+                    let ws = self.internal.watches(lit).clone();
                     let mut learned = false;
                     for w in ws.iter() {
                         if !w.binary() {
@@ -5042,7 +4946,7 @@ impl Closure {
                                         self.lrat_chain = chain;
                                         self.learn_congruence_unit(lit);
                                         let failed =
-                                            unsafe { (*self.internal).unsat };
+                                            self.internal.unsat;
                                         self.unmark_all();
                                         if failed {
                                             return;
@@ -5056,7 +4960,7 @@ impl Closure {
                             }
                             units_found += 1;
                             self.learn_congruence_unit(lit);
-                            let failed = unsafe { (*self.internal).unsat };
+                            let failed = self.internal.unsat;
                             self.unmark_all();
                             if failed {
                                 return;
@@ -5070,7 +4974,7 @@ impl Closure {
                         }
                         *self.marked(other) = 1;
                         self.set_mu1_reason(other, w.clause);
-                        internal.analyzed.push(other);
+                        self.internal.analyzed.push(other);
                     }
                     self.unmark_all();
                     if learned {
@@ -5087,26 +4991,22 @@ impl Closure {
     }
 
     pub fn find_equivalences(&mut self) {
-        debug_assert!(!unsafe { (*self.internal).unsat });
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
-        if internal.terminated_asynchronously() {
+        debug_assert!(!self.internal.unsat);
+        if self.internal.terminated_asynchronously() {
             return;
         }
-        let max_var = internal.max_var;
+        let max_var = self.internal.max_var;
         for idx in 1..=max_var {
             loop {
-                let internal_ptr = self.internal;
-                let internal = unsafe { &mut *internal_ptr };
-                if internal.unsat {
+                if self.internal.unsat {
                     return;
                 }
-                if !internal.active(idx) {
+                if !self.internal.active(idx) {
                     break;
                 }
                 let lit = idx;
-                debug_assert!(internal.analyzed.is_empty());
-                let ws = internal.watches(lit).clone();
+                debug_assert!(self.internal.analyzed.is_empty());
+                let ws = self.internal.watches(lit).clone();
                 for w in ws.iter() {
                     if !w.binary() {
                         break;
@@ -5116,23 +5016,23 @@ impl Closure {
                     }
                     let other = w.blit;
                     debug_assert_eq!(w.size, 2);
-                    if internal.vlit(lit) > internal.vlit(other) {
+                    if self.internal.vlit(lit) > self.internal.vlit(other) {
                         continue;
                     }
                     if self.marked_val(other) != 0 {
                         continue;
                     }
-                    internal.analyzed.push(other);
+                    self.internal.analyzed.push(other);
                     *self.marked(other) = 1;
                     self.set_mu1_reason(other, w.clause);
                 }
-                if internal.analyzed.is_empty() {
+                if self.internal.analyzed.is_empty() {
                     // Next variable (the C++ 'continue' targets the
                     // outer variable loop, not this restart loop).
                     break;
                 }
                 let mut merged_restart = false;
-                let ws2 = internal.watches(-lit).clone();
+                let ws2 = self.internal.watches(-lit).clone();
                 for w in ws2.iter() {
                     if !w.binary() {
                         break;
@@ -5141,7 +5041,7 @@ impl Closure {
                         continue;
                     }
                     let other = w.blit;
-                    if internal.vlit(-lit) > internal.vlit(other) {
+                    if self.internal.vlit(-lit) > self.internal.vlit(other) {
                         continue;
                     }
                     debug_assert_ne!(-lit, other);
@@ -5156,7 +5056,7 @@ impl Closure {
                             self.promote_clause(c2);
                             self.merge_literals_from_clauses(lit, other, c1, c2);
                             self.unmark_all();
-                            if unsafe { (*self.internal).unsat } {
+                            if self.internal.unsat {
                                 return;
                             }
                             merged_restart = true;
@@ -5171,14 +5071,14 @@ impl Closure {
                 // else: RESTART this variable (goto in the C++ code)
             }
         }
-        debug_assert!(unsafe { (*self.internal).analyzed.is_empty() });
+        debug_assert!(self.internal.analyzed.is_empty());
         self.mu1_ids.clear();
         self.mu1_ids.shrink_to_fit();
         crate::LOG!("found {} equivalences in congruence", self.schedule.len());
     }
 }
 
-impl Closure {
+impl<'a> Closure<'a> {
     /*--------------------------------------------------------------------*/
     // Gate evaluation: the semantic evaluator retained as a
     // fallback API (see the file header).  The propagation loop
@@ -5195,8 +5095,7 @@ impl Closure {
             return true;
         }
         let lhs = self.gates[gate_idx].lhs;
-        let internal_ptr = self.internal;
-        if unsafe { (*internal_ptr).val(lhs) } > 0 {
+        if self.internal.val(lhs) > 0 {
             self.mark_garbage_gate(gate_idx);
             return true;
         }
@@ -5217,8 +5116,7 @@ impl Closure {
     // 'None' if a literal is falsified, the rhs clashes, contains
     // the negated LHS, or becomes empty.
     fn normalized_and_lits(&mut self, lhs: i32, rhs_lits: &[i32]) -> Option<Vec<i32>> {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &*internal_ptr };
+        let internal = &*self.internal;
         let mut kept: Vec<i32> = Vec::new();
         for lit in rhs_lits.iter() {
             let v = internal.val(*lit);
@@ -5247,8 +5145,7 @@ impl Closure {
     // the effective LHS, true rhs variables flip it and drop out,
     // falsified ones drop out, and duplicate variables cancel.
     fn normalize_xor_lits(&mut self, lhs: i32, rhs_lits: &[i32]) -> (i32, Vec<i32>) {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &*internal_ptr };
+        let internal = &*self.internal;
         let mut eff = lhs;
         let mut vars: Vec<i32> = Vec::new();
         for lit in rhs_lits.iter() {
@@ -5284,8 +5181,7 @@ impl Closure {
     }
 
     fn evaluate_and_gate(&mut self, lhs: i32, rhs_lits: &[i32]) -> bool {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &*internal_ptr };
+        let internal = &*self.internal;
         // A falsified input forces the LHS to false.
         for lit in rhs_lits.iter() {
             if internal.val(*lit) < 0 {
@@ -5315,8 +5211,7 @@ impl Closure {
             return self.learn_unit_if_new(lhs);
         }
         if kept.len() == 1 {
-            let internal_ptr = self.internal;
-            unsafe { (*internal_ptr).stats.congruence_unary_and += 1 };
+            self.internal.stats.congruence_unary_and += 1;
             return self.merge_literals(lhs, kept[0]);
         }
         false
@@ -5337,8 +5232,7 @@ impl Closure {
                     return match self.prove_from_pool(&pool, &[], 6) {
                         Some(chain) => {
                             self.record_lrat(&[], &chain);
-                            let internal_ptr = self.internal;
-                            let internal = unsafe { &mut *internal_ptr };
+                            let internal = &mut *self.internal;
                             internal.lrat_chain = chain;
                             if !internal.unsat {
                                 internal.learn_empty_clause();
@@ -5348,8 +5242,7 @@ impl Closure {
                         None => false,
                     };
                 }
-                let internal_ptr = self.internal;
-                let internal = unsafe { &mut *internal_ptr };
+                let internal = &mut *self.internal;
                 if !internal.unsat {
                     internal.learn_empty_clause();
                 }
@@ -5364,8 +5257,7 @@ impl Closure {
             return self.learn_unit_if_new(-eff);
         }
         if vars.len() == 1 {
-            let internal_ptr = self.internal;
-            unsafe { (*internal_ptr).stats.congruence_unary += 1 };
+            self.internal.stats.congruence_unary += 1;
             return self.merge_literals(eff, vars[0]);
         }
         false
@@ -5375,16 +5267,14 @@ impl Closure {
         debug_assert_eq!(rhs_lits.len(), 3);
         let (cond, then_lit, else_lit) = (rhs_lits[0], rhs_lits[1], rhs_lits[2]);
         if then_lit == else_lit {
-            let internal_ptr = self.internal;
-            unsafe { (*internal_ptr).stats.congruence_unary_ite += 1 };
+            self.internal.stats.congruence_unary_ite += 1;
             return self.merge_literals(lhs, then_lit);
         }
         if then_lit == -else_lit {
             // 'lhs = cond ? t : -t' is the XOR gate '-lhs = cond ^ t'.
             return self.evaluate_xor_gate(-lhs, &[cond, then_lit]);
         }
-        let internal_ptr = self.internal;
-        let internal = unsafe { &*internal_ptr };
+        let internal = &*self.internal;
         let vc = internal.val(cond);
         if vc > 0 {
             return self.merge_literals(lhs, then_lit);
@@ -5429,8 +5319,7 @@ impl Closure {
             mapped_rhs.push(self.map_rep(*lit));
         }
         let counters_before = {
-            let internal_ptr = self.internal;
-            let internal = unsafe { &*internal_ptr };
+            let internal = &*self.internal;
             internal.stats.congruence_units + internal.stats.congruent
         };
         let saved_ctx = self.lrat_ctx_gate;
@@ -5456,13 +5345,11 @@ impl Closure {
         };
         self.lrat_ctx_gate = saved_ctx;
         let counters_after = {
-            let internal_ptr = self.internal;
-            let internal = unsafe { &*internal_ptr };
+            let internal = &*self.internal;
             internal.stats.congruence_units + internal.stats.congruent
         };
         if mapped_rhs != rhs_stored || mapped_lhs != lhs {
-            let internal_ptr = self.internal;
-            let internal = unsafe { &mut *internal_ptr };
+            let internal = &mut *self.internal;
             internal.stats.congruence_simplified += 1;
             match tag {
                 CongruenceGateType::AndGate => {
@@ -5521,7 +5408,7 @@ impl Closure {
         let mut entries: Vec<(i32, Vec<i32>, i32, usize)> = Vec::new();
         let ngates = self.gates.len();
         for gate_idx in 0..ngates {
-            if unsafe { (*self.internal).unsat } {
+            if self.internal.unsat {
                 break;
             }
             if self.gates[gate_idx].garbage {
@@ -5575,7 +5462,7 @@ impl Closure {
             }
             let (existing_lhs, existing_idx) = (entries[i].2, entries[i].3);
             for k in (i + 1)..j {
-                if unsafe { (*self.internal).unsat } {
+                if self.internal.unsat {
                     break;
                 }
                 let (key_lhs, gate_idx) = (entries[k].2, entries[k].3);
@@ -5596,7 +5483,7 @@ impl Closure {
                     }
                 }
             }
-            if unsafe { (*self.internal).unsat } {
+            if self.internal.unsat {
                 break;
             }
             i = j;
@@ -5609,14 +5496,14 @@ impl Closure {
         let mut changed = false;
         let ngates = self.gates.len();
         for gate_idx in 0..ngates {
-            if unsafe { (*self.internal).unsat } {
+            if self.internal.unsat {
                 break;
             }
             if self.evaluate_gate(gate_idx) {
                 changed = true;
             }
         }
-        if !unsafe { (*self.internal).unsat } && self.merge_duplicate_gates() {
+        if !self.internal.unsat && self.merge_duplicate_gates() {
             changed = true;
         }
         changed
@@ -5627,7 +5514,7 @@ impl Closure {
 
     pub fn propagate_unit(&mut self, lit: i32) -> bool {
         crate::LOG!("propagation of congruence unit {}", lit);
-        if unsafe { (*self.internal).lrat } {
+        if self.internal.lrat {
             let idx = lit.unsigned_abs() as usize;
             if idx < self.lazy_propagated_idx.len() {
                 self.lazy_propagated_idx[idx] = 1;
@@ -5640,8 +5527,7 @@ impl Closure {
 
     pub fn propagate_units(&mut self) -> bool {
         loop {
-            let internal_ptr = self.internal;
-            let internal = unsafe { &mut *internal_ptr };
+            let internal = &mut *self.internal;
             if self.units >= internal.trail.len() {
                 return true;
             }
@@ -5660,7 +5546,7 @@ impl Closure {
     // representatives and rewrite all gates containing 'lit' or
     // '-lit' in place ('rewrite_gates' with the eager rewrite).
     pub fn propagate_equivalence(&mut self, lit: i32) -> bool {
-        if unsafe { (*self.internal).val(lit) } != 0 {
+        if self.internal.val(lit) != 0 {
             return true;
         }
         crate::LOG!("propagating literal {}", lit);
@@ -5681,20 +5567,18 @@ impl Closure {
     // rewrites both clauses and pushes their ids on the chain).
     pub fn propagate_binary_clauses_in_and_gates(&mut self) -> bool {
         {
-            let internal_ptr = self.internal;
-            let internal = unsafe { &*internal_ptr };
+            let internal = &*self.internal;
             if internal.opts.congruenceanddummy == 0 || internal.opts.congruenceand == 0 {
                 return false;
             }
         }
-        debug_assert!(unsafe { (*self.internal).opts.congruenceanddummy != 0 });
+        debug_assert!(self.internal.opts.congruenceanddummy != 0);
         let mut found_new_unit = false;
         let clauses = {
-            let internal_ptr = self.internal;
-            unsafe { (*internal_ptr).clauses.clone() }
+            self.internal.clauses.clone()
         };
         for &c in clauses.iter() {
-            if unsafe { (*self.internal).unsat } {
+            if self.internal.unsat {
                 break;
             }
             let (garbage, size) = unsafe { ((*c).garbage(), (*c).size) };
@@ -5711,8 +5595,7 @@ impl Closure {
             ];
             // Clause is satisfied after eager rewriting: skip.
             let satisfied = {
-                let internal_ptr = self.internal;
-                let internal = unsafe { &*internal_ptr };
+                let internal = &*self.internal;
                 internal.val(-rhs_pair[0]) > 0 || internal.val(-rhs_pair[1]) > 0
             };
             if satisfied {
@@ -5727,7 +5610,7 @@ impl Closure {
                 None => continue,
             };
             let h_lhs = self.gates[h].lhs;
-            if unsafe { (*self.internal).val(h_lhs) } < 0 {
+            if self.internal.val(h_lhs) < 0 {
                 continue;
             }
             crate::LOG!(c, "binary clause as dummy AND gate forces {}", -h_lhs);
@@ -5743,9 +5626,8 @@ impl Closure {
                 self.lrat_chain.clear();
                 self.learn_congruence_unit(-h_lhs)
             };
-            if learned || unsafe { (*self.internal).unsat } {
-                let internal_ptr = self.internal;
-                unsafe { (*internal_ptr).stats.congruence_dummy_ands += 1 };
+            if learned || self.internal.unsat {
+                self.internal.stats.congruence_dummy_ands += 1;
                 found_new_unit = true;
             }
         }
@@ -5765,17 +5647,17 @@ impl Closure {
     // by rewriting/simplifying exactly the gates containing a
     // propagated literal.)
     pub fn propagate_units_and_equivalences(&mut self) -> usize {
-        if unsafe { (*self.internal).terminated_asynchronously() } {
+        if self.internal.terminated_asynchronously() {
             return 0;
         }
         crate::LOG!("propagating {} units/equivalences in congruence", self.schedule.len());
         let mut propagated = 0usize;
         loop {
             while self.propagate_units() && !self.schedule.is_empty() {
-                if unsafe { (*self.internal).terminated_asynchronously() } {
+                if self.internal.terminated_asynchronously() {
                     return 0;
                 }
-                debug_assert!(!unsafe { (*self.internal).unsat });
+                debug_assert!(!self.internal.unsat);
                 debug_assert!(self.lrat_chain.is_empty());
                 propagated += 1;
                 let lit = self.schedule.pop_front().unwrap();
@@ -5787,7 +5669,7 @@ impl Closure {
                     break;
                 }
             }
-            if unsafe { (*self.internal).unsat } {
+            if self.internal.unsat {
                 break;
             }
             let found_new_unit = self.propagate_binary_clauses_in_and_gates();
@@ -5795,8 +5677,8 @@ impl Closure {
                 break;
             }
         }
-        debug_assert!(unsafe { (*self.internal).unsat } || self.schedule.is_empty());
-        debug_assert!(unsafe { (*self.internal).unsat } || self.lrat_chain.is_empty());
+        debug_assert!(self.internal.unsat || self.schedule.is_empty());
+        debug_assert!(self.internal.unsat || self.lrat_chain.is_empty());
         crate::LOG!("propagated {} congruence equivalences", propagated);
         propagated
     }
@@ -5804,7 +5686,7 @@ impl Closure {
 }
 
 
-impl Closure {
+impl<'a> Closure<'a> {
     /*--------------------------------------------------------------------*/
     // Gate rewriting ('rewrite_*'/'update_*' in the C++ code):
     // eager in-place rewriting/simplification of gates.
@@ -5912,8 +5794,7 @@ impl Closure {
         unit: i32,
         extra: &[i32],
     ) -> bool {
-        let internal_ptr = self.internal;
-        if unsafe { (*internal_ptr).val(unit) } > 0 {
+        if self.internal.val(unit) > 0 {
             self.lrat_chain.clear();
             return true;
         }
@@ -5962,14 +5843,13 @@ impl Closure {
         clashing: i32,
     ) {
         debug_assert!(self.lrat_chain.is_empty());
-        let internal_ptr = self.internal;
         let mut garbage = true;
         let lhs = self.gates[gate_idx].lhs;
         let arity = self.gates[gate_idx].arity();
         let rhs0 = if arity >= 1 { self.gates[gate_idx].rhs[0] } else { 0 };
         if arity == 1 {
-            let v_lhs = unsafe { (*internal_ptr).val(lhs) };
-            let v_rhs = unsafe { (*internal_ptr).val(rhs0) };
+            let v_lhs = self.internal.val(lhs);
+            let v_rhs = self.internal.val(rhs0);
             if v_lhs != 0 && v_lhs == v_rhs {
                 self.mark_garbage_gate(gate_idx);
                 return;
@@ -5990,7 +5870,7 @@ impl Closure {
                 self.lrat_chain.clear();
             }
         } else if arity == 1 {
-            let v = unsafe { (*internal_ptr).val(lhs) };
+            let v = self.internal.val(lhs);
             if v > 0 {
                 // Upstream asserts 'v <= 0' here (a true LHS is
                 // handled by 'skip_and_gate' and by propagation
@@ -6029,7 +5909,7 @@ impl Closure {
                         }
                     };
                 if merged {
-                    let internal = unsafe { &mut *internal_ptr };
+                    let internal = &mut *self.internal;
                     internal.stats.congruence_unary += 1;
                     internal.stats.congruence_unary_and += 1;
                 }
@@ -6055,7 +5935,7 @@ impl Closure {
                     let merged = self.merge_from_chains(lhs, h_lhs, &extra_lit, &extra_ulit)
                         || self.merge_literals_gates(gate_idx, h, lhs, h_lhs);
                     if merged {
-                        let internal = unsafe { &mut *internal_ptr };
+                        let internal = &mut *self.internal;
                         internal.stats.congruence_ands += 1;
                     }
                 }
@@ -6069,7 +5949,7 @@ impl Closure {
                 }
             }
         }
-        if garbage && !unsafe { (*internal_ptr).unsat } {
+        if garbage && !self.internal.unsat {
             self.mark_garbage_gate(gate_idx);
         }
     }
@@ -6081,8 +5961,7 @@ impl Closure {
     // merged with an existing XOR gate over the same rhs or
     // re-indexed.
     pub fn update_xor_gate(&mut self, gate_idx: usize) {
-        debug_assert!(!unsafe { (*self.internal).unsat });
-        let internal_ptr = self.internal;
+        debug_assert!(!self.internal.unsat);
         let mut garbage = true;
         let lhs = self.gates[gate_idx].lhs;
         let arity = self.gates[gate_idx].arity();
@@ -6095,7 +5974,7 @@ impl Closure {
             self.learn_unit_with_chain_fallback(gate_idx, -lhs, &[lhs]);
         } else if arity == 1 {
             let rhs0 = self.gates[gate_idx].rhs[0];
-            let v = unsafe { (*internal_ptr).val(lhs) };
+            let v = self.internal.val(lhs);
             if v > 0 {
                 let pool = self.gate_pool(gate_idx);
                 self.prove_and_learn_unit_from_pool(&pool, rhs0, &[lhs, rhs0]);
@@ -6118,7 +5997,7 @@ impl Closure {
                     }
                 };
                 if merged {
-                    let internal = unsafe { &mut *internal_ptr };
+                    let internal = &mut *self.internal;
                     internal.stats.congruence_unary += 1;
                     // Upstream increments 'congruence_unary_and'
                     // here as well (see 'update_xor_gate').
@@ -6141,7 +6020,7 @@ impl Closure {
                     let merged = self.merge_from_chains(lhs, h_lhs, &imp, &back)
                         || self.merge_literals_gates(gate_idx, h, lhs, h_lhs);
                     if merged {
-                        let internal = unsafe { &mut *internal_ptr };
+                        let internal = &mut *self.internal;
                         internal.stats.congruence_xors += 1;
                     }
                     self.delete_proof_chain();
@@ -6155,7 +6034,7 @@ impl Closure {
                 }
             }
         }
-        if garbage && !unsafe { (*internal_ptr).unsat } {
+        if garbage && !self.internal.unsat {
             self.mark_garbage_gate(gate_idx);
         }
     }
@@ -6185,13 +6064,12 @@ impl Closure {
                 }
             }
         }
-        let internal_ptr = self.internal;
         let mut falsifies = 0i32;
         let mut clashing = 0i32;
         let mut kept: Vec<i32> = Vec::new();
         for lit in old_rhs.iter() {
             let lit = *lit;
-            let v = unsafe { (*internal_ptr).val(lit) };
+            let v = self.internal.val(lit);
             if v > 0 {
                 continue;
             }
@@ -6217,7 +6095,7 @@ impl Closure {
         // simulation pool (see the section header).
         self.update_and_gate(gate_idx, 0, 0, 0, 0, falsifies, clashing);
         {
-            let internal = unsafe { &mut *internal_ptr };
+            let internal = &mut *self.internal;
             internal.stats.congruence_simp_ands += 1;
             internal.stats.congruence_simplified += 1;
         }
@@ -6235,11 +6113,10 @@ impl Closure {
         let old_rhs = self.gates[gate_idx].rhs.clone();
         let mut lhs = self.gates[gate_idx].lhs;
         self.remove_gate(gate_idx);
-        let internal_ptr = self.internal;
         let mut negate = false;
         let mut kept: Vec<i32> = Vec::new();
         for lit in old_rhs.iter() {
-            let v = unsafe { (*internal_ptr).val(*lit) };
+            let v = self.internal.val(*lit);
             if v > 0 {
                 negate = !negate;
             }
@@ -6255,7 +6132,7 @@ impl Closure {
         self.check_xor_gate_implied(gate_idx);
         self.update_xor_gate(gate_idx);
         {
-            let internal = unsafe { &mut *internal_ptr };
+            let internal = &mut *self.internal;
             internal.stats.congruence_simplified += 1;
             internal.stats.congruence_simp_xors += 1;
         }
@@ -6278,10 +6155,9 @@ impl Closure {
         let cond = old_rhs[0];
         let then_lit = old_rhs[1];
         let else_lit = old_rhs[2];
-        let internal_ptr = self.internal;
-        let v_cond = unsafe { (*internal_ptr).val(cond) };
-        let v_then = unsafe { (*internal_ptr).val(then_lit) };
-        let v_else = unsafe { (*internal_ptr).val(else_lit) };
+        let v_cond = self.internal.val(cond);
+        let v_then = self.internal.val(then_lit);
+        let v_else = self.internal.val(else_lit);
         let mut garbage = true;
         let mut early_unsat_return = false;
         let mut extra_lits: Vec<i32> = old_rhs.clone();
@@ -6304,7 +6180,7 @@ impl Closure {
                 }
             };
             if merged {
-                let internal = unsafe { &mut *internal_ptr };
+                let internal = &mut *self.internal;
                 internal.stats.congruence_unary_ite += 1;
                 internal.stats.congruence_unary += 1;
             }
@@ -6323,7 +6199,7 @@ impl Closure {
                 }
             };
             if merged {
-                let internal = unsafe { &mut *internal_ptr };
+                let internal = &mut *self.internal;
                 internal.stats.congruence_unary_ite += 1;
                 internal.stats.congruence_unary += 1;
             }
@@ -6350,7 +6226,7 @@ impl Closure {
                 }
             };
             if merged {
-                let internal = unsafe { &mut *internal_ptr };
+                let internal = &mut *self.internal;
                 internal.stats.congruence_unary_ite += 1;
                 internal.stats.congruence_unary += 1;
             }
@@ -6374,7 +6250,7 @@ impl Closure {
                 }
             };
             if merged {
-                let internal = unsafe { &mut *internal_ptr };
+                let internal = &mut *self.internal;
                 internal.stats.congruence_unary_ite += 1;
                 internal.stats.congruence_unary += 1;
             }
@@ -6402,7 +6278,7 @@ impl Closure {
                 self.gates[gate_idx].rhs[1] = cond;
                 to_and_garbage = self.simplify_ite_gate_to_and(gate_idx, 2, 0, -else_lit);
             }
-            if unsafe { (*internal_ptr).unsat } {
+            if self.internal.unsat {
                 early_unsat_return = true;
             } else if to_and_garbage {
                 garbage = true;
@@ -6431,7 +6307,7 @@ impl Closure {
                             self.merge_from_chains(lhs_now, h_lhs, &imp, &back)
                                 || self.merge_literals_gates(gate_idx, h, lhs_now, h_lhs);
                         if merged {
-                            let internal = unsafe { &mut *internal_ptr };
+                            let internal = &mut *self.internal;
                             internal.stats.congruence_ites += 1;
                         }
                         garbage = true;
@@ -6453,11 +6329,11 @@ impl Closure {
         if early_unsat_return {
             return;
         }
-        if garbage && !unsafe { (*internal_ptr).unsat } {
+        if garbage && !self.internal.unsat {
             self.mark_garbage_gate(gate_idx);
         }
         {
-            let internal = unsafe { &mut *internal_ptr };
+            let internal = &mut *self.internal;
             internal.stats.congruence_simplified += 1;
             internal.stats.congruence_simp_ites += 1;
         }
@@ -6470,8 +6346,8 @@ impl Closure {
             CongruenceGateType::XorGate => self.eager_simplify_xor_gate(gate_idx),
             CongruenceGateType::IteGate => self.eager_simplify_ite_gate(gate_idx),
         }
-        debug_assert!(self.lrat_chain.is_empty() || unsafe { (*self.internal).unsat });
-        !unsafe { (*self.internal).unsat }
+        debug_assert!(self.lrat_chain.is_empty() || self.internal.unsat);
+        !self.internal.unsat
     }
 
     // 'simplify_gates(lit)' in the C++ code.
@@ -6510,15 +6386,14 @@ impl Closure {
         if !self.gate_contains(gate_idx, src) {
             return;
         }
-        let internal_ptr = self.internal;
-        if unsafe { (*internal_ptr).val(src) } != 0 {
+        if self.internal.val(src) != 0 {
             self.eager_simplify_and_gate(gate_idx);
             return;
         }
         debug_assert!(src != 0 && dst != 0);
         debug_assert_eq!(
-            unsafe { (*internal_ptr).val(src) },
-            unsafe { (*internal_ptr).val(dst) }
+            self.internal.val(src),
+            self.internal.val(dst)
         );
         let old_rhs = self.gates[gate_idx].rhs.clone();
         self.remove_gate(gate_idx);
@@ -6544,7 +6419,7 @@ impl Closure {
             if lit == lhs {
                 self.gates[gate_idx].degenerated_gate = SPECIAL_DEGENERATED_AND;
             }
-            let v = unsafe { (*internal_ptr).val(lit) };
+            let v = self.internal.val(lit);
             if v > 0 {
                 force_rewrite = true;
                 continue;
@@ -6578,7 +6453,7 @@ impl Closure {
         self.shrink_and_gate(gate_idx, falsifies, clashing);
         self.update_and_gate(gate_idx, src, dst, id1, id2, falsifies, clashing);
         {
-            let internal = unsafe { &mut *internal_ptr };
+            let internal = &mut *self.internal;
             internal.stats.congruence_rw_ands += 1;
         }
         let new_rhs = self.gates[gate_idx].rhs.clone();
@@ -6602,7 +6477,6 @@ impl Closure {
         self.check_xor_gate_implied(gate_idx);
         let old_rhs = self.gates[gate_idx].rhs.clone();
         self.remove_gate(gate_idx);
-        let internal_ptr = self.internal;
         let original_dst_negated = dst < 0;
         let dst_var = dst.abs();
         let mut negate = original_dst_negated;
@@ -6613,7 +6487,7 @@ impl Closure {
             if lit == src {
                 lit = dst_var;
             }
-            let v = unsafe { (*internal_ptr).val(lit) };
+            let v = self.internal.val(lit);
             if v > 0 {
                 negate = !negate;
             }
@@ -6644,7 +6518,7 @@ impl Closure {
         }
         self.check_xor_gate_implied(gate_idx);
         {
-            let internal = unsafe { &mut *internal_ptr };
+            let internal = &mut *self.internal;
             internal.stats.congruence_rw_xors += 1;
         }
         let new_rhs = self.gates[gate_idx].rhs.clone();
@@ -6672,22 +6546,21 @@ impl Closure {
         if self.gates[gate_idx].garbage {
             return true;
         }
-        let internal_ptr = self.internal;
         let lhs0 = self.gates[gate_idx].lhs;
         let rhs0 = self.gates[gate_idx].rhs[0];
         let rhs1 = self.gates[gate_idx].rhs[1];
-        let val_lhs = unsafe { (*internal_ptr).val(lhs0) };
+        let val_lhs = self.internal.val(lhs0);
         if val_lhs < 0
-            && (unsafe { (*internal_ptr).val(rhs0) } < 0
-                || unsafe { (*internal_ptr).val(rhs1) } < 0)
+            && (self.internal.val(rhs0) < 0
+                || self.internal.val(rhs1) < 0)
         {
             return true;
         }
         if val_lhs > 0 {
-            let v = unsafe { (*internal_ptr).val(rhs0) };
+            let v = self.internal.val(rhs0);
             if v > 0 {
                 let other = rhs1;
-                if unsafe { (*internal_ptr).val(other) } != 0 {
+                if self.internal.val(other) != 0 {
                     return true;
                 }
                 self.prove_unit_chain_from_subset(gate_idx, &[idx1], other);
@@ -6747,7 +6620,7 @@ impl Closure {
                 if let Some(chain) =
                     self.prove_binary_from_pool(&pool, lit, -lhs, &[lhs, lit])
                 {
-                    let internal = unsafe { &mut *internal_ptr };
+                    let internal = &mut *self.internal;
                     internal.lrat_chain = chain;
                     let _ = self.add_binary_clause(lit, -lhs);
                 }
@@ -6818,11 +6691,10 @@ impl Closure {
             self.prove_and_learn_unit_from_pool(&pool, -other, &extra);
             return true;
         }
-        let internal_ptr = self.internal;
         let mut negate = false;
         let mut kept: Vec<i32> = Vec::new();
         for lit in [rhs0, rhs1].iter() {
-            let v = unsafe { (*internal_ptr).val(*lit) };
+            let v = self.internal.val(*lit);
             if v > 0 {
                 negate = !negate;
             } else if v == 0 {
@@ -6889,8 +6761,7 @@ impl Closure {
             self.gates[gate_idx].lhs = -lhs;
         }
         {
-            let internal_ptr = self.internal;
-            let internal = unsafe { &*internal_ptr };
+            let internal = &*self.internal;
             if internal.vlit(self.gates[gate_idx].rhs[0])
                 > internal.vlit(self.gates[gate_idx].rhs[1])
             {
@@ -6902,14 +6773,13 @@ impl Closure {
         if new_tag == CongruenceGateType::XorGate {
             garbage = self.rewrite_ite_gate_to_xor(gate_idx);
         }
-        if !garbage && !unsafe { (*self.internal).unsat } {
+        if !garbage && !self.internal.unsat {
             let lhs_now = self.gates[gate_idx].lhs;
             let rhs_now = self.gates[gate_idx].rhs.clone();
-            let internal_ptr = self.internal;
             if new_tag == CongruenceGateType::AndGate
-                && unsafe { (*internal_ptr).val(lhs_now) } == 0
-                && (unsafe { (*internal_ptr).val(rhs_now[0]) } < 0
-                    || unsafe { (*internal_ptr).val(rhs_now[1]) } < 0)
+                && self.internal.val(lhs_now) == 0
+                && (self.internal.val(rhs_now[0]) < 0
+                    || self.internal.val(rhs_now[1]) < 0)
             {
                 let pool = self.gate_pool(gate_idx);
                 self.prove_and_learn_unit_from_pool(
@@ -6952,7 +6822,7 @@ impl Closure {
                                         h_lhs,
                                     );
                             if merged {
-                                let internal = unsafe { &mut *internal_ptr };
+                                let internal = &mut *self.internal;
                                 internal.stats.congruence_xors += 1;
                             }
                         } else {
@@ -6978,7 +6848,7 @@ impl Closure {
                                         h_lhs,
                                     );
                             if merged {
-                                let internal = unsafe { &mut *internal_ptr };
+                                let internal = &mut *self.internal;
                                 internal.stats.congruence_ands += 1;
                             }
                         }
@@ -7008,7 +6878,7 @@ impl Closure {
                                         b,
                                         &[lhs_now, b],
                                     ) {
-                                        let internal = unsafe { &mut *internal_ptr };
+                                        let internal = &mut *self.internal;
                                         internal.lrat_chain = chain;
                                         let _ = self.add_binary_clause(a, b);
                                     }
@@ -7081,8 +6951,7 @@ impl Closure {
         } else {
             self.gates[gate_idx].degenerated_gate = SPECIAL_NORMAL;
         }
-        let internal_ptr = self.internal;
-        if lhs == -removed_lit && unsafe { (*internal_ptr).val(-removed_lit) } != 0 {
+        if lhs == -removed_lit && self.internal.val(-removed_lit) != 0 {
             self.gates[gate_idx].degenerated_gate = SPECIAL_DEGENERATED_AND_LHS_FALSE;
         }
         false
@@ -7111,15 +6980,14 @@ impl Closure {
         let then_lit = old_rhs[1];
         let else_lit = old_rhs[2];
         let not_lhs = -lhs0;
-        let internal_ptr = self.internal;
         let mut garbage = false;
         let mut shrink = true;
         let mut new_tag = CongruenceGateType::AndGate;
         self.remove_gate(gate_idx);
-        let vc = unsafe { (*internal_ptr).val(cond) };
-        let vt = unsafe { (*internal_ptr).val(then_lit) };
-        let ve = unsafe { (*internal_ptr).val(else_lit) };
-        if (vc != 0 && vt != 0 && ve != 0) || (unsafe { (*internal_ptr).val(lhs0) } != 0 && vc != 0) {
+        let vc = self.internal.val(cond);
+        let vt = self.internal.val(then_lit);
+        let ve = self.internal.val(else_lit);
+        if (vc != 0 && vt != 0 && ve != 0) || (self.internal.val(lhs0) != 0 && vc != 0) {
             garbage = true;
         } else if src == cond {
             if dst == then_lit {
@@ -7186,7 +7054,7 @@ impl Closure {
                     }
                 };
                 if merged {
-                    let internal = unsafe { &mut *internal_ptr };
+                    let internal = &mut *self.internal;
                     internal.stats.congruence_unary += 1;
                     internal.stats.congruence_unary_ite += 1;
                 }
@@ -7249,7 +7117,7 @@ impl Closure {
                     }
                 };
                 if merged {
-                    let internal = unsafe { &mut *internal_ptr };
+                    let internal = &mut *self.internal;
                     internal.stats.congruence_unary += 1;
                     internal.stats.congruence_unary_ite += 1;
                 }
@@ -7263,7 +7131,7 @@ impl Closure {
                 self.rewrite_ite_gate_update_lrat_reasons(gate_idx, src, dst);
             }
         }
-        if !garbage && !unsafe { (*internal_ptr).unsat } {
+        if !garbage && !self.internal.unsat {
             if shrink {
                 garbage = self.rewrite_ite_gate_to_xor_or_and(
                     gate_idx,
@@ -7314,7 +7182,7 @@ impl Closure {
                         let merged = self.merge_from_chains(normalized_lhs, h_lhs, &imp, &back)
                             || self.merge_literals_gates(gate_idx, h, normalized_lhs, h_lhs);
                         if merged {
-                            let internal = unsafe { &mut *internal_ptr };
+                            let internal = &mut *self.internal;
                             internal.stats.congruence_ites += 1;
                         }
                         self.delete_proof_chain();
@@ -7328,12 +7196,12 @@ impl Closure {
         }
         let new_rhs = self.gates[gate_idx].rhs.clone();
         self.reconcile_goccs(gate_idx, &old_rhs, &new_rhs);
-        if garbage && !unsafe { (*internal_ptr).unsat } {
+        if garbage && !self.internal.unsat {
             self.mark_garbage_gate(gate_idx);
         }
         debug_assert!(self.chain.is_empty());
         {
-            let internal = unsafe { &mut *internal_ptr };
+            let internal = &mut *self.internal;
             internal.stats.congruence_rw_ites += 1;
         }
     }
@@ -7372,8 +7240,8 @@ impl Closure {
             CongruenceGateType::XorGate => self.eager_rewrite_xor_gate(gate_idx, dst, src),
             CongruenceGateType::IteGate => self.eager_rewrite_ite_gate(gate_idx, dst, src),
         }
-        debug_assert!(unsafe { (*self.internal).unsat } || self.lrat_chain.is_empty());
-        !unsafe { (*self.internal).unsat }
+        debug_assert!(self.internal.unsat || self.lrat_chain.is_empty());
+        !self.internal.unsat
     }
 
     // 'rewrite_gates(dst, src, ...)' in the C++ code: rewrite
@@ -7403,8 +7271,7 @@ impl Closure {
 
     pub fn reset_extraction(&mut self) {
         self.full_watching = true;
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         if !internal.unsat && !internal.propagate() {
             internal.learn_empty_clause();
             return;
@@ -7436,8 +7303,7 @@ impl Closure {
         // Temporary LRAT clauses are deleted through the proof
         // and freed here (they were only created in LRAT mode).
         if self.sim_mode() || !self.extra_clauses.is_empty() {
-            let internal_ptr = self.internal;
-            let proof_nonzero = unsafe { (*internal_ptr).proof != 0 };
+            let proof_nonzero = self.internal.proof != 0;
             let extras = std::mem::take(&mut self.extra_clauses);
             for c in extras.iter() {
                 let c = *c;
@@ -7445,7 +7311,7 @@ impl Closure {
                     continue;
                 }
                 if proof_nonzero {
-                    let proof = unsafe { (*internal_ptr).proof }
+                    let proof = self.internal.proof
                         as *mut crate::proof::Proof;
                     let id = unsafe { (*c).id };
                     let lits = unsafe { (*c).lits().to_vec() };
@@ -7460,18 +7326,18 @@ impl Closure {
     pub fn extract_gates(&mut self) {
         crate::LOG!("congruence extracting gates");
         self.extract_and_gates();
-        debug_assert!(unsafe { (*self.internal).unsat } || self.lrat_chain.is_empty());
-        debug_assert!(unsafe { (*self.internal).unsat } || self.chain.is_empty());
-        if unsafe { (*self.internal).unsat }
-            || unsafe { (*self.internal).terminated_asynchronously() }
+        debug_assert!(self.internal.unsat || self.lrat_chain.is_empty());
+        debug_assert!(self.internal.unsat || self.chain.is_empty());
+        if self.internal.unsat
+            || self.internal.terminated_asynchronously()
         {
             return;
         }
         self.extract_xor_gates();
-        debug_assert!(unsafe { (*self.internal).unsat } || self.lrat_chain.is_empty());
-        debug_assert!(unsafe { (*self.internal).unsat } || self.chain.is_empty());
-        if unsafe { (*self.internal).unsat }
-            || unsafe { (*self.internal).terminated_asynchronously() }
+        debug_assert!(self.internal.unsat || self.lrat_chain.is_empty());
+        debug_assert!(self.internal.unsat || self.chain.is_empty());
+        if self.internal.unsat
+            || self.internal.terminated_asynchronously()
         {
             return;
         }
@@ -7543,36 +7409,39 @@ impl Internal {
         // other inprocessing modules of this port (the mode bits
         // are not required by the helpers used below at level 0).
 
-        let mut closure = Closure::new(self as *mut Internal);
+        let mut closure = Closure::new(self);
         closure.init_closure();
-        debug_assert!(self.unsat || closure.chain.is_empty());
-        debug_assert!(self.unsat || self.lrat_chain.is_empty());
-        let initial_old_merged = self.stats.congruent;
+        debug_assert!(closure.internal.unsat || closure.chain.is_empty());
+        debug_assert!(closure.internal.unsat || closure.internal.lrat_chain.is_empty());
+        let initial_old_merged = closure.internal.stats.congruent;
         closure.extract_binaries();
-        let old_merged = self.stats.congruent;
-        debug_assert!(self.unsat || closure.chain.is_empty());
-        debug_assert!(self.unsat || self.lrat_chain.is_empty());
+        let old_merged = closure.internal.stats.congruent;
+        debug_assert!(closure.internal.unsat || closure.chain.is_empty());
+        debug_assert!(closure.internal.unsat || closure.internal.lrat_chain.is_empty());
         closure.extract_gates();
-        debug_assert!(self.unsat || closure.chain.is_empty());
-        debug_assert!(self.unsat || self.lrat_chain.is_empty());
+        debug_assert!(closure.internal.unsat || closure.chain.is_empty());
+        debug_assert!(closure.internal.unsat || closure.internal.lrat_chain.is_empty());
 
         let mut reconnect = true;
-        if !self.terminated_asynchronously() {
+        if !closure.internal.terminated_asynchronously() {
             closure.reset_extraction(); // reconnect watches
             reconnect = false; // fresh watches
         }
-        if !self.unsat && !self.terminated_asynchronously() {
+        if !closure.internal.unsat && !closure.internal.terminated_asynchronously() {
             closure.find_units();
-            debug_assert!(self.unsat || closure.chain.is_empty());
-            debug_assert!(self.unsat || self.lrat_chain.is_empty());
-            if !self.unsat && !self.terminated_asynchronously() {
+            debug_assert!(closure.internal.unsat || closure.chain.is_empty());
+            debug_assert!(closure.internal.unsat || closure.internal.lrat_chain.is_empty());
+            if !closure.internal.unsat && !closure.internal.terminated_asynchronously() {
                 closure.find_equivalences();
-                debug_assert!(self.unsat || closure.chain.is_empty());
-                debug_assert!(self.unsat || self.lrat_chain.is_empty());
-                if !self.unsat {
+                debug_assert!(closure.internal.unsat || closure.chain.is_empty());
+                debug_assert!(closure.internal.unsat || closure.internal.lrat_chain.is_empty());
+                if !closure.internal.unsat {
                     let propagated = closure.propagate_units_and_equivalences();
-                    debug_assert!(self.unsat || closure.chain.is_empty());
-                    if !self.unsat && propagated > 0 && !self.terminated_asynchronously() {
+                    debug_assert!(closure.internal.unsat || closure.chain.is_empty());
+                    if !closure.internal.unsat
+                        && propagated > 0
+                        && !closure.internal.terminated_asynchronously()
+                    {
                         closure.forward_subsume_matching_clauses();
                     }
                 }
@@ -7633,7 +7502,7 @@ impl Internal {
 // top of the simulation helpers near the top of this file (see
 // the file header for the remaining deviations).
 
-impl Closure {
+impl<'a> Closure<'a> {
     /*--------------------------------------------------------------------*/
     // Representative LRAT ids ('find_representative_lrat' and friends)
 
@@ -7709,11 +7578,10 @@ impl Closure {
     }
 
     pub fn push_lrat_unit(&mut self, lit: i32) {
-        if !unsafe { (*self.internal).lrat } {
+        if !self.internal.lrat {
             return;
         }
-        let internal_ptr = self.internal;
-        let internal = unsafe { &*internal_ptr };
+        let internal = &*self.internal;
         let id = internal.unit_id(lit);
         self.lrat_chain.push(id);
     }
@@ -7773,7 +7641,7 @@ impl Closure {
             if other == except_lhs2 || other == -except_lhs2 {
                 continue;
             }
-            let v = unsafe { (*self.internal).val(other) };
+            let v = self.internal.val(other);
             if v < 0 {
                 let id = self.unit_clause_id(-other);
                 if id != 0 {
@@ -7838,7 +7706,7 @@ impl Closure {
                 if lit == except_lhs || lit == -except_lhs {
                     continue;
                 }
-                if unsafe { (*self.internal).val(lit) } > 0 {
+                if self.internal.val(lit) > 0 {
                     ok = false;
                     break;
                 }
@@ -7849,7 +7717,7 @@ impl Closure {
                 if lit == except_lhs || lit == -except_lhs {
                     continue;
                 }
-                let v = unsafe { (*self.internal).val(lit) };
+                let v = self.internal.val(lit);
                 if v < 0 && remove_units {
                     let uid = self.unit_clause_id(-lit);
                     if uid == 0 || !sim.resolve(uid, &[-lit]) {
@@ -7868,7 +7736,7 @@ impl Closure {
                 if *lit == except_lhs || *lit == -except_lhs {
                     continue;
                 }
-                if unsafe { (*self.internal).val(*lit) } < 0 {
+                if self.internal.val(*lit) < 0 {
                     let uid = self.unit_clause_id(-*lit);
                     if uid == 0 || !sim.resolve(uid, &[-*lit]) {
                         ok = false;
@@ -7929,7 +7797,7 @@ impl Closure {
                 if lit == except || lit == -except {
                     continue;
                 }
-                let v = unsafe { (*self.internal).val(lit) };
+                let v = self.internal.val(lit);
                 if v > 0 {
                     ok = false;
                     break;
@@ -7952,7 +7820,7 @@ impl Closure {
                 if *lit == except || *lit == -except {
                     continue;
                 }
-                if unsafe { (*self.internal).val(*lit) } < 0 {
+                if self.internal.val(*lit) < 0 {
                     let uid = self.unit_clause_id(-*lit);
                     if uid == 0 || !sim.resolve(uid, &[-*lit]) {
                         ok = false;
@@ -8018,9 +7886,8 @@ impl Closure {
         if lits.len() != 2 {
             return Some(c);
         }
-        let internal_ptr = self.internal;
         let (v0, v1) = {
-            let internal = unsafe { &*internal_ptr };
+            let internal = &*self.internal;
             (internal.val(lits[0]), internal.val(lits[1]))
         };
         if v0 != 0 || v1 != 0 {
@@ -8028,7 +7895,7 @@ impl Closure {
         }
         // Already a real clause?
         if let Some(id) = self.real_binary_id(lits[0], lits[1]) {
-            let internal = unsafe { &*internal_ptr };
+            let internal = &*self.internal;
             for &dc in internal.clauses.iter() {
                 if unsafe { (*dc).id } == id {
                     return Some(dc);
@@ -8038,14 +7905,14 @@ impl Closure {
         }
         let chain = vec![unsafe { (*c).id }];
         {
-            let internal = unsafe { &mut *internal_ptr };
+            let internal = &mut *self.internal;
             internal.lrat_chain = chain;
         }
         match self.add_binary_clause(lits[0], lits[1]) {
             Some(rc) => Some(rc),
             None => match self.real_binary_id(lits[0], lits[1]) {
                 Some(id) => {
-                    let internal = unsafe { &*internal_ptr };
+                    let internal = &*self.internal;
                     for &dc in internal.clauses.iter() {
                         if unsafe { (*dc).id } == id {
                             return Some(dc);
@@ -8070,7 +7937,7 @@ impl Closure {
         if a == -b || a == 0 || b == 0 {
             return None;
         }
-        if unsafe { (*self.internal).unsat } {
+        if self.internal.unsat {
             return None;
         }
         let chain = std::mem::take(&mut self.lrat_chain);
@@ -8087,14 +7954,12 @@ impl Closure {
     // 'self.lrat_chain', which is consumed.  No clause object is
     // created (upstream proof-chain clauses are id-only).
     pub fn check_and_add_to_proof_chain(&mut self, clause: &mut Vec<i32>) -> i64 {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
-        internal.clause_id += 1;
-        let id = internal.clause_id;
-        if internal.proof != 0 {
+        self.internal.clause_id += 1;
+        let id = self.internal.clause_id;
+        if self.internal.proof != 0 {
             let chain = std::mem::take(&mut self.lrat_chain);
             self.record_lrat(clause, &chain);
-            let proof = internal.proof as *mut crate::proof::Proof;
+            let proof = self.internal.proof as *mut crate::proof::Proof;
             unsafe { (*proof).add_derived_clause_literals(id, true, clause, &chain) };
         }
         id
@@ -8123,8 +7988,7 @@ impl Closure {
         let mut id = 0i64;
         if !trivial {
             if delete_id != 0 {
-                let internal_ptr = self.internal;
-                let internal = unsafe { &*internal_ptr };
+                let internal = &*self.internal;
                 if internal.proof != 0 {
                     let proof = internal.proof as *mut crate::proof::Proof;
                     unsafe { (*proof).delete_clause(delete_id, true, &clause) };
@@ -8158,8 +8022,7 @@ impl Closure {
     // are deleted centrally in 'reset_closure' instead, as they
     // may still be referenced by later derivations of this run.
     pub fn delete_proof_chain(&mut self) {
-        let internal_ptr = self.internal;
-        let proof_nonzero = unsafe { (*internal_ptr).proof != 0 };
+        let proof_nonzero = self.internal.proof != 0;
         let mut i = 0usize;
         while i + 1 < self.chain.len() {
             let hi = self.chain[i] as i64;
@@ -8173,7 +8036,7 @@ impl Closure {
             }
             i += 1; // skip terminator
             if proof_nonzero && id != 0 {
-                let proof = unsafe { (*internal_ptr).proof } as *mut crate::proof::Proof;
+                let proof = self.internal.proof as *mut crate::proof::Proof;
                 unsafe { (*proof).delete_clause(id, true, &lits) };
             }
         }
@@ -8212,11 +8075,10 @@ impl Closure {
     // gate's defining clauses by simulation and added through
     // the same proof-chain machinery.
     pub fn add_ite_turned_and_binary_clauses(&mut self, gate_idx: usize) {
-        let internal_ptr = self.internal;
-        if unsafe { (*internal_ptr).proof } == 0 {
+        if self.internal.proof == 0 {
             return;
         }
-        if unsafe { (*internal_ptr).lrat } {
+        if self.internal.lrat {
             return;
         }
         if self.gates[gate_idx].garbage || self.gates[gate_idx].arity() < 2 {
@@ -8263,9 +8125,8 @@ impl Closure {
         if self.find_representative(g_lhs) == self.find_representative(h_lhs) {
             return;
         }
-        let internal_ptr = self.internal;
-        let val_g = unsafe { (*internal_ptr).val(g_lhs) };
-        if val_g != 0 && val_g == unsafe { (*internal_ptr).val(h_lhs) } {
+        let val_g = self.internal.val(g_lhs);
+        if val_g != 0 && val_g == self.internal.val(h_lhs) {
             return;
         }
         let mut pool = self.gate_pool(g);
@@ -8677,7 +8538,7 @@ impl Closure {
             self.lrat_chain.clear();
             self.learn_congruence_unit(unit);
         }
-        if unsafe { (*self.internal).unsat } {
+        if self.internal.unsat {
             return true;
         }
         let mut imp: Vec<i64> = Vec::new();
@@ -8706,8 +8567,7 @@ impl Closure {
             }
         };
         if merged {
-            let internal_ptr = self.internal;
-            let internal = unsafe { &mut *internal_ptr };
+            let internal = &mut *self.internal;
             internal.stats.congruence_unary += 1;
             internal.stats.congruence_unary_ite += 1;
         }
@@ -8875,10 +8735,10 @@ impl Closure {
     // (skipping garbage candidates/subsumers).
     pub fn forward_subsume_matching_clauses(&mut self) {
         self.reset_closure();
-        let max_var = unsafe { (*self.internal).max_var };
+        let max_var = self.internal.max_var;
         let mut matchable = vec![0i8; max_var as usize + 1];
         for idx in 1..=max_var {
-            let active = unsafe { (*self.internal).active(idx) };
+            let active = self.internal.active(idx);
             if !active {
                 self.find_representative_and_compress_no_proofs(idx);
                 continue;
@@ -8892,9 +8752,9 @@ impl Closure {
             matchable[repr.abs() as usize] = 1;
         }
         let mut candidates: Vec<*mut Clause> = Vec::new();
-        let nclauses = unsafe { (*self.internal).clauses.len() };
+        let nclauses = self.internal.clauses.len();
         for cidx in 0..nclauses {
-            let c = unsafe { (&(*self.internal).clauses)[cidx] };
+            let c = (&self.internal.clauses)[cidx];
             if unsafe { (*c).garbage() } {
                 continue;
             }
@@ -8904,39 +8764,39 @@ impl Closure {
             if unsafe { (*c).size } == 2 {
                 continue;
             }
-            debug_assert!(unsafe { (*self.internal).analyzed.is_empty() });
+            debug_assert!(self.internal.analyzed.is_empty());
             let mut contains_matchable = false;
             for &lit in unsafe { (*c).lits() } {
-                let v = unsafe { (*self.internal).val(lit) };
+                let v = self.internal.val(lit);
                 if v < 0 {
                     continue;
                 }
                 if v > 0 {
                     crate::LOG!(c, "mark satisfied (forward subsume)");
-                    unsafe { (*self.internal).mark_garbage(c) };
+                    self.internal.mark_garbage(c);
                     break;
                 }
                 if !contains_matchable && matchable[lit.abs() as usize] != 0 {
                     contains_matchable = true;
                 }
                 let repr = self.find_representative_and_compress_no_proofs(lit);
-                debug_assert_eq!(unsafe { (*self.internal).val(repr) }, 0);
+                debug_assert_eq!(self.internal.val(repr), 0);
                 if self.marked_val(repr) != 0 {
                     continue;
                 }
                 if self.marked_val(-repr) != 0 {
                     crate::LOG!(c, "matches both in forward subsume");
-                    unsafe { (*self.internal).mark_garbage(c) };
+                    self.internal.mark_garbage(c);
                     break;
                 }
                 *self.marked(repr) = 1;
-                unsafe { (*self.internal).analyzed.push(repr) };
+                self.internal.analyzed.push(repr);
             }
-            for aidx in 0..unsafe { (*self.internal).analyzed.len() } {
-                let lit = unsafe { (&(*self.internal).analyzed)[aidx] };
+            for aidx in 0..self.internal.analyzed.len() {
+                let lit = (&self.internal.analyzed)[aidx];
                 *self.marked(lit) = 0;
             }
-            unsafe { (*self.internal).analyzed.clear() };
+            self.internal.analyzed.clear();
             if unsafe { (*c).garbage() } {
                 continue;
             }
@@ -8946,9 +8806,9 @@ impl Closure {
             candidates.push(c);
         }
         candidates.sort_by_key(|&c| unsafe { (*c).size });
-        unsafe { (*self.internal).init_occs() };
+        self.internal.init_occs();
         for &c in candidates.iter() {
-            if unsafe { (*self.internal).terminated_asynchronously() } {
+            if self.internal.terminated_asynchronously() {
                 break;
             }
             if unsafe { (*c).garbage() } {
@@ -8962,8 +8822,7 @@ impl Closure {
     // subsumption (stats-faithful; the pre-existing copy above is
     // kept for the binary deduplication path).
     pub fn subsume_clause_forward(&mut self, subsuming: *mut Clause, subsumed: *mut Clause) {
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         internal.stats.subsumed += 1;
         if unsafe { (*subsumed).redundant() } {
             internal.stats.subsumed_redundant += 1;
@@ -9000,10 +8859,9 @@ impl Closure {
     // to the occurrence list of their least occurring literal.
     pub fn find_subsuming_clause(&mut self, subsumed: *mut Clause) -> bool {
         debug_assert!(!unsafe { (*subsumed).garbage() });
-        let internal_ptr = self.internal;
         for &lit in unsafe { (*subsumed).lits() } {
             let repr_lit = self.find_representative_already_compressed(lit);
-            let repr_val = unsafe { (*internal_ptr).val(repr_lit) };
+            let repr_val = self.internal.val(repr_lit);
             debug_assert!(repr_val <= 0);
             if repr_val < 0 {
                 continue;
@@ -9020,7 +8878,7 @@ impl Closure {
         'outer: for &lit in unsafe { (*subsumed).lits() } {
             let repr_lit = self.find_representative_already_compressed(lit);
             let occs_len = {
-                let internal = unsafe { &mut *internal_ptr };
+                let internal = &mut *self.internal;
                 internal.occs(repr_lit).len()
             };
             let count = occs_len;
@@ -9030,7 +8888,7 @@ impl Closure {
             }
             for oidx in 0..occs_len {
                 let d = {
-                    let internal = unsafe { &mut *internal_ptr };
+                    let internal = &mut *self.internal;
                     internal.occs(repr_lit)[oidx]
                 };
                 if d == subsumed || unsafe { (*d).garbage() } {
@@ -9041,7 +8899,7 @@ impl Closure {
                 }
                 let mut all_marked = true;
                 for &other in unsafe { (*d).lits() } {
-                    let v = unsafe { (*internal_ptr).val(other) };
+                    let v = self.internal.val(other);
                     if v < 0 {
                         continue;
                     }
@@ -9062,7 +8920,7 @@ impl Closure {
         debug_assert_ne!(least_occurring_lit, 0);
         for &lit in unsafe { (*subsumed).lits() } {
             let repr_lit = self.find_representative_already_compressed(lit);
-            let v = unsafe { (*internal_ptr).val(lit) };
+            let v = self.internal.val(lit);
             if v == 0 {
                 *self.marked(repr_lit) = 0;
             }
@@ -9070,12 +8928,10 @@ impl Closure {
         if !subsuming.is_null() {
             crate::LOG!(subsumed, "subsumed by forward matching");
             self.subsume_clause_forward(subsuming, subsumed);
-            unsafe {
-                (*internal_ptr).stats.congruence_subsumed += 1;
-            }
+            self.internal.stats.congruence_subsumed += 1;
             true
         } else {
-            let internal = unsafe { &mut *internal_ptr };
+            let internal = &mut *self.internal;
             internal.occs(least_occurring_lit).push(subsumed);
             false
         }
@@ -9112,8 +8968,7 @@ impl Closure {
                 vars.push(var);
             }
         }
-        let internal_ptr = self.internal;
-        let internal = unsafe { &*internal_ptr };
+        let internal = &*self.internal;
         let mut res: Vec<(i64, Vec<i32>)> = Vec::new();
         for &c in internal.clauses.iter() {
             if unsafe { (*c).garbage() } {
@@ -9193,7 +9048,7 @@ impl Closure {
             );
             return;
         }
-        if unsafe { (*self.internal).opts.check } == 0 {
+        if self.internal.opts.check == 0 {
             return;
         }
         let pool = self.gate_check_pool(gate_idx);
@@ -9215,7 +9070,7 @@ impl Closure {
         if self.lrat_mode() {
             return;
         }
-        if unsafe { (*self.internal).opts.check } == 0 {
+        if self.internal.opts.check == 0 {
             return;
         }
         let arity = self.gates[gate_idx].arity();
@@ -9273,15 +9128,14 @@ impl Closure {
         if self.lrat_mode() {
             return;
         }
-        if unsafe { (*self.internal).opts.check } == 0 {
+        if self.internal.opts.check == 0 {
             return;
         }
         // Semantic verification of the four ternary patterns
         // against the database clauses over these variables
         // ( upstream checks them with the external checker).
         let gate_vars = [lhs.abs(), cond.abs(), then_lit.abs(), else_lit.abs()];
-        let internal_ptr = self.internal;
-        let internal = unsafe { &*internal_ptr };
+        let internal = &*self.internal;
         let mut pool: Vec<(i64, Vec<i32>)> = Vec::new();
         for &c in internal.clauses.iter() {
             if unsafe { (*c).garbage() } {
@@ -9306,20 +9160,19 @@ impl Closure {
     }
 
     pub fn check_ternary(&mut self, a: i32, b: i32, c: i32) {
-        if unsafe { (*self.internal).opts.check } == 0 {
+        if self.internal.opts.check == 0 {
             return;
         }
         if self.lrat_mode() {
             return;
         }
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         debug_assert!(internal.clause.is_empty());
         internal.clause.push(a);
         internal.clause.push(b);
         internal.clause.push(c);
         self.check_implied();
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         internal.clause.clear();
         // Upstream also emits the clause to a traced proof and
         // deletes it again; skipped here (see the section
@@ -9329,24 +9182,23 @@ impl Closure {
     }
 
     pub fn check_binary_implied(&mut self, a: i32, b: i32) {
-        if unsafe { (*self.internal).opts.check } == 0 {
+        if self.internal.opts.check == 0 {
             return;
         }
         if self.lrat_mode() {
             return;
         }
-        let internal_ptr = self.internal;
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         debug_assert!(internal.clause.is_empty());
         internal.clause.push(a);
         internal.clause.push(b);
         self.check_implied();
-        let internal = unsafe { &mut *internal_ptr };
+        let internal = &mut *self.internal;
         internal.clause.clear();
     }
 
     pub fn check_implied(&mut self) {
-        if unsafe { (*self.internal).opts.check } == 0 {
+        if self.internal.opts.check == 0 {
             return;
         }
         if self.lrat_mode() {
@@ -9586,7 +9438,7 @@ impl Closure {
                     not_cond_pair.check_invariant();
                 }
                 self.new_ite_gate(lhs, cond, then_lit, else_lit, clauses);
-                if unsafe { (*self.internal).unsat } {
+                if self.internal.unsat {
                     return;
                 }
             }
@@ -9612,6 +9464,7 @@ impl Closure {
 mod tests {
     use super::*;
     use crate::flags::Flags;
+    use crate::internal::Vals;
     use crate::var::Var;
     use std::collections::HashMap;
 
@@ -9622,8 +9475,7 @@ mod tests {
         let mut internal = Internal::default();
         let nvars = (max_var + 1) as usize;
         internal.max_var = max_var;
-        let vals = vec![0i8; 2 * nvars].into_boxed_slice();
-        internal.vals = unsafe { (Box::into_raw(vals) as *mut i8).offset(nvars as isize) };
+        internal.vals = Vals::new(nvars);
         internal.marks = vec![0i8; nvars];
         internal.ftab = vec![Flags::default(); nvars];
         for f in internal.ftab.iter_mut() {
@@ -9881,7 +9733,7 @@ mod tests {
         // for AND extraction.
         assert!(internal.propagate());
         internal.clear_watches();
-        let mut closure = Closure::new(internal as *mut Internal);
+        let mut closure = Closure::new(internal);
         closure.record_lrat = true;
         closure.init_closure();
         closure.extract_binaries();
@@ -10379,10 +10231,10 @@ mod tests {
     // Drive a 'Closure' directly (as in 'Internal::extract_gates')
     // but keep the gates for white-box inspection afterwards.
     // Non-proof mode only (no temporary clauses are created).
-    fn run_closure_keep_gates(internal: &mut Internal) -> Closure {
+    fn run_closure_keep_gates(internal: &mut Internal) -> Closure<'_> {
         assert!(internal.propagate());
         internal.clear_watches();
-        let mut closure = Closure::new(internal as *mut Internal);
+        let mut closure = Closure::new(internal);
         closure.init_closure();
         closure.extract_binaries();
         closure.extract_gates();
@@ -10617,14 +10469,14 @@ mod tests {
         add_clause(&mut internal, vec![3, -5]);
 
         let closure = run_closure_keep_gates(&mut internal);
-        assert_eq!(internal.val(3), 1);
+        assert_eq!(closure.internal.val(3), 1);
         assert!(closure.gates.iter().any(|g| {
             !g.garbage
                 && g.tag == CongruenceGateType::AndGate
                 && g.lhs == 1
                 && g.rhs == vec![2, -4]
         }));
-        assert!(!internal.unsat);
+        assert!(!closure.internal.unsat);
         drop(closure);
 
         drop_clauses(&internal);
@@ -10680,15 +10532,15 @@ mod tests {
         add_clause(&mut internal, vec![4, 3]);
 
         let closure = run_closure_keep_gates(&mut internal);
-        assert_eq!(internal.stats.congruent, 1);
-        assert_eq!(internal.stats.congruence_rw_ites, 1);
+        assert_eq!(closure.internal.stats.congruent, 1);
+        assert_eq!(closure.internal.stats.congruence_rw_ites, 1);
         assert!(closure.gates.iter().any(|g| {
             !g.garbage
                 && g.tag == CongruenceGateType::XorGate
                 && g.lhs == -1
                 && g.rhs == vec![2, 3]
         }));
-        assert!(!internal.unsat);
+        assert!(!closure.internal.unsat);
         drop(closure);
 
         drop_clauses(&internal);
