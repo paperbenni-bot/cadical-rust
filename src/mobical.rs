@@ -4676,8 +4676,12 @@ fn mobical_elit_internal(internal: &crate::internal::Internal, elit: i32) -> i32
 }
 
 fn mobical_elit_frozen(internal: &crate::internal::Internal, elit: i32) -> bool {
-    let ilit = mobical_elit_internal(internal, elit);
-    ilit != 0 && internal.frozen(ilit)
+    // 'External::frozen': external counter only (see solver_frozen_elit).
+    if elit == 0 || elit.unsigned_abs() as i32 > internal.ext_max_var {
+        return false;
+    }
+    let eidx = elit.unsigned_abs() as usize;
+    eidx < internal.ext_frozentab.len() && internal.ext_frozentab[eidx] > 0
 }
 
 fn mobical_elit_fixed(internal: &crate::internal::Internal, elit: i32) -> i32 {

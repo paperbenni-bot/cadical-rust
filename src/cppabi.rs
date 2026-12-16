@@ -570,11 +570,13 @@ fn elit_internal(internal: &Internal, elit: i32) -> i32 {
 }
 
 fn elit_frozen(internal: &Internal, elit: i32) -> bool {
+    // 'External::frozen' (external.hpp): reads the EXTERNAL freeze
+    // counter, not the internal one (see solver_frozen_elit).
     if elit == 0 || elit.unsigned_abs() as i32 > internal.ext_max_var {
         return false;
     }
-    let ilit = elit_internal(internal, elit);
-    ilit != 0 && internal.frozen(ilit)
+    let eidx = elit.unsigned_abs() as usize;
+    eidx < internal.ext_frozentab.len() && internal.ext_frozentab[eidx] > 0
 }
 
 fn elit_fixed(internal: &Internal, elit: i32) -> i32 {
