@@ -829,11 +829,15 @@ impl Internal {
                             id = cpc.cad_id;
                         } else {
                             id = cpc.cad_id;
-                            let c = sweeper.clauses[cpc.sweep_id as usize];
-                            // SAFETY: 'c' is a live clause tracked by the sweeper.
-                            let c_ref = unsafe { ClauseRef::from_raw(c) };
-                            debug_assert_eq!(cpc.cad_id, c_ref.id());
-                            debug_assert!(!c_ref.garbage());
+                            // As upstream (sweep.cpp): these checks live in
+                            // 'assert(...)' and are compiled out with 'NDEBUG'.
+                            debug_assert_eq!(
+                                cpc.cad_id,
+                                unsafe { ClauseRef::from_raw(sweeper.clauses[cpc.sweep_id as usize]).id() }
+                            );
+                            debug_assert!(!unsafe {
+                                ClauseRef::from_raw(sweeper.clauses[cpc.sweep_id as usize]).garbage()
+                            });
                             for li in 0..cpc.literals.len() {
                                 let lit = cpc.literals[li];
                                 if self.val(lit) >= 0 {
