@@ -569,15 +569,20 @@ impl Internal {
                 let id = self.unit_id(-lit);
                 self.lrat_chain.push(id);
                 continue;
-            } else if self.marked_lit(lit) < 0 {
-                tautological = lit;
-                break;
-            } else if self.marked_lit(lit) == 0 {
-                self.clause.push(lit);
-                t += 1;
             } else {
-                assert!(self.marked_lit(lit) > 0);
-                t += 1;
+                // Upstream evaluates 'marked (lit)' once into 'tmp'
+                // ('elim.cpp:364-370'); do the same instead of
+                // re-reading the mark per branch.
+                let m = self.marked_lit(lit);
+                if m < 0 {
+                    tautological = lit;
+                    break;
+                } else if m == 0 {
+                    self.clause.push(lit);
+                    t += 1;
+                } else {
+                    t += 1;
+                }
             }
         }
 
@@ -733,6 +738,15 @@ impl Internal {
             if unsafe { (*c).garbage() } {
                 continue;
             }
+            // Upstream 'elim.cpp:514-515': an oversized antecedent makes
+            // the pivot unbounded without resolving against it.  Without
+            // this check 'resolve_clauses' below can produce an oversized
+            // on-the-fly self-subsuming clause from such an antecedent,
+            // whose later addition/removal churns the schedule/noccs of
+            // all its literals (the adder-equivalence blowup).
+            if unsafe { (*c).size } > self.opts.elimclslim {
+                return false;
+            }
             for di in 0..ns_len {
                 let d = self.occs(-pivot)[di];
                 eliminator.ticks += 1;
@@ -742,6 +756,10 @@ impl Internal {
                 }
                 if !resolve_gates && substitute && unsafe { (*c).gate() } == unsafe { (*d).gate() } {
                     continue;
+                }
+                // Upstream 'elim.cpp:523-524' (see above).
+                if unsafe { (*d).size } > self.opts.elimclslim {
+                    return false;
                 }
                 self.stats.eliminate_tried_res += 1;
                 if self.resolve_clauses(eliminator, c, pivot, d, true) {
@@ -1854,5 +1872,66 @@ mod tests {
             unsafe { crate::clause::Clause::free_alloc(clause) };
         }
         let _ = (c, d);
+    }
+
+    #[test]
+    fn test_elim_resolvents_are_bounded_oversized_antecedent() {
+        // Upstream 'elim_resolvents_are_bounded' ('elim.cpp:514-515' and
+        // 'elim.cpp:523-524') returns 'false' as soon as an antecedent
+        // clause exceeds 'elimclslim', without resolving against it.
+        // Resolving against such an antecedent can create an oversized
+        // on-the-fly self-subsuming clause (the antecedent minus the
+        // pivot), whose later addition/removal churns the schedule and
+        // occurrence counts of all its literals.
+        //
+        // Oversized clause on the negative side ('d' in upstream): the
+        // pair ([1,2], [-1,2,3,4]) on pivot '1' would be a single
+        // self-subsuming resolution on 'd' if resolved.
+        let mut internal = new_internal(4);
+        internal.opts.elimclslim = 3;
+        internal.init_occs();
+        internal.init_noccs();
+        let c = add_clause(&mut internal, vec![1, 2]);
+        let d = add_clause(&mut internal, vec![-1, 2, 3, 4]);
+        let mut eliminator = Eliminator::new(&mut internal as *mut Internal);
+        internal.elim_update_added_clause(&mut eliminator, c);
+        internal.elim_update_added_clause(&mut eliminator, d);
+        eliminator.ticks = 0;
+
+        assert!(!internal.elim_resolvents_are_bounded(&mut eliminator, 1));
+        // No resolution was attempted, no clause was added or marked.
+        assert_eq!(internal.stats.eliminate_tried_res, 0);
+        assert_eq!(internal.stats.eliminate_otf_str, 0);
+        assert_eq!(internal.clauses.len(), 2);
+        assert!(!unsafe { (*d).garbage() });
+        // Ticks: '1 + cache_lines' per occurrence list (one clause each:
+        // '1 + 1'), plus one per outer and inner loop iteration.
+        assert_eq!(eliminator.ticks, 6);
+        for clause in internal.clauses.clone() {
+            unsafe { crate::clause::Clause::free_alloc(clause) };
+        }
+
+        // Oversized clause on the positive side ('c' in upstream): the
+        // outer loop returns before the inner loop is entered.
+        let mut internal = new_internal(4);
+        internal.opts.elimclslim = 3;
+        internal.init_occs();
+        internal.init_noccs();
+        let c = add_clause(&mut internal, vec![1, 2, 3, 4]);
+        let d = add_clause(&mut internal, vec![-1, 2]);
+        let mut eliminator = Eliminator::new(&mut internal as *mut Internal);
+        internal.elim_update_added_clause(&mut eliminator, c);
+        internal.elim_update_added_clause(&mut eliminator, d);
+        eliminator.ticks = 0;
+
+        assert!(!internal.elim_resolvents_are_bounded(&mut eliminator, 1));
+        assert_eq!(internal.stats.eliminate_tried_res, 0);
+        assert_eq!(internal.stats.eliminate_otf_str, 0);
+        assert_eq!(internal.clauses.len(), 2);
+        assert!(!unsafe { (*c).garbage() });
+        assert_eq!(eliminator.ticks, 5);
+        for clause in internal.clauses.clone() {
+            unsafe { crate::clause::Clause::free_alloc(clause) };
+        }
     }
 }
