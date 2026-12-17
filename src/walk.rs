@@ -2560,18 +2560,23 @@ fn walk_snapshot_build(src: &Internal) -> Option<WalkSnapshot> {
     {
         return None;
     }
-    // Option values are read through a raw pointer: `Options::val`
-    // takes `&mut self`, but this snapshot phase is single-threaded
-    // and only reads the values.
+    // 'Options::val' takes `&mut self` (it returns `&mut i32`), but
+    // this snapshot phase only reads the values from a shared 'src'.
+    // Casting `&src` to `*mut Internal` for that retag is UB (Miri:
+    // the pointer only grants SharedReadOnly), so read a private
+    // bitwise copy of the options instead.
     let mut opt_vals = vec![0i32; crate::options::TABLE.len()];
     {
-        let src_mut = src as *const Internal as *mut Internal;
+        // SAFETY: 'Options' consists solely of 'i32' fields and has no
+        // 'Drop', so duplicating its bytes is a plain read: the copy can
+        // be used mutably and dropped without touching 'src.opts'.
+        let mut opts = unsafe { std::ptr::read(&src.opts) };
         for opt in crate::options::TABLE {
             let idx = opt.index as usize;
             if idx >= opt_vals.len() {
                 opt_vals.resize(idx + 1, 0);
             }
-            opt_vals[idx] = unsafe { *(*src_mut).opts.val(opt.index) };
+            opt_vals[idx] = *opts.val(opt.index);
         }
     }
     let vsize = if src.vsize > 0 {

@@ -52,12 +52,13 @@ where
         }
     }
 
-    /// Byte offset of the 'less' field within 'Heap<F>'.  Used by
-    /// 'ScoreSmaller' (in score.rs) to recover the owning 'Internal'
-    /// of an embedded score heap; see there.
+    /// Mutable access to the comparator.  Used by 'Internal''s
+    /// 'DerefMut' implementation (internal.rs) to rebind the embedded
+    /// 'ScoreSmaller' of the score heap to its owning 'Internal' from a
+    /// '&mut self' context (see score.rs).
     #[inline]
-    pub(crate) fn less_offset() -> usize {
-        std::mem::offset_of!(Heap<F>, less)
+    pub(crate) fn less_mut(&mut self) -> &mut F {
+        &mut self.less
     }
 
     #[inline]

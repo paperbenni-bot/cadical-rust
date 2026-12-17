@@ -21,6 +21,18 @@ use crate::random::Random;
 /// *smaller* index is the heap maximum and pops first (the same
 /// 'a > b' tie-break pattern as 'elim_more' in elim.rs).
 pub struct ScoreSmaller {
+    /// Owning 'Internal', or null while unbound.
+    ///
+    /// The comparator is embedded in 'Internal' itself, so the owner can
+    /// only be installed once a suitable borrow exists (see 'embedded').
+    /// It is rebound by 'Internal''s 'DerefMut' implementation (internal.rs)
+    /// right before every heap operation: under Stacked Borrows a pointer
+    /// stored across a later '&mut Internal' reborrow is popped when that
+    /// reborrow happens (Miri's exact complaint about the old
+    /// "container_of" arithmetic: the tag only covered the comparator
+    /// field).  A pointer captured from the *current* '&mut Internal'
+    /// borrow is a descendant of it, so reading through it inside that
+    /// borrow is sound.
     pub internal: *mut Internal,
 }
 
@@ -40,15 +52,10 @@ impl ScoreSmaller {
     /// 'this' at construction is sound.  In this port an 'Internal' can
     /// be stack-allocated, moved, or created as a temporary and boxed
     /// afterwards ('Box::new(Internal::default())' in 'Solver::new'),
-    /// so a pointer captured inside 'Internal::default' would dangle
-    /// or point at the wrong object.  The embedded comparator therefore
-    /// stores a null pointer as a sentinel and recovers its owning
-    /// 'Internal' from its own address at comparison time: the address
-    /// of this functor is the address of the 'less' field of the heap,
-    /// which sits at the 'scores' field offset inside 'Internal'.
-    /// This stays correct wherever the 'Internal' currently lives and
-    /// needs no rebinding at the (many) score-heap call sites in other
-    /// modules.
+    /// so the owner starts null and is rebound by 'DerefMut' (see the
+    /// 'internal' field).  While unbound, comparisons fall back to the
+    /// plain index tie-break (all scores 0.0), which is also what the
+    /// old code did for an empty score table.
     pub(crate) fn embedded() -> Self {
         ScoreSmaller {
             internal: std::ptr::null_mut(),
@@ -62,47 +69,7 @@ impl ScoreSmaller {
 
     #[inline]
     fn owner(&self) -> *mut Internal {
-        if !self.internal.is_null() {
-            return self.internal;
-        }
-        // A null-bound comparator is only created by 'embedded', which is
-        // only used for 'Internal::scores'.  Its address is therefore the
-        // address of the 'less' field of that heap, i.e.
-        //   Internal + offset_of(scores) + less_offset + offset_of(internal).
-        // The offsets are compile-time constants ('offset_of!' is a const
-        // expression); the debug assertions below prove the arithmetic
-        // stays inside each enclosing object if the layout ever drifts.
-        debug_assert!(
-            std::mem::offset_of!(Internal, scores)
-                + Heap::<ScoreSmaller>::less_offset()
-                + std::mem::offset_of!(ScoreSmaller, internal)
-                + std::mem::size_of::<*mut Internal>()
-                <= std::mem::size_of::<Internal>()
-        );
-        debug_assert!(
-            Heap::<ScoreSmaller>::less_offset() + std::mem::size_of::<ScoreSmaller>()
-                <= std::mem::size_of::<Heap<ScoreSmaller>>()
-        );
-        debug_assert!(
-            std::mem::offset_of!(ScoreSmaller, internal)
-                + std::mem::size_of::<*mut Internal>()
-                <= std::mem::size_of::<ScoreSmaller>()
-        );
-        let offset = std::mem::offset_of!(Internal, scores)
-            + Heap::<ScoreSmaller>::less_offset()
-            + std::mem::offset_of!(ScoreSmaller, internal);
-        let slot = std::ptr::addr_of!(self.internal).cast::<u8>();
-        // SAFETY: 'self' is the 'less' field of the 'scores' heap embedded
-        // in an 'Internal' (the only way to obtain a null-bound
-        // comparator), and 'offset' is exactly the byte distance back to
-        // that 'Internal'; the assertions above show the distance is
-        // within the enclosing objects.  'sub' preserves the provenance
-        // of the field reference instead of round-tripping through
-        // 'usize'.
-        let owner = unsafe { slot.sub(offset) as *mut Internal };
-        debug_assert!(!owner.is_null());
-        debug_assert_eq!(owner as usize % std::mem::align_of::<Internal>(), 0);
-        owner
+        self.internal
     }
 }
 
@@ -113,10 +80,20 @@ impl Less for ScoreSmaller {
         // The asserts there are C++ 'assert', i.e. disabled under
         // -DNDEBUG, hence 'debug_assert!' here.
         let internal = self.owner();
-        debug_assert!(!internal.is_null());
-        // SAFETY: 'owner' returns the live 'Internal' containing this
-        // comparator (see above); 'a'/'b' are checked against 'max_var'
-        // before 'stab' is indexed.
+        if internal.is_null() {
+            // Not bound yet: this happens for minimally constructed
+            // fixtures that push onto 'Internal::scores' without ever
+            // binding an owner (see 'embedded').  With no 'Internal'
+            // there is no score table either, so treat all scores as
+            // 0.0 and keep the plain index tie-break, exactly like the
+            // old empty-'stab' fallback below.
+            return a > b;
+        }
+        // SAFETY: 'owner' returns the 'Internal' bound for this borrow
+        // by 'DerefMut' (or explicitly by 'ScoreSmaller::new'); it is
+        // alive for the whole comparison (the heap is its field) and the
+        // pointer is only used for reads here.  'a'/'b' are checked
+        // against 'max_var' before 'stab' is indexed.
         let max_var = unsafe { (*internal).max_var };
         debug_assert!(1 <= a);
         debug_assert!(a as usize <= max_var as usize);
@@ -222,6 +199,10 @@ mod tests {
         internal.set_score(1, 1.0);
         internal.set_score(2, 3.0);
         internal.set_score(3, 3.0);
+        // Each 'internal.scores' access goes through 'DerefMut', which
+        // rebinds the embedded comparator to that very borrow: a binding
+        // from an earlier borrow would be popped by these later
+        // '&mut internal' uses under Stacked Borrows.
         internal.scores.push_back(1);
         internal.scores.push_back(2);
         internal.scores.push_back(3);
@@ -257,17 +238,22 @@ mod tests {
     fn score_smaller_with_explicit_pointer() {
         // Standalone heap (not embedded in 'Internal') with an explicit
         // 'ScoreSmaller::new (Internal *)', as in C++.
-        let mut boxed = Box::new(Internal::default());
+        let root = Box::into_raw(Box::new(Internal::default()));
+        // SAFETY: 'root' is a live Box allocation, owned here until the
+        // 'Box::from_raw' at the end; every borrow below is temporary.
+        let boxed = unsafe { &mut *root };
         boxed.enlarge(2);
         boxed.max_var = 2;
         boxed.set_score(1, 5.0);
         boxed.set_score(2, 5.0);
-        let ptr = &mut *boxed as *mut Internal;
-        let mut heap: ScoreSchedule = Heap::new(ScoreSmaller::new(ptr));
+        let mut heap: ScoreSchedule = Heap::new(ScoreSmaller::new(root));
         heap.push_back(1);
         heap.push_back(2);
         // Equal scores: 'a > b' tie-break, smaller index pops first.
         assert_eq!(heap.pop_front(), 1);
         assert_eq!(heap.pop_front(), 2);
+        // SAFETY: the heap and 'boxed' borrow have ended; reclaim the
+        // allocation exactly once.
+        drop(unsafe { Box::from_raw(root) });
     }
 }

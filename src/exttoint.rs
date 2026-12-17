@@ -417,7 +417,17 @@ impl Internal {
     /// Snapshot of 'Internal::e2i' as a standalone vector-mode
     /// 'ExtToInt' (with the C++ default limits).
     pub fn make_exttoint(&self) -> ExtToInt {
-        let mut e = ExtToInt::new(self as *const Internal as *mut Internal);
+        // No back-pointer: this is a detached snapshot of a shared
+        // 'Internal', so it must not be able to mutate the solver's
+        // statistics later.  Deriving a '*mut' from '&self' (as the old
+        // code did) only carries SharedReadOnly provenance and any later
+        // write through it would be UB (Miri).  The limits are copied
+        // read-only, exactly as 'ExtToInt::new' did.
+        let mut e = ExtToInt::new_with_limits(
+            std::ptr::null_mut(),
+            self.opts.varinitswitch,
+            self.opts.varswitchscale,
+        );
         e.vec_e2i = self.e2i.clone();
         e
     }

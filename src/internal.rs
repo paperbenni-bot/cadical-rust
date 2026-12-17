@@ -277,6 +277,19 @@ impl ProofChecker {
     }
 }
 
+/// Sub-object of 'Internal' owning the EVSIDS score heap.
+///
+/// 'Internal' dereferences to this base ('Deref'/'DerefMut' below), so
+/// every `self.scores` access in the solver goes through
+/// 'DerefMut::deref_mut' when an exclusive borrow is available and can
+/// rebind the heap comparator to the current '&mut Internal' borrow
+/// right before the heap operation.  That is what keeps 'ScoreSmaller'
+/// sound: a pointer stored in the comparator is only valid within the
+/// borrow it was created from (see score.rs).
+pub struct InternalBase {
+    pub scores: ScoreSchedule,
+}
+
 pub struct Internal {
     pub mode: i32,
     pub tier1: [i32; 2],
@@ -361,7 +374,7 @@ pub struct Internal {
     pub queue: Queue,
     pub links: Links,
     pub score_inc: f64,
-    pub scores: ScoreSchedule,
+    pub base: InternalBase,
     pub stab: Vec<f64>,
     pub vtab: Vec<Var>,
     pub parents: Vec<i32>,
@@ -476,6 +489,29 @@ pub struct Internal {
     /// where the first worker to find a satisfying assignment sets
     /// it and the others poll it and abort their round promptly.
     pub walk_stop: Option<Arc<AtomicBool>>,
+}
+
+impl std::ops::Deref for Internal {
+    type Target = InternalBase;
+    #[inline]
+    fn deref(&self) -> &InternalBase {
+        &self.base
+    }
+}
+
+impl std::ops::DerefMut for Internal {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut InternalBase {
+        // Rebind the score heap comparator to *this* borrow before the
+        // heap operation that triggered the deref.  The returned heap
+        // borrow is derived from 'this', so the comparator pointer stays
+        // an ancestor of it: reads of 'max_var'/'stab' through the
+        // pointer cannot invalidate the heap borrow, and the '&mut self'
+        // reborrow that created it is never popped by those reads.
+        let this = self as *mut Internal;
+        self.base.scores.less_mut().set_internal(this);
+        &mut self.base
+    }
 }
 
 impl Internal {
@@ -1636,9 +1672,11 @@ impl Default for Internal {
             score_inc: 1.0,
             // 'scores (score_smaller (this))' upstream; see
             // 'ScoreSmaller::embedded' in score.rs for why the
-            // comparator recovers the owning 'Internal' from its own
-            // embedded address instead of storing 'this' here.
-            scores: ScoreSchedule::new(ScoreSmaller::embedded()),
+            // comparator starts unbound and is rebound by
+            // 'DerefMut::deref_mut' below.
+            base: InternalBase {
+                scores: ScoreSchedule::new(ScoreSmaller::embedded()),
+            },
             stab: Vec::new(),
             vtab: Vec::new(),
             parents: Vec::new(),

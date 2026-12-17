@@ -150,6 +150,7 @@ use crate::flags::Flags;
 use crate::internal::Internal;
 use crate::options::Options;
 use crate::queue::Link;
+use std::cell::UnsafeCell;
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -301,7 +302,14 @@ pub struct Solver {
     pub checkfrozen: bool,
     /// API-call trace output ('Solver::trace_api_file' in C++):
     /// 'Some' while API tracing is enabled for this instance.
-    pub trace_api_file: Option<Box<dyn std::io::Write>>,
+    ///
+    /// Interior mutability: 'trace_api_call' takes '&self' (as the
+    /// C++ 'TRACE' macro writes through the member in a non-'const'
+    /// method that is called from many 'const' ones), but appending to
+    /// the file mutates it.  'UnsafeCell' gives that access a
+    /// legitimate 'SharedReadWrite' tag under Stacked Borrows instead
+    /// of casting '&self' to '*mut Solver' (which Miri rejects).
+    pub trace_api_file: UnsafeCell<Option<Box<dyn std::io::Write>>>,
     /// Mirror of 'Solver::close_trace_api_file' in C++: close (drop)
     /// the trace file explicitly in the destructor.
     pub close_trace_api_file: bool,
@@ -397,6 +405,8 @@ fn solver_enqueue_new_var(internal: &mut Internal, idx: i32) {
     internal.queue.enqueue(&mut internal.links, idx);
     internal.update_queue_unassigned(internal.queue.last);
     if !internal.scores.contains(idx as u32) {
+        // The 'DerefMut' access to 'scores' rebinds the heap comparator
+        // to this borrow (see internal.rs).
         internal.scores.push_back(idx as u32);
     }
 }
@@ -1898,7 +1908,7 @@ impl Solver {
             adding_constraint: false,
             moltentab: Vec::new(),
             checkfrozen,
-            trace_api_file,
+            trace_api_file: UnsafeCell::new(trace_api_file),
             close_trace_api_file,
             trace_via_env,
         };
@@ -1932,18 +1942,34 @@ impl Solver {
         if self.internal.is_null() {
             return;
         }
-        let ptr = self as *const Solver as *mut Solver;
-        unsafe {
-            if let Some(f) = (*ptr).trace_api_file.as_mut() {
-                let _ = writeln!(f, "{}", line);
-                let _ = f.flush();
-            }
+        if let Some(f) = self.trace_file_mut() {
+            let _ = writeln!(f, "{}", line);
+            let _ = f.flush();
         }
+    }
+
+    /// Mutable access to the API-trace file through a shared borrow
+    /// (the interior-mutability counterpart of the C++ 'FILE *'
+    /// member; see 'trace_api_file').
+    ///
+    /// The returned reference borrows from '&self', so it must not be
+    /// held while anything else accesses the same field; every caller
+    /// here writes one line and drops it immediately.
+    fn trace_file_mut(&self) -> Option<&mut dyn std::io::Write> {
+        // SAFETY: the solver is single-threaded and 'trace_api_file' is
+        // an 'UnsafeCell', so a '&mut' to its contents is allowed even
+        // through '&self'.  No other reference into the cell is alive
+        // while the returned reference is used (each caller drops it
+        // before returning), so the exclusive borrow is not aliased.
+        let file = unsafe { &mut *self.trace_api_file.get() };
+        file.as_mut().map(|f| &mut **f as &mut dyn std::io::Write)
     }
 
     /// Whether API-call tracing is enabled for this instance.
     pub fn is_tracing_api_calls(&self) -> bool {
-        self.trace_api_file.is_some()
+        // SAFETY: as in 'trace_file_mut'; 'is_some' only reads, and the
+        // temporary reference ends within this expression.
+        unsafe { (*self.trace_api_file.get()).is_some() }
     }
 
     fn require_trace_api_calls_not_enabled(&self) {
@@ -1951,7 +1977,7 @@ impl Solver {
             !TRACING_API_VIA_ENV.load(Ordering::SeqCst),
             "already tracing API calls using environment variable 'CADICAL_API_TRACE'"
         );
-        assert!(self.trace_api_file.is_none(), "called twice");
+        assert!(!self.is_tracing_api_calls(), "called twice");
     }
 
     /// Enable API-call tracing to 'path' ('Solver::trace_api_calls
@@ -1967,7 +1993,7 @@ impl Solver {
         self.require_trace_api_calls_not_enabled();
         match std::fs::File::create(path) {
             Ok(f) => {
-                self.trace_api_file = Some(Box::new(f));
+                *self.trace_api_file.get_mut() = Some(Box::new(f));
                 self.close_trace_api_file = true;
                 self.trace_via_env = false;
                 self.trace_api_call("init");
@@ -1987,7 +2013,7 @@ impl Solver {
     pub fn trace_api_calls_file(&mut self, file: std::fs::File) {
         self.require_valid();
         self.require_trace_api_calls_not_enabled();
-        self.trace_api_file = Some(Box::new(file));
+        *self.trace_api_file.get_mut() = Some(Box::new(file));
         self.close_trace_api_file = false;
         self.trace_via_env = false;
         self.trace_api_call("init");
@@ -2264,7 +2290,7 @@ impl Solver {
         // Upstream 'TRACE' (legacy/src/solver.cpp) formats the line
         // only when 'trace_api_file' is set; guard before 'format!'
         // so the per-literal call in DIMACS parsing does not allocate.
-        if self.trace_api_file.is_some() {
+        if self.is_tracing_api_calls() {
             self.trace_api_call(&format!("add {}", lit));
         }
         assert!(
@@ -4570,7 +4596,7 @@ impl Drop for Solver {
                 self.trace_via_env = false;
                 TRACING_API_VIA_ENV.store(false, Ordering::SeqCst);
             }
-            self.trace_api_file = None;
+            *self.trace_api_file.get_mut() = None;
             return;
         }
         let ptr = self.internal;
@@ -4645,7 +4671,7 @@ impl Drop for Solver {
             TRACING_API_VIA_ENV.store(false, Ordering::SeqCst);
         }
         self.close_trace_api_file = false;
-        self.trace_api_file = None;
+        *self.trace_api_file.get_mut() = None;
     }
 }
 
