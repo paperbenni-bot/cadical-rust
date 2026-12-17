@@ -10,10 +10,11 @@ pub type ConstLiteralIterator = *const i32;
 // inline by 'cap' literals (only the first 'size' are live), exactly
 // like the C++ 'Clause' in 'legacy/src/clause.hpp'.
 //
-// Packed header (32 bytes: id/copy word + 'used' + 'flags' +
-// glue/size/pos/cap), mirroring the C++ 24-byte layout plus the
-// Rust-only 'cap' word (needed to rebuild the allocation layout on
-// free) and 8-byte alignment padding:
+// Packed header (40 bytes: id/copy word + 'used' + 'flags' +
+// glue/size/pos/cap + 'lit_ptr'), mirroring the C++ 24-byte layout
+// plus the Rust-only 'cap' word (needed to rebuild the allocation
+// layout on free) and 'lit_ptr' (the literal base pointer, see
+// below), kept 8-byte aligned:
 //
 //   * The seventeen former `bool` fields are bits of the single
 //     `flags` word below (accessors `garbage()`, `set_garbage(v)`,
@@ -34,8 +35,9 @@ pub type ConstLiteralIterator = *const i32;
 //     in 'collect.rs' reads only `moved()`/`copy()` in that window,
 //     and `copy_clause` copies the header (preserving the
 //     destination's `id`) before overwriting the source word.
-//     This reaches 32 bytes; keeping a separate `copy: usize`
-//     (the safe alternative) would cost 40 bytes for no gain.
+//     This reaches 32 bytes (before the Rust-only `lit_ptr` below);
+//     keeping a separate `copy: usize` (the safe alternative) would
+//     cost 8 more bytes for no gain.
 #[repr(C)]
 pub struct Clause {
     pub id: i64,
@@ -52,6 +54,20 @@ pub struct Clause {
     // clause's lifetime while the allocation size is fixed at
     // creation (or, for arena copies, at copy time: 'cap == size').
     pub cap: i32,
+
+    // Base pointer of the inline literals (allocation base +
+    // HEADER_SIZE), carrying the *allocation's* provenance.
+    //
+    // Deriving the literal slice from `&self`/`&mut self` instead
+    // (`(self as *const Self).add(1)`) is undefined behavior under
+    // Stacked Borrows: the reference retag only covers this header, so
+    // the derived tag does not exist for the literal bytes behind it.
+    // Storing the pointer here gives `lits()`/`lits_mut()` a value whose
+    // provenance covers the whole allocation (Miri-reported UB class).
+    // It is set by 'new_alloc' and rebased for arena copies by
+    // 'set_copy' (the copying GC memcpy's the header, so the copied
+    // pointer would otherwise still point into the source clause).
+    pub lit_ptr: *mut i32,
 }
 
 impl Clause {
@@ -195,6 +211,14 @@ impl Clause {
     pub fn set_copy(&mut self, dst: *mut Clause) {
         debug_assert!(!self.moved());
         self.id = dst as usize as i64;
+        // 'copy_clause' memcpy'd this clause's header to 'dst' first, so
+        // the copy's 'lit_ptr' still points into this clause's
+        // allocation.  Rebase it on the copy's own inline literals:
+        // 'dst' carries the arena allocation's provenance, which is what
+        // 'lit_ptr' must have for 'lits()'/'lits_mut()' on the copy.
+        unsafe {
+            (*dst).lit_ptr = (dst as *mut u8).add(Self::HEADER_SIZE) as *mut i32;
+        }
     }
 
     // Physical allocation size for a clause with 'cap' literal slots:
@@ -207,25 +231,20 @@ impl Clause {
     }
 
     /// The live literals, stored inline right behind the header.
+    ///
+    /// The slice is built from the stored 'lit_ptr' (whose provenance
+    /// covers the whole allocation), not from 'self': reading the
+    /// pointer field is in bounds of the header reference, while
+    /// `(self as *const Self).add(1)` would be outside its retag.
     pub fn lits(&self) -> &[i32] {
-        unsafe {
-            std::slice::from_raw_parts(
-                (self as *const Self).add(1) as *const i32,
-                self.size.max(0) as usize,
-            )
-        }
+        unsafe { std::slice::from_raw_parts(self.lit_ptr, self.size.max(0) as usize) }
     }
 
     /// The live literals as a mutable slice (bounded by 'size';
     /// shrinking only lowers 'size', dead slots up to 'cap' are
     /// never exposed).
     pub fn lits_mut(&mut self) -> &mut [i32] {
-        unsafe {
-            std::slice::from_raw_parts_mut(
-                (self as *mut Self).add(1) as *mut i32,
-                self.size.max(0) as usize,
-            )
-        }
+        unsafe { std::slice::from_raw_parts_mut(self.lit_ptr, self.size.max(0) as usize) }
     }
 
     pub fn lit(&self, i: usize) -> i32 {
@@ -263,6 +282,10 @@ impl Clause {
             std::alloc::handle_alloc_error(layout);
         }
         unsafe {
+            // Derived from the allocation base 'ptr', so 'lit_ptr' has
+            // provenance for the whole allocation (header and inline
+            // literals), unlike a pointer derived from a '&Clause'.
+            let lit_ptr = (ptr as *mut u8).add(Self::HEADER_SIZE) as *mut i32;
             std::ptr::write(
                 ptr,
                 Clause {
@@ -273,14 +296,11 @@ impl Clause {
                     size,
                     pos: 2,
                     cap,
+                    lit_ptr,
                 },
             );
             if cap > 0 {
-                std::ptr::copy_nonoverlapping(
-                    literals.as_ptr(),
-                    (ptr as *mut u8).add(Self::HEADER_SIZE) as *mut i32,
-                    cap as usize,
-                );
+                std::ptr::copy_nonoverlapping(literals.as_ptr(), lit_ptr, cap as usize);
             }
         }
         ptr
@@ -308,8 +328,8 @@ impl Clause {
         // (8-byte id/copy union, bitfields, glue/size/pos) with literals
         // in a flexible array member behind it, aligned to 8.  This is
         // deliberately decoupled from the physical Rust header
-        // ('HEADER_SIZE', 32 bytes: the C++ layout plus the 'cap' word
-        // and alignment): it is the measure used for
+        // ('HEADER_SIZE', 40 bytes: the C++ layout plus the 'cap' word,
+        // 'lit_ptr' and alignment): it is the measure used for
         // 'garbage_bytes'/'collected' statistics (added in
         // 'mark_garbage', subtracted in 'delete_clause', both via this
         // function) and for the arena 'moved_bytes' scheduling totals
@@ -552,9 +572,10 @@ impl ClauseRef {
     /// clause's header.
     #[inline(always)]
     pub fn lits_ptr(self) -> *mut i32 {
-        // SAFETY: the header is followed by at least `size` literal
-        // slots in the same allocation.
-        unsafe { (self.0.as_ptr() as *mut u8).add(Clause::HEADER_SIZE) as *mut i32 }
+        // The stored pointer carries the allocation's provenance, so
+        // this stays valid even when `self` was built from a pointer
+        // with a narrower tag (see `Clause::lit_ptr`).
+        self.header().lit_ptr
     }
 
     /// The `i`-th live literal.
