@@ -45,13 +45,27 @@ alternating runs, 60 s timeout, verdicts must agree:
   0.087 s, startup-floor territory). The slowest Rust run
   overall (rand3_n250_s1, 16.5 s) matches C++ (16.9 s).
 
+### Real-world tier: SATLIB
+
+A third tier of established SAT benchmark instances (SATLIB:
+random 3-SAT, AIM, DUBOIS, JNH, PARITY, flat graph coloring, SSA,
+BF, II, PHOLE, PRET), 530 instances, same methodology:
+
+- **Verdicts agree on 530/530** (329 SAT, 190 UNSAT, 11 timeouts on
+  both — no one-sided timeouts).
+- Overall geomean **0.976×** (Rust faster overall); on the longer
+  runs (C++ ≥ 0.5 s, n = 146) **1.027×** geomean (Rust ~2.7%
+  slower), worst sustained ratio 1.056× (`uf250-086`).
+- Peak RSS geomean **0.81×**, max 1.13×.
+- Per instance: `bench/results-satlib.csv`.
+
 ### Per-instance times
 
 The bar chart at the top of this page shows, for the slowest
 baseline instances: C++ upstream (blue), Rust faithful port
 before optimization (red), and Rust optimized (grey). Data
 joined from `bench/results-baseline-testcnf-php.csv` and
-`bench/results-final.csv` by `bench/make_chart_data.py`.
+`bench/results-final3.csv` by `bench/make_chart_data.py`.
 
 ## How we got there
 
