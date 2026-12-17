@@ -8,34 +8,66 @@ pub fn absolute_real_time() -> f64 {
         .unwrap_or(0.0)
 }
 
-pub fn absolute_process_time() -> f64 {
+/// Raw `rusage` bytes as filled in by `getrusage(RUSAGE_SELF, ..)`.
+///
+/// Under Miri the `getrusage` foreign call is not supported, so a zeroed
+/// buffer is returned instead: process time and resident set size become
+/// deterministic no-ops, which is all solver-logic tests need.
+#[cfg(not(miri))]
+fn getrusage_self() -> Option<[u8; 256]> {
     let mut buf = [0u8; 256];
     unsafe {
         if getrusage(0, buf.as_mut_ptr()) == 0 {
-            let utime_sec = i64::from_ne_bytes(buf[0..8].try_into().unwrap()) as f64;
-            let utime_usec = i64::from_ne_bytes(buf[8..16].try_into().unwrap()) as f64;
-            let stime_sec = i64::from_ne_bytes(buf[16..24].try_into().unwrap()) as f64;
-            let stime_usec = i64::from_ne_bytes(buf[24..32].try_into().unwrap()) as f64;
-            utime_sec + utime_usec * 1e-6 + stime_sec + stime_usec * 1e-6
+            Some(buf)
         } else {
-            0.0
+            None
         }
     }
 }
 
+#[cfg(miri)]
+fn getrusage_self() -> Option<[u8; 256]> {
+    Some([0u8; 256])
+}
+
+/// Page size (`sysconf(_SC_PAGESIZE)`), with a Miri stub.
+#[cfg(not(miri))]
+fn page_size() -> u64 {
+    let page_size = unsafe { sysconf(30) };
+    if page_size > 0 {
+        page_size as u64
+    } else {
+        4096
+    }
+}
+
+#[cfg(miri)]
+fn page_size() -> u64 {
+    4096
+}
+
+pub fn absolute_process_time() -> f64 {
+    if let Some(buf) = getrusage_self() {
+        let utime_sec = i64::from_ne_bytes(buf[0..8].try_into().unwrap()) as f64;
+        let utime_usec = i64::from_ne_bytes(buf[8..16].try_into().unwrap()) as f64;
+        let stime_sec = i64::from_ne_bytes(buf[16..24].try_into().unwrap()) as f64;
+        let stime_usec = i64::from_ne_bytes(buf[24..32].try_into().unwrap()) as f64;
+        utime_sec + utime_usec * 1e-6 + stime_sec + stime_usec * 1e-6
+    } else {
+        0.0
+    }
+}
+
 pub fn maximum_resident_set_size() -> u64 {
-    let mut buf = [0u8; 256];
-    unsafe {
-        if getrusage(0, buf.as_mut_ptr()) == 0 {
-            let rss = i64::from_ne_bytes(buf[32..40].try_into().unwrap());
-            if rss > 0 {
-                (rss as u64) << 10
-            } else {
-                0
-            }
+    if let Some(buf) = getrusage_self() {
+        let rss = i64::from_ne_bytes(buf[32..40].try_into().unwrap());
+        if rss > 0 {
+            (rss as u64) << 10
         } else {
             0
         }
+    } else {
+        0
     }
 }
 
@@ -45,15 +77,14 @@ pub fn current_resident_set_size() -> u64 {
         let _ = parts.next();
         if let Some(rss) = parts.next() {
             if let Ok(pages) = rss.parse::<u64>() {
-                let page_size = unsafe { sysconf(30) };
-                let ps = if page_size > 0 { page_size as u64 } else { 4096 };
-                return pages * ps;
+                return pages * page_size();
             }
         }
     }
     0
 }
 
+#[cfg(not(miri))]
 extern "C" {
     fn getrusage(who: i32, usage: *mut u8) -> i32;
     fn sysconf(name: i32) -> i64;

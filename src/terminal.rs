@@ -3,6 +3,20 @@
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Whether `fd` refers to a terminal.
+///
+/// Under Miri the `isatty` foreign call is not supported, so output is
+/// treated as a plain non-terminal pipe, disabling colours.
+#[cfg(not(miri))]
+fn is_tty(fd: i32) -> bool {
+    unsafe { isatty(fd) != 0 }
+}
+
+#[cfg(miri)]
+fn is_tty(_fd: i32) -> bool {
+    false
+}
+
 pub struct Terminal {
     pub file: i32,
     pub connected: bool,
@@ -12,7 +26,7 @@ pub struct Terminal {
 
 impl Terminal {
     pub fn new(fd: i32) -> Self {
-        let connected = unsafe { isatty(fd) != 0 };
+        let connected = is_tty(fd);
         Terminal {
             file: fd,
             connected,
@@ -255,6 +269,7 @@ impl Drop for Terminal {
     }
 }
 
+#[cfg(not(miri))]
 extern "C" {
     fn isatty(fd: i32) -> i32;
 }
@@ -287,7 +302,7 @@ impl GlobalTerminal {
     /// Re-initialize from `file`, like the old
     /// `TOUT = Terminal::new(1)` assignment in `App::init`.
     pub fn init(&self) {
-        let connected = unsafe { isatty(self.file) != 0 };
+        let connected = is_tty(self.file);
         self.connected.store(connected, Ordering::Relaxed);
         self.use_colors.store(connected, Ordering::Relaxed);
         self.reset_on_exit.store(false, Ordering::Relaxed);
