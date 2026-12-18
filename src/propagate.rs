@@ -5,6 +5,11 @@ use crate::internal::{Internal, Mode};
 use crate::var::Reason;
 use crate::watch::Watch;
 
+// The propagation tick accounting uses `(len + 7) >> 3` for
+// `cache_lines(len * size_of::<Watch>())`; that identity holds exactly for
+// 16-byte watches.
+const _: () = assert!(std::mem::size_of::<Watch>() == 16);
+
 /// `__builtin_prefetch (ptr, 0, 1)` hint (upstream propagate.cpp:158):
 /// bring the cache line containing `ptr` in for writing.  Pure hint,
 /// no architectural effect; a no-op off x86_64.  The asm is not marked
@@ -18,7 +23,10 @@ fn prefetch_t0(ptr: usize) {
         core::arch::asm!(
             "prefetcht0 [{ptr}]",
             ptr = in(reg) ptr,
-            options(nostack),
+            // A prefetch neither reads nor writes memory architecturally
+            // and preserves the flags, so it must not constrain the
+            // optimizer like a full memory-clobbering asm block.
+            options(nostack, nomem, preserves_flags),
         );
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -41,15 +49,18 @@ fn prefetch_t0(ptr: usize) {
 ///   *replacement* literal different from the propagated one (see the
 ///   `r != lit` / `s != lit` arguments at the call sites), i.e. another
 ///   `Vec` allocation.
-/// * Slots outside `[0, len)` are never read or written; `j <= i <= len`
-///   at all times.
+/// * `write <= read <= end` at all times; slots outside `[base, end)`
+///   are never read or written.
 struct WatchCursor {
+    /// First watch of the list (only used for debug assertions and the
+    /// final length).
     base: std::ptr::NonNull<Watch>,
-    len: usize,
-    /// Read position.
-    i: usize,
-    /// Write position: the watches in `[0, j)` are kept.
-    j: usize,
+    /// Next watch to read.
+    read: std::ptr::NonNull<Watch>,
+    /// Next slot to write a kept watch to (the watches before it are kept).
+    write: std::ptr::NonNull<Watch>,
+    /// One past the last watch.
+    end: std::ptr::NonNull<Watch>,
 }
 
 impl WatchCursor {
@@ -58,11 +69,13 @@ impl WatchCursor {
     /// that is not resized or reallocated while the cursor is used.
     #[inline(always)]
     unsafe fn new(base: *mut Watch, len: usize) -> Self {
+        let end = base.add(len);
+        let ptr = std::ptr::NonNull::new_unchecked(base);
         WatchCursor {
-            base: std::ptr::NonNull::new_unchecked(base),
-            len,
-            i: 0,
-            j: 0,
+            base: ptr,
+            read: ptr,
+            write: ptr,
+            end: std::ptr::NonNull::new_unchecked(end),
         }
     }
 
@@ -71,18 +84,16 @@ impl WatchCursor {
     /// keep for the returned watch.
     #[inline(always)]
     fn next(&mut self) -> Option<Watch> {
-        if self.i == self.len {
+        if self.read == self.end {
             return None;
         }
         unsafe {
-            // SAFETY: `i < len` (invariant).
-            let w = *self.base.as_ptr().add(self.i);
-            if self.j != self.i {
-                // SAFETY: `j < i < len`.
-                *self.base.as_ptr().add(self.j) = w;
-            }
-            self.i += 1;
-            self.j += 1;
+            // SAFETY: `read < end` (invariant).
+            let w = *self.read.as_ptr();
+            // SAFETY: `write <= read < end` (invariant).
+            *self.write.as_ptr() = w;
+            self.read = std::ptr::NonNull::new_unchecked(self.read.as_ptr().add(1));
+            self.write = std::ptr::NonNull::new_unchecked(self.write.as_ptr().add(1));
             Some(w)
         }
     }
@@ -90,36 +101,38 @@ impl WatchCursor {
     /// Drop the watch last returned by `next` from the compacted list.
     #[inline(always)]
     fn drop_current(&mut self) {
-        debug_assert!(self.j > 0);
-        self.j -= 1;
+        debug_assert!(self.write > self.base);
+        self.write = unsafe { std::ptr::NonNull::new_unchecked(self.write.as_ptr().sub(1)) };
     }
 
     /// Set the blocking literal of the watch last returned by `next`.
     #[inline(always)]
     fn set_blit(&mut self, blit: i32) {
-        debug_assert!(self.j > 0);
-        // SAFETY: the last kept watch lives at `j - 1 < len`.
-        unsafe { (*self.base.as_ptr().add(self.j - 1)).blit = blit }
+        debug_assert!(self.write > self.base);
+        // SAFETY: the last kept watch lives at `write - 1 < end`.
+        unsafe { (*self.write.as_ptr().sub(1)).blit = blit }
     }
 
     /// Move the tail down after an early `break` and return the final list
-    /// length.  Without a dropped watch (`j == i`) the list is unchanged
-    /// and keeps its full length, even after an early `break`; otherwise
-    /// the tail is copied down and the result is the compacted length.
+    /// length.  Without a dropped watch (`write == read`) the list is
+    /// unchanged and keeps its full length, even after an early `break`;
+    /// otherwise the tail is copied down and the result is the compacted
+    /// length.
     #[inline(always)]
     fn finish(&mut self) -> usize {
-        if self.j == self.i {
-            return self.len;
+        if self.write == self.read {
+            // No watch was dropped: the list keeps its full length.
+            return unsafe { self.end.as_ptr().offset_from(self.base.as_ptr()) as usize };
         }
-        while self.i != self.len {
+        while self.read != self.end {
             unsafe {
-                // SAFETY: `j < i < len`.
-                *self.base.as_ptr().add(self.j) = *self.base.as_ptr().add(self.i);
+                // SAFETY: `write < read < end`.
+                *self.write.as_ptr() = *self.read.as_ptr();
+                self.read = std::ptr::NonNull::new_unchecked(self.read.as_ptr().add(1));
+                self.write = std::ptr::NonNull::new_unchecked(self.write.as_ptr().add(1));
             }
-            self.i += 1;
-            self.j += 1;
         }
-        self.j
+        unsafe { self.write.as_ptr().offset_from(self.base.as_ptr()) as usize }
     }
 }
 
@@ -281,7 +294,9 @@ impl Internal {
 
         let trail_size = self.trail.len() as i32;
         {
-            let v = &mut self.vtab[iu];
+            // SAFETY: `iu` is a variable index of this solver and the
+            // variable table covers every variable (see `var_mut`).
+            let v = unsafe { self.vtab.get_unchecked_mut(iu) };
             v.level = lit_level;
             v.trail = trail_size;
             v.reason = reason;
@@ -298,7 +313,9 @@ impl Internal {
         debug_assert!(self.val(lit) > 0); // Just a bit paranoid but useful.
         debug_assert!(self.val(-lit) < 0); // Ditto.
         if !self.searching_lucky_phases {
-            self.phases.saved[iu] = tmp; // phase saving during search
+            // SAFETY: `iu` indexes the phase array, which is sized like the
+            // variable table.
+            unsafe { *self.phases.saved.get_unchecked_mut(iu) = tmp }; // phase saving during search
         }
         self.trail.push(lit);
         if crate::logging::LOGGING {
@@ -315,11 +332,13 @@ impl Internal {
         // (Next-clause pipelining in the watch loop was trialed and
         // reverted: +8% php9 / +3% rand3 spot medians.)
         if self.watching() {
-            if let Some(ws) = self.wtab.get(self.vlit(-lit)) {
-                if !ws.is_empty() {
-                    prefetch_t0(ws.as_ptr() as usize);
-                }
-            }
+            // SAFETY: `vlit(-lit) < wtab.len()` for every internal literal
+            // (the same invariant `watch_cursor` relies on).
+            let ws = unsafe { self.wtab.get_unchecked(self.vlit(-lit)) };
+            // The prefetch is a pure hint and never faults, so the empty
+            // check is skipped: an empty list's dangling pointer is a
+            // harmless prefetch target.
+            prefetch_t0(ws.as_ptr() as usize);
         }
 
         self.lrat_chain.clear();
@@ -429,8 +448,13 @@ impl Internal {
             //  - `search_assign` (binary/unit assignments) and
             //    `build_chain_for_units` touch values/`trail`/LRAT state
             //    only, never `wtab`.
-            let eow = self.wtab[widx].len();
-            ticks += 1 + self.cache_lines(eow * std::mem::size_of::<Watch>());
+            // SAFETY: `widx < wtab.len()` for every internal literal (see
+            // `watch_cursor`).
+            let eow = unsafe { self.wtab.get_unchecked(widx) }.len();
+            // Same as `1 + cache_lines(eow * size_of::<Watch>())`: with
+            // 16-byte watches `(16*eow + 127) / 128 == (eow + 7) / 8`
+            // exactly, and the shift form avoids the multiply.
+            ticks += 1 + (((eow + 7) >> 3) as i64);
             let mut ws = self.watch_cursor(widx);
 
             while let Some(w) = ws.next() {
@@ -449,7 +473,11 @@ impl Internal {
                     if b < 0 {
                         self.conflict = w.clause; // but continue ...
                     } else {
-                        self.build_chain_for_units(w.blit, w.clause, false);
+                        // The call is a no-op without LRAT tracing; skip it
+                        // entirely in that (default) case.
+                        if self.lrat {
+                            self.build_chain_for_units(w.blit, w.clause, false);
+                        }
                         self.search_assign(w.blit, Reason::from_ptr(w.clause));
                         // lrat_chain.clear (); done in search_assign
                         ticks += 1;
@@ -582,7 +610,9 @@ impl Internal {
                             // other literals assigned to false (still
                             // 'v < 0'), thus we found a unit.
                             //
-                            self.build_chain_for_units(other, w.clause, false);
+                            if self.lrat {
+                                self.build_chain_for_units(other, w.clause, false);
+                            }
                             self.search_assign(other, Reason::from_ptr(w.clause));
                             // lrat_chain.clear (); done in search_assign
                             ticks += 1;
@@ -658,7 +688,9 @@ impl Internal {
             // is already in place at its final length and must be kept.
             let final_len = ws.finish();
             if final_len != eow {
-                self.wtab[widx].truncate(final_len);
+                // SAFETY: as above; `final_len <= eow` and `Watch` is `Copy`,
+                // so shortening the vector is valid (same as `truncate`).
+                unsafe { self.wtab.get_unchecked_mut(widx).set_len(final_len) };
             }
         }
 
