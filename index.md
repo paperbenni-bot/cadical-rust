@@ -39,7 +39,7 @@ features:
       is implemented too.
   - title: Verified, not just compiled
     details: >-
-      331 Rust unit tests, mobical's 79 upstream regression traces
+      384 Rust unit tests, mobical's 79 upstream regression traces
       replayed with model checking, a differential run against the
       C++ binary over `test/cnf`, and randomized brute-force checks.
       The testing process itself found (and fixed) three real bugs

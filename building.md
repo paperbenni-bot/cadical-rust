@@ -73,7 +73,7 @@ int res = ccadical_solve(s);   // 10 = SAT
 ## Tests
 
 ```sh
-./scripts/test-rust.sh            # full Rust suite (331 tests, serial)
+./scripts/test-rust.sh            # full Rust suite (384 tests, serial)
 cargo test                        # equivalent, but see the fork note below
 ```
 
