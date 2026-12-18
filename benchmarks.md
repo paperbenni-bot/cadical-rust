@@ -1,11 +1,11 @@
 # Benchmarks: Rust port vs upstream C++
 
 **The Rust port is at parity with upstream CaDiCaL 3.1.0 on
-sustained instances (1.011× geomean time for C++ ≥ 0.1 s,
-tightly clustered around 1.02×), slightly ahead overall
-(0.955×, driven by sub-0.1 s instances at the startup floor),
-using less memory (0.77× geomean RSS), with identical verdicts
-on all 202 instances.** Trajectories (conflicts, ticks, report
+sustained instances (≈1.02× geomean time for C++ ≥ 0.1 s across
+runs, tightly clustered), slightly ahead overall (0.947×,
+driven by sub-0.1 s instances at the startup floor), using less
+memory (0.73× geomean RSS), with identical verdicts on all 202
+instances.** Trajectories (conflicts, ticks, report
 timelines) now match C++ exactly on the instances we diffed, so
 there is no lucky-trajectory variance left in either direction.
 This page shows the final numbers first; the “before”
@@ -22,28 +22,30 @@ alternating runs, 60 s timeout, verdicts must agree:
 
 | Family | n | Solved both | Geomean | Median |
 |---|---:|---:|---:|---:|
-| rand3-sat | 50 | 50 | 0.982× | 0.998× |
-| pigeonhole | 9 | 6 | 0.982× | 0.995× |
-| test/cnf | 85 | 85 | 0.949× | 0.952× |
-| graph-coloring | 45 | 45 | 0.939× | 0.939× |
-| tseitin-grid | 8 | 8 | 0.911× | 0.933× |
-| adder | 5 | 5 | 0.949× | 0.957× |
-| **All** | **202** | **199** | **0.955×** | **0.958×** |
+| rand3-sat | 50 | 50 | 0.982× | 1.011× |
+| pigeonhole | 9 | 9 | 0.969× | 1.000× |
+| test/cnf | 85 | 85 | 0.932× | 0.936× |
+| graph-coloring | 45 | 45 | 0.933× | 0.943× |
+| tseitin-grid | 8 | 8 | 0.941× | 0.938× |
+| adder | 5 | 5 | 0.951× | 0.981× |
+| **All** | **202** | **202** | **0.947×** | **0.949×** |
 
-- Nontrivial subset (C++ ≥ 0.1 s, n = 19): **1.011×** geomean
-  (worst single instance 1.03×) — parity, with no
+- Nontrivial subset (C++ ≥ 0.1 s, n = 22): **1.022×** geomean
+  (worst sustained instance 1.038×) — parity; run-to-run
+  variance between repeat benchmarks is ±1–2%, with no
   outliers in either direction (earlier apparent wins/losses
   on this subset were trajectory luck from parity bugs that
   have since been fixed; trajectories now match C++ exactly).
-- Totals on solved runs: 50.78 s Rust vs 50.79 s C++.
+- Totals on solved runs: 232.34 s Rust vs 231.13 s C++ (all 202
+  rows this run, including the long random instances).
 - Verdicts agree on **202/202** (115 SAT, 84 UNSAT jointly
   solved; 3 pigeonholes timeout on both — no one-sided timeouts).
-- Memory: peak-RSS geomean ratio **0.766×** (all rows), max
-  1.17× (a timeout row; 1.04× among jointly solved) — no
+- Memory: peak-RSS geomean ratio **0.730×** (all rows), max
+  1.23× (a timeout row; 1.15× among jointly solved) — no
   instance approaches 2× C++ memory.
-- Worst ratio at any size is prime65537 at 1.096× (0.095 s vs
-  0.087 s, startup-floor territory). The slowest Rust run
-  overall (rand3_n250_s1, 16.5 s) matches C++ (16.9 s).
+- Worst ratio at any size is prime65537 at 1.093× (0.097 s vs
+  0.089 s, startup-floor territory). The slowest Rust run
+  overall (rand3_n250_s1) matches C++ within a few percent.
 
 ### Real-world tier: SATLIB
 
@@ -54,10 +56,13 @@ BF, II, PHOLE, PRET), 530 instances, same methodology:
 - **Verdicts agree on 530/530** (329 SAT, 190 UNSAT, 11 timeouts on
   both — no one-sided timeouts).
 - Overall geomean **0.976×** (Rust faster overall); on the longer
-  runs (C++ ≥ 0.5 s, n = 146) **1.027×** geomean (Rust ~2.7%
-  slower), worst sustained ratio 1.056× (`uf250-086`).
+  runs (C++ ≥ 0.5 s) **≈1.03×** geomean (Rust ~3% slower), worst
+  sustained ratio 1.056× (`uf250-086`). Re-run of the uf250/uuf250
+  families after the assert-removal round: 1.030× / 1.023×
+  geomean.
 - Peak RSS geomean **0.81×**, max 1.13×.
-- Per instance: `bench/results-satlib.csv`.
+- Per instance: `bench/results-satlib.csv` (+ `results-satlib-uf2.csv`
+  for the re-run).
 
 ### Per-instance times
 
