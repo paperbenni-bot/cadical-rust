@@ -61,7 +61,11 @@ impl Internal {
     pub fn bump_queue(&mut self, lit: i32) {
         debug_assert!(self.opts.bump != 0);
         let idx = self.vidx(lit);
-        if self.links[idx as usize].next == 0 {
+        let iu = idx as usize;
+        debug_assert!(iu < self.links.len());
+        // SAFETY: 'vidx' guarantees 'iu <= max_var' and the queue tables
+        // are kept sized past 'max_var'.
+        if unsafe { self.links.get_unchecked(iu) }.next == 0 {
             return;
         }
         let mut links = std::mem::take(&mut self.links);
@@ -70,7 +74,8 @@ impl Internal {
         self.links = links;
         debug_assert!(self.stats.vars_bumped != i64::MAX);
         self.stats.vars_bumped += 1;
-        self.btab[idx as usize] = self.stats.vars_bumped;
+        // SAFETY: as above.
+        unsafe { *self.btab.get_unchecked_mut(iu) = self.stats.vars_bumped };
         crate::LOG!(
             "moved to front variable {} and bumped to {}",
             idx,
@@ -119,7 +124,11 @@ impl Internal {
         // re-deriving it through 'score'/'set_score' on each access.
         let idx = self.vidx(lit);
         let iu = idx as usize;
-        let mut old_score = self.stab[iu];
+        debug_assert!(iu < self.stab.len());
+        // SAFETY: 'vidx' guarantees 'iu <= max_var' and 'stab' is kept
+        // sized past 'max_var'; 'rescale_variable_scores' below only
+        // rescales in place (no reallocation).
+        let mut old_score = unsafe { *self.stab.get_unchecked(iu) };
         debug_assert!(!Self::evsids_limit_hit(old_score));
         let mut new_score = old_score + self.score_inc;
         if Self::evsids_limit_hit(new_score) {
@@ -135,7 +144,8 @@ impl Internal {
         }
         debug_assert!(!Self::evsids_limit_hit(new_score));
         crate::LOG!("new {} score of {}", new_score, idx);
-        self.stab[iu] = new_score;
+        // SAFETY: as above.
+        unsafe { *self.stab.get_unchecked_mut(iu) = new_score };
         let hidx = idx as u32;
         if self.scores.contains(hidx) {
             self.scores.update(hidx);
@@ -205,18 +215,25 @@ impl Internal {
             let mut pairs = std::mem::take(&mut self.sort_pairs);
             pairs.clear();
             for &l in &self.analyzed {
-                pairs.push((self.bumped(l) as u64, l));
+                let idx = self.vidx(l) as usize;
+                debug_assert!(idx < self.btab.len());
+                // SAFETY: 'vidx' guarantees 'idx <= max_var' and 'btab' is
+                // kept sized past 'max_var'.
+                pairs.push((unsafe { *self.btab.get_unchecked(idx) } as u64, l));
             }
             crate::radix::msort_pairs(self.opts.radixsortlim as usize, &mut pairs);
-            for (i, &(_, l)) in pairs.iter().enumerate() {
-                self.analyzed[i] = l;
+            for (slot, &(_, l)) in self.analyzed.iter_mut().zip(pairs.iter()) {
+                *slot = l;
             }
             pairs.clear();
             self.sort_pairs = pairs;
         }
 
-        for i in 0..self.analyzed.len() {
-            let lit = self.analyzed[i];
+        let analyzed_len = self.analyzed.len();
+        for i in 0..analyzed_len {
+            // SAFETY: 'i < analyzed_len' and 'bump_variable' does not
+            // modify 'analyzed'.
+            let lit = unsafe { *self.analyzed.get_unchecked(i) };
             self.bump_variable(lit);
         }
 
@@ -313,13 +330,26 @@ impl Internal {
         antecedent_size: &mut i32,
     ) {
         debug_assert!(lit != 0);
-        let vlevel = self.var(lit).level;
+        let idx = self.vidx(lit) as usize;
+        debug_assert!(idx < self.vtab.len());
+        debug_assert!(idx < self.ftab.len());
+        // Cache the variable entry and the 'seen' flag once.  Upstream
+        // holds 'Var &v' and 'Flags &f'; here every 'self.var (lit)' /
+        // 'self.flags (lit)' would re-derive 'vidx (lit)' (and the
+        // 21-byte flags offset) again.
+        // SAFETY: 'vidx' guarantees 'idx <= max_var' and both tables are
+        // kept sized past 'max_var' (see 'resize_var_tables'); nothing in
+        // this function reallocates them.
+        let v = unsafe { *self.vtab.get_unchecked(idx) };
+        let seen = unsafe { self.ftab.get_unchecked(idx) }.seen;
+        let mut vlevel = v.level;
 
         if vlevel == 0 {
-            if self.flags(lit).seen || !self.lrat {
+            if seen || !self.lrat {
                 return;
             }
-            self.flags_mut(lit).seen = true;
+            // SAFETY: as above.
+            unsafe { self.ftab.get_unchecked_mut(idx) }.seen = true;
             self.unit_analyzed.push(lit);
             debug_assert!(self.val(lit) < 0);
             let id = self.unit_id(-lit);
@@ -327,7 +357,7 @@ impl Internal {
             return;
         }
         *antecedent_size += 1;
-        if self.flags(lit).seen {
+        if seen {
             return;
         }
 
@@ -335,7 +365,7 @@ impl Internal {
 
         debug_assert!(self.val(lit) < 0);
         debug_assert!(vlevel <= self.level);
-        let mut reason = self.var(lit).reason;
+        let mut reason = v.reason;
         if reason.is_external() {
             debug_assert!(self.opts.exteagerreasons == 0);
             let r = self.learn_external_reason_clause(-lit, 0, true);
@@ -357,31 +387,46 @@ impl Internal {
                 return;
             }
             reason = Reason::from_ptr(r);
+
+            // Upstream holds 'Var &v' and thus re-reads 'v.level' after
+            // 'learn_external_reason_clause', whose 'handle_external_clause'
+            // can elevate this literal's level (or fix it at level 0).
+            // Using the level captured before the explanation would leave
+            // 'open' inconsistent with the trail scan in 'analyze'.
+            vlevel = self.var(lit).level;
         }
 
-        // Upstream holds 'Var &v' and thus re-reads 'v.level' after
-        // 'learn_external_reason_clause', whose 'handle_external_clause'
-        // can elevate this literal's level (or fix it at level 0).
-        // Using the level captured before the explanation would leave
-        // 'open' inconsistent with the trail scan in 'analyze'.
-        let vlevel = self.var(lit).level;
+        // SAFETY: as at entry.  The trail is re-read here (instead of being
+        // cached above) since the external explanation can also assign the
+        // literal as a root unit.
+        let vtrail = unsafe { self.vtab.get_unchecked(idx) }.trail;
 
-        self.flags_mut(lit).seen = true;
+        // SAFETY: as at entry.
+        unsafe { self.ftab.get_unchecked_mut(idx) }.seen = true;
         self.analyzed.push(lit);
 
         debug_assert!(!reason.is_external());
         if vlevel < self.level {
             self.clause.push(lit);
         }
-        let count = self.control[vlevel as usize].seen.count;
-        if count == 0 {
+        debug_assert!(vlevel >= 0);
+        debug_assert!((vlevel as usize) < self.control.len());
+        // Single bounds-checked borrow of the level frame (upstream keeps
+        // 'Level &l'): both counters are updated through it, and the
+        // 'levels' push (which needs '&mut self' again) is moved after it
+        // since it does not read the frame.
+        let new_level = {
+            let l = &mut self.control[vlevel as usize];
+            let count = l.seen.count;
+            l.seen.count = count + 1;
+            if vtrail < l.seen.trail {
+                l.seen.trail = vtrail;
+            }
+            count == 0
+        };
+        if new_level {
             crate::LOG!("found new level {} contributing to conflict", vlevel);
             self.levels.push(vlevel);
-        }
-        self.control[vlevel as usize].seen.count += 1;
-        let vtrail = self.var(lit).trail;
-        if vtrail < self.control[vlevel as usize].seen.trail {
-            self.control[vlevel as usize].seen.trail = vtrail;
         }
         *resolvent_size += 1;
         crate::LOG!("analyzed literal {} assigned at level {}", lit, vlevel);
@@ -426,14 +471,20 @@ impl Internal {
     pub fn bump_also_reason_literal(&mut self, lit: i32) -> bool {
         debug_assert!(lit != 0);
         debug_assert!(self.val(lit) < 0);
-        if self.flags(lit).seen {
+        let idx = self.vidx(lit) as usize;
+        debug_assert!(idx < self.ftab.len());
+        debug_assert!(idx < self.vtab.len());
+        // SAFETY: 'vidx' guarantees 'idx <= max_var' and both tables are
+        // kept sized past 'max_var'.
+        if unsafe { self.ftab.get_unchecked(idx) }.seen {
             return false;
         }
-        let vlevel = self.var(lit).level;
+        let vlevel = unsafe { self.vtab.get_unchecked(idx) }.level;
         if vlevel == 0 {
             return false;
         }
-        self.flags_mut(lit).seen = true;
+        // SAFETY: as above.
+        unsafe { self.ftab.get_unchecked_mut(idx) }.seen = true;
         self.analyzed.push(lit);
         crate::LOG!(
             "bumping also reason literal {} assigned at level {}",
@@ -448,12 +499,17 @@ impl Internal {
     pub fn bump_also_reason_literals(&mut self, lit: i32, depth_limit: i32, analyzed_limit: usize) {
         debug_assert!(lit != 0);
         debug_assert!(depth_limit > 0);
-        let vlevel = self.var(lit).level;
+        let idx = self.vidx(lit) as usize;
+        debug_assert!(idx < self.vtab.len());
+        // SAFETY: 'vidx' guarantees 'idx <= max_var' and 'vtab' is kept
+        // sized past 'max_var'.  One index derivation serves both fields.
+        let v = unsafe { *self.vtab.get_unchecked(idx) };
+        let vlevel = v.level;
         debug_assert!(self.val(lit) != 0);
         if vlevel == 0 {
             return;
         }
-        let reason = self.var(lit).reason;
+        let reason = v.reason;
         if reason.is_unit() || reason.is_decision() || reason.is_external() {
             return;
         }
@@ -569,9 +625,13 @@ impl Internal {
         // clears flags and pushes nothing onto 'analyzed'.
         let mut analyzed = std::mem::take(&mut self.analyzed);
         for &lit in &analyzed {
-            debug_assert!(self.flags(lit).seen);
-            self.flags_mut(lit).seen = false;
-            let f = self.flags(lit);
+            let idx = self.vidx(lit) as usize;
+            debug_assert!(idx < self.ftab.len());
+            // SAFETY: 'vidx' guarantees 'idx <= max_var' and 'ftab' is
+            // kept sized past 'max_var'.
+            debug_assert!(unsafe { self.ftab.get_unchecked(idx) }.seen);
+            let f = unsafe { self.ftab.get_unchecked_mut(idx) };
+            f.seen = false;
             debug_assert!(!f.keep);
             debug_assert!(!f.poison);
             debug_assert!(!f.removable);
@@ -586,8 +646,8 @@ impl Internal {
         // resets control frames and pushes nothing onto 'levels'.
         let mut levels = std::mem::take(&mut self.levels);
         for &l in &levels {
-            if (l as usize) < self.control.len() {
-                self.control[l as usize].reset();
+            if let Some(frame) = self.control.get_mut(l as usize) {
+                frame.reset();
             }
         }
         levels.clear();
@@ -897,6 +957,7 @@ impl Internal {
         // SAFETY: 'c' is a live clause and stays alive until the
         // 'unmark_clause_literals' below.
         let c_ref = unsafe { ClauseRef::from_raw(c) };
+        let c_size = c_ref.size();
         let lim = self.stats.eager_subsumptions + self.opts.eagersubsumelim as i64;
         let mut i = self.clauses.len();
         loop {
@@ -909,7 +970,9 @@ impl Internal {
                 break;
             }
             i -= 1;
-            let d = self.clauses[i];
+            // SAFETY: 'i' was just decremented from a value '< clauses.len ()'
+            // (the loop breaks at zero), and 'clauses' is not modified here.
+            let d = unsafe { *self.clauses.get_unchecked(i) };
             if c == d {
                 continue;
             }
@@ -924,9 +987,17 @@ impl Internal {
             // The inner loop only reads marks; 'mark_garbage(d)'
             // below runs only after it has finished (it does not
             // shrink literal lists in any case).
-            let mut needed = c_ref.size();
+            let mut needed = c_size;
             for lit in d_ref.lits_iter() {
-                if self.marked_lit(lit) <= 0 {
+                let idx = lit.unsigned_abs() as usize;
+                debug_assert!(idx < self.marks.len());
+                // SAFETY: 'idx <= max_var' and 'marks' is kept sized past
+                // 'max_var'.  'marked_lit (lit) > 0' is equivalent to
+                // 'marks[idx] * lit > 0' (for either sign of 'lit'), but
+                // avoids the per-literal sign fixup; the signed marks
+                // here are the ones set by 'mark_lit' for 'c'.
+                let mark = unsafe { *self.marks.get_unchecked(idx) } as i32;
+                if mark * lit <= 0 {
                     continue;
                 }
                 needed -= 1;
@@ -1529,11 +1600,20 @@ impl Internal {
                 }
                 debug_assert!(i > 0);
                 i -= 1;
-                let lit = self.trail[i];
-                if !self.flags(lit).seen {
+                // SAFETY: 'i' starts at 'trail.len ()' and is only
+                // decremented here after this check (the restart above
+                // re-sets it to 'trail.len ()'), so 'i < trail.len ()'.
+                let lit = unsafe { *self.trail.get_unchecked(i) };
+                let idx = self.vidx(lit) as usize;
+                debug_assert!(idx < self.ftab.len());
+                debug_assert!(idx < self.vtab.len());
+                // SAFETY: 'vidx' guarantees 'idx <= max_var' and the tables
+                // are kept sized past 'max_var'.  One index derivation is
+                // shared by the flag and level reads.
+                if !unsafe { self.ftab.get_unchecked(idx) }.seen {
                     continue;
                 }
-                if self.var(lit).level == self.level {
+                if unsafe { self.vtab.get_unchecked(idx) }.level == self.level {
                     uip = lit;
                 }
             }
