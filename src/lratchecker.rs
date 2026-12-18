@@ -104,8 +104,8 @@ pub struct LratChecker {
 const NUM_NONCES: usize = 4;
 
 fn l2u(lit: i32) -> usize {
-    assert!(lit != 0);
-    assert!(lit != i32::MIN);
+    debug_assert!(lit != 0);
+    debug_assert!(lit != i32::MIN);
     let mut res = 2 * (lit.unsigned_abs() - 1);
     if lit < 0 {
         res += 1;
@@ -114,7 +114,7 @@ fn l2u(lit: i32) -> usize {
 }
 
 fn reduce_hash(hash: u64, size: u64) -> u64 {
-    assert!(size > 0);
+    debug_assert!(size > 0);
     let mut shift = 32u32;
     let mut res = hash;
     while (1u64 << shift) > size {
@@ -122,7 +122,7 @@ fn reduce_hash(hash: u64, size: u64) -> u64 {
         shift >>= 1;
     }
     res &= size - 1;
-    assert!(res < size);
+    debug_assert!(res < size);
     res
 }
 
@@ -136,7 +136,7 @@ impl LratChecker {
             if nonce & 1 == 0 {
                 nonce += 1;
             }
-            assert!(nonce != 0 && nonce & 1 == 1);
+            debug_assert!(nonce != 0 && nonce & 1 == 1);
             *n = nonce;
         }
         LratChecker {
@@ -177,8 +177,8 @@ impl LratChecker {
     /*------------------------------------------------------------------*/
 
     fn enlarge_vars(&mut self, idx: i64) {
-        assert!(0 < idx);
-        assert!(idx <= i32::MAX as i64);
+        debug_assert!(0 < idx);
+        debug_assert!(idx <= i32::MAX as i64);
 
         let mut new_size_vars: i64 = if self.size_vars != 0 {
             2 * self.size_vars
@@ -198,13 +198,13 @@ impl LratChecker {
         self.checked_lits
             .resize((2 * new_size_vars) as usize, 0);
 
-        assert!(idx < new_size_vars);
+        debug_assert!(idx < new_size_vars);
         self.size_vars = new_size_vars;
     }
 
     fn import_literal(&mut self, lit: i32) {
-        assert!(lit != 0);
-        assert!(lit != i32::MIN);
+        debug_assert!(lit != 0);
+        debug_assert!(lit != i32::MIN);
         let idx = lit.unsigned_abs() as i64;
         if idx >= self.size_vars {
             self.enlarge_vars(idx);
@@ -221,7 +221,7 @@ impl LratChecker {
     /*------------------------------------------------------------------*/
 
     fn compute_hash(&mut self, id: i64) -> u64 {
-        assert!(id > 0);
+        debug_assert!(id > 0);
         let j = id.rem_euclid(NUM_NONCES as i64) as usize;
         let tmp = self.nonces[j].wrapping_mul(id as u64);
         self.last_hash = tmp;
@@ -273,7 +273,7 @@ impl LratChecker {
     }
 
     fn enlarge_clauses(&mut self) {
-        assert!(self.num_clauses == self.size_clauses);
+        debug_assert!(self.num_clauses == self.size_clauses);
         let new_size_clauses: u64 = if self.size_clauses != 0 {
             2 * self.size_clauses
         } else {
@@ -301,7 +301,7 @@ impl LratChecker {
 
     fn new_clause(&mut self) -> i32 {
         let size = self.imported_clause.len();
-        assert!(size <= u32::MAX as usize);
+        debug_assert!(size <= u32::MAX as usize);
         self.arena.push(LratCheckerClause {
             next: -1,
             hash: self.last_hash,
@@ -335,12 +335,12 @@ impl LratChecker {
     /// Free an arena clause ('delete_clause (LratCheckerClause*)').
     fn free_clause(&mut self, c: i32) {
         let ci = c as usize;
-        assert!(c >= 0);
+        debug_assert!(c >= 0);
         if !self.arena[ci].garbage {
-            assert!(self.num_clauses > 0);
+            debug_assert!(self.num_clauses > 0);
             self.num_clauses -= 1;
         } else {
-            assert!(self.num_garbage > 0);
+            debug_assert!(self.num_garbage > 0);
             self.num_garbage -= 1;
         }
         self.arena[ci].next = -1;
@@ -370,7 +370,7 @@ impl LratChecker {
             self.free_clause(c);
             c = next;
         }
-        assert!(self.num_garbage == 0);
+        debug_assert!(self.num_garbage == 0);
         self.garbage = -1;
     }
 
@@ -395,17 +395,17 @@ impl LratChecker {
         // Walk the chain in reverse ('proof_chain.rbegin()' in C++).
         let last = proof_chain[proof_chain.len() - 1];
         let first = self.find(last);
-        assert!(first.is_some());
+        debug_assert!(first.is_some());
         let first = first.unwrap() as usize;
         for k in 0..self.arena[first].literals.len() {
             let lit = self.arena[first].literals[k];
             self.checked_lits[l2u(lit)] = 1;
-            assert!(self.checked_lits[l2u(-lit)] == 0);
+            debug_assert!(self.checked_lits[l2u(-lit)] == 0);
         }
 
         for &id in proof_chain[..proof_chain.len() - 1].iter().rev() {
             let found = self.find(id);
-            assert!(found.is_some()); // since this is checked in check already
+            debug_assert!(found.is_some()); // since this is checked in check already
             let ci = found.unwrap() as usize;
             for k in 0..self.arena[ci].literals.len() {
                 let lit = self.arena[ci].literals[k];
@@ -435,7 +435,7 @@ impl LratChecker {
                 );
                 // learned clause is subsumed by resolvents
                 // should only be triggered by following options.
-                assert!(
+                debug_assert!(
                     self.opts_flag(&|o| o.sweep != 0)
                         || self.opts_flag(&|o| o.cover != 0)
                         || self.opts_flag(&|o| o.instantiate != 0)
@@ -473,7 +473,7 @@ impl LratChecker {
             self.checked_lits[l2u(-lit)] = 1;
             if self.checked_lits[l2u(lit)] != 0 {
                 crate::LOG!("LRAT CHECKER clause tautological");
-                assert!(proof_chain.is_empty());
+                debug_assert!(proof_chain.is_empty());
                 taut = true;
             }
         }
@@ -684,7 +684,7 @@ impl LratChecker {
                 id
             ));
         }
-        assert!(id != 0);
+        debug_assert!(id != 0);
         self.insert();
         self.imported_clause.clear();
     }
@@ -698,7 +698,7 @@ impl LratChecker {
         proof_chain: &[i64],
     ) {
         crate::LOG!("LRAT CHECKER addition of derived {} clause[{}]", w, id);
-        assert!(w == 0 || (!c.is_empty() && c[0] == w));
+        debug_assert!(w == 0 || (!c.is_empty() && c[0] == w));
         if w != 0 {
             self.stats.rat += 1;
         }
@@ -706,8 +706,8 @@ impl LratChecker {
         self.stats.derived += 1;
         self.import_clause(c);
         self.last_id = id;
-        assert!(id == self.current_id + 1);
-        assert!(w == 0 || w == c[0]);
+        debug_assert!(id == self.current_id + 1);
+        debug_assert!(w == 0 || w == c[0]);
         self.current_id = id;
         if self.size_clauses != 0 && self.find(id).is_some() {
             self.fatal(&format!(
@@ -715,7 +715,7 @@ impl LratChecker {
                 id
             ));
         }
-        assert!(id != 0);
+        debug_assert!(id != 0);
         let mut failed = true;
         if self.check(proof_chain) && self.check_resolution(proof_chain) {
             failed = false;
@@ -758,7 +758,7 @@ impl LratChecker {
     pub fn add_constraint(&mut self, c: &[i32]) {
         self.constraint.clear();
         for &lit in c {
-            assert!(lit != 0);
+            debug_assert!(lit != 0);
             if !self.constraint.contains(&lit) {
                 self.constraint.push(lit);
             }
@@ -783,7 +783,7 @@ impl LratChecker {
         self.concluded = true;
         match conclusion {
             crate::tracer::ConclusionType::Conflict => {
-                assert!(!ids.is_empty());
+                debug_assert!(!ids.is_empty());
                 let found = self.find(ids[ids.len() - 1]);
                 let bad = match found {
                     None => true,
@@ -857,7 +857,7 @@ impl LratChecker {
                 // Remove from hash table, mark as garbage, connect to
                 // garbage list.
                 self.num_garbage += 1;
-                assert!(self.num_clauses > 0);
+                debug_assert!(self.num_clauses > 0);
                 self.num_clauses -= 1;
                 self.unlink(d);
                 self.arena[di].next = self.garbage;
@@ -884,7 +884,7 @@ impl LratChecker {
         crate::LOG!("LRAT CHECKER saving clause[{}] to restore later", id);
         self.import_clause(c);
 
-        assert!(id <= self.current_id);
+        debug_assert!(id <= self.current_id);
         self.last_id = id;
         match self.find(id) {
             Some(d) => {
@@ -958,7 +958,7 @@ impl LratChecker {
         self.stats.finalized += 1;
         self.num_finalized += 1;
         self.import_clause(c);
-        assert!(id <= self.current_id);
+        debug_assert!(id <= self.current_id);
         self.last_id = id;
         match self.find(id) {
             Some(d) => {
@@ -1122,7 +1122,7 @@ impl LratChecker {
     /// (freed with the other tracers in 'Solver::drop'); this
     /// checker only borrows it for flushing in 'sync_carrier'.
     pub fn connect_carrier(&mut self, proof: *mut crate::proof::Proof) {
-        assert!(self.carrier == 0);
+        debug_assert!(self.carrier == 0);
         let path = crate::checker::checker_carrier_path("lrat");
         let _ = std::fs::remove_file(&path);
         let output = crate::tracer::ProofOutput::new_path(&path)

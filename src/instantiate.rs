@@ -69,7 +69,7 @@ impl Internal {
     // Triggered at the end of a variable elimination round ('elim_round').
 
     pub fn collect_instantiation_candidates(&mut self, instantiator: &mut Instantiator) {
-        assert!(self.occurring());
+        debug_assert!(self.occurring());
         for idx in 1..=self.max_var {
             if self.frozen(idx) {
                 continue;
@@ -145,8 +145,8 @@ impl Internal {
     /// undone right after the instantiation attempt anyway.
     pub fn inst_assign(&mut self, lit: i32) {
         crate::LOG!("instantiate assign {}", lit);
-        assert!(self.val(lit) == 0);
-        assert!((self.num_assigned as i64) < self.max_var as i64);
+        debug_assert!(self.val(lit) == 0);
+        debug_assert!((self.num_assigned as i64) < self.max_var as i64);
         self.num_assigned += 1;
         self.set_val(lit, 1);
         self.trail.push(lit);
@@ -371,7 +371,7 @@ impl Internal {
         if c_ref.garbage() {
             return false;
         }
-        assert!(self.level == 0);
+        debug_assert!(self.level == 0);
         let mut found = false;
         let mut satisfied = false;
         let mut inactive = false;
@@ -407,13 +407,13 @@ impl Internal {
             return false;
         }
         let before = self.trail.len();
-        assert!(self.propagated == before);
-        assert!(self.active(lit));
-        assert!(self.inst_chain.is_empty());
+        debug_assert!(self.propagated == before);
+        debug_assert!(self.active(lit));
+        debug_assert!(self.inst_chain.is_empty());
         crate::LOG!(c, "trying to instantiate {} in", lit);
-        assert!(!c_ref.garbage());
+        debug_assert!(!c_ref.garbage());
         unsafe { (*c).set_instantiated(true) };
-        assert!(self.lrat_chain.is_empty());
+        debug_assert!(self.lrat_chain.is_empty());
         self.level += 1;
         self.inst_assign(lit); // Assume 'lit' to true.
         for &other in literals.iter() {
@@ -422,25 +422,25 @@ impl Internal {
             }
             let tmp = self.val(other);
             if tmp != 0 {
-                assert!(tmp < 0);
+                debug_assert!(tmp < 0);
                 continue;
             }
             self.inst_assign(-other); // Assume other to false.
         }
         let ok = self.inst_propagate(); // Propagate.
-        assert!(self.lrat_chain.is_empty()); // chain will be built here
+        debug_assert!(self.lrat_chain.is_empty()); // chain will be built here
         if ok {
             self.inst_chain.clear();
         } else if self.lrat {
             // analyze conflict for lrat
-            assert!(!self.inst_chain.is_empty());
+            debug_assert!(!self.inst_chain.is_empty());
             let reason = self.inst_chain.pop().unwrap();
             // SAFETY: 'reason' is a live reason clause owned by the solver;
             // only its id and literals are read.
             let reason_ref = unsafe { ClauseRef::from_raw(reason) };
             self.lrat_chain.push(reason_ref.id());
             for other in reason_ref.lits_iter() {
-                assert!(!self.flags(other).seen);
+                debug_assert!(!self.flags(other).seen);
                 self.flags_mut(other).seen = true;
                 self.analyzed.push(other);
             }
@@ -450,7 +450,7 @@ impl Internal {
             let other = *self.trail.last().unwrap();
             crate::LOG!("instantiate unassign {}", other);
             self.trail.pop();
-            assert!(self.val(other) > 0);
+            debug_assert!(self.val(other) > 0);
             self.num_assigned -= 1;
             self.set_val(other, 0);
             // this is a variant of conflict analysis which is only needed for lrat
@@ -473,7 +473,7 @@ impl Internal {
                 self.inst_chain.pop();
             }
         }
-        assert!(self.inst_chain.is_empty());
+        debug_assert!(self.inst_chain.is_empty());
         // post processing step for lrat
         if !ok && self.lrat {
             if self.flags(lit).seen {
@@ -495,12 +495,12 @@ impl Internal {
             self.clear_analyzed_literals();
             self.lrat_chain.reverse();
         }
-        assert!(self.analyzed.is_empty());
+        debug_assert!(self.analyzed.is_empty());
         self.propagated = before;
-        assert!(self.level == 1);
+        debug_assert!(self.level == 1);
         self.level = 0;
         if ok {
-            assert!(self.lrat_chain.is_empty());
+            debug_assert!(self.lrat_chain.is_empty());
             crate::LOG!("instantiation failed");
             return false;
         }
@@ -509,7 +509,7 @@ impl Internal {
         self.strengthen_clause(c, lit);
         self.watch_clause(c);
         self.lrat_chain.clear();
-        assert!(c_ref.size() > 1);
+        debug_assert!(c_ref.size() > 1);
         crate::LOG!("instantiation succeeded");
         self.stats.instantiated += 1;
         true
@@ -521,7 +521,7 @@ impl Internal {
     // 'collect_instantiation_candidates' routine ('instantiate' in C++).
 
     pub fn instantiate(&mut self, instantiator: &mut Instantiator) {
-        assert!(self.opts.instantiate != 0);
+        debug_assert!(self.opts.instantiate != 0);
         // START (instantiate): time profiling is not ported yet.
         self.stats.instantiations += 1;
         let candidates = instantiator.candidates.len() as i64;
@@ -533,7 +533,7 @@ impl Internal {
             if !self.propagate() {
                 crate::LOG!("propagation after connecting watches failed");
                 self.learn_empty_clause();
-                assert!(self.unsat);
+                debug_assert!(self.unsat);
             }
         }
         crate::PHASE!(

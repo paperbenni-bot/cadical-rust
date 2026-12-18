@@ -182,7 +182,7 @@ impl ExtToInt {
     /// 'array_hashmap::insert': grow the vector table (with zeros) so
     /// that index 'k' exists, then store 'el' there.
     fn vec_insert(&mut self, k: i32, el: i32) {
-        assert!(k >= 0);
+        debug_assert!(k >= 0);
         let idx = k as usize;
         if idx >= self.vec_e2i.len() {
             self.vec_e2i.resize(idx + 1, 0);
@@ -217,7 +217,7 @@ impl ExtToInt {
     /// Compress the representation from a vector to the hash map
     /// ('compress' in 'exttoint.cpp').
     fn compress(&mut self) {
-        assert!(!self.use_hash_map);
+        debug_assert!(!self.use_hash_map);
         for (evar, &ilit) in self.vec_e2i.iter().enumerate() {
             if ilit != 0 {
                 self.h_e2i.insert(evar as i32, ilit);
@@ -244,7 +244,7 @@ impl ExtToInt {
         if max_var < 0 {
             return;
         }
-        assert!((max_var as usize) < self.vec_e2i.len());
+        debug_assert!((max_var as usize) < self.vec_e2i.len());
         let threshold = ((max_var as i64) * 3) / 4;
         let mut count: i64 = 0;
         for i in 0..=max_var {
@@ -271,13 +271,13 @@ impl ExtToInt {
         if self.use_hash_map {
             match self.h_e2i.get(&i) {
                 Some(&v) => {
-                    assert!(v != 0);
+                    debug_assert!(v != 0);
                     v
                 }
                 None => panic!("ExtToInt operator[]: no mapping for {}", i),
             }
         } else {
-            assert!(i > 0 && (i as usize) < self.vec_e2i.len());
+            debug_assert!(i > 0 && (i as usize) < self.vec_e2i.len());
             self.vec_e2i[i as usize]
         }
     }
@@ -287,10 +287,10 @@ impl ExtToInt {
     /// 'update' functions).
     pub fn update(&mut self, i: i32, j: i32) {
         if self.use_hash_map {
-            assert!(self.h_e2i.contains_key(&i));
+            debug_assert!(self.h_e2i.contains_key(&i));
             self.h_e2i.insert(i, j);
         } else {
-            assert!(i >= 0 && (i as usize) < self.vec_e2i.len());
+            debug_assert!(i >= 0 && (i as usize) < self.vec_e2i.len());
             self.vec_e2i[i as usize] = j;
         }
     }
@@ -321,7 +321,7 @@ impl ExtToInt {
             } else {
                 self.limit_to_check = i32::MAX;
             }
-            assert!(self.limit_to_check != 0);
+            debug_assert!(self.limit_to_check != 0);
             if !self.vec_e2i.is_empty() {
                 self.maybe_compress((self.vec_e2i.len() - 1) as i32);
                 if self.use_hash_map {
@@ -394,13 +394,13 @@ impl StdIndex<i32> for ExtToInt {
         if self.use_hash_map {
             match self.h_e2i.get(&i) {
                 Some(v) => {
-                    assert!(*v != 0);
+                    debug_assert!(*v != 0);
                     v
                 }
                 None => panic!("ExtToInt operator[]: no mapping for {}", i),
             }
         } else {
-            assert!(i > 0 && (i as usize) < self.vec_e2i.len());
+            debug_assert!(i > 0 && (i as usize) < self.vec_e2i.len());
             &self.vec_e2i[i as usize]
         }
     }
@@ -453,21 +453,21 @@ impl Internal {
     /// 'ExtToInt::operator[]' on the vector-backed 'Internal::e2i'
     /// field; asserts that the index is in range, as in C++.
     pub fn e2i_at(&self, i: i32) -> i32 {
-        assert!(i > 0 && (i as usize) < self.e2i.len());
+        debug_assert!(i > 0 && (i as usize) < self.e2i.len());
         self.e2i[i as usize]
     }
 
     /// 'ExtToInt::update' on the vector-backed 'Internal::e2i' field;
     /// the index must already exist ('array_hashmap::update').
     pub fn e2i_update(&mut self, i: i32, j: i32) {
-        assert!(i >= 0 && (i as usize) < self.e2i.len());
+        debug_assert!(i >= 0 && (i as usize) < self.e2i.len());
         self.e2i[i as usize] = j;
     }
 
     /// 'ExtToInt::insert' (vector branch) on the vector-backed
     /// 'Internal::e2i' field: grows the table with zeros if needed.
     pub fn e2i_insert(&mut self, i: i32, j: i32) {
-        assert!(i >= 0);
+        debug_assert!(i >= 0);
         let idx = i as usize;
         if idx >= self.e2i.len() {
             self.e2i.resize(idx + 1, 0);
@@ -489,7 +489,7 @@ impl Internal {
         if max_var < 0 {
             return false;
         }
-        assert!((max_var as usize) < self.e2i.len());
+        debug_assert!((max_var as usize) < self.e2i.len());
         let threshold = ((max_var as i64) * 3) / 4;
         let mut count: i64 = 0;
         for i in 0..=max_var {

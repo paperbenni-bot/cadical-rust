@@ -24,9 +24,9 @@ impl Internal {
 
         let idx = self.vidx(lit);
         let original_value = self.val(idx);
-        assert!(original_value != 0);
+        debug_assert!(original_value != 0);
         let lit = if original_value < 0 { -idx } else { idx };
-        assert!(self.val(lit) > 0);
+        debug_assert!(self.val(lit) > 0);
 
         // Here we go over all the clauses in which 'lit' is watched by 'lit' and
         // check whether assigning 'lit' to false would break watching invariants
@@ -50,7 +50,7 @@ impl Internal {
             if b > 0 {
                 continue;
             }
-            assert!(b < 0);
+            debug_assert!(b < 0);
             res = false;
             break;
         }
@@ -152,25 +152,25 @@ impl Internal {
         if res {
             let idx = self.vidx(lit);
             let original_value = self.val(idx);
-            assert!(original_value != 0);
+            debug_assert!(original_value != 0);
             let lit = if original_value < 0 { -idx } else { idx };
-            assert!(self.val(lit) > 0);
+            debug_assert!(self.val(lit) > 0);
 
             crate::LOG!("flipping value of {} = 1 to {} = -1", lit, lit);
 
             self.set_val(idx, -original_value);
-            assert!(self.val(-lit) > 0);
-            assert!(self.val(lit) < 0);
+            debug_assert!(self.val(-lit) > 0);
+            debug_assert!(self.val(lit) < 0);
 
             let trail_idx = self.var(idx).trail as usize;
-            assert!(self.trail[trail_idx] == lit);
+            debug_assert!(self.trail[trail_idx] == lit);
             self.trail[trail_idx] = -lit;
 
             if self.opts.ilb != 0 {
                 if self.changed_val == 0 {
                     self.changed_val = lit;
                 } else {
-                    assert!(self.val(self.changed_val) != 0);
+                    debug_assert!(self.val(self.changed_val) != 0);
                     if self.var(lit).level < self.var(self.changed_val).level {
                         self.changed_val = lit;
                     }
@@ -203,9 +203,9 @@ impl Internal {
 
         let idx = self.vidx(lit);
         let original_value = self.val(idx);
-        assert!(original_value != 0);
+        debug_assert!(original_value != 0);
         let lit = if original_value < 0 { -idx } else { idx };
-        assert!(self.val(lit) > 0);
+        debug_assert!(self.val(lit) > 0);
 
         // Here we go over all the clauses in which 'lit' is watched by 'lit' and
         // check whether assigning 'lit' to false would break watching invariants
@@ -226,7 +226,7 @@ impl Internal {
                 i += 1;
                 continue;
             }
-            assert!(b < 0);
+            debug_assert!(b < 0);
 
             if w.binary() {
                 res = false;

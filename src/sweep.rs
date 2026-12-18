@@ -307,7 +307,7 @@ impl Internal {
                         count += 1;
                     }
                 }
-                assert_eq!(
+                debug_assert_eq!(
                     count as i64,
                     self.noccs_of(lit),
                     "sweep occurrence count mismatch for literal {}",
@@ -574,7 +574,7 @@ impl Internal {
         sweeper.current_ticks +=
             2 + 2 * self.cache_lines_of(self.clauses.len(), std::mem::size_of::<*mut Clause>()) as u64;
 
-        assert_eq!(self.cittent, 0);
+        debug_assert_eq!(self.cittent, 0);
         self.cittent = unsafe { kit::kitten_init() as usize };
         self.citten_clear_track_log_terminate();
 
@@ -751,8 +751,8 @@ impl Internal {
         if unsafe { ClauseRef::from_raw(c) }.swept() {
             return;
         }
-        assert!(self.can_sweep_clause(c));
-        assert!(sweeper.clause.is_empty());
+        debug_assert!(self.can_sweep_clause(c));
+        debug_assert!(sweeper.clause.is_empty());
         // Slice scan: pushes go to `sweeper.clause` (a different Vec);
         // `sweep_update_noccs`/`mark_garbage` run only on the
         // early-return path, after the scan has broken out.
@@ -780,7 +780,7 @@ impl Internal {
     /// Reset the sub-solver and re-enable the tracking of antecedents
     /// ('citten_clear_track_log_terminate' in 'legacy/src/sweep.cpp').
     pub fn citten_clear_track_log_terminate(&mut self) {
-        assert_ne!(self.cittent, 0);
+        debug_assert_ne!(self.cittent, 0);
         unsafe {
             kit::kitten_clear(self.citten());
             kit::kitten_track_antecedents(self.citten());
@@ -798,7 +798,7 @@ impl Internal {
         if self.unsat {
             return;
         }
-        assert!(!self.lrat || self.proof != 0);
+        debug_assert!(!self.lrat || self.proof != 0);
 
         let mut core = std::mem::take(&mut sweeper.core[core_idx]);
         let mut unsat_size = 0usize;
@@ -922,8 +922,8 @@ impl Internal {
     /// Save the clauses of the clausal core of the sub-solver
     /// ('save_core' in 'legacy/src/sweep.cpp').
     pub fn save_core(&mut self, sweeper: &mut Sweeper, core: usize) {
-        assert!(core == 0 || core == 1);
-        assert!(sweeper.core[core].is_empty());
+        debug_assert!(core == 0 || core == 1);
+        debug_assert!(sweeper.core[core].is_empty());
         sweeper.save = core as u32;
 
         let citten = self.citten();
@@ -999,9 +999,12 @@ impl Internal {
     /// The sub-solver found the empty clause ('sweep_empty_clause' in
     /// 'legacy/src/sweep.cpp').
     pub fn sweep_empty_clause(&mut self, sweeper: &mut Sweeper) {
-        assert!(!self.unsat);
+        debug_assert!(!self.unsat);
         self.save_add_clear_core(sweeper);
-        assert!(self.unsat || self.terminated_asynchronously());
+        // 'terminated_asynchronously' has side effects (it decrements the
+        // termination limit), so keep the call outside the debug assertion.
+        let terminated = self.unsat || self.terminated_asynchronously();
+        debug_assert!(terminated);
     }
 
     /// Refine the equivalence classes of the partition
@@ -1113,7 +1116,7 @@ impl Internal {
         if max_rounds == 0 {
             return;
         }
-        assert!(!sweeper.backbone.is_empty());
+        debug_assert!(!sweeper.backbone.is_empty());
         if unsafe { kit::kitten_status(self.citten()) } != 10 {
             return;
         }
@@ -1235,12 +1238,12 @@ impl Internal {
     /// Add a binary clause to the proof ('add_sweep_binary' in
     /// 'legacy/src/sweep.cpp').
     pub fn add_sweep_binary(&mut self, pc: &SweepProofClause, lit: i32, other: i32) -> i64 {
-        assert!(!self.unsat);
+        debug_assert!(!self.unsat);
         if self.unsat {
             return 0;
         }
-        assert_eq!(self.val(lit), 0);
-        assert_eq!(self.val(other), 0);
+        debug_assert_eq!(self.val(lit), 0);
+        debug_assert_eq!(self.val(other), 0);
         if self.val(lit) != 0 || self.val(other) != 0 {
             return 0;
         }
@@ -1303,7 +1306,7 @@ impl Internal {
     /// Move the given variable to the end of the schedule
     /// ('schedule_inner' in 'legacy/src/sweep.cpp').
     pub fn schedule_inner(&mut self, sweeper: &mut Sweeper, idx: i32) {
-        assert_ne!(idx, 0);
+        debug_assert_ne!(idx, 0);
         if !self.active(idx) {
             return;
         }
@@ -1340,15 +1343,15 @@ impl Internal {
     /// Add the given variable to the front of the schedule
     /// ('schedule_outer' in 'legacy/src/sweep.cpp').
     pub fn schedule_outer(&mut self, sweeper: &mut Sweeper, idx: i32) {
-        assert!(!self.scheduled_variable(sweeper, idx));
-        assert!(self.active(idx));
+        debug_assert!(!self.scheduled_variable(sweeper, idx));
+        debug_assert!(self.active(idx));
         let first = sweeper.first;
         if first == 0 {
             sweeper.last = idx;
         } else {
             sweeper.prev[first as usize] = idx;
         }
-        assert_eq!(sweeper.prev[idx as usize], 0);
+        debug_assert_eq!(sweeper.prev[idx as usize], 0);
         sweeper.next[idx as usize] = first;
         sweeper.first = idx;
     }
@@ -1411,10 +1414,10 @@ impl Internal {
         if self.val(repr) != 0 {
             return;
         }
-        assert_ne!(lit, repr);
-        assert_ne!(lit, -repr);
-        assert!(self.active(lit));
-        assert!(self.active(repr));
+        debug_assert_ne!(lit, repr);
+        debug_assert_ne!(lit, -repr);
+        debug_assert!(self.active(lit));
+        debug_assert!(self.active(repr));
 
         let not_repr = -repr;
 
@@ -1450,7 +1453,7 @@ impl Internal {
                 continue;
             }
 
-            assert!(self.clause.is_empty());
+            debug_assert!(self.clause.is_empty());
 
             let mut satisfied = false;
             let mut repr_already_watched = false;
@@ -1462,7 +1465,7 @@ impl Internal {
                     self.clause.push(repr);
                     continue;
                 }
-                assert_ne!(other, -lit);
+                debug_assert_ne!(other, -lit);
                 if other == repr {
                     repr_already_watched = true;
                     continue;
@@ -1704,7 +1707,7 @@ impl Internal {
     /// Remove the given literal from its equivalence class
     /// ('sweep_remove' in 'legacy/src/sweep.cpp').
     pub fn sweep_remove(&mut self, sweeper: &mut Sweeper, lit: i32) {
-        assert_ne!(sweeper.repr(lit), lit);
+        debug_assert_ne!(sweeper.repr(lit), lit);
 
         // Read `sweeper.partition` in place: it is replaced only by
         // the assignment at the end, after `new_partition` is built.
@@ -1715,7 +1718,7 @@ impl Internal {
         while p < partition_len && sweeper.partition[p] != lit {
             p += 1;
         }
-        assert!(p < partition_len);
+        debug_assert!(p < partition_len);
 
         // Find the beginning of the class.
         let mut begin_class = p;
@@ -1764,7 +1767,7 @@ impl Internal {
         if max_rounds == 0 {
             return;
         }
-        assert!(!sweeper.partition.is_empty());
+        debug_assert!(!sweeper.partition.is_empty());
         if unsafe { kit::kitten_status(self.citten()) } != 10 {
             return;
         }
@@ -1861,9 +1864,9 @@ impl Internal {
         other: i32,
     ) -> bool {
         let partition_len = sweeper.partition.len();
-        assert!(partition_len >= 3);
-        assert_eq!(sweeper.partition[partition_len - 3], lit);
-        assert_eq!(sweeper.partition[partition_len - 2], other);
+        debug_assert!(partition_len >= 3);
+        debug_assert_eq!(sweeper.partition[partition_len - 3], lit);
+        debug_assert_eq!(sweeper.partition[partition_len - 2], other);
         let third = if partition_len == 3 {
             0
         } else {
@@ -2040,7 +2043,7 @@ impl Internal {
     /// Sweep the environment of the given variable
     /// ('sweep_variable' in 'legacy/src/sweep.cpp').
     pub fn sweep_variable(&mut self, sweeper: &mut Sweeper, idx: i32) -> &'static str {
-        assert!(!self.unsat);
+        debug_assert!(!self.unsat);
 
         if !self.active(idx) {
             return "inactive variable";
@@ -2052,15 +2055,15 @@ impl Internal {
             return "non-representative variable";
         }
 
-        assert!(sweeper.vars.is_empty());
-        assert!(sweeper.clauses.is_empty());
-        assert!(sweeper.backbone.is_empty());
-        assert!(sweeper.partition.is_empty());
-        assert_eq!(sweeper.encoded, 0);
+        debug_assert!(sweeper.vars.is_empty());
+        debug_assert!(sweeper.clauses.is_empty());
+        debug_assert!(sweeper.backbone.is_empty());
+        debug_assert!(sweeper.partition.is_empty());
+        debug_assert_eq!(sweeper.encoded, 0);
 
         self.stats.sweep_variables += 1;
 
-        assert_eq!(self.val(start), 0);
+        debug_assert_eq!(self.val(start), 0);
 
         self.add_literal_to_environment(sweeper, 0, start);
 
@@ -2480,7 +2483,7 @@ impl Internal {
         };
         self.delaying_sweep.bumpreasons.unbypass_delay();
 
-        assert_eq!(self.level, 0);
+        debug_assert_eq!(self.level, 0);
 
         self.stats.sweepings += 1;
 

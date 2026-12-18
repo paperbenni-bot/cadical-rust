@@ -139,7 +139,7 @@ impl Internal {
                 continue;
             }
             for lit in c.lits_iter() {
-                assert!(lit != 0);
+                debug_assert!(lit != 0);
                 if self.active(lit) {
                     loccs[lit.unsigned_abs() as usize].inc();
                 }
@@ -234,7 +234,7 @@ impl Internal {
     // Follow the ideas in 'generate_probes' (see 'probe.rs') but flush
     // non-root probes and reorder the remaining probes.
     pub fn lookahead_flush_probes(&mut self) {
-        assert!(!self.probes.is_empty());
+        debug_assert!(!self.probes.is_empty());
 
         self.init_noccs();
         let clauses = self.clauses.clone();
@@ -294,7 +294,7 @@ impl Internal {
     }
 
     pub fn lookahead_generate_probes(&mut self) {
-        assert!(self.probes.is_empty());
+        debug_assert!(self.probes.is_empty());
 
         // First determine all the literals which occur in binary clauses.
         // It is way faster to go over the clauses once, instead of walking
@@ -499,7 +499,7 @@ impl Internal {
             self.set_propfixed(-idx, -1);
         }
 
-        assert!(self.unsat || self.propagated == self.trail.len());
+        debug_assert!(self.unsat || self.propagated == self.trail.len());
         self.propagated = self.trail.len();
         self.propagated2 = self.trail.len();
 

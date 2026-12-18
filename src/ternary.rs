@@ -40,9 +40,9 @@ impl Internal {
     // given literals already exists.
 
     pub fn ternary_find_binary_clause(&mut self, a: i32, b: i32) -> bool {
-        assert!(self.occurring());
-        assert!(self.active(a));
-        assert!(self.active(b));
+        debug_assert!(self.occurring());
+        debug_assert!(self.active(a));
+        debug_assert!(self.active(b));
         let s = self.occs(a).len();
         let t = self.occs(b).len();
         let lit = if s < t { a } else { b };
@@ -71,10 +71,10 @@ impl Internal {
     // clause.
 
     pub fn ternary_find_ternary_clause(&mut self, a: i32, b: i32, c: i32) -> bool {
-        assert!(self.occurring());
-        assert!(self.active(a));
-        assert!(self.active(b));
-        assert!(self.active(c));
+        debug_assert!(self.occurring());
+        debug_assert!(self.active(a));
+        debug_assert!(self.active(b));
+        debug_assert!(self.active(c));
         let r = self.occs(a).len();
         let s = self.occs(b).len();
         let t = self.occs(c).len();
@@ -114,7 +114,7 @@ impl Internal {
                     return true;
                 }
             } else {
-                assert!(unsafe { (*d).size } == 3);
+                debug_assert!(unsafe { (*d).size } == 3);
                 if lits[0] == a && lits[1] == b && lits[2] == c {
                     return true;
                 }
@@ -152,9 +152,9 @@ impl Internal {
         crate::LOG!(c, "1st antecedent");
         crate::LOG!(d, "2nd antecedent");
         self.stats.ternary_resolutions += 1;
-        assert!(unsafe { (*c).size } == 3);
-        assert!(unsafe { (*d).size } == 3);
-        assert!(self.clause.is_empty());
+        debug_assert!(unsafe { (*c).size } == 3);
+        debug_assert!(unsafe { (*d).size } == 3);
+        debug_assert!(self.clause.is_empty());
         for lit in unsafe { (*c).lits().to_vec() } {
             if lit != pivot {
                 self.clause.push(lit);
@@ -236,7 +236,7 @@ impl Internal {
                 continue;
             }
             if unsafe { (*c).size } != 3 {
-                assert!(unsafe { (*c).size } == 2);
+                debug_assert!(unsafe { (*c).size } == 2);
                 continue;
             }
             state.steps -= 1;
@@ -267,7 +267,7 @@ impl Internal {
                     continue;
                 }
                 if unsafe { (*d).size } != 3 {
-                    assert!(unsafe { (*d).size } == 2);
+                    debug_assert!(unsafe { (*d).size } == 2);
                     continue;
                 }
                 for lit in unsafe { (*d).lits().to_vec() } {
@@ -279,14 +279,14 @@ impl Internal {
                 if assigned {
                     continue;
                 }
-                assert!(self.clause.is_empty());
+                debug_assert!(self.clause.is_empty());
                 state.htrs -= 1;
                 if self.hyper_ternary_resolve(c, pivot, d) {
                     let size = self.clause.len();
                     let red = size == 3
                         || (unsafe { (*c).redundant() } && unsafe { (*d).redundant() });
                     if self.lrat {
-                        assert!(self.lrat_chain.is_empty());
+                        debug_assert!(self.lrat_chain.is_empty());
                         self.lrat_chain.push(unsafe { (*c).id });
                         self.lrat_chain.push(unsafe { (*d).id });
                     }
@@ -308,7 +308,7 @@ impl Internal {
                         self.stats.ternary_htrs_binary += 1;
                         break;
                     } else {
-                        assert!(unsafe { (*r).size } == 3);
+                        debug_assert!(unsafe { (*r).size } == 3);
                         self.stats.ternary_htrs_ternary += 1;
                     }
                 } else {
@@ -336,8 +336,8 @@ impl Internal {
     }
 
     fn ternary_idx_state(&mut self, idx: i32, state: &mut Ternary) {
-        assert!(0 < idx);
-        assert!(idx <= self.max_var);
+        debug_assert!(0 < idx);
+        debug_assert!(idx <= self.max_var);
         state.steps -= 3;
         if !self.active(idx) {
             return;
@@ -380,7 +380,7 @@ impl Internal {
     }
 
     fn ternary_round_state(&mut self, state: &mut Ternary) {
-        assert!(!self.unsat);
+        debug_assert!(!self.unsat);
 
         let mut bincon = 0i64;
         let mut terncon = 0i64;
@@ -417,7 +417,7 @@ impl Internal {
             if unsafe { (*c).size } == 2 {
                 bincon += 1;
             } else {
-                assert!(unsafe { (*c).size } == 3);
+                debug_assert!(unsafe { (*c).size } == 3);
                 if !marked {
                     continue;
                 }
@@ -486,7 +486,7 @@ impl Internal {
         }
 
         self.reset_occs();
-        assert!(!self.unsat);
+        debug_assert!(!self.unsat);
 
         // Are there variables that should be tried again?
         //
@@ -554,9 +554,9 @@ impl Internal {
         // ported yet.
         self.stats.ternary += 1;
 
-        assert_eq!(self.level, 0);
+        debug_assert_eq!(self.level, 0);
 
-        assert!(!self.unsat);
+        debug_assert!(!self.unsat);
         if self.watching() {
             self.reset_watches();
         }
@@ -638,7 +638,7 @@ impl Internal {
         }
 
         debug_assert!(!self.occurring());
-        assert!(!self.unsat);
+        debug_assert!(!self.unsat);
         self.init_watches();
         self.connect_watches(false);
         if !self.propagate() {

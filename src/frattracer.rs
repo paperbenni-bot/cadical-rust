@@ -69,7 +69,7 @@ impl FratTracer {
     }
 
     fn put_binary_lit(&mut self, lit: i32) {
-        assert!(lit != i32::MIN);
+        debug_assert!(lit != i32::MIN);
         let mut x = 2u32 * lit.unsigned_abs() + (lit < 0) as u32;
         loop {
             if x & !0x7fu32 == 0 {

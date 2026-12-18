@@ -125,7 +125,7 @@ impl Internal {
         let bit = crate::util::bign(lit) as u8;
         {
             let f = self.flags_mut(lit);
-            assert!((f.marked_signed & bit) == 0);
+            debug_assert!((f.marked_signed & bit) == 0);
             f.marked_signed |= bit;
         }
         self.sign_marked.push(lit);
@@ -155,7 +155,7 @@ impl Internal {
         // SAFETY: 'reason' is a live reason clause owned by the solver;
         // only its header and first two literals are read.
         let reason = unsafe { ClauseRef::from_raw(reason) };
-        assert!(reason.size() == 2);
+        debug_assert!(reason.size() == 2);
         self.mini_chain.push(reason.id());
         let (l0, l1) = (reason.lit(0), reason.lit(1));
         let mut other = l0;
@@ -184,7 +184,7 @@ impl Internal {
             // SAFETY: 'reason' is a live reason clause owned by the
             // solver; only its header and first two literals are read.
             let reason_ref = unsafe { ClauseRef::from_raw(reason) };
-            assert!(reason_ref.size() == 2);
+            debug_assert!(reason_ref.size() == 2);
             let (l0, l1) = (reason_ref.lit(0), reason_ref.lit(1));
             let mut other = l0;
             other = if other == from { -l1 } else { -other };
@@ -205,8 +205,8 @@ impl Internal {
         if !self.lrat {
             return;
         }
-        assert!(self.lrat_chain.is_empty());
-        assert!(self.mini_chain.is_empty());
+        debug_assert!(self.lrat_chain.is_empty());
+        debug_assert!(self.mini_chain.is_empty());
         // Index loops: the body pushes to `analyzed`/`lrat_chain`/
         // `mini_chain` on `self`, never to `scc` or (during the rev
         // loop) to `mini_chain` itself.
@@ -231,10 +231,10 @@ impl Internal {
     /*------------------------------------------------------------------------*/
 
     pub fn build_lrat_for_clause(&mut self, dfs_chains: &Vec<Vec<*mut Clause>>, invert: bool) {
-        assert!(self.lrat);
+        debug_assert!(self.lrat);
         crate::LOG!("building chain for not subsumed clause");
-        assert!(self.lrat_chain.is_empty());
-        assert!(self.sign_marked.is_empty());
+        debug_assert!(self.lrat_chain.is_empty());
+        debug_assert!(self.sign_marked.is_empty());
         // build chain for each replaced literal
         // Index loop over `self.clause`: the body pushes only to
         // `sign_marked`/`lrat_chain`/`mini_chain`/`analyzed`.
@@ -251,7 +251,7 @@ impl Internal {
                 self.lrat_chain.push(id);
                 continue;
             }
-            assert!(self.mini_chain.is_empty());
+            debug_assert!(self.mini_chain.is_empty());
             // Capture the chain (index + length) *before* the loop:
             // `other` advances along the chain inside the body, so
             // re-deriving `vlit(other)` per iteration would switch
@@ -331,7 +331,7 @@ impl Internal {
             return false;
         }
 
-        assert_eq!(self.level, 0);
+        debug_assert_eq!(self.level, 0);
 
         // START_SIMPLIFIER (decompose, DECOMP): time profiling is not ported
         // yet.
@@ -366,19 +366,19 @@ impl Internal {
                     continue; // skip traversed
                 }
                 crate::LOG!("new dfs search starting at root {}", root);
-                assert!(decomp.work.is_empty());
-                assert!(decomp.scc.is_empty());
+                debug_assert!(decomp.work.is_empty());
+                debug_assert!(decomp.scc.is_empty());
                 decomp.work.push(root);
                 'working_stack: while !self.unsat && !decomp.work.is_empty() {
                     let parent = *decomp.work.last().unwrap();
                     let parent_idx = self.vlit(parent);
                     if unsafe { dfs_min(dfs, parent_idx) } == TRAVERSED {
                         // skip traversed
-                        assert!(decomp.reprs[parent_idx] != 0);
+                        debug_assert!(decomp.reprs[parent_idx] != 0);
                         decomp.work.pop();
                         continue;
                     }
-                    assert!(decomp.reprs[parent_idx] == 0);
+                    debug_assert!(decomp.reprs[parent_idx] == 0);
 
                     // Go over all implied literals, thus need to iterate over all
                     // binary watched clauses with the negation of 'parent'.
@@ -432,13 +432,13 @@ impl Internal {
                             // becomes unsatisfiable.
                             //
                             if self.lrat {
-                                assert!(self.analyzed.is_empty());
+                                debug_assert!(self.analyzed.is_empty());
                                 let mut other = 0;
                                 let mut first = 0;
                                 let mut conflicting = false;
                                 let mut j = decomp.scc.len();
                                 loop {
-                                    assert!(j > 0);
+                                    debug_assert!(j > 0);
                                     j -= 1;
                                     other = decomp.scc[j];
                                     if first == 0 || self.vlit(other) < self.vlit(first) {
@@ -456,7 +456,7 @@ impl Internal {
                                         break;
                                     }
                                 }
-                                assert!(!conflicting || first > 0);
+                                debug_assert!(!conflicting || first > 0);
                                 let mut to_justify: Vec<i32> = Vec::new();
                                 if conflicting {
                                     crate::LOG!("conflicting scc simulating up at {}", parent);
@@ -494,10 +494,10 @@ impl Internal {
                             let mut other = 0;
                             let mut repr = parent;
                             let mut size = 0;
-                            assert!(!decomp.scc.is_empty());
+                            debug_assert!(!decomp.scc.is_empty());
                             let mut j = decomp.scc.len();
                             loop {
-                                assert!(j > 0);
+                                debug_assert!(j > 0);
                                 j -= 1;
                                 other = decomp.scc[j];
                                 if other == -parent {
@@ -514,7 +514,7 @@ impl Internal {
                                     }
                                     self.assign_unit(parent);
                                     let ok = self.propagate();
-                                    assert!(!ok);
+                                    debug_assert!(!ok);
                                     self.learn_empty_clause();
                                     self.lrat_chain.clear();
                                 } else {
@@ -534,7 +534,7 @@ impl Internal {
 
                             crate::LOG!("SCC of representative {} of size {}", repr, size);
                             loop {
-                                assert!(!decomp.scc.is_empty());
+                                debug_assert!(!decomp.scc.is_empty());
                                 other = decomp.scc.pop().unwrap();
                                 unsafe { dfs_set_min(dfs, self.vlit(other), TRAVERSED) };
                                 // Upstream assigns the representative
@@ -549,7 +549,7 @@ impl Internal {
                                     decomp.substituted += 1;
                                     crate::LOG!("literal {} in SCC of {}", other, repr);
                                     if self.lrat {
-                                        assert!(self.mini_chain.is_empty());
+                                        debug_assert!(self.mini_chain.is_empty());
                                         self.flags_mut(repr).seen = true;
                                         self.analyzed.push(repr);
                                         // no need to reverse dfs_chain because this is
@@ -579,7 +579,7 @@ impl Internal {
                         // pre-fix
 
                         decomp.dfs_idx += 1;
-                        assert!(decomp.dfs_idx < TRAVERSED);
+                        debug_assert!(decomp.dfs_idx < TRAVERSED);
                         unsafe {
                             dfs_set_idx(dfs, parent_idx, decomp.dfs_idx);
                             dfs_set_min(dfs, parent_idx, decomp.dfs_idx);
@@ -654,18 +654,18 @@ impl Internal {
             if other == idx {
                 continue;
             }
-            assert!(!self.flags(other).eliminated());
-            assert!(!self.flags(other).substituted());
+            debug_assert!(!self.flags(other).eliminated());
+            debug_assert!(!self.flags(other).substituted());
             let idx_frozen = self.frozen(idx);
 
             crate::LOG!("marking equivalence of {} and {}", idx, other);
-            assert!(self.clause.is_empty());
-            assert!(self.lrat_chain.is_empty());
+            debug_assert!(self.clause.is_empty());
+            debug_assert!(self.lrat_chain.is_empty());
             self.clause.push(other);
             self.clause.push(-idx);
             if self.lrat {
                 self.build_lrat_for_clause(&decomp.dfs_chains, false);
-                assert!(!self.lrat_chain.is_empty());
+                debug_assert!(!self.lrat_chain.is_empty());
             }
 
             let id1;
@@ -691,7 +691,7 @@ impl Internal {
                 crate::LOG!(c, "new clause for frozen literal {}", idx);
                 unsafe { (*c).set_gate(true) };
                 id1 = unsafe { ClauseRef::from_raw(c) }.id();
-                assert_eq!(id1, self.clause_id);
+                debug_assert_eq!(id1, self.clause_id);
                 frozen_binary_reasons.push(c);
             } else {
                 self.clause_id += 1;
@@ -707,20 +707,20 @@ impl Internal {
                     self.push_binary_clause_on_extension(id1, -idx, other);
                 }
             }
-            assert!(id1 != 0);
+            debug_assert!(id1 != 0);
 
             decompose_ids[self.vlit(-idx)] = id1;
 
             self.lrat_chain.clear();
             self.clause.clear();
 
-            assert!(self.clause.is_empty());
-            assert!(self.lrat_chain.is_empty());
+            debug_assert!(self.clause.is_empty());
+            debug_assert!(self.lrat_chain.is_empty());
             self.clause.push(idx);
             self.clause.push(-other);
             if self.lrat {
                 self.build_lrat_for_clause(&decomp.dfs_chains, false);
-                assert!(!self.lrat_chain.is_empty());
+                debug_assert!(!self.lrat_chain.is_empty());
             }
             let id2;
             if idx_frozen {
@@ -742,7 +742,7 @@ impl Internal {
                 self.watch_clause(c);
                 crate::LOG!(c, "new clause for frozen literal {}", idx);
                 id2 = unsafe { ClauseRef::from_raw(c) }.id();
-                assert_eq!(id2, self.clause_id);
+                debug_assert_eq!(id2, self.clause_id);
                 unsafe { (*c).set_gate(true) };
                 frozen_binary_reasons.push(c);
             } else {
@@ -759,7 +759,7 @@ impl Internal {
                     self.push_binary_clause_on_extension(id2, idx, -other);
                 }
             }
-            assert!(id2 != 0);
+            debug_assert!(id2 != 0);
             decompose_ids[self.vlit(idx)] = id2;
             // TODO: tracer->notify_equivalence (eidx, eother); the Rust port
             // does not have a common tracer base object yet.
@@ -810,9 +810,9 @@ impl Internal {
             // literal occurs in both phases or is assigned to true the clause is
             // satisfied and can be marked as garbage.
             //
-            assert!(self.clause.is_empty());
-            assert!(self.lrat_chain.is_empty());
-            assert!(self.analyzed.is_empty());
+            debug_assert!(self.clause.is_empty());
+            debug_assert!(self.lrat_chain.is_empty());
+            debug_assert!(self.analyzed.is_empty());
             let mut satisfied = false;
             // Gate clauses (in particular the frozen equivalence
             // clauses created above) are not rewritten; their
@@ -858,7 +858,7 @@ impl Internal {
                             continue;
                         }
                         let id = decompose_ids[self.vlit(-lit)];
-                        assert!(id != 0);
+                        debug_assert!(id != 0);
                         self.lrat_chain.push(id);
                         continue;
                     } else if tmp > 0 {
@@ -878,7 +878,7 @@ impl Internal {
                             continue;
                         }
                         let id = decompose_ids[self.vlit(-lit)];
-                        assert!(id != 0);
+                        debug_assert!(id != 0);
                         self.lrat_chain.push(id);
                     }
                 }
@@ -910,14 +910,14 @@ impl Internal {
                 }
                 let d_clause_idx = self.clauses.len();
                 let d = self.new_clause_as(c);
-                assert!(self.clauses[d_clause_idx] == d);
+                debug_assert!(self.clauses[d_clause_idx] == d);
                 self.clauses[d_clause_idx] = c;
                 self.clauses[i] = d;
                 self.mark_garbage(c);
                 garbage += 1;
             } else {
                 crate::LOG!(c, "simply shrinking clause since watches did not change");
-                assert!(c_ref.size() > 2);
+                debug_assert!(c_ref.size() > 2);
                 if !c_ref.redundant() {
                     self.mark_removed_clause(c, 0);
                 }
@@ -952,7 +952,7 @@ impl Internal {
                 // can be 2 now.
                 if c_ref.size() == 2 {
                     // cheaper to update only new binary clauses
-                    assert!(new_binary_clause);
+                    debug_assert!(new_binary_clause);
                     let l0 = c_ref.lit(0);
                     let l1 = c_ref.lit(1);
                     crate::watch::update_watch_size(self.watches(l0), l1, c);
@@ -962,7 +962,7 @@ impl Internal {
             }
             while !self.clause.is_empty() {
                 let lit = self.clause.pop().unwrap();
-                assert!(self.marked_lit(lit) > 0);
+                debug_assert!(self.marked_lit(lit) > 0);
                 self.unmark_lit(lit);
             }
             self.lrat_chain.clear();
@@ -986,9 +986,9 @@ impl Internal {
                     continue;
                 }
                 let other = decomp.reprs[self.vlit(idx)];
-                assert!(other != idx);
-                assert!(!self.flags(other).eliminated());
-                assert!(!self.flags(other).substituted());
+                debug_assert!(other != idx);
+                debug_assert!(!self.flags(other).eliminated());
+                debug_assert!(!self.flags(other).substituted());
 
                 self.clause.push(other);
                 self.clause.push(-idx);
@@ -1054,8 +1054,8 @@ impl Internal {
             if other == idx {
                 continue;
             }
-            assert!(!self.flags(other).eliminated());
-            assert!(!self.flags(other).substituted());
+            debug_assert!(!self.flags(other).eliminated());
+            debug_assert!(!self.flags(other).substituted());
             if !self.flags(other).fixed() && !self.frozen(idx) {
                 self.mark_substituted(idx);
             }

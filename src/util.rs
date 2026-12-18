@@ -54,24 +54,24 @@ pub fn contained(c: i64, l: i64, u: i64) -> bool {
 }
 
 pub fn aligned(n: usize, alignment: usize) -> bool {
-    assert!(is_power_of_two(alignment as u32));
+    debug_assert!(is_power_of_two(alignment as u32));
     let mask = alignment - 1;
     (n & mask) == 0
 }
 
 pub fn align(n: usize, alignment: usize) -> usize {
-    assert!(is_power_of_two(alignment as u32));
+    debug_assert!(is_power_of_two(alignment as u32));
     let mask = alignment - 1;
     let mut res = n;
     if res & mask != 0 {
         res = (res | mask) + 1;
     }
-    assert!(aligned(res, alignment));
+    debug_assert!(aligned(res, alignment));
     res
 }
 
 pub fn parity(a: u32) -> bool {
-    assert!(std::mem::size_of::<u32>() == 4);
+    debug_assert!(std::mem::size_of::<u32>() == 4);
     let mut tmp = a;
     tmp ^= tmp >> 16;
     tmp ^= tmp >> 8;

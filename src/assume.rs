@@ -44,7 +44,7 @@ impl Internal {
     }
 
     pub fn assume_analyze_literal(&mut self, lit: i32) {
-        assert!(lit != 0);
+        debug_assert!(lit != 0);
         {
             let f = self.flags_mut(lit);
             if f.seen {
@@ -54,13 +54,13 @@ impl Internal {
         }
         self.analyzed.push(lit);
         let v = self.var(lit);
-        assert!(self.val(lit) < 0);
+        debug_assert!(self.val(lit) < 0);
         if v.reason.is_external() {
             let r = self.wrapped_learn_external_reason_clause(-lit);
             self.var_mut(lit).reason = Reason::from_ptr(r);
-            assert!(r != std::ptr::null_mut() || self.var(lit).level == 0);
+            debug_assert!(r != std::ptr::null_mut() || self.var(lit).level == 0);
         }
-        assert!(!self.var(lit).reason.is_external());
+        debug_assert!(!self.var(lit).reason.is_external());
         if self.var(lit).level == 0 {
             let id = self.unit_id(-lit);
             self.lrat_chain.push(id);
@@ -80,16 +80,16 @@ impl Internal {
             // literals: nothing to analyze (nor to justify).
             return;
         }
-        assert!(self.assumed(-lit));
+        debug_assert!(self.assumed(-lit));
         crate::LOG!("failed assumption {}", -lit);
         self.clause.push(lit);
     }
 
     pub fn assume_analyze_reason(&mut self, lit: i32, reason: *mut Clause) {
-        assert!(!reason.is_null());
-        assert!(!self.var(lit).reason.is_external());
-        assert!(self.lrat);
-        assert!(self.lrat_chain.is_empty());
+        debug_assert!(!reason.is_null());
+        debug_assert!(!self.var(lit).reason.is_external());
+        debug_assert!(self.lrat);
+        debug_assert!(self.lrat_chain.is_empty());
         let r_lits = unsafe { (*reason).lits().to_vec() };
         for &other in &r_lits {
             if other != lit {
@@ -104,11 +104,11 @@ impl Internal {
 
         crate::LOG!("analyzing failing assumptions");
 
-        assert!(self.analyzed.is_empty());
-        assert!(self.clause.is_empty());
-        assert!(self.lrat_chain.is_empty());
-        assert!(!self.marked_failed);
-        assert!(self.conflict_id == 0);
+        debug_assert!(self.analyzed.is_empty());
+        debug_assert!(self.clause.is_empty());
+        debug_assert!(self.lrat_chain.is_empty());
+        debug_assert!(!self.marked_failed);
+        debug_assert!(self.conflict_id == 0);
 
         if !self.unsat_constraint {
             // Search for failing assumptions in the (internal) assumption stack.
@@ -147,7 +147,7 @@ impl Internal {
                         if other == -lit {
                             continue;
                         }
-                        assert!(self.val(other) != 0);
+                        debug_assert!(self.val(other) != 0);
                         let tmp = self.var(other).level;
                         if tmp > self.var(lit).level {
                             self.var_mut(lit).level = tmp;
@@ -160,7 +160,7 @@ impl Internal {
                     }
                     let _ = ev_var_level;
                 }
-                assert!(!self.var(lit).reason.is_external());
+                debug_assert!(!self.var(lit).reason.is_external());
                 if self.var(lit).reason.is_unit() {
                     failed_clashing = lit;
                     efailed = self.externalize(lit);
@@ -171,7 +171,7 @@ impl Internal {
                 }
             }
 
-            assert!(self.clause.is_empty());
+            debug_assert!(self.clause.is_empty());
 
             // Get the 'failed' assumption.
             let failed: i32 = if failed_unit != 0 {
@@ -181,25 +181,25 @@ impl Internal {
             } else {
                 first_failed
             };
-            assert!(failed != 0);
-            assert!(efailed != 0);
+            debug_assert!(failed != 0);
+            debug_assert!(efailed != 0);
 
             // Mark literal 'failed' as failed assumption.
             {
                 let bit = crate::util::bign(failed);
                 let f = self.flags_mut(failed);
-                assert!((f.failed as u32 & bit) == 0);
+                debug_assert!((f.failed as u32 & bit) == 0);
                 f.failed |= bit as u8;
             }
 
             // First case (1).
             if failed_unit != 0 {
-                assert!(failed == failed_unit);
+                debug_assert!(failed == failed_unit);
                 crate::LOG!("root-level falsified assumption {}", failed);
                 if self.proof != 0 {
                     if self.lrat {
                         let eidx = ((efailed > 0) as usize) + 2usize * efailed.unsigned_abs() as usize;
-                        assert!(eidx < self.ext_units.len());
+                        debug_assert!(eidx < self.ext_units.len());
                         let id = self.ext_units[eidx];
                         if id != 0 {
                             self.lrat_chain.push(id);
@@ -224,11 +224,11 @@ impl Internal {
 
             // Second case (2).
             if failed_clashing != 0 {
-                assert!(failed == failed_clashing);
+                debug_assert!(failed == failed_clashing);
                 crate::LOG!("clashing assumptions {} and {}", failed, -failed);
                 let bit = crate::util::bign(-failed);
                 let f = self.flags_mut(-failed);
-                assert!((f.failed as u32 & bit) == 0);
+                debug_assert!((f.failed as u32 & bit) == 0);
                 f.failed |= bit as u8;
                 if self.proof != 0 {
                     let mut clash = vec![self.externalize(failed), self.externalize(-failed)];
@@ -251,15 +251,15 @@ impl Internal {
                 failed_level
             );
 
-            assert!(first_failed != 0);
-            assert!(failed_level > 0);
+            debug_assert!(first_failed != 0);
+            debug_assert!(failed_level > 0);
 
             {
                 crate::LOG!("failed assumption {}", first_failed);
                 let f = self.flags_mut(first_failed);
-                assert!(!f.seen);
+                debug_assert!(!f.seen);
                 f.seen = true;
-                assert!((f.failed & crate::util::bign(first_failed) as u8) != 0);
+                debug_assert!((f.failed & crate::util::bign(first_failed) as u8) != 0);
                 self.analyzed.push(-first_failed);
                 self.clause.push(-first_failed);
             }
@@ -267,7 +267,7 @@ impl Internal {
             // unsat_constraint
             for &lit in &self.constraint.clone() {
                 let lit = -lit;
-                assert!(lit != i32::MIN);
+                debug_assert!(lit != i32::MIN);
                 self.flags_mut(lit).seen = true;
                 self.analyzed.push(lit);
             }
@@ -300,7 +300,7 @@ impl Internal {
             while next < self.analyzed.len() {
                 let lit = self.analyzed[next];
                 next += 1;
-                assert!(self.val(lit) > 0);
+                debug_assert!(self.val(lit) > 0);
                 let vlevel = self.var(lit).level;
                 if vlevel == 0 {
                     continue;
@@ -313,10 +313,10 @@ impl Internal {
                         continue;
                     }
                 }
-                assert!(!self.var(lit).reason.is_external());
+                debug_assert!(!self.var(lit).reason.is_external());
                 if let Some(reason) = self.var(lit).reason.clause() {
                     let reason = reason.as_ptr();
-                    assert!(vlevel != 0);
+                    debug_assert!(vlevel != 0);
                     crate::LOG!(reason, "analyze reason");
                     let r_lits = unsafe { (*reason).lits().to_vec() };
                     for &other in &r_lits {
@@ -325,24 +325,24 @@ impl Internal {
                             continue;
                         }
                         self.flags_mut(other).seen = true;
-                        assert!(self.val(other) < 0);
+                        debug_assert!(self.val(other) < 0);
                         self.analyzed.push(-other);
                     }
                 } else if self.var(lit).reason.is_decision() {
                     // Empty decision pseudo reason: nothing to expand.
                 } else {
-                    assert!(self.assumed(lit));
+                    debug_assert!(self.assumed(lit));
                     crate::LOG!("failed assumption {}", lit);
                     self.clause.push(-lit);
                     let bit = crate::util::bign(lit);
                     let f = self.flags_mut(lit);
-                    assert!((f.failed as u32 & bit) == 0);
+                    debug_assert!((f.failed as u32 & bit) == 0);
                     f.failed |= bit as u8;
                 }
             }
             self.clear_analyzed_literals();
         } else if !self.unsat_constraint {
-            assert!(self.clause.len() == 1);
+            debug_assert!(self.clause.len() == 1);
             let lit = self.clause[0];
             let mut reason = self.var(lit).reason;
             if reason.is_external() {
@@ -350,7 +350,7 @@ impl Internal {
                 self.var_mut(lit).reason = Reason::from_ptr(r);
                 reason = Reason::from_ptr(r);
             }
-            assert!(!reason.is_external());
+            debug_assert!(!reason.is_external());
             if let Some(reason) = reason.clause() {
                 self.assume_analyze_reason(lit, reason.as_ptr());
             } else if !reason.is_decision() {
@@ -367,10 +367,10 @@ impl Internal {
             self.clear_analyzed_literals();
         } else {
             // LRAT for unsat_constraint
-            assert!(self.clause.is_empty());
+            debug_assert!(self.clause.is_empty());
             self.clear_analyzed_literals();
             for &lit in &self.constraint.clone() {
-                assert!(lit != i32::MIN);
+                debug_assert!(lit != i32::MIN);
                 self.assume_analyze_literal(lit);
                 let mut empty_chain: Vec<i64> = Vec::new();
                 let mut empty_clause: Vec<i32> = Vec::new();
@@ -382,7 +382,7 @@ impl Internal {
                     let f = self.flags(ign);
                     if (f.failed as u32 & bit) == 0 {
                         sum_constraints.push(ign);
-                        assert!((self.flags(ign).failed as u32 & bit) == 0);
+                        debug_assert!((self.flags(ign).failed as u32 & bit) == 0);
                         self.flags_mut(ign).failed |= bit as u8;
                     }
                 }
@@ -428,7 +428,7 @@ impl Internal {
                 self.lrat_chain.clear();
             }
         } else {
-            assert!(!self.lrat || (self.constraint.len() == constraint_clauses.len() && self.constraint.len() == constraint_chains.len()));
+            debug_assert!(!self.lrat || (self.constraint.len() == constraint_clauses.len() && self.constraint.len() == constraint_chains.len()));
             // iterate constraint reversed
             let constraint_copy = self.constraint.clone();
             for lit in constraint_copy.iter().rev() {
@@ -475,7 +475,7 @@ impl Internal {
                 for &elit in &econstraints {
                     if self.lrat {
                         let eidx = ((elit > 0) as usize) + 2usize * elit.unsigned_abs() as usize;
-                        assert!(eidx < self.ext_units.len());
+                        debug_assert!(eidx < self.ext_units.len());
                         let id = self.ext_units[eidx];
                         if id != 0 {
                             self.lrat_chain.push(id);
@@ -524,7 +524,7 @@ impl Internal {
         }
         self.concluded = true;
         if !self.marked_failed {
-            assert!(self.conclusion.is_empty());
+            debug_assert!(self.conclusion.is_empty());
             if self.conflict_id == 0 {
                 self.failing();
             }
@@ -558,7 +558,7 @@ impl Internal {
             self.concluded = false;
         }
         if self.conflict_id != 0 {
-            assert!(self.conclusion.len() == 1);
+            debug_assert!(self.conclusion.len() == 1);
             return;
         }
         self.conclusion.clear();
@@ -598,7 +598,7 @@ impl Internal {
     }
 
     pub fn sort_and_reuse_assumptions(&mut self) {
-        assert!(self.opts.ilb >= 1);
+        debug_assert!(self.opts.ilb >= 1);
         if self.assumptions.is_empty() {
             if self.opts.ilb == 1 {
                 crate::LOG!("no assumptions, reusing nothing (ilb == 1)");
@@ -647,7 +647,7 @@ impl Internal {
         }
 
         let size = std::cmp::min(self.level as u32 + 1, max_level_assigned + 1) as usize;
-        assert!(self.level as usize == self.control.len() - 1);
+        debug_assert!(self.level as usize == self.control.len() - 1);
         crate::LOG!(self.assumptions.as_slice(), "sorted assumptions");
 
         let assumptions = self.assumptions.clone();

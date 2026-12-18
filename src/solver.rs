@@ -380,7 +380,7 @@ fn solver_mark_ext(map: &mut Vec<bool>, elit: i32) {
 /// The internal variable index for an external variable ('internal_lit'
 /// in C++), or 0 if there is no mapping yet.
 fn solver_internal_lit_unsigned(internal: &Internal, elit: i32) -> i32 {
-    assert!(elit != i32::MIN);
+    debug_assert!(elit != i32::MIN);
     let eidx = elit.unsigned_abs() as usize;
     if eidx == 0 || eidx >= internal.e2i.len() {
         0
@@ -422,10 +422,10 @@ pub(crate) fn solver_declare_variable(internal: &mut Internal, ilit: i32) {
 /// ('Internal::reactivate' in legacy/src/flags.cpp.)
 pub(crate) fn solver_reactivate(internal: &mut Internal, ilit: i32) {
     let idx = ilit.unsigned_abs() as i32;
-    assert!(!internal.active(ilit));
+    debug_assert!(!internal.active(ilit));
     let status = internal.flags(ilit).status;
-    assert!(status != Flags::FIXED);
-    assert!(status != Flags::UNUSED);
+    debug_assert!(status != Flags::FIXED);
+    debug_assert!(status != Flags::UNUSED);
     match status {
         Flags::ELIMINATED => internal.stats.vars_now_eliminated -= 1,
         Flags::SUBSTITUTED => internal.stats.vars_now_substituted -= 1,
@@ -454,7 +454,7 @@ fn solver_reserve_external(
     checkfrozen: bool,
     new_max_var: i32,
 ) {
-    assert!(internal.ext_max_var < new_max_var);
+    debug_assert!(internal.ext_max_var < new_max_var);
     // 'internal->reserve_vars (new_max_var)': allocate the internal
     // tables, without changing 'max_var' or activating anything.
     internal.reserve_vars(new_max_var);
@@ -496,7 +496,7 @@ fn solver_declare_var(internal: &mut Internal, new_var: i32, extension: bool) ->
         internal.e2i[new_var as usize] = ilit;
         internal.i2e[ilit as usize] = new_var;
         solver_declare_variable(internal, ilit);
-        assert!(internal.max_var >= ilit);
+        debug_assert!(internal.max_var >= ilit);
     }
     if extension {
         internal.stats.variables_extension += 1;
@@ -533,7 +533,7 @@ fn solver_internalize(
     if elit == 0 {
         return 0;
     }
-    assert!(elit != i32::MIN);
+    debug_assert!(elit != i32::MIN);
     let eidx = elit.unsigned_abs() as i32;
     if extension && eidx <= internal.ext_max_var {
         panic!(
@@ -589,7 +589,7 @@ fn solver_internalize(
 /// Whether the given external literal is a valid input literal
 /// ('External::is_valid_input' in C++).
 fn solver_is_valid_input(internal: &Internal, elit: i32) -> bool {
-    assert!(elit != 0 && elit != i32::MIN);
+    debug_assert!(elit != 0 && elit != i32::MIN);
     let eidx = elit.unsigned_abs() as usize;
     eidx > internal.ext_max_var as usize
         || eidx >= internal.ervars.len()
@@ -602,7 +602,7 @@ fn solver_is_valid_input(internal: &Internal, elit: i32) -> bool {
 /// for assume/constrain freezes, which upstream keeps invisible
 /// to this API query.)
 fn solver_frozen_elit(internal: &Internal, elit: i32) -> bool {
-    assert!(elit != 0 && elit != i32::MIN);
+    debug_assert!(elit != 0 && elit != i32::MIN);
     let eidx = elit.unsigned_abs() as i32;
     if eidx > internal.ext_max_var {
         return false;
@@ -651,8 +651,8 @@ fn solver_ext_freeze(internal: &mut Internal, elit: i32, ilit: i32) {
 /// external layer upstream -- only the 'is_observed' check.
 fn solver_ext_melt(internal: &mut Internal, elit: i32, ilit: i32) {
     let eidx = elit.unsigned_abs() as usize;
-    assert!(eidx < internal.ext_frozentab.len());
-    assert!(internal.ext_frozentab[eidx] > 0);
+    debug_assert!(eidx < internal.ext_frozentab.len());
+    debug_assert!(internal.ext_frozentab[eidx] > 0);
     {
         let r = &mut internal.ext_frozentab[eidx];
         if *r < u32::MAX {
@@ -670,7 +670,7 @@ fn solver_ext_melt(internal: &mut Internal, elit: i32, ilit: i32) {
 
 /// ('External::fixed' in legacy/src/internal.hpp.)
 fn solver_fixed_elit(internal: &Internal, elit: i32) -> i32 {
-    assert!(elit != 0 && elit != i32::MIN);
+    debug_assert!(elit != 0 && elit != i32::MIN);
     let eidx = elit.unsigned_abs() as i32;
     if eidx > internal.ext_max_var {
         return 0;
@@ -716,14 +716,14 @@ pub(crate) fn solver_add_new_original_clause(internal: &mut Internal, id: i64) {
     if !internal.from_propagator && internal.level != 0 && internal.opts.ilb == 0 {
         internal.backtrack_without_updating_phases(0);
     } else if internal.changed_val != 0 {
-        assert!(internal.val(internal.changed_val) != 0);
+        debug_assert!(internal.val(internal.changed_val) != 0);
         let new_level = internal.var(internal.changed_val).level - 1;
-        assert!(new_level >= 0);
+        debug_assert!(new_level >= 0);
         internal.backtrack_without_updating_phases(new_level);
     }
-    assert_eq!(internal.changed_val, 0);
+    debug_assert_eq!(internal.changed_val, 0);
     crate::LOG!(internal.original.as_slice(), "original clause");
-    assert!(internal.clause.is_empty());
+    debug_assert!(internal.clause.is_empty());
     let mut skip = false;
     let mut learned_levels: Vec<i32> = Vec::new();
     let mut unassigned = 0usize;
@@ -760,7 +760,7 @@ pub(crate) fn solver_add_new_original_clause(internal: &mut Internal, id: i64) {
                     skip = true;
                 } else {
                     internal.clause.push(lit);
-                    assert!(internal.flags(lit).status != Flags::UNUSED);
+                    debug_assert!(internal.flags(lit).status != Flags::UNUSED);
                     let vtmp = internal.val(lit);
                     if vtmp != 0 {
                         let lev = internal.var(lit).level;
@@ -814,7 +814,7 @@ pub(crate) fn solver_add_new_original_clause(internal: &mut Internal, id: i64) {
         internal.eclause.clear();
         internal.lrat_chain.clear();
         if size == 0 {
-            assert!(!internal.unsat);
+            debug_assert!(!internal.unsat);
             internal.unsat = true;
             internal.conflict_id = new_id;
             internal.marked_failed = true;
@@ -825,7 +825,7 @@ pub(crate) fn solver_add_new_original_clause(internal: &mut Internal, id: i64) {
             internal.move_literals_to_watch();
             internal.check_watched_literal_invariants();
             let glue = (learned_levels.len() + unassigned) as i32;
-            assert!(glue <= size as i32);
+            debug_assert!(glue <= size as i32);
             let clause_redundancy = internal.from_propagator && internal.ext_clause_forgettable;
             // Upstream 'add_new_original_clause' passes the
             // pre-allocated original id explicitly to 'new_clause'
@@ -855,7 +855,7 @@ pub(crate) fn solver_add_new_original_clause(internal: &mut Internal, id: i64) {
 /// collecting helper in 'restore.rs', which only collects the
 /// literals.)
 fn solver_add_original_lit(internal: &mut Internal, lit: i32) {
-    assert!(lit == 0 || (lit.unsigned_abs() as i32) <= internal.max_var);
+    debug_assert!(lit == 0 || (lit.unsigned_abs() as i32) <= internal.max_var);
     if lit != 0 {
         internal.add_original_lit(lit);
         return;
@@ -1732,7 +1732,7 @@ fn solver_force_lrat(internal: &mut Internal) {
     if internal.lrat {
         return;
     }
-    assert!(internal.proof != 0);
+    debug_assert!(internal.proof != 0);
     internal.lrat = true;
 }
 
@@ -2053,7 +2053,7 @@ impl Solver {
     }
 
     fn set_state(&mut self, state: State) {
-        assert!((state.bit() as u32).is_power_of_two());
+        debug_assert!((state.bit() as u32).is_power_of_two());
         if self.state == state {
             return;
         }
@@ -2220,7 +2220,7 @@ impl Solver {
     // Clause addition ('External::add').
 
     fn external_add(&mut self, elit: i32) {
-        assert!(elit != i32::MIN);
+        debug_assert!(elit != i32::MIN);
         self.reset_extended_external();
 
         let ptr = self.internal;
@@ -2395,7 +2395,7 @@ impl Solver {
     /// legacy/src/solver.cpp.)
     fn call_external_solve_and_check_results(&mut self, preprocess_only: bool) -> i32 {
         self.transition_to_steady_state();
-        assert!(self.state_in(State::READY));
+        debug_assert!(self.state_in(State::READY));
         self.set_state(State::Solving);
         let res = self.external_solve(preprocess_only);
         if res == 10 {
@@ -3065,7 +3065,7 @@ impl Solver {
         }
         // The internal add had to backtrack to the root level already
         // (asserted upstream).
-        assert_eq!(self.internal_ref().level, 0);
+        debug_assert_eq!(self.internal_ref().level, 0);
         let unit = if fixed_tmp < 0 { -elit } else { elit };
         let assigned = [unit];
         let internal = self.internal_mut();
@@ -3288,24 +3288,24 @@ impl Solver {
     /// 'External::force_backtrack', also used directly by
     /// 'force_unassign' without a nested trace line).
     fn force_backtrack_impl(&mut self, new_level: i32) {
-        assert!(
+        debug_assert!(
             self.state == State::Solving,
             "can not force backtrack outside of solving"
         );
-        assert!(
+        debug_assert!(
             self.propagator_connected(),
             "can not force backtrack without a connected propagator"
         );
         let internal = self.internal_ref();
-        assert!(
+        debug_assert!(
             internal.forced_backt_allowed,
             "not allowed to force backtrack in that state of the solver."
         );
-        assert!(
+        debug_assert!(
             new_level >= 0,
             "the target level of a forced backtrack must be non-negative."
         );
-        assert!(
+        debug_assert!(
             new_level < internal.level,
             "the target level of a forced backtrack must be smaller than \
              the current decision level."
@@ -4232,7 +4232,7 @@ impl Solver {
         mut incremental_out: Option<(&mut bool, &mut Vec<i32>)>,
     ) -> Option<String> {
         self.require_valid();
-        assert!(
+        debug_assert!(
             self.state == State::Configuring,
             "can only read DIMACS file right after initialization"
         );

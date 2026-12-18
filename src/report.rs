@@ -174,7 +174,7 @@ impl Internal {
         reports.push(Report::new("variables", 0, 3, self.stats.vars_active as f64));
         reports.push(Report::new("remaining", -1, 2, remaining));
 
-        assert!(reports.len() == NUM_REPORTS);
+        debug_assert!(reports.len() == NUM_REPORTS);
         reports
     }
 
@@ -186,7 +186,7 @@ impl Internal {
             return;
         }
         if !self.reported {
-            assert!(self.lim.report == 0);
+            debug_assert!(self.lim.report == 0);
             self.reported = true;
             crate::MSG!(
                 "{}time measured in {} time {}{}",

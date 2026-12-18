@@ -54,7 +54,7 @@ impl Internal {
     /// Reset the occurrence lists, i.e., deallocate them completely
     /// ('reset_occs' in C++).
     pub fn reset_occs(&mut self) {
-        assert!(self.occurring());
+        debug_assert!(self.occurring());
         crate::util::erase_vector(&mut self.otab);
         crate::LOG!("reset occurrence lists");
     }
@@ -62,7 +62,7 @@ impl Internal {
     /// Clear the occurrence lists, but keep their allocated memory
     /// ('clear_occs' in C++).
     pub fn clear_occs(&mut self) {
-        assert!(self.occurring());
+        debug_assert!(self.occurring());
         for occ in self.otab.iter_mut() {
             occ.clear();
         }
@@ -74,7 +74,7 @@ impl Internal {
     /// Each literal has its own counter, thus we need two entries per
     /// variable as well.
     pub fn init_noccs(&mut self) {
-        assert!(self.ntab.is_empty());
+        debug_assert!(self.ntab.is_empty());
         let size = 2 * std::cmp::max(self.vsize, self.max_var as usize + 1);
         if self.ntab.len() < size {
             self.ntab.resize(size, 0);
@@ -98,7 +98,7 @@ impl Internal {
 
     /// Clear the one-sided occurrence counters ('clear_noccs' in C++).
     pub fn clear_noccs(&mut self) {
-        assert!(!self.ntab.is_empty());
+        debug_assert!(!self.ntab.is_empty());
         for nt in self.ntab.iter_mut() {
             *nt = 0;
         }
@@ -108,7 +108,7 @@ impl Internal {
     /// Reset the one-sided occurrence counters, i.e., deallocate them
     /// completely ('reset_noccs' in C++).
     pub fn reset_noccs(&mut self) {
-        assert!(self.max_var == 0 || !self.ntab.is_empty());
+        debug_assert!(self.max_var == 0 || !self.ntab.is_empty());
         crate::util::erase_vector(&mut self.ntab);
         crate::LOG!("reset two-sided occurrence counters");
     }

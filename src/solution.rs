@@ -23,7 +23,7 @@ impl Internal {
     /// extension variables (i.e., literals beyond the solution size) are
     /// counted as satisfied regardless of their value.
     pub fn sol(&self, elit: i32) -> i32 {
-        assert!(elit != i32::MIN);
+        debug_assert!(elit != i32::MIN);
         let eidx = elit.unsigned_abs() as usize;
         if eidx > self.max_var as usize {
             return 0;
@@ -56,7 +56,7 @@ impl Internal {
     /// Check that the learned clause is satisfied by the solution
     /// ('check_solution_on_learned_clause' in C++).
     pub fn check_solution_on_learned_clause(&mut self) {
-        assert!(self.has_solution());
+        debug_assert!(self.has_solution());
         for &lit in &self.clause.clone() {
             if self.sol(self.externalize(lit)) == lit {
                 return;
@@ -74,7 +74,7 @@ impl Internal {
     /// Check that the shrunken clause is satisfied by the solution
     /// ('check_solution_on_shrunken_clause' in C++).
     pub fn check_solution_on_shrunken_clause(&mut self, c: *mut Clause) {
-        assert!(self.has_solution());
+        debug_assert!(self.has_solution());
         if c.is_null() {
             return;
         }
@@ -95,14 +95,14 @@ impl Internal {
     /// Check that no solution exists although we learned the empty clause
     /// ('check_no_solution_after_learning_empty_clause' in C++).
     pub fn check_no_solution_after_learning_empty_clause(&mut self) {
-        assert!(self.has_solution());
+        debug_assert!(self.has_solution());
         crate::message::fatal("learned empty clause but got solution");
     }
 
     /// Check that the learned unit is satisfied by the solution
     /// ('check_solution_on_learned_unit_clause' in C++).
     pub fn check_solution_on_learned_unit_clause(&mut self, unit: i32) {
-        assert!(self.has_solution());
+        debug_assert!(self.has_solution());
         if self.sol(self.externalize(unit)) == unit {
             return;
         }

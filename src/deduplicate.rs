@@ -99,8 +99,8 @@ impl Internal {
         // START (deduplicate): time profiling is not ported yet.
         self.stats.deduplications += 1;
 
-        assert!(self.level == 0);
-        assert!(self.watching());
+        debug_assert!(self.level == 0);
+        debug_assert!(self.watching());
 
         // To save marked literals and unmark them later.
         let mut stack: Vec<i32> = Vec::new();
@@ -124,7 +124,7 @@ impl Internal {
 
                 let lit = sign * idx; // Consider all literals.
 
-                assert!(stack.is_empty());
+                debug_assert!(stack.is_empty());
 
                 // We are removing references to garbage clauses.  Thus the
                 // watch list is taken out of the watch table and processed
@@ -210,7 +210,7 @@ impl Internal {
                         unit = lit;
                         if self.lrat {
                             // Taken from fradical.
-                            assert!(self.lrat_chain.is_empty());
+                            debug_assert!(self.lrat_chain.is_empty());
                             self.lrat_chain.push(unsafe { ClauseRef::from_raw(c) }.id());
                             // We've forgotten where the other binary clause
                             // is, so go find it again.
@@ -287,7 +287,7 @@ impl Internal {
     /// In essence, the code is simply taken from vivifyflush (without all the
     /// rest of the code around obviously).
     pub fn deduplicate_all_clauses(&mut self) {
-        assert!(self.level == 0);
+        debug_assert!(self.level == 0);
         self.clear_watches();
 
         self.mark_satisfied_clauses_as_garbage();

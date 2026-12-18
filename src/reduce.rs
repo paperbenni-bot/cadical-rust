@@ -161,7 +161,7 @@ impl Internal {
             }
             if hyper {
                 // Hyper binary and ternary resolvents
-                assert!(size <= 3); // are only kept for one reduce round
+                debug_assert!(size <= 3); // are only kept for one reduce round
                 if used == 0 {
                     self.mark_garbage(c); // unless
                 }
@@ -241,7 +241,7 @@ impl Internal {
                 break;
             }
             let lit = self.trail[i];
-            assert!(self.val(lit) > 0);
+            debug_assert!(self.val(lit) > 0);
             if self.var(lit).level != 0 {
                 continue;
             }

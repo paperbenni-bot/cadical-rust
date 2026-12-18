@@ -159,14 +159,14 @@ impl Internal {
                     pure += 1;
                 }
             }
-            assert!(self.stats.vars_now_fixed == fixed);
-            assert!(self.stats.vars_now_eliminated == eliminated);
-            assert!(self.stats.vars_now_substituted == substituted);
-            assert!(self.stats.vars_now_pure == pure);
-            assert!(self.stats.vars_declared == declared);
+            debug_assert!(self.stats.vars_now_fixed == fixed);
+            debug_assert!(self.stats.vars_now_eliminated == eliminated);
+            debug_assert!(self.stats.vars_now_substituted == substituted);
+            debug_assert!(self.stats.vars_now_pure == pure);
+            debug_assert!(self.stats.vars_declared == declared);
             let inactive = unused + declared + fixed + eliminated + substituted + pure;
-            assert!(self.stats.vars_inactive == inactive);
-            assert!(self.max_var as i64 == self.stats.vars_active + self.stats.vars_inactive);
+            debug_assert!(self.stats.vars_inactive == inactive);
+            debug_assert!(self.max_var as i64 == self.stats.vars_active + self.stats.vars_inactive);
         }
     }
 }

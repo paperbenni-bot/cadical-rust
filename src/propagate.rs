@@ -190,14 +190,14 @@ impl Internal {
         if self.assignment_level(lit, Reason::from_ptr(reason)) != 0 && !forced {
             return;
         }
-        assert!(self.lrat_chain.is_empty());
+        debug_assert!(self.lrat_chain.is_empty());
         // SAFETY: non-null reason clause of a propagated literal.
         let reason = unsafe { ClauseRef::from_raw(reason) };
         for reason_lit in reason.lits_iter() {
             if lit == reason_lit {
                 continue;
             }
-            assert!(self.val(reason_lit) != 0);
+            debug_assert!(self.val(reason_lit) != 0);
             let signed_reason_lit = self.val(reason_lit) as i32 * reason_lit;
             let id = self.unit_id(signed_reason_lit);
             self.lrat_chain.push(id);
@@ -212,9 +212,9 @@ impl Internal {
         if !self.lrat || !self.lrat_chain.is_empty() {
             return;
         }
-        assert!(self.level == 0 || self.in_mode(Mode::Backbone));
-        assert!(self.lrat_chain.is_empty());
-        assert!(!self.conflict.is_null());
+        debug_assert!(self.level == 0 || self.in_mode(Mode::Backbone));
+        debug_assert!(self.lrat_chain.is_empty());
+        debug_assert!(!self.conflict.is_null());
         let conflict = self.conflict;
         crate::LOG!(conflict, "lrat for global empty clause with conflict");
         // SAFETY: 'conflict' is a non-null live conflict clause.
@@ -335,7 +335,7 @@ impl Internal {
     // and thus is inlined.
 
     pub fn assign_unit(&mut self, lit: i32) {
-        assert!(self.level == 0);
+        debug_assert!(self.level == 0);
         self.search_assign(lit, Reason::UNIT);
     }
 
@@ -344,7 +344,7 @@ impl Internal {
 
     pub fn search_assume_decision(&mut self, decision: i32) {
         self.require_mode(Mode::Search);
-        assert!(self.propagated == self.trail.len());
+        debug_assert!(self.propagated == self.trail.len());
         self.new_trail_level(decision);
         self.notify_decision();
         crate::LOG!("search decide {}", decision);
@@ -387,7 +387,7 @@ impl Internal {
         if self.level != 0 {
             self.require_mode(Mode::Search);
         }
-        assert!(!self.unsat);
+        debug_assert!(!self.unsat);
         crate::LOG!("starting propagate");
         // START (propagate): time profiling is not ported yet.
         // IPASIR-UP: activate newly imported literals first.
@@ -706,7 +706,7 @@ impl Internal {
         }
         // STOP (propagate): time profiling is not ported yet.
 
-        assert!(ticks >= 0);
+        debug_assert!(ticks >= 0);
         self.conflict.is_null()
     }
 
@@ -714,8 +714,8 @@ impl Internal {
 
     // Repropagate without blocking literals ('propergate' in C++).
     pub fn propergate(&mut self) {
-        assert!(self.conflict.is_null());
-        assert!(self.propagated == self.trail.len());
+        debug_assert!(self.conflict.is_null());
+        debug_assert!(self.propagated == self.trail.len());
 
         while self.propergated != self.trail.len() {
             // Invariant: `propergated < trail.len()` here (loop condition;

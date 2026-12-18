@@ -140,7 +140,7 @@ impl Internal {
     }
 
     fn cover_push_clause_literal_on_extension_stack(&mut self, lit: i32) {
-        assert!(lit != 0);
+        debug_assert!(lit != 0);
         let elit = self.cover_externalize(lit);
         if elit == 0 {
             return;
@@ -154,7 +154,7 @@ impl Internal {
     }
 
     fn cover_push_witness_literal_on_extension_stack(&mut self, lit: i32) {
-        assert!(lit != 0);
+        debug_assert!(lit != 0);
         let elit = self.cover_externalize(lit);
         if elit == 0 {
             return;
@@ -182,25 +182,25 @@ impl Internal {
         let mut found = false;
         for &other in &coveror.covered {
             if lit == other {
-                assert!(!found);
+                debug_assert!(!found);
                 found = true;
             } else {
                 coveror.extend.push(other);
             }
         }
-        assert!(found);
+        debug_assert!(found);
     }
 
     // Successful covered literal addition (CLA) step.
 
     pub fn covered_literal_addition(&mut self, lit: i32, coveror: &mut Coveror) {
         self.require_mode(Mode::Cover);
-        assert!(self.level == 1);
+        debug_assert!(self.level == 1);
         self.cover_push_extension(lit, coveror);
         for &other in &coveror.intersection {
             crate::LOG!("covered literal addition {}", other);
-            assert!(self.val(other) == 0);
-            assert!(self.val(-other) == 0);
+            debug_assert!(self.val(other) == 0);
+            debug_assert!(self.val(-other) == 0);
             self.set_val(other, -1);
             coveror.covered.push(other);
             coveror.added.push(other);
@@ -213,10 +213,10 @@ impl Internal {
 
     pub fn asymmetric_literal_addition(&mut self, lit: i32, coveror: &mut Coveror) {
         self.require_mode(Mode::Cover);
-        assert!(self.level == 1);
+        debug_assert!(self.level == 1);
         crate::LOG!("initial asymmetric literal addition {}", lit);
-        assert!(self.val(lit) == 0);
-        assert!(self.val(-lit) == 0);
+        debug_assert!(self.val(lit) == 0);
+        debug_assert!(self.val(-lit) == 0);
         self.set_val(lit, -1);
         coveror.added.push(lit);
         coveror.alas += 1;
@@ -239,7 +239,7 @@ impl Internal {
         self.require_mode(Mode::Cover);
         self.stats.propagations_cover += 1;
         self.stats.propagations += 1;
-        assert!(self.val(lit) < 0);
+        debug_assert!(self.val(lit) < 0);
         let mut subsumed = false;
         crate::LOG!("asymmetric literal propagation of {}", lit);
 
@@ -414,7 +414,7 @@ impl Internal {
     pub fn cover_propagate_covered(&mut self, lit: i32, coveror: &mut Coveror) -> bool {
         self.require_mode(Mode::Cover);
 
-        assert!(self.val(lit) < 0);
+        debug_assert!(self.val(lit) < 0);
         if self.frozen(lit) {
             crate::LOG!("no covered propagation on frozen literal {}", lit);
             return false;
@@ -424,7 +424,7 @@ impl Internal {
         self.stats.propagations += 1;
 
         crate::LOG!("covered propagation of {}", lit);
-        assert!(coveror.intersection.is_empty());
+        debug_assert!(coveror.intersection.is_empty());
 
         // Compute the intersection of the literals in all the clauses with
         // '-lit'.  If all these clauses are double satisfied then we know that
@@ -481,7 +481,7 @@ impl Internal {
                     if tmp < 0 {
                         continue;
                     }
-                    assert!(tmp == 0);
+                    debug_assert!(tmp == 0);
                     coveror.intersection.push(other);
                     self.mark_lit(other);
                 }
@@ -499,7 +499,7 @@ impl Internal {
                     if tmp < 0 {
                         continue;
                     }
-                    assert!(tmp == 0);
+                    debug_assert!(tmp == 0);
                     let tmp = self.marked_lit(other);
                     if tmp > 0 {
                         self.unmark_lit(other);
@@ -514,7 +514,7 @@ impl Internal {
                     coveror.intersection[j] = other;
                     j += 1;
                     let tmp = self.marked_lit(other);
-                    assert!(tmp >= 0);
+                    debug_assert!(tmp >= 0);
                     if tmp > 0 {
                         j -= 1;
                         self.unmark_lit(other); // remove marked and unmark it
@@ -554,7 +554,7 @@ impl Internal {
         let mut res = false;
         if first {
             crate::LOG!("all resolution candidates with {} blocked", -lit);
-            assert!(coveror.intersection.is_empty());
+            debug_assert!(coveror.intersection.is_empty());
             self.cover_push_extension(lit, coveror);
             res = true;
         } else if coveror.intersection.is_empty() {
@@ -606,7 +606,7 @@ impl Internal {
         // SAFETY: 'c' is a live candidate clause owned by the solver; the
         // accesses below only read its header and literals.
         let c_ref = unsafe { ClauseRef::from_raw(c) };
-        assert!(!c_ref.garbage());
+        debug_assert!(!c_ref.garbage());
 
         crate::LOG!(c, "trying covered clauses elimination on");
         let mut satisfied = false;
@@ -622,11 +622,11 @@ impl Internal {
             return false;
         }
 
-        assert!(coveror.added.is_empty());
-        assert!(coveror.extend.is_empty());
-        assert!(coveror.covered.is_empty());
+        debug_assert!(coveror.added.is_empty());
+        debug_assert!(coveror.extend.is_empty());
+        debug_assert!(coveror.covered.is_empty());
 
-        assert!(self.level == 0);
+        debug_assert!(self.level == 0);
         self.level = 1;
         crate::LOG!("assuming literals of candidate clause");
         for lit in c_ref.lits_iter() {
@@ -669,7 +669,7 @@ impl Internal {
                 let mut already_pushed = false;
                 let mut last_id: i64 = 0;
                 crate::LOG!(c, "covered tautological");
-                assert!(self.clause.is_empty());
+                debug_assert!(self.clause.is_empty());
                 crate::LOG!(coveror.extend.as_slice(), "extension = ");
                 for &other in &coveror.extend {
                     if prev == 0 {
@@ -735,7 +735,7 @@ impl Internal {
 
         // Backtrack and 'unassign' all literals.
 
-        assert!(self.level == 1);
+        debug_assert!(self.level == 1);
         for &lit in &coveror.added {
             self.set_val(lit, 0);
         }
@@ -797,7 +797,7 @@ impl Internal {
             // SAFETY: 'c' is a live clause owned by the solver; the
             // accesses below only read its header and literals.
             let c_ref = unsafe { ClauseRef::from_raw(c) };
-            assert!(!c_ref.frozen());
+            debug_assert!(!c_ref.frozen());
             if c_ref.garbage() {
                 continue;
             }
@@ -865,7 +865,7 @@ impl Internal {
                 if c_ref.size() > self.opts.covermaxclslim {
                     continue;
                 }
-                assert!(c_ref.covered());
+                debug_assert!(c_ref.covered());
                 unsafe { (*c).set_covered(false) };
                 schedule.push(c);
             }
@@ -1034,11 +1034,11 @@ impl Internal {
                 crate::LOG!("propagating units before covered clause elimination \
                              results in empty clause");
                 self.learn_empty_clause();
-                assert!(self.unsat);
+                debug_assert!(self.unsat);
             }
             self.reset_watches();
         }
-        assert!(self.unsat || self.propagated == self.trail.len());
+        debug_assert!(self.unsat || self.propagated == self.trail.len());
 
         let covered = self.cover_round();
 

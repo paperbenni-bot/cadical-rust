@@ -52,7 +52,7 @@ impl Internal {
         // SAFETY: 'c' is a live clause owned by the solver; the accesses
         // below only read its header and literals.
         let c_ref = unsafe { ClauseRef::from_raw(c) };
-        assert!(!c_ref.garbage());
+        debug_assert!(!c_ref.garbage());
         let mut second: i32 = 0;
         eliminator.ticks += 1;
         for lit in c_ref.lits_iter() {
@@ -80,7 +80,7 @@ impl Internal {
         if second == i32::MIN {
             return 0;
         }
-        assert!(self.active(second));
+        debug_assert!(self.active(second));
         // SAFETY: 'c' is a live clause owned by the solver; only its
         // header is read.
         if c_ref.size() == 2 {
@@ -170,8 +170,8 @@ impl Internal {
             return;
         }
 
-        assert!(self.marked_lit(first) == 0);
-        assert!(eliminator.marked.is_empty());
+        debug_assert!(self.marked_lit(first) == 0);
+        debug_assert!(eliminator.marked.is_empty());
 
         let os = self.occs(first).clone();
         for &c in os.iter() {
@@ -192,14 +192,14 @@ impl Internal {
                 crate::LOG!("found binary resolved unit {}", first);
                 if self.lrat {
                     let d = self.find_binary_clause(first, -second);
-                    assert!(!d.is_null());
+                    debug_assert!(!d.is_null());
                     // SAFETY: 'd' is a live binary clause owned by the solver.
                     let d_ref = unsafe { ClauseRef::from_raw(d) };
                     for lit in d_ref.lits_iter() {
                         if lit == first || lit == -second {
                             continue;
                         }
-                        assert!(self.val(lit) < 0);
+                        debug_assert!(self.val(lit) < 0);
                         if self.flags(lit).seen {
                             continue;
                         }
@@ -212,7 +212,7 @@ impl Internal {
                         if lit == first || lit == second {
                             continue;
                         }
-                        assert!(self.val(lit) < 0);
+                        debug_assert!(self.val(lit) < 0);
                         if self.flags(lit).seen {
                             continue;
                         }
@@ -267,7 +267,7 @@ impl Internal {
             return;
         }
 
-        assert!(self.opts.elimsubst != 0);
+        debug_assert!(self.opts.elimsubst != 0);
 
         if self.unsat {
             return;
@@ -301,7 +301,7 @@ impl Internal {
                     // times here still solved potential issues with flags
                     if self.lrat {
                         let d = self.find_binary_clause(pivot, second);
-                        assert!(!d.is_null());
+                        debug_assert!(!d.is_null());
                         // SAFETY: 'd' is a live binary clause owned by the
                         // solver.
                         let d_ref = unsafe { ClauseRef::from_raw(d) };
@@ -309,7 +309,7 @@ impl Internal {
                             if lit == pivot || lit == second {
                                 continue;
                             }
-                            assert!(self.val(lit) < 0);
+                            debug_assert!(self.val(lit) < 0);
                             if self.flags(lit).seen {
                                 continue;
                             }
@@ -322,7 +322,7 @@ impl Internal {
                             if lit == -pivot || lit == second {
                                 continue;
                             }
-                            assert!(self.val(lit) < 0);
+                            debug_assert!(self.val(lit) < 0);
                             if self.flags(lit).seen {
                                 continue;
                             }
@@ -353,7 +353,7 @@ impl Internal {
                 self.stats.eliminate_gates += 1;
 
                 crate::LOG!(c, "first gate clause");
-                assert!(!c_ref.gate());
+                debug_assert!(!c_ref.gate());
                 unsafe { (*c).set_gate(true) };
                 eliminator.gates.push(c);
 
@@ -369,10 +369,10 @@ impl Internal {
                         break;
                     }
                 }
-                assert!(!d.is_null());
+                debug_assert!(!d.is_null());
 
                 crate::LOG!(d, "second gate clause");
-                assert!(!unsafe { ClauseRef::from_raw(d) }.gate());
+                debug_assert!(!unsafe { ClauseRef::from_raw(d) }.gate());
                 unsafe { (*d).set_gate(true) };
                 eliminator.gates.push(d);
                 eliminator.gatetype = GateType::Equi as i32;
@@ -395,7 +395,7 @@ impl Internal {
             return;
         }
 
-        assert!(self.opts.elimsubst != 0);
+        debug_assert!(self.opts.elimsubst != 0);
 
         if self.unsat {
             return;
@@ -429,7 +429,7 @@ impl Internal {
                     if lit == -pivot {
                         continue;
                     }
-                    assert!(lit != pivot);
+                    debug_assert!(lit != pivot);
                     let mut tmp = self.val(lit);
                     if tmp < 0 {
                         continue;
@@ -465,20 +465,20 @@ impl Internal {
                 self.stats.eliminate_gates += 1;
                 eliminator.gatetype = GateType::And as i32;
 
-                assert!(!c_ref.gate());
+                debug_assert!(!c_ref.gate());
                 unsafe { (*c).set_gate(true) };
                 eliminator.gates.push(c);
                 for lit in c_ref.lits_iter() {
                     if lit == -pivot {
                         continue;
                     }
-                    assert!(lit != pivot);
+                    debug_assert!(lit != pivot);
                     let tmp = self.val(lit);
                     if tmp < 0 {
                         continue;
                     }
-                    assert!(tmp == 0);
-                    assert!(self.marked_lit(lit) < 0);
+                    debug_assert!(tmp == 0);
+                    debug_assert!(self.marked_lit(lit) < 0);
                     let idx = self.vidx(lit) as usize;
                     self.marks[idx] *= 2;
                 }
@@ -498,12 +498,12 @@ impl Internal {
                         continue;
                     }
                     crate::LOG!(d, "AND gate binary side clause");
-                    assert!(!unsafe { ClauseRef::from_raw(d) }.gate());
+                    debug_assert!(!unsafe { ClauseRef::from_raw(d) }.gate());
                     unsafe { (*d).set_gate(true) };
                     eliminator.gates.push(d);
                     count += 1;
                 }
-                assert!(count >= arity);
+                debug_assert!(count >= arity);
 
                 break;
             }
@@ -606,7 +606,7 @@ impl Internal {
             return;
         }
 
-        assert!(self.opts.elimsubst != 0);
+        debug_assert!(self.opts.elimsubst != 0);
 
         if self.unsat {
             return;
@@ -631,7 +631,7 @@ impl Internal {
             if ci == pivot {
                 std::mem::swap(&mut ai, &mut ci);
             }
-            assert!(ai == pivot);
+            debug_assert!(ai == pivot);
             for j in (i + 1)..os.len() {
                 let dj = os[j];
                 let (mut aj, mut bj, mut cj) = (0i32, 0i32, 0i32);
@@ -644,7 +644,7 @@ impl Internal {
                 if cj == pivot {
                     std::mem::swap(&mut aj, &mut cj);
                 }
-                assert!(aj == pivot);
+                debug_assert!(aj == pivot);
                 if bi.abs() == cj.abs() {
                     std::mem::swap(&mut bj, &mut cj);
                 }
@@ -667,10 +667,10 @@ impl Internal {
                 crate::LOG!(d1, "3rd if-then-else");
                 crate::LOG!(d2, "4th if-then-else");
                 crate::LOG!("found ITE gate {} == ({} ? {} : {})", pivot, -bi, -ci, -cj);
-                assert!(!unsafe { ClauseRef::from_raw(di) }.gate());
-                assert!(!unsafe { ClauseRef::from_raw(dj) }.gate());
-                assert!(!unsafe { ClauseRef::from_raw(d1) }.gate());
-                assert!(!unsafe { ClauseRef::from_raw(d2) }.gate());
+                debug_assert!(!unsafe { ClauseRef::from_raw(di) }.gate());
+                debug_assert!(!unsafe { ClauseRef::from_raw(dj) }.gate());
+                debug_assert!(!unsafe { ClauseRef::from_raw(d1) }.gate());
+                debug_assert!(!unsafe { ClauseRef::from_raw(d2) }.gate());
                 unsafe { (*di).set_gate(true) };
                 unsafe { (*dj).set_gate(true) };
                 unsafe { (*d1).set_gate(true) };
@@ -776,7 +776,7 @@ impl Internal {
             return;
         }
 
-        assert!(self.opts.elimsubst != 0);
+        debug_assert!(self.opts.elimsubst != 0);
 
         if self.unsat {
             return;
@@ -806,7 +806,7 @@ impl Internal {
                 continue;
             }
 
-            assert!(eliminator.gates.is_empty());
+            debug_assert!(eliminator.gates.is_empty());
 
             let mut needed: u32 = (1u32 << arity) - 1; // additional clauses
             let mut signs: u32 = 0; // literals to negate
@@ -843,7 +843,7 @@ impl Internal {
             }
 
             eliminator.gates.push(d);
-            assert!(eliminator.gates.len() == (1u32 << arity) as usize);
+            debug_assert!(eliminator.gates.len() == (1u32 << arity) as usize);
 
             // The verbose message of the C++ version is only compiled in
             // when logging is enabled and thus is a no-op here.
@@ -891,7 +891,7 @@ impl Internal {
             return;
         }
 
-        assert!(eliminator.gates.is_empty());
+        debug_assert!(eliminator.gates.is_empty());
 
         self.find_equivalence(eliminator, pivot);
         self.find_and_gate(eliminator, pivot);
@@ -905,7 +905,7 @@ impl Internal {
         crate::LOG!("unmarking {} gate clauses", eliminator.gates.len());
         let gates = eliminator.gates.clone();
         for &c in gates.iter() {
-            assert!(unsafe { ClauseRef::from_raw(c) }.gate());
+            debug_assert!(unsafe { ClauseRef::from_raw(c) }.gate());
             unsafe { (*c).set_gate(false) };
         }
         eliminator.gates.clear();

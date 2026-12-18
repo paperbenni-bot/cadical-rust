@@ -154,7 +154,7 @@ impl Internal {
             while !transitive && !failed && j < work.len() {
                 let lit = work[j];
                 j += 1;
-                assert!(self.marked_lit(lit) > 0);
+                debug_assert!(self.marked_lit(lit) > 0);
                 crate::LOG!("transred propagating {}", lit);
                 propagations += 1;
                 // iterate watches (-lit)
@@ -220,7 +220,7 @@ impl Internal {
             while !work.is_empty() {
                 let lit = work.pop().unwrap();
                 if self.lrat && failed && !work.is_empty() {
-                    assert!(!parents.is_empty() && !self.mini_chain.is_empty());
+                    debug_assert!(!parents.is_empty() && !self.mini_chain.is_empty());
                     crate::LOG!(
                         "transred LRAT current lit {} next pos {} next neg {}",
                         lit,
@@ -240,7 +240,7 @@ impl Internal {
                 self.unmark_lit(lit);
             }
             self.mini_chain.clear();
-            assert!(self.mini_chain.is_empty());
+            debug_assert!(self.mini_chain.is_empty());
             if self.lrat && failed {
                 self.lrat_chain.reverse();
             }

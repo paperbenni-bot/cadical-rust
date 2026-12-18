@@ -69,7 +69,7 @@ pub fn update_watch_size(ws: &mut Watches, blit: i32, conflict: *mut Clause) {
 impl crate::internal::Internal {
     /// Initialize the watch table ('init_watches' in C++).
     pub fn init_watches(&mut self) {
-        assert!(self.wtab.is_empty());
+        debug_assert!(self.wtab.is_empty());
         // Upstream 'init_watches' sizes the watch table by the reserved
         // variable space 'vsize' (legacy/src/watch.cpp:7-10), not by the
         // currently used 'max_var': after preprocessing 'vsize' can be
@@ -100,7 +100,7 @@ impl crate::internal::Internal {
 
     /// Reset the watch table ('reset_watches' in C++).
     pub fn reset_watches(&mut self) {
-        assert!(!self.wtab.is_empty());
+        debug_assert!(!self.wtab.is_empty());
         self.wtab.clear();
         crate::LOG!("reset watcher tables");
     }
@@ -109,7 +109,7 @@ impl crate::internal::Internal {
     /// ('connect_binary_watches' in C++).
     pub fn connect_binary_watches(&mut self) {
         // START (connect): time profiling is not ported yet.
-        assert!(self.watching());
+        debug_assert!(self.watching());
         crate::LOG!("watching binary clauses");
 
         let clauses = self.clauses.clone();
@@ -129,7 +129,7 @@ impl crate::internal::Internal {
     /// random fashion, and thus we optionally profile it.
     pub fn connect_watches(&mut self, irredundant_only: bool) {
         // START (connect): time profiling is not ported yet.
-        assert!(self.watching());
+        debug_assert!(self.watching());
         crate::LOG!(
             "watching all {}clauses",
             if irredundant_only { "irredundant " } else { "" }

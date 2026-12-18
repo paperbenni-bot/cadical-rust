@@ -9,7 +9,7 @@ impl Internal {
     /*------------------------------------------------------------------*/
 
     pub fn learn_empty_clause(&mut self) {
-        assert!(!self.unsat);
+        debug_assert!(!self.unsat);
         self.build_chain_for_empty();
         crate::LOG!("learned empty clause");
         if self.external != 0 {
@@ -30,7 +30,7 @@ impl Internal {
     }
 
     pub fn learn_unit_clause(&mut self, lit: i32) {
-        assert!(!self.unsat);
+        debug_assert!(!self.unsat);
         crate::LOG!(
             "learned unit clause {}, stored at position {}",
             lit,
@@ -59,7 +59,7 @@ impl Internal {
     // 'bumped' time stamp is updated accordingly.  It is used to determine
     // whether the 'queue.assigned' pointer has to be moved in 'unassign'.
     pub fn bump_queue(&mut self, lit: i32) {
-        assert!(self.opts.bump != 0);
+        debug_assert!(self.opts.bump != 0);
         let idx = self.vidx(lit);
         if self.links[idx as usize].next == 0 {
             return;
@@ -68,7 +68,7 @@ impl Internal {
         self.queue.dequeue(&mut links, idx);
         self.queue.enqueue(&mut links, idx);
         self.links = links;
-        assert!(self.stats.vars_bumped != i64::MAX);
+        debug_assert!(self.stats.vars_bumped != i64::MAX);
         self.stats.vars_bumped += 1;
         self.btab[idx as usize] = self.stats.vars_bumped;
         crate::LOG!(
@@ -88,7 +88,7 @@ impl Internal {
     // issues with this function.  We simply put a hard limit here.  It is
     // less elegant but easy to port.
     fn evsids_limit_hit(score: f64) -> bool {
-        assert!(std::mem::size_of::<f64>() == 8); // assume IEEE 754 64-bit
+        debug_assert!(std::mem::size_of::<f64>() == 8); // assume IEEE 754 64-bit
         score > 1e150 // MAX_DOUBLE is around 1.8e308
     }
 
@@ -105,7 +105,7 @@ impl Internal {
             }
         }
         // PHASE ("rescore", ...): not ported (logging only).
-        assert!(divider > 0.0);
+        debug_assert!(divider > 0.0);
         let factor = 1.0 / divider;
         for idx in 1..=self.max_var {
             self.stab[idx as usize] *= factor;
@@ -114,13 +114,13 @@ impl Internal {
     }
 
     pub fn bump_variable_score(&mut self, lit: i32) {
-        assert!(self.opts.bump != 0);
+        debug_assert!(self.opts.bump != 0);
         // Cache the index once and read 'stab' directly instead of
         // re-deriving it through 'score'/'set_score' on each access.
         let idx = self.vidx(lit);
         let iu = idx as usize;
         let mut old_score = self.stab[iu];
-        assert!(!Self::evsids_limit_hit(old_score));
+        debug_assert!(!Self::evsids_limit_hit(old_score));
         let mut new_score = old_score + self.score_inc;
         if Self::evsids_limit_hit(new_score) {
             crate::LOG!(
@@ -130,10 +130,10 @@ impl Internal {
             );
             self.rescale_variable_scores();
             old_score = self.stab[iu];
-            assert!(!Self::evsids_limit_hit(old_score));
+            debug_assert!(!Self::evsids_limit_hit(old_score));
             new_score = old_score + self.score_inc;
         }
-        assert!(!Self::evsids_limit_hit(new_score));
+        debug_assert!(!Self::evsids_limit_hit(new_score));
         crate::LOG!("new {} score of {}", new_score, idx);
         self.stab[iu] = new_score;
         let hidx = idx as u32;
@@ -154,8 +154,8 @@ impl Internal {
     // After every conflict the variable score increment is increased by a
     // factor (if we are currently using scores).
     pub fn bump_variable_score_inc(&mut self) {
-        assert!(self.use_scores());
-        assert!(!Self::evsids_limit_hit(self.score_inc));
+        debug_assert!(self.use_scores());
+        debug_assert!(!Self::evsids_limit_hit(self.score_inc));
         let f = 1e3 / self.opts.scorefactor as f64;
         let mut new_score_inc = self.score_inc * f;
         if Self::evsids_limit_hit(new_score_inc) {
@@ -167,7 +167,7 @@ impl Internal {
             self.rescale_variable_scores();
             new_score_inc = self.score_inc * f;
         }
-        assert!(!Self::evsids_limit_hit(new_score_inc));
+        debug_assert!(!Self::evsids_limit_hit(new_score_inc));
         crate::LOG!(
             "bumped score increment from {} to {} with factor {}",
             self.score_inc,
@@ -180,7 +180,7 @@ impl Internal {
     /*------------------------------------------------------------------*/
 
     pub fn bump_variables(&mut self) {
-        assert!(self.opts.bump != 0);
+        debug_assert!(self.opts.bump != 0);
 
         // START (bump): time profiling is not ported yet.
 
@@ -239,9 +239,9 @@ impl Internal {
         // and writes 'gtab'.
         let c = unsafe { ClauseRef::from_raw(c) };
         for lit in c.lits_iter() {
-            assert!(self.val(lit) != 0);
+            debug_assert!(self.val(lit) != 0);
             let level = self.var(lit).level;
-            assert!(self.gtab[level as usize] <= stamp);
+            debug_assert!(self.gtab[level as usize] <= stamp);
             if self.gtab[level as usize] == stamp {
                 continue;
             }
@@ -312,7 +312,7 @@ impl Internal {
         resolvent_size: &mut i32,
         antecedent_size: &mut i32,
     ) {
-        assert!(lit != 0);
+        debug_assert!(lit != 0);
         let vlevel = self.var(lit).level;
 
         if vlevel == 0 {
@@ -321,7 +321,7 @@ impl Internal {
             }
             self.flags_mut(lit).seen = true;
             self.unit_analyzed.push(lit);
-            assert!(self.val(lit) < 0);
+            debug_assert!(self.val(lit) < 0);
             let id = self.unit_id(-lit);
             self.unit_chain.push(id);
             return;
@@ -333,11 +333,11 @@ impl Internal {
 
         // before marking as seen, get reason and check for missed unit
 
-        assert!(self.val(lit) < 0);
-        assert!(vlevel <= self.level);
+        debug_assert!(self.val(lit) < 0);
+        debug_assert!(vlevel <= self.level);
         let mut reason = self.var(lit).reason;
         if reason.is_external() {
-            assert!(self.opts.exteagerreasons == 0);
+            debug_assert!(self.opts.exteagerreasons == 0);
             let r = self.learn_external_reason_clause(-lit, 0, true);
             self.var_mut(lit).reason = Reason::from_ptr(r);
             if r.is_null() {
@@ -349,10 +349,10 @@ impl Internal {
                 }
                 self.flags_mut(lit).seen = true;
                 self.unit_analyzed.push(lit);
-                assert!(self.val(lit) < 0);
+                debug_assert!(self.val(lit) < 0);
                 let uidx = self.vlit(-lit);
                 let id = *self.unit_clauses(uidx);
-                assert!(id != 0);
+                debug_assert!(id != 0);
                 self.unit_chain.push(id);
                 return;
             }
@@ -369,7 +369,7 @@ impl Internal {
         self.flags_mut(lit).seen = true;
         self.analyzed.push(lit);
 
-        assert!(!reason.is_external());
+        debug_assert!(!reason.is_external());
         if vlevel < self.level {
             self.clause.push(lit);
         }
@@ -398,7 +398,7 @@ impl Internal {
         resolvent_size: &mut i32,
         antecedent_size: &mut i32,
     ) {
-        assert!(!reason.is_null());
+        debug_assert!(!reason.is_null());
         self.bump_clause(reason);
         // SAFETY: 'reason' is a live reason clause.  'analyze_literal'
         // on the other literals cannot shrink this clause: it only marks
@@ -424,8 +424,8 @@ impl Internal {
     // 'limit = 1'.  See also the paragraph on 'bumping reason side literals'
     // in their SAT'16 paper [LiangGaneshPoupartCzarnecki-SAT'16].
     pub fn bump_also_reason_literal(&mut self, lit: i32) -> bool {
-        assert!(lit != 0);
-        assert!(self.val(lit) < 0);
+        debug_assert!(lit != 0);
+        debug_assert!(self.val(lit) < 0);
         if self.flags(lit).seen {
             return false;
         }
@@ -446,10 +446,10 @@ impl Internal {
     // We experimented with deeper reason bumping without much success
     // though.
     pub fn bump_also_reason_literals(&mut self, lit: i32, depth_limit: i32, analyzed_limit: usize) {
-        assert!(lit != 0);
-        assert!(depth_limit > 0);
+        debug_assert!(lit != 0);
+        debug_assert!(depth_limit > 0);
         let vlevel = self.var(lit).level;
-        assert!(self.val(lit) != 0);
+        debug_assert!(self.val(lit) != 0);
         if vlevel == 0 {
             return;
         }
@@ -487,7 +487,7 @@ impl Internal {
     }
 
     pub fn bump_also_all_reason_literals(&mut self) {
-        assert!(self.opts.bump != 0);
+        debug_assert!(self.opts.bump != 0);
         if self.opts.bumpreason == 0 {
             return;
         }
@@ -508,7 +508,7 @@ impl Internal {
             self.delay[stable].bumpreasons.limit -= 1;
             return;
         }
-        assert!(self.opts.bumpreasondepth > 0);
+        debug_assert!(self.opts.bumpreasondepth > 0);
         let depth_limit = self.opts.bumpreasondepth + self.stable as i32;
         let saved_analyzed = self.analyzed.len();
         let analyzed_limit = saved_analyzed * self.opts.bumpreasonlimit as usize;
@@ -529,7 +529,7 @@ impl Internal {
             crate::LOG!("not bumping reason side literals as limit exhausted");
             for i in saved_analyzed..self.analyzed.len() {
                 let lit = self.analyzed[i];
-                assert!(self.flags(lit).seen);
+                debug_assert!(self.flags(lit).seen);
                 self.flags_mut(lit).seen = false;
             }
             self.delay[stable].bumpreasons.interval += 1;
@@ -551,13 +551,13 @@ impl Internal {
         // and pushes nothing onto 'unit_analyzed'.
         let mut unit_analyzed = std::mem::take(&mut self.unit_analyzed);
         for &lit in &unit_analyzed {
-            assert!(self.flags(lit).seen);
-            assert!(self.var(lit).level == 0);
+            debug_assert!(self.flags(lit).seen);
+            debug_assert!(self.var(lit).level == 0);
             self.flags_mut(lit).seen = false;
             let f = self.flags(lit);
-            assert!(!f.keep);
-            assert!(!f.poison);
-            assert!(!f.removable);
+            debug_assert!(!f.keep);
+            debug_assert!(!f.poison);
+            debug_assert!(!f.removable);
         }
         unit_analyzed.clear();
         self.unit_analyzed = unit_analyzed;
@@ -569,12 +569,12 @@ impl Internal {
         // clears flags and pushes nothing onto 'analyzed'.
         let mut analyzed = std::mem::take(&mut self.analyzed);
         for &lit in &analyzed {
-            assert!(self.flags(lit).seen);
+            debug_assert!(self.flags(lit).seen);
             self.flags_mut(lit).seen = false;
             let f = self.flags(lit);
-            assert!(!f.keep);
-            assert!(!f.poison);
-            assert!(!f.removable);
+            debug_assert!(!f.keep);
+            debug_assert!(!f.poison);
+            debug_assert!(!f.removable);
         }
         analyzed.clear();
         self.analyzed = analyzed;
@@ -609,7 +609,7 @@ impl Internal {
             *jump = 0;
             res = std::ptr::null_mut();
         } else {
-            assert!(size > 1);
+            debug_assert!(size > 1);
 
             // We have to get the last assigned literals into the watch
             // position.  Sorting all literals with respect to reverse
@@ -654,7 +654,7 @@ impl Internal {
     // determine the OTFS level for OTFS. Unlike the find_conflict_level, we
     // do not have to fix the clause
     pub fn otfs_find_backtrack_level(&mut self, forced: &mut i32) -> i32 {
-        assert!(self.opts.otfs != 0 || self.external_prop);
+        debug_assert!(self.opts.otfs != 0 || self.external_prop);
         let mut res = 0;
 
         // SAFETY: 'conflict' is a live conflict clause.  The loop only
@@ -681,7 +681,7 @@ impl Internal {
     // conflict assigned at the conflict level is exactly one.
     pub fn find_conflict_level(&mut self, forced: &mut i32) -> i32 {
         let conflict = self.conflict;
-        assert!(!conflict.is_null());
+        debug_assert!(!conflict.is_null());
 
         let mut res = 0;
         let mut count = 0;
@@ -716,7 +716,7 @@ impl Internal {
         //
         for i in 0..2usize {
             let lit = conflict_ref.lit(i);
-            assert!(self.val(lit) < 0);
+            debug_assert!(self.val(lit) < 0);
             let mut highest_position = i;
             let mut highest_literal = lit;
             let mut highest_level = self.var(highest_literal).level;
@@ -797,7 +797,7 @@ impl Internal {
     pub fn determine_actual_backtrack_level(&mut self, jump: i32) -> i32 {
         let mut res: i32;
 
-        assert!(self.level > jump);
+        debug_assert!(self.level > jump);
 
         if self.opts.chrono == 0 {
             res = jump;
@@ -856,7 +856,7 @@ impl Internal {
                 }
                 crate::LOG!("best variable bumped {}", self.bumped(best_idx));
             }
-            assert!(best_idx != 0);
+            debug_assert!(best_idx != 0);
             crate::LOG!("best variable {} at trail position {}", best_idx, best_pos);
 
             // Now find the frame and decision level in the control stack of
@@ -891,7 +891,7 @@ impl Internal {
     /*------------------------------------------------------------------*/
 
     pub fn eagerly_subsume_recently_learned_clauses(&mut self, c: *mut Clause) {
-        assert!(self.opts.eagersubsume != 0);
+        debug_assert!(self.opts.eagersubsume != 0);
         crate::LOG!(c, "trying eager subsumption with");
         self.mark_clause_literals(c);
         // SAFETY: 'c' is a live clause and stays alive until the
@@ -948,21 +948,21 @@ impl Internal {
     /*------------------------------------------------------------------*/
 
     pub fn on_the_fly_strengthen(&mut self, new_conflict: *mut Clause, uip: i32) -> *mut Clause {
-        assert!(!new_conflict.is_null());
+        debug_assert!(!new_conflict.is_null());
         // SAFETY: 'new_conflict' is a live clause; the header is only
         // read here (the shrinking happens in 'otfs_strengthen_clause').
         let conflict_ref = unsafe { ClauseRef::from_raw(new_conflict) };
-        assert!(conflict_ref.size() > 2);
+        debug_assert!(conflict_ref.size() > 2);
         crate::LOG!(new_conflict, "applying OTFS on lit {}", uip);
         let mut sorted: Vec<i32> = Vec::with_capacity(conflict_ref.size() as usize);
         self.stats.otfs_strengthened += 1;
 
         let lits: *mut i32 = unsafe { (*new_conflict).lits_mut().as_mut_ptr() };
 
-        assert!(conflict_ref.lit(0) == uip || conflict_ref.lit(1) == uip);
+        debug_assert!(conflict_ref.lit(0) == uip || conflict_ref.lit(1) == uip);
         let other_init = conflict_ref.lit(0) ^ conflict_ref.lit(1) ^ uip;
 
-        assert!(self.mini_chain.is_empty());
+        debug_assert!(self.mini_chain.is_empty());
 
         let old_size = conflict_ref.size() as usize;
         let mut new_size: usize = 0;
@@ -988,7 +988,11 @@ impl Internal {
 
         crate::LOG!(new_conflict, "removing all units in");
 
-        assert!(conflict_ref.lit(0) == uip || conflict_ref.lit(1) == uip);
+        debug_assert!(conflict_ref.lit(0) == uip || conflict_ref.lit(1) == uip);
+        // Kept in release: the next statement decrements `new_size`, so a
+        // violated invariant would wrap and turn the following
+        // `lits.add(1)` and `conflict_ref.lit(new_size)` into out-of-bounds
+        // accesses (`Clause::lit` only has a debug assertion of its own).
         assert!(new_size >= 2);
         let mut other = conflict_ref.lit(0) ^ conflict_ref.lit(1) ^ uip;
         unsafe { *lits = other };
@@ -1034,7 +1038,7 @@ impl Internal {
         remove_watch(ws, new_conflict);
 
         if self.lrat {
-            assert!(
+            debug_assert!(
                 *self.lrat_chain.last().expect("lrat_chain empty") == conflict_ref.id()
             );
             let unit_chain = std::mem::take(&mut self.unit_chain);
@@ -1047,7 +1051,7 @@ impl Internal {
             }
             self.clear_unit_analyzed_literals();
         }
-        assert!(self.unit_analyzed.is_empty());
+        debug_assert!(self.unit_analyzed.is_empty());
 
         // sort the clause
         {
@@ -1056,9 +1060,9 @@ impl Internal {
             let mut i = 1usize;
             while i < new_size {
                 let o = conflict_ref.lit(i);
-                assert!(self.val(o) < 0);
+                debug_assert!(self.val(o) < 0);
                 let level = self.var(o).level;
-                assert!(level != 0);
+                debug_assert!(level != 0);
                 crate::LOG!("checking {}", o);
                 if level <= highest_level {
                     i += 1;
@@ -1079,11 +1083,11 @@ impl Internal {
 
             if new_size == 1 {
                 crate::LOG!(new_conflict, "new size = 1, so interrupting");
-                assert!(self.opts.exteagerreasons == 0);
+                debug_assert!(self.opts.exteagerreasons == 0);
                 return std::ptr::null_mut();
             } else {
                 self.otfs_strengthen_clause(new_conflict, uip, new_size as i32, &sorted);
-                assert!(new_size as i32 == conflict_ref.size());
+                debug_assert!(new_size as i32 == conflict_ref.size());
             }
         }
 
@@ -1109,7 +1113,7 @@ impl Internal {
         // SAFETY: both pointers are live clauses.
         let subsuming_ref = unsafe { ClauseRef::from_raw(subsuming) };
         let subsumed_ref = unsafe { ClauseRef::from_raw(subsumed) };
-        assert!(subsuming_ref.size() <= subsumed_ref.size());
+        debug_assert!(subsuming_ref.size() <= subsumed_ref.size());
         crate::LOG!(subsumed, "subsumed");
         let (subsumed_redundant, subsuming_redundant) =
             (subsumed_ref.redundant(), subsuming_ref.redundant());
@@ -1139,9 +1143,9 @@ impl Internal {
         self.stats.clauses_now_irr += 1;
         self.stats.clauses_irredundant += 1;
         self.stats.irredundant_literals += subsuming_ref.size() as i64;
-        assert!(self.stats.clauses_now_red > 0);
+        debug_assert!(self.stats.clauses_now_red > 0);
         self.stats.clauses_now_red -= 1;
-        assert!(self.stats.clauses_redundant > 0);
+        debug_assert!(self.stats.clauses_redundant > 0);
         self.stats.clauses_redundant -= 1;
         // ... and keep 'stats.clauses'.
     }
@@ -1155,7 +1159,7 @@ impl Internal {
         // SAFETY: 'c' is a live clause; 'size' is re-read after the
         // header update below.
         let c_ref = unsafe { ClauseRef::from_raw(c) };
-        assert!(c_ref.size() > 2);
+        debug_assert!(c_ref.size() > 2);
         self.shrink_clause(c, new_size);
         if self.proof != 0 {
             let proof = self.proof as *mut crate::proof::Proof;
@@ -1191,7 +1195,7 @@ impl Internal {
     }
 
     pub fn fix_trail_levels(&mut self) {
-        assert!(self.out_of_order_level != -1);
+        debug_assert!(self.out_of_order_level != -1);
         if self.out_of_order_level > self.level || self.opts.elevate != 3 {
             self.out_of_order_level = -1;
             self.out_of_order_trail = -1;
@@ -1199,7 +1203,7 @@ impl Internal {
         }
         crate::LOG!("fixing all trail levels before backtracking");
         let trix = self.control[self.out_of_order_level as usize].trail as usize;
-        assert!(trix <= self.trail.len());
+        debug_assert!(trix <= self.trail.len());
         let mut i = trix;
         while i < self.trail.len() {
             let lit = self.trail[i];
@@ -1220,7 +1224,7 @@ impl Internal {
                     if other == lit {
                         continue;
                     }
-                    assert!(self.val(other) != 0);
+                    debug_assert!(self.val(other) != 0);
                     let tmp = self.var(other).level;
                     if tmp > res {
                         res = tmp;
@@ -1271,11 +1275,11 @@ impl Internal {
     pub fn analyze(&mut self) {
         // START (analyze): time profiling is not ported yet.
 
-        assert!(!self.conflict.is_null());
-        assert!(self.lrat_chain.is_empty());
-        assert!(self.unit_chain.is_empty());
-        assert!(self.unit_analyzed.is_empty());
-        assert!(self.clause.is_empty());
+        debug_assert!(!self.conflict.is_null());
+        debug_assert!(self.lrat_chain.is_empty());
+        debug_assert!(self.unit_chain.is_empty());
+        debug_assert!(self.unit_analyzed.is_empty());
+        debug_assert!(self.clause.is_empty());
 
         // First update moving averages of trail height at conflict.
         //
@@ -1309,8 +1313,8 @@ impl Internal {
         // single literal on the highest decision level.
 
         if forced != 0 {
-            assert!(forced != 0);
-            assert!(conflict_level > 0);
+            debug_assert!(forced != 0);
+            debug_assert!(conflict_level > 0);
             crate::LOG!("single highest level literal {}", forced);
 
             // The pseudo code in the SAT'18 paper actually backtracks to
@@ -1382,8 +1386,8 @@ impl Internal {
         let mut reason: *mut Clause = self.conflict;
         crate::LOG!(reason, "analyzing conflict");
 
-        assert!(self.clause.is_empty());
-        assert!(self.lrat_chain.is_empty());
+        debug_assert!(self.clause.is_empty());
+        debug_assert!(self.lrat_chain.is_empty());
 
         let mut i: usize = self.trail.len(); // Start at end-of-trail.
         let mut open: i32 = 0; // Seen but not processed on this level.
@@ -1401,14 +1405,14 @@ impl Internal {
                 conflict_size = antecedent_size - 1;
             }
             crate::LOG!("conflict size {} after {}", conflict_size, resolved);
-            assert!(resolvent_size == open + self.clause.len() as i32);
+            debug_assert!(resolvent_size == open + self.clause.len() as i32);
 
             if otfs
                 && resolved > 0
                 && antecedent_size > 2
                 && resolvent_size < antecedent_size
             {
-                assert!(reason != self.conflict);
+                debug_assert!(reason != self.conflict);
                 // Only the first two literals are needed, and only
                 // before 'on_the_fly_strengthen' below -- which DOES
                 // shrink/reorder this very clause.  Snapshot those
@@ -1421,16 +1425,16 @@ impl Internal {
                 let reason_ref = unsafe { ClauseRef::from_raw(reason) };
                 let (first, second) = (reason_ref.lit(0), reason_ref.lit(1));
                 let other = first ^ second ^ uip;
-                assert!(other != uip);
+                debug_assert!(other != uip);
                 reason = self.on_the_fly_strengthen(reason, uip);
                 if self.opts.bump != 0 {
                     self.bump_variables();
                 }
 
-                assert!(conflict_size != 0);
+                debug_assert!(conflict_size != 0);
                 if reason.is_null() {
                     uip = -other;
-                    assert!(open == 1);
+                    debug_assert!(open == 1);
                     crate::LOG!("clause is actually unit {}, stopping", -uip);
                     let mut mini_chain = std::mem::take(&mut self.mini_chain);
                     mini_chain.reverse();
@@ -1438,7 +1442,7 @@ impl Internal {
                         self.lrat_chain.push(id);
                     }
                     self.clear_analyzed_levels();
-                    assert!(self.opts.exteagerreasons == 0);
+                    debug_assert!(self.opts.exteagerreasons == 0);
                     self.clause.clear();
                     break;
                 }
@@ -1450,7 +1454,7 @@ impl Internal {
                     crate::LOG!(reason, "changing conflict to");
                     conflict_size -= 1;
                     // SAFETY: 'reason' is a live clause (checked non-null above).
-                    assert!(conflict_size == unsafe { ClauseRef::from_raw(reason) }.size());
+                    debug_assert!(conflict_size == unsafe { ClauseRef::from_raw(reason) }.size());
                     self.stats.otfs_subsumed += 1;
                     self.stats.subsumed += 1;
                 }
@@ -1488,7 +1492,7 @@ impl Internal {
                 open = 0;
                 self.analyze_reason(0, reason, &mut open, &mut resolvent_size, &mut antecedent_size);
                 conflict_size = antecedent_size - 1;
-                assert!(open > 1);
+                debug_assert!(open > 1);
             }
 
             resolved += 1;
@@ -1519,11 +1523,11 @@ impl Internal {
                             &mut antecedent_size,
                         );
                         conflict_size = antecedent_size - 1;
-                        assert!(open > 1);
+                        debug_assert!(open > 1);
                         i = self.trail.len();
                     }
                 }
-                assert!(i > 0);
+                debug_assert!(i > 0);
                 i -= 1;
                 let lit = self.trail[i];
                 if !self.flags(lit).seen {
@@ -1539,16 +1543,16 @@ impl Internal {
             }
             let uip_reason = self.var(uip).reason;
             reason = if uip_reason.is_external() {
-                assert!(self.opts.exteagerreasons == 0);
+                debug_assert!(self.opts.exteagerreasons == 0);
                 let r = self.learn_external_reason_clause(-uip, 0, true);
                 self.var_mut(uip).reason = Reason::from_ptr(r);
                 r
             } else {
                 uip_reason.as_ptr()
             };
-            assert!(!self.var(uip).reason.is_external());
+            debug_assert!(!self.var(uip).reason.is_external());
             crate::LOG!(reason, "analyzing {} reason", uip);
-            assert!(resolvent_size != 0);
+            debug_assert!(resolvent_size != 0);
             resolvent_size -= 1;
         }
         crate::LOG!("first UIP {}", uip);
@@ -1565,7 +1569,7 @@ impl Internal {
         let last_assumption_level =
             self.assumptions.len() + (!self.constraint.is_empty()) as usize;
         if last_assumption_level > 0 && self.opts.glueassumptions < 2 && size > 1 {
-            assert!(glue > 0);
+            debug_assert!(glue > 0);
             let old_glue = glue;
             for &l in &self.levels {
                 if l > 0 && (l as usize) <= last_assumption_level {
@@ -1586,7 +1590,7 @@ impl Internal {
         self.averages.current.glue.slow.update(glue as f64);
         self.stats.learned_literals += size as i64;
         self.stats.learned_clauses += 1;
-        assert!(glue < size);
+        debug_assert!(glue < size);
 
         // up to this point lrat_chain contains the proof for current clause
         // in reversed order. in minimize and shrink the clause is changed
@@ -1709,8 +1713,8 @@ impl Internal {
     // TODO: we do not really need to keep the clause longer than the
     // conflict analysis.
     pub fn lazy_external_up_out_of_order_clause(&mut self, uip: &mut i32) -> bool {
-        assert!(self.opts.exteagerreasons == 0);
-        assert!(self.external_prop);
+        debug_assert!(self.opts.exteagerreasons == 0);
+        debug_assert!(self.external_prop);
         crate::LOG!(self.clause, "out-of-order conflict");
         *uip = 0;
         let mut exiting = false;
@@ -1732,10 +1736,10 @@ impl Internal {
         } else if self.clause.len() == 1 {
             crate::LOG!("found out-of-order unit");
             *uip = -self.clause[0];
-            assert!(*uip != 0);
+            debug_assert!(*uip != 0);
             let level = self.var(*uip).level;
             self.backtrack(level);
-            assert!(self.val(*uip) > 0);
+            debug_assert!(self.val(*uip) > 0);
             self.clause.clear();
         } else {
             let mut jump: i32 = 0;

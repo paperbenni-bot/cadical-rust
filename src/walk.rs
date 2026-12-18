@@ -199,7 +199,7 @@ impl ClauseOrBinary {
     pub fn from_clause(c: *mut Clause) -> Self {
         // SAFETY: 'c' is a live clause owned by the solver; only its
         // header is read.
-        assert!(unsafe { ClauseRef::from_raw(c) }.size() != 2);
+        debug_assert!(unsafe { ClauseRef::from_raw(c) }.size() != 2);
         ClauseOrBinary::Clause(c)
     }
 
@@ -207,10 +207,10 @@ impl ClauseOrBinary {
     /// C++: store the binary clause given by its two literals, falling
     /// back to a plain clause pointer if neither literal fits.
     pub fn from_binary_parts(internal: &Internal, c: *mut Clause, lit: i32, other: i32) -> Self {
-        assert!(lit != other);
+        debug_assert!(lit != other);
         // SAFETY: 'c' is a live clause owned by the solver; only its
         // header is read.
-        assert!(unsafe { ClauseRef::from_raw(c) }.size() == 2);
+        debug_assert!(unsafe { ClauseRef::from_raw(c) }.size() == 2);
         let limit: usize = 1usize << (internal.opts.walkbinarylimit as u32);
         let lit1 = internal.vlit(lit);
         if lit1 < limit {
@@ -279,9 +279,9 @@ fn fitcbval(size: f64) -> f64 {
     let y1 = CBVALS[i][1];
     let dx = x2 - x1;
     let dy = y2 - y1;
-    assert!(dx != 0.0);
+    debug_assert!(dx != 0.0);
     let res = dy * (size - x1) / dx + y1;
-    assert!(res > 0.0);
+    debug_assert!(res > 0.0);
     res
 }
 
@@ -302,7 +302,7 @@ pub struct Walker {
 
 impl Walker {
     pub fn new(internal: *mut Internal, limit: i64) -> Self {
-        assert!(!internal.is_null());
+        debug_assert!(!internal.is_null());
         let (seed, walk_count, max_var) = unsafe {
             (
                 (*internal).opts.seed,
@@ -335,7 +335,7 @@ impl Walker {
         // just the default '2.0', which turns into the base '0.5'.
         let use_size_based_cb = internal.stats.walk & 1 != 0;
         let cb = if use_size_based_cb { fitcbval(size) } else { 2.0 };
-        assert!(cb != 0.0);
+        debug_assert!(cb != 0.0);
         let base = 1.0 / cb; // scores are 'base^0,base^1,base^2,...
 
         let mut next = 1.0f64;
@@ -377,7 +377,7 @@ impl Walker {
 
     // Push the literal on the buffer of flipped literals
     pub fn push_flipped(&mut self, internal: &Internal, flipped: i32) {
-        assert!(flipped != 0);
+        debug_assert!(flipped != 0);
         if self.best_trail_pos < 0 {
             return;
         }
@@ -400,14 +400,14 @@ impl Walker {
 
     // save the best assignment found so far, if any was found
     pub fn save_walker_trail(&mut self, _internal: &Internal, keep: bool) {
-        assert!(self.best_trail_pos != -1);
-        assert!((self.best_trail_pos as usize) <= self.flips.len());
+        debug_assert!(self.best_trail_pos != -1);
+        debug_assert!((self.best_trail_pos as usize) <= self.flips.len());
         let best = self.best_trail_pos as usize;
         let kept = self.flips.len() - best;
 
         for k in 0..best {
             let lit = self.flips[k];
-            assert!(lit != 0);
+            debug_assert!(lit != 0);
             let value = crate::util::sign(lit) as i8;
             let idx = lit.unsigned_abs() as usize;
             self.best_values[idx] = value;
@@ -423,7 +423,7 @@ impl Walker {
 
     // finally export the final minimum
     pub fn save_final_minimum(&mut self, internal: &mut Internal, old_init_minimum: usize) {
-        assert!(self.minimum <= old_init_minimum);
+        debug_assert!(self.minimum <= old_init_minimum);
         if self.minimum == old_init_minimum {
             return;
         }
@@ -440,7 +440,7 @@ impl Walker {
             if val != 0 {
                 internal.phases.saved[idx as usize] = val;
             } else {
-                assert!(!internal.active(idx));
+                debug_assert!(!internal.active(idx));
             }
         }
         let mut best = std::mem::take(&mut internal.phases.best);
@@ -459,7 +459,7 @@ impl Internal {
     // Rust `Watch::new` derives the size from the clause, so binary
     // watches are pushed directly with size 2 here.
     fn walk_watch_binary_literal(&mut self, lit: i32, blit: i32, c: *mut Clause) {
-        assert!(lit != blit);
+        debug_assert!(lit != blit);
         let ws = self.watches(lit);
         ws.push(Watch {
             clause: c,
@@ -473,7 +473,7 @@ impl Internal {
     // The Rust `warmup.rs` port predates this helper (it has its own
     // decide loop), so it is kept here as a private walk helper.
     fn walk_decide_and_propagate_all_assumptions(&mut self, set_literals: &mut Vec<i32>) -> i32 {
-        assert!(!self.private_steps);
+        debug_assert!(!self.private_steps);
         let mut res = 0i32;
         let last_assumption_level = self.assumptions.len()
             + if self.constraint.is_empty() { 0 } else { 1 };
@@ -519,7 +519,7 @@ impl Internal {
                 res = 20;
             }
         } else {
-            assert!(res == 20);
+            debug_assert!(res == 20);
             self.notify_assignments();
         }
         res
@@ -527,7 +527,7 @@ impl Internal {
 
     pub fn walk_pick_clause(&mut self, walker: &mut Walker) -> ClauseOrBinary {
         self.require_mode(Mode::Walk);
-        assert!(!walker.broken.is_empty());
+        debug_assert!(!walker.broken.is_empty());
         let mut size = walker.broken.len();
         if size > i32::MAX as usize {
             size = i32::MAX as usize;
@@ -544,7 +544,7 @@ impl Internal {
     pub fn walk_break_value(&mut self, lit: i32, ticks: &mut i64) -> u32 {
         self.require_mode(Mode::Walk);
         // PROFILE_SCOPE (walkbreak): profiling is not ported yet.
-        assert!(self.val(lit) > 0);
+        debug_assert!(self.val(lit) > 0);
         let oldticks = *ticks;
         let mut local_ticks = oldticks;
 
@@ -555,7 +555,7 @@ impl Internal {
 
         for wi in 0..ws.len() {
             let w = ws[wi];
-            assert!(w.blit != lit);
+            debug_assert!(w.blit != lit);
             if self.val(w.blit) > 0 {
                 continue;
             }
@@ -571,7 +571,7 @@ impl Internal {
             // first literal are read (the literal permutation below stays
             // on the raw pointer).
             let c_ref = unsafe { ClauseRef::from_raw(c) };
-            assert!(lit == c_ref.lit(0));
+            debug_assert!(lit == c_ref.lit(0));
 
             // Now try to find a second satisfied literal starting at 'literals[1]'
             // shifting all the traversed literals to right by one position in order
@@ -646,30 +646,30 @@ impl Internal {
         lits: &[i32],
         plus_one_tick: bool,
     ) -> i32 {
-        assert!(walker.scores.is_empty());
+        debug_assert!(walker.scores.is_empty());
         let old = walker.ticks;
         if plus_one_tick {
             walker.ticks += 1;
         }
         let mut sum = 0.0f64;
         for &lit in lits {
-            assert!(self.active(lit));
+            debug_assert!(self.active(lit));
             if self.var(lit).level == 1 {
                 continue;
             }
-            assert!(self.active(lit));
+            debug_assert!(self.active(lit));
             let tmp = self.walk_break_value(-lit, &mut walker.ticks);
             let score = walker.score(tmp);
             walker.scores.push(score);
             sum += score;
         }
-        assert!(!walker.scores.is_empty());
-        assert!(walker.scores.len() <= lits.len());
+        debug_assert!(!walker.scores.is_empty());
+        debug_assert!(walker.scores.len() <= lits.len());
         let lim = sum * walker.random.generate_double();
         let mut i = 0usize;
         let mut res;
         loop {
-            assert!(i != lits.len());
+            debug_assert!(i != lits.len());
             res = lits[i];
             i += 1;
             if self.var(res).level > 1 {
@@ -724,13 +724,13 @@ impl Internal {
         // PROFILE_SCOPE (walkflip): profiling is not ported yet.
         let old = walker.ticks;
         let mut ticks = old;
-        assert!(self.val(lit) < 0);
+        debug_assert!(self.val(lit) < 0);
 
         // First flip the literal value.
         let tmp = crate::util::sign(lit) as i8;
         let idx = lit.unsigned_abs() as i32;
         self.set_val(idx, tmp);
-        assert!(self.val(lit) > 0);
+        debug_assert!(self.val(lit) > 0);
 
         let neg_lit = -lit;
         let limit = walker.limit;
@@ -759,7 +759,7 @@ impl Internal {
                     let b = *tagged.tagged_binary();
                     let clit = b.lit(self);
                     let other = b.other;
-                    assert!(self.val(clit) < 0 || self.val(other) < 0);
+                    debug_assert!(self.val(clit) < 0 || self.val(other) < 0);
                     if clit == lit || other == lit {
                         let second_lit = clit ^ lit ^ other;
                         // Placeholder clause does not matter in C++
@@ -782,7 +782,7 @@ impl Internal {
                 let mut k = 0i32;
                 while k < size {
                     let other = unsafe { *literals.add(k as usize) };
-                    assert!(self.active(other));
+                    debug_assert!(self.active(other));
                     unsafe {
                         *literals.add(k as usize) = prev;
                     }
@@ -791,7 +791,7 @@ impl Internal {
                     if other == lit {
                         break;
                     }
-                    assert!(self.val(other) < 0);
+                    debug_assert!(self.val(other) < 0);
                 }
                 // If 'lit' is in 'd' then move it to the front to watch it.
                 if prev == lit {
@@ -842,7 +842,7 @@ impl Internal {
                 let binary = w.binary();
                 if binary {
                     let other = w.blit;
-                    assert!(other != neg_lit);
+                    debug_assert!(other != neg_lit);
                     let other_val = self.val(other);
                     if other_val > 0 {
                         self.walk_watch_binary_literal(other, neg_lit, d);
@@ -865,19 +865,19 @@ impl Internal {
                     return false;
                 }
                 // now the expansive part
-                assert!(unsafe { ClauseRef::from_raw(d) }.size() != 2);
+                debug_assert!(unsafe { ClauseRef::from_raw(d) }.size() != 2);
                 ticks += 1;
                 let literals = unsafe { (*d).lits_mut().as_mut_ptr() };
                 let mut replacement = 0i32;
                 let mut prev = neg_lit;
-                assert!(unsafe { ClauseRef::from_raw(d) }.size() == w.size);
+                debug_assert!(unsafe { ClauseRef::from_raw(d) }.size() == w.size);
                 let size = unsafe { ClauseRef::from_raw(d) }.size();
-                assert!(unsafe { *literals } == neg_lit);
+                debug_assert!(unsafe { *literals } == neg_lit);
 
                 let mut k = 1i32;
                 while k < size {
                     let other = unsafe { *literals.add(k as usize) };
-                    assert!(self.active(other));
+                    debug_assert!(self.active(other));
                     unsafe {
                         *literals.add(k as usize) = prev; // shift all to right
                     }
@@ -891,7 +891,7 @@ impl Internal {
                     break;
                 }
                 if replacement != 0 {
-                    assert!(neg_lit != replacement);
+                    debug_assert!(neg_lit != replacement);
                     unsafe {
                         *literals.add(1) = neg_lit;
                         *literals.add(0) = replacement;
@@ -908,7 +908,7 @@ impl Internal {
                         prev = other;
                         m -= 1;
                     }
-                    assert!(unsafe { *literals } == neg_lit);
+                    debug_assert!(unsafe { *literals } == neg_lit);
                     walker.broken.push(ClauseOrBinary::from_clause(d));
                     ticks += 1;
                 }
@@ -947,7 +947,7 @@ impl Internal {
                 if tmp != 0 {
                     walker.best_values[idx as usize] = tmp;
                 } else {
-                    assert!(!self.active(idx));
+                    debug_assert!(!self.active(idx));
                 }
             }
             walker.best_trail_pos = 0;
@@ -1000,7 +1000,7 @@ impl Internal {
                 if tmp0 > 0 {
                     continue;
                 }
-                assert!(tmp0 == 0);
+                debug_assert!(tmp0 == 0);
                 if !self.active(lit) {
                     continue;
                 }
@@ -1008,7 +1008,7 @@ impl Internal {
                 let idx = lit.unsigned_abs() as i32;
                 crate::LOG!("initial assign {} to assumption phase", lit);
                 self.set_val(idx, tmp);
-                assert!(self.level == 1);
+                debug_assert!(self.level == 1);
                 self.var_mut(idx).level = 1;
             }
             if !failed {
@@ -1030,7 +1030,7 @@ impl Internal {
                     continue;
                 }
                 if self.val(idx) != 0 {
-                    assert!(self.var(idx).level == 1);
+                    debug_assert!(self.var(idx).level == 1);
                     continue;
                 }
                 let mut tmp = 0i32;
@@ -1040,9 +1040,9 @@ impl Internal {
                 if tmp == 0 {
                     tmp = crate::util::sign(self.decide_phase(idx, target));
                 }
-                assert!(tmp == 1 || tmp == -1);
+                debug_assert!(tmp == 1 || tmp == -1);
                 self.set_val(idx, tmp as i8);
-                assert!(self.level == 2);
+                debug_assert!(self.level == 2);
                 self.var_mut(idx).level = 2;
                 crate::LOG!("initial assign {} to decision phase", idx);
             }
@@ -1092,7 +1092,7 @@ impl Internal {
                 let mut i = 0i32;
                 while satisfied < 2 && i < csize {
                     let lit = unsafe { *lits_ptr.add(i as usize) };
-                    assert!(self.active(lit)); // Due to garbage collection.
+                    debug_assert!(self.active(lit)); // Due to garbage collection.
                     if self.val(lit) > 0 {
                         let front = unsafe { *lits_ptr.add(satisfied as usize) };
                         unsafe {
@@ -1127,9 +1127,9 @@ impl Internal {
                         self.watch_literal(l0, l1, c);
                     }
                 } else {
-                    assert!(satisfiable); // at least one non-assumed variable ...
+                    debug_assert!(satisfiable); // at least one non-assumed variable ...
                     crate::LOG!(c, "broken");
-                    assert!(c_ref.size() == csize);
+                    debug_assert!(c_ref.size() == csize);
                     if csize == 2 {
                         walker
                             .broken
@@ -1152,7 +1152,7 @@ impl Internal {
             );
         }
 
-        assert!(failed || !walker.table.is_empty());
+        debug_assert!(failed || !walker.table.is_empty());
 
         let res;
         if !failed {
@@ -1167,7 +1167,7 @@ impl Internal {
             );
 
             self.walk_save_minimum(&mut walker);
-            assert!(self.stats.walk_minimum <= walker.minimum as i64);
+            debug_assert!(self.stats.walk_minimum <= walker.minimum as i64);
 
             let mut minimum = broken;
             #[allow(unused_assignments)]
@@ -1236,7 +1236,7 @@ impl Internal {
             }
         }
 
-        assert!(self.level == 2);
+        debug_assert!(self.level == 2);
         self.level = 0;
 
         self.clear_watches();
@@ -1291,7 +1291,7 @@ impl Internal {
         // MODE_SCOPE_WALK (WALK): requires Search, adds Walk and
         // asserts !preprocessing, restoring the saved mode on exit.
         self.require_mode(Mode::Search);
-        assert!(!self.preprocessing);
+        debug_assert!(!self.preprocessing);
         let saved_mode = self.mode;
         self.set_mode(Mode::Walk);
         // PROFILE_SCOPE_WALK (walk): profiling is not ported yet.
@@ -1350,7 +1350,7 @@ pub struct DDFWCounter {
 
 impl DDFWCounter {
     fn initialize_binary(&mut self, d: *mut Clause) {
-        assert!(!d.is_null());
+        debug_assert!(!d.is_null());
         // SAFETY: 'd' is a live clause; only its header and first two
         // literals are read.
         let d_ref = unsafe { ClauseRef::from_raw(d) };
@@ -1365,7 +1365,7 @@ impl DDFWCounter {
             self.binary = false;
         }
         self.always_clause = d;
-        assert!(self.binary || d == self.always_clause);
+        debug_assert!(self.binary || d == self.always_clause);
     }
 
     pub fn new(count: u32, pos: PositionType, critical_var: u32, d: *mut Clause, w: f64) -> Self {
@@ -1429,7 +1429,7 @@ impl WalkerDDFW {
     pub const INVALID_POSITION: PositionType = DDFW_INVALID_POSITION;
 
     pub fn new(internal: *mut Internal, limit: i64) -> Self {
-        assert!(!internal.is_null());
+        debug_assert!(!internal.is_null());
         let (seed, walk_count, max_var, irredundant) = unsafe {
             (
                 (*internal).opts.seed,
@@ -1466,7 +1466,7 @@ impl WalkerDDFW {
 
     pub fn occs(&mut self, internal: &Internal, lit: i32) -> &mut Vec<DDFWTagged> {
         let idx = internal.vlit(lit);
-        assert!(idx < self.woccs.len());
+        debug_assert!(idx < self.woccs.len());
         &mut self.woccs[idx]
     }
 
@@ -1484,7 +1484,7 @@ impl WalkerDDFW {
 
     pub fn critical_sat_weight_mut(&mut self, internal: &Internal, lit: i32) -> &mut f64 {
         let idx = internal.vidx(lit) as usize;
-        assert!(idx < self.var_weights.len());
+        debug_assert!(idx < self.var_weights.len());
         &mut self.var_weights[idx].1
     }
 
@@ -1496,7 +1496,7 @@ impl WalkerDDFW {
 
     pub fn critical_unsat_weight_mut(&mut self, internal: &Internal, lit: i32) -> &mut f64 {
         let idx = internal.vidx(lit) as usize;
-        assert!(idx < self.var_weights.len());
+        debug_assert!(idx < self.var_weights.len());
         &mut self.var_weights[idx].0
     }
 
@@ -1508,12 +1508,12 @@ impl WalkerDDFW {
 
     pub fn uvar_count_mut(&mut self, internal: &Internal, lit: i32) -> &mut u32 {
         let idx = internal.vidx(lit) as usize;
-        assert!(idx < self.noccs_vars_in_broken.len());
+        debug_assert!(idx < self.noccs_vars_in_broken.len());
         &mut self.noccs_vars_in_broken[idx]
     }
 
     pub fn clause_info(&mut self, pos: PositionType) -> &mut DDFWCounter {
-        assert!((pos as usize) < self.weight_clause_info.len());
+        debug_assert!((pos as usize) < self.weight_clause_info.len());
         &mut self.weight_clause_info[pos as usize]
     }
 
@@ -1523,15 +1523,15 @@ impl WalkerDDFW {
     }
 
     pub fn connect_clause(&mut self, internal: &Internal, lit: i32, clause: *mut Clause, pos: PositionType) {
-        assert!((pos as usize) < self.weight_clause_info.len());
-        assert!(self.clause_info_ref(pos).binary || self.clause_info_ref(pos).clause == clause);
+        debug_assert!((pos as usize) < self.weight_clause_info.len());
+        debug_assert!(self.clause_info_ref(pos).binary || self.clause_info_ref(pos).clause == clause);
         crate::LOG!(clause, "connecting clause on {} with already in occurrences {}", lit, self.occs_ref(internal, lit).len());
         self.occs(internal, lit).push(DDFWTagged::new(clause, pos));
     }
 
     pub fn connect_clause_all(&mut self, internal: &Internal, clause: *mut Clause, pos: PositionType) {
-        assert!((pos as usize) < self.weight_clause_info.len());
-        assert!(self.clause_info_ref(pos).binary || self.clause_info_ref(pos).clause == clause);
+        debug_assert!((pos as usize) < self.weight_clause_info.len());
+        debug_assert!(self.clause_info_ref(pos).binary || self.clause_info_ref(pos).clause == clause);
         // The clause is only scanned: `connect_clause` pushes to `woccs`
         // lists.
         for lit in unsafe { ClauseRef::from_raw(clause) }.lits_iter() {
@@ -1555,11 +1555,11 @@ impl WalkerDDFW {
         if internal.var(lit).level == 1 {
             return;
         }
-        assert!(self.uvar_count_ref(internal, lit) >= 1);
+        debug_assert!(self.uvar_count_ref(internal, lit) >= 1);
         if self.uvar_count_ref(internal, lit) == 1 {
             let pos = self.position_vars_in_broken[internal.vidx(lit) as usize];
-            assert!((pos as usize) < self.vars_in_broken.len());
-            assert!(self.vars_in_broken[pos as usize] == lit);
+            debug_assert!((pos as usize) < self.vars_in_broken.len());
+            debug_assert!(self.vars_in_broken[pos as usize] == lit);
             let replacement = *self.vars_in_broken.last().unwrap();
             self.vars_in_broken[pos as usize] = replacement;
             self.vars_in_broken.pop();
@@ -1572,7 +1572,7 @@ impl WalkerDDFW {
 
     // Push the literal on the buffer of flipped literals
     pub fn push_flipped(&mut self, internal: &Internal, flipped: i32) {
-        assert!(flipped != 0);
+        debug_assert!(flipped != 0);
         if self.best_trail_pos < 0 {
             return;
         }
@@ -1596,14 +1596,14 @@ impl WalkerDDFW {
     // save the best assignment found so far in the flip buffer, if any was
     // found
     pub fn save_walker_trail(&mut self, _internal: &Internal, keep: bool) {
-        assert!(self.best_trail_pos != -1);
-        assert!((self.best_trail_pos as usize) <= self.flips.len());
+        debug_assert!(self.best_trail_pos != -1);
+        debug_assert!((self.best_trail_pos as usize) <= self.flips.len());
         let best = self.best_trail_pos as usize;
         let kept = self.flips.len() - best;
 
         for k in 0..best {
             let lit = self.flips[k];
-            assert!(lit != 0);
+            debug_assert!(lit != 0);
             let value = crate::util::sign(lit) as i8;
             let idx = lit.unsigned_abs() as usize;
             self.best_values[idx] = value;
@@ -1619,7 +1619,7 @@ impl WalkerDDFW {
 
     // export the best model from walk to the main solver
     pub fn save_final_minimum(&mut self, internal: &mut Internal, old_init_minimum: usize) {
-        assert!(self.minimum <= old_init_minimum);
+        debug_assert!(self.minimum <= old_init_minimum);
         if self.minimum == old_init_minimum {
             return;
         }
@@ -1637,7 +1637,7 @@ impl WalkerDDFW {
             if val != 0 {
                 internal.phases.saved[idx as usize] = val;
             } else {
-                assert!(!internal.active(idx));
+                debug_assert!(!internal.active(idx));
             }
         }
         let mut prev = std::mem::take(&mut internal.phases.prev);
@@ -1648,8 +1648,8 @@ impl WalkerDDFW {
     /*------------------------------------------------------------------------*/
 
     pub fn make_clause(&mut self, internal: &mut Internal, t: DDFWTagged, lit: i32) {
-        assert!(internal.val(lit) > 0);
-        assert!((t.counter_pos as usize) < self.weight_clause_info.len());
+        debug_assert!(internal.val(lit) > 0);
+        debug_assert!((t.counter_pos as usize) < self.weight_clause_info.len());
         let old_critical = self.clause_info_ref(t.counter_pos).critical_var;
         self.clause_info(t.counter_pos).critical_var ^= internal.vidx(lit) as u32;
         let old_count = {
@@ -1660,7 +1660,7 @@ impl WalkerDDFW {
         };
         if old_count != 0 {
             crate::LOG!(t.c, "already made with counter {}", self.clause_info_ref(t.counter_pos).count);
-            assert!(self.clause_info_ref(t.counter_pos).pos == Self::INVALID_POSITION);
+            debug_assert!(self.clause_info_ref(t.counter_pos).pos == Self::INVALID_POSITION);
             if old_count == 1 {
                 let weight = self.clause_info_ref(t.counter_pos).weight;
                 *self.critical_sat_weight_mut(internal, old_critical as i32) -= weight;
@@ -1668,12 +1668,12 @@ impl WalkerDDFW {
             return;
         }
         crate::LOG!(t.c, "make");
-        assert!(self.clause_info_ref(t.counter_pos).pos != Self::INVALID_POSITION);
-        assert!((self.clause_info_ref(t.counter_pos).pos as usize) < self.broken.len());
+        debug_assert!(self.clause_info_ref(t.counter_pos).pos != Self::INVALID_POSITION);
+        debug_assert!((self.clause_info_ref(t.counter_pos).pos as usize) < self.broken.len());
         self.ticks += 1;
         let last = *self.broken.last().unwrap();
         let pos = self.clause_info_ref(t.counter_pos).pos;
-        assert!((pos as usize) < self.broken.len());
+        debug_assert!((pos as usize) < self.broken.len());
         self.broken[pos as usize] = last;
         // the order is important
         self.clause_info(last.counter_pos).pos = pos;
@@ -1699,7 +1699,7 @@ impl WalkerDDFW {
                 *self.critical_unsat_weight_mut(internal, l) -= counter.weight;
             }
         }
-        assert!(self.clause_info_ref(t.counter_pos).critical_var == internal.vidx(lit) as u32);
+        debug_assert!(self.clause_info_ref(t.counter_pos).critical_var == internal.vidx(lit) as u32);
         *self.critical_sat_weight_mut(internal, lit) += counter.weight;
     }
 
@@ -1715,7 +1715,7 @@ impl WalkerDDFW {
         let occs_ptr = self.woccs[widx].as_ptr();
         let occs_len = self.woccs[widx].len();
         crate::LOG!("making clauses with {} along {} occurrences", lit, occs_len);
-        assert!(internal.val(lit) > 0);
+        debug_assert!(internal.val(lit) > 0);
         let mut made = 0usize;
         self.ticks += 1 + internal.cache_lines_of(occs_len, std::mem::size_of::<*mut Clause>());
 
@@ -1758,13 +1758,13 @@ impl WalkerDDFW {
         for wi in 0..ws_len {
             let w = unsafe { *occs_ptr.add(wi) };
             let pos = w.counter_pos;
-            assert!((pos as usize) < self.weight_clause_info.len());
+            debug_assert!((pos as usize) < self.weight_clause_info.len());
             let old_critical = self.clause_info_ref(pos).critical_var;
             self.clause_info(pos).critical_var ^= internal.vidx(lit) as u32;
             crate::LOG!(w.c, "trying to break");
             let new_count = {
                 let d = self.clause_info(pos);
-                assert!(d.count >= 1);
+                debug_assert!(d.count >= 1);
                 d.count -= 1;
                 d.count
             };
@@ -1806,15 +1806,15 @@ impl WalkerDDFW {
         internal.require_mode(Mode::Walk);
         // PROFILE_SCOPE (walkflip): profiling is not ported yet.
         crate::LOG!("flipping assign {}", lit);
-        assert!(internal.val(lit) < 0);
-        assert!(internal.active(lit));
+        debug_assert!(internal.val(lit) < 0);
+        debug_assert!(internal.active(lit));
         let old = self.ticks;
 
         // First flip the literal value.
         let tmp = crate::util::sign(lit) as i8;
         let idx = lit.unsigned_abs() as i32;
         internal.set_val(idx, tmp);
-        assert!(internal.val(lit) > 0);
+        debug_assert!(internal.val(lit) > 0);
 
         self.make_clauses(internal, lit);
         self.break_clauses(internal, -lit);
@@ -1877,11 +1877,11 @@ impl WalkerDDFW {
     }
 
     pub fn random_satisfied_big_weight_clause(&mut self, w_0: f64) -> PositionType {
-        assert!(!self.weight_clause_info.is_empty());
+        debug_assert!(!self.weight_clause_info.is_empty());
         let mut max_clause = Self::INVALID_POSITION;
         while max_clause == Self::INVALID_POSITION {
             let pos = self.random.pick_int(0, self.weight_clause_info.len() as i32 - 1);
-            assert!((pos as usize) < self.weight_clause_info.len());
+            debug_assert!((pos as usize) < self.weight_clause_info.len());
             let c = *self.clause_info_ref(pos as PositionType);
             if !c.satisfied() {
                 continue;
@@ -1891,7 +1891,7 @@ impl WalkerDDFW {
                 continue;
             }
             max_clause = pos as PositionType;
-            assert!(max_clause != Self::INVALID_POSITION);
+            debug_assert!(max_clause != Self::INVALID_POSITION);
             break;
         }
         max_clause
@@ -1901,7 +1901,7 @@ impl WalkerDDFW {
     // yal-lin, the functions also handles the case there is no such variable,
     // but the assumptions is checked before the function call.
     pub fn do_sideways_jump(&mut self, internal: &mut Internal) {
-        assert!(!self.no_gain_literals.is_empty());
+        debug_assert!(!self.no_gain_literals.is_empty());
         let pos = self.random.pick_int(0, self.no_gain_literals.len() as i32 - 1);
         let lit = self.no_gain_literals[pos as usize];
         self.walk_ddfw_flip_lit(internal, lit);
@@ -1936,7 +1936,7 @@ impl WalkerDDFW {
         let broken_len = self.broken.len();
         for bi in 0..broken_len {
             let c = self.broken[bi];
-            assert!((c.counter_pos as usize) < self.weight_clause_info.len());
+            debug_assert!((c.counter_pos as usize) < self.weight_clause_info.len());
             crate::LOG!(c.c, "transferring weight to");
             let robber = *self.clause_info_ref(c.counter_pos);
             let mut robbed_pos = self.satisfied_maximum_weight_neighbor(internal, &robber);
@@ -1948,9 +1948,9 @@ impl WalkerDDFW {
             if robbed_pos == Self::INVALID_POSITION {
                 continue;
             }
-            assert!((robbed_pos as usize) < self.weight_clause_info.len());
+            debug_assert!((robbed_pos as usize) < self.weight_clause_info.len());
             let robbed_weight = self.clause_info_ref(robbed_pos).weight;
-            assert!(robbed_pos != c.counter_pos);
+            debug_assert!(robbed_pos != c.counter_pos);
 
             // coefficients for the weight transfer.
             let coeff_a: f64;
@@ -1991,7 +1991,7 @@ impl WalkerDDFW {
                 }
                 _ => {
                     // tassat
-                    assert!(strat == 4);
+                    debug_assert!(strat == 4);
                     if robbed_weight == Self::BASE_WEIGHT {
                         coeff_a = 1.0; // initpct in the TaSSaT paper
                         coeff_c = 0.0; // simplified to 0 in the TaSSAT paper
@@ -2011,9 +2011,9 @@ impl WalkerDDFW {
     }
 
     pub fn update_unsat_weights(&mut self, internal: &Internal, pos: PositionType, weight_difference: f64) {
-        assert!((pos as usize) < self.weight_clause_info.len());
+        debug_assert!((pos as usize) < self.weight_clause_info.len());
         let w = *self.clause_info_ref(pos);
-        assert!(w.count == 0);
+        debug_assert!(w.count == 0);
         let binary_lits = [w.binary_clause.lit, w.binary_clause.other];
         let lits: &[i32] = if w.binary {
             &binary_lits
@@ -2030,8 +2030,8 @@ impl WalkerDDFW {
     }
 
     pub fn update_sat_weights(&mut self, internal: &Internal, pos: PositionType, weight_difference: f64) {
-        assert!((pos as usize) < self.weight_clause_info.len());
-        assert!(self.clause_info_ref(pos).count != 0);
+        debug_assert!((pos as usize) < self.weight_clause_info.len());
+        debug_assert!(self.clause_info_ref(pos).count != 0);
         if self.clause_info_ref(pos).count != 1 {
             return;
         }
@@ -2054,7 +2054,7 @@ impl WalkerDDFW {
             for idx in 1..=internal.max_var {
                 for lit in [idx, -idx] {
                     for w in self.occs_ref(internal, lit) {
-                        assert!((w.counter_pos as usize) < self.weight_clause_info.len());
+                        debug_assert!((w.counter_pos as usize) < self.weight_clause_info.len());
                     }
                 }
             }
@@ -2071,14 +2071,14 @@ impl WalkerDDFW {
                         satisfied = true;
                     }
                 }
-                assert!(count == c.count);
-                assert!(c.critical_var == xor_lit);
+                debug_assert!(count == c.count);
+                debug_assert!(c.critical_var == xor_lit);
                 if count == 0 {
                     unsatisfied += 1;
                 }
                 if !satisfied {
-                    assert!((c.pos as usize) < self.broken.len());
-                    assert!(self.broken[c.pos as usize].c == c.always_clause);
+                    debug_assert!((c.pos as usize) < self.broken.len());
+                    debug_assert!(self.broken[c.pos as usize].c == c.always_clause);
                 }
                 if count == 1 {
                     sat_weights[internal.vidx(xor_lit as i32) as usize] += c.weight;
@@ -2089,19 +2089,19 @@ impl WalkerDDFW {
                     }
                 }
             }
-            assert!(self.broken.len() as u32 == unsatisfied);
+            debug_assert!(self.broken.len() as u32 == unsatisfied);
 
             // exact values do not work due to rounding issues; see the
             // explanation in ddfw.cpp.
             let bound = 0.0001 * (self.transferred_weights + 1.0);
             for v in 1..=internal.max_var {
-                assert!(
+                debug_assert!(
                     (unsat_weights[internal.vidx(v) as usize]
                         - self.critical_unsat_weight_ref(internal, v))
                         .abs()
                         < bound
                 );
-                assert!(
+                debug_assert!(
                     (sat_weights[internal.vidx(v) as usize]
                         - self.critical_sat_weight_ref(internal, v))
                         .abs()
@@ -2121,27 +2121,27 @@ impl WalkerDDFW {
         {
             let mut count = vec![0usize; internal.max_var as usize + 1];
             for t in self.broken.iter() {
-                assert!(!t.c.is_null());
-                assert!((t.counter_pos as usize) < self.weight_clause_info.len());
-                assert!(self.clause_info_ref(t.counter_pos).always_clause == t.c);
+                debug_assert!(!t.c.is_null());
+                debug_assert!((t.counter_pos as usize) < self.weight_clause_info.len());
+                debug_assert!(self.clause_info_ref(t.counter_pos).always_clause == t.c);
                 for lit in unsafe { ClauseRef::from_raw(t.c) }.lits_iter() {
-                    assert!(internal.val(lit) < 0);
+                    debug_assert!(internal.val(lit) < 0);
                     count[internal.vidx(lit) as usize] += 1;
                 }
             }
-            assert!(self.vars_in_broken.len() <= internal.max_var as usize);
+            debug_assert!(self.vars_in_broken.len() <= internal.max_var as usize);
             for v in 1..=internal.max_var {
                 // for assumption, count is not important:
                 if internal.var(v).level == 1 {
                     continue;
                 }
-                assert!(count[v as usize] == self.uvar_count_ref(internal, v) as usize);
+                debug_assert!(count[v as usize] == self.uvar_count_ref(internal, v) as usize);
                 if count[v as usize] != 0 {
-                    assert!(
+                    debug_assert!(
                         (self.position_vars_in_broken[v as usize] as usize)
                             < self.vars_in_broken.len()
                     );
-                    assert!(self.vars_in_broken[self.position_vars_in_broken[v as usize] as usize] == v);
+                    debug_assert!(self.vars_in_broken[self.position_vars_in_broken[v as usize] as usize] == v);
                 }
             }
         }
@@ -2156,11 +2156,11 @@ impl WalkerDDFW {
         #[cfg(debug_assertions)]
         {
             for t in self.broken.iter() {
-                assert!(!t.c.is_null());
-                assert!((t.counter_pos as usize) < self.weight_clause_info.len());
-                assert!(self.clause_info_ref(t.counter_pos).always_clause == t.c);
+                debug_assert!(!t.c.is_null());
+                debug_assert!((t.counter_pos as usize) < self.weight_clause_info.len());
+                debug_assert!(self.clause_info_ref(t.counter_pos).always_clause == t.c);
                 for lit in unsafe { ClauseRef::from_raw(t.c) }.lits_iter() {
-                    assert!(internal.val(lit) < 0);
+                    debug_assert!(internal.val(lit) < 0);
                 }
             }
         }
@@ -2301,7 +2301,7 @@ impl WalkerDDFW {
             // is at least one (non-assumed) literal that can be flipped.
             for i in 0..size as usize {
                 let lit = unsafe { *lits_ptr.add(i) };
-                assert!(internal.active(lit)); // Due to garbage collection.
+                debug_assert!(internal.active(lit)); // Due to garbage collection.
                 if internal.val(lit) > 0 {
                     critical ^= internal.vidx(lit) as u32;
                     let front = unsafe { *lits_ptr.add(satisfied as usize) };
@@ -2326,7 +2326,7 @@ impl WalkerDDFW {
                 break;
             }
 
-            assert!(satisfied <= size as u32);
+            debug_assert!(satisfied <= size as u32);
             let pos = self.weight_clause_info.len() as PositionType;
             let cw = DDFWCounter::new(satisfied, Self::INVALID_POSITION, critical, c, Self::BASE_WEIGHT);
             crate::LOG!(c, "found {} clauses so far, it has {} satisfied literals", pos, satisfied);
@@ -2334,9 +2334,9 @@ impl WalkerDDFW {
             self.connect_clause_all(internal, c, pos);
 
             if satisfied == 0 {
-                assert!(satisfiable); // at least one non-assumed variable ...
+                debug_assert!(satisfiable); // at least one non-assumed variable ...
                 crate::LOG!(c, "broken");
-                assert!((pos as usize) < self.weight_clause_info.len());
+                debug_assert!((pos as usize) < self.weight_clause_info.len());
                 self.clause_info(pos).pos = self.broken.len() as PositionType;
                 self.broken.push(DDFWTagged::new(c, pos));
                 self.ticks += 1;
@@ -3194,7 +3194,7 @@ impl Internal {
                 if tmp0 > 0 {
                     continue;
                 }
-                assert!(tmp0 == 0);
+                debug_assert!(tmp0 == 0);
                 if !self.active(lit) {
                     continue;
                 }
@@ -3202,7 +3202,7 @@ impl Internal {
                 let idx = lit.unsigned_abs() as i32;
                 crate::LOG!("initial assign {} to assumption phase", lit);
                 self.set_val(idx, tmp);
-                assert!(self.level == 1);
+                debug_assert!(self.level == 1);
                 self.var_mut(idx).level = 1;
             }
             if !failed {
@@ -3223,7 +3223,7 @@ impl Internal {
                     continue;
                 }
                 if self.val(idx) != 0 {
-                    assert!(self.var(idx).level == 1);
+                    debug_assert!(self.var(idx).level == 1);
                     continue;
                 }
                 let mut tmp = 0i32;
@@ -3233,9 +3233,9 @@ impl Internal {
                 if tmp == 0 {
                     tmp = crate::util::sign(self.decide_phase(idx, target));
                 }
-                assert!(tmp == 1 || tmp == -1);
+                debug_assert!(tmp == 1 || tmp == -1);
                 self.set_val(idx, tmp as i8);
-                assert!(self.level == 2);
+                debug_assert!(self.level == 2);
                 self.var_mut(idx).level = 2;
                 walker.best_values[idx as usize] = tmp as i8;
                 crate::LOG!("initial assign {} to decision phase", idx);
@@ -3263,7 +3263,7 @@ impl Internal {
             );
 
             self.walk_ddfw_save_minimum(&mut walker);
-            assert!(self.stats.walk_minimum <= walker.minimum as i64);
+            debug_assert!(self.stats.walk_minimum <= walker.minimum as i64);
 
             let mut minimum = broken;
             #[allow(unused_assignments)]
@@ -3395,7 +3395,7 @@ impl Internal {
             }
         }
 
-        assert!(self.level == 2);
+        debug_assert!(self.level == 2);
         self.level = 0;
 
         self.init_watches();
@@ -3449,7 +3449,7 @@ impl Internal {
         // MODE_SCOPE_WALK (WALK): requires Search, adds Walk and
         // asserts !preprocessing, restoring the saved mode on exit.
         self.require_mode(Mode::Search);
-        assert!(!self.preprocessing);
+        debug_assert!(!self.preprocessing);
         let saved_mode = self.mode;
         self.set_mode(Mode::Walk);
         // PROFILE_SCOPE_WALK (walk): profiling is not ported yet.

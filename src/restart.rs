@@ -12,10 +12,10 @@ impl Internal {
     // larger variable indices.
     fn score_smaller_internal(&self, a: i32, b: i32) -> bool {
         // Avoid computing twice 'abs' as in the C++ 'operator () (unsigned)'.
-        assert!(1 <= a);
-        assert!(a <= self.max_var);
-        assert!(1 <= b);
-        assert!(b <= self.max_var);
+        debug_assert!(1 <= a);
+        debug_assert!(a <= self.max_var);
+        debug_assert!(1 <= b);
+        debug_assert!(b <= self.max_var);
         let s = self.stab[a as usize];
         let t = self.stab[b as usize];
         if s < t {
@@ -53,7 +53,7 @@ impl Internal {
             self.stats.ticks_search_unstable
         };
         if self.inc.stabilize == 0 {
-            assert!(!self.stable);
+            debug_assert!(!self.stable);
             if self.stats.conflicts <= self.lim.stabilize {
                 return false;
             }
@@ -63,14 +63,14 @@ impl Internal {
         self.report(if self.stable { ']' } else { '}' }, 0);
         // STOP (stable) / STOP (unstable): time profiling is not ported yet.
 
-        assert!(self.last.stabilize.ticks >= 0);
-        assert!(
+        debug_assert!(self.last.stabilize.ticks >= 0);
+        debug_assert!(
             self.last.stabilize.conflicts >= 0
                 && self.last.stabilize.conflicts <= self.stats.conflicts
         );
 
         let delta_ticks = cur_ticks - self.last.stabilize.ticks;
-        assert!(delta_ticks >= 0);
+        debug_assert!(delta_ticks >= 0);
 
         crate::PHASE!(
             "stabilizing",
@@ -195,7 +195,7 @@ impl Internal {
             return trivial_decisions;
         }
         let next_decision = self.next_decision_variable();
-        assert!(1 <= next_decision);
+        debug_assert!(1 <= next_decision);
         let mut res = trivial_decisions;
         if self.use_scores() {
             while res < self.level {

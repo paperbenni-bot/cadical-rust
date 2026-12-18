@@ -77,7 +77,7 @@ impl Mapper {
         if res == 0 {
             let tmp = unsafe { (*self.internal).val(src) };
             if tmp != 0 {
-                assert!(self.first_fixed != 0);
+                debug_assert!(self.first_fixed != 0);
                 res = self.map_first_fixed;
                 if tmp != self.first_fixed_val {
                     res = -res;
@@ -118,7 +118,7 @@ impl Mapper {
             if dst == 0 {
                 continue;
             }
-            assert!(dst <= src);
+            debug_assert!(dst <= src);
             v[dst as usize] = v[src as usize].clone();
         }
         v.resize(self.new_vsize, T::default());
@@ -135,7 +135,7 @@ impl Mapper {
             if dst == 0 {
                 continue;
             }
-            assert!(dst <= src);
+            debug_assert!(dst <= src);
             v[2 * dst as usize] = v[2 * src as usize].clone();
             v[2 * dst as usize + 1] = v[2 * src as usize + 1].clone();
         }
@@ -156,7 +156,7 @@ impl Internal {
             return false;
         }
         let inactive = self.max_var as i64 - self.stats.vars_active;
-        assert!(inactive >= 0);
+        debug_assert!(inactive >= 0);
         if inactive == 0 {
             return false;
         }
@@ -169,13 +169,13 @@ impl Internal {
     pub fn compact(&mut self) {
         // START (compact): time profiling is not ported yet.
 
-        assert!(self.stats.vars_active < self.max_var as i64);
+        debug_assert!(self.stats.vars_active < self.max_var as i64);
 
         self.stats.compacts += 1;
 
-        assert!(!self.unsat);
-        assert!(self.control.len() == 1);
-        assert!(self.propagated == self.trail.len());
+        debug_assert!(!self.unsat);
+        debug_assert!(self.control.len() == 1);
+        debug_assert!(self.propagated == self.trail.len());
 
         let old_max_var = self.max_var;
 
@@ -195,7 +195,7 @@ impl Internal {
         let saved_assumptions = self.assumptions.clone();
         let has_assumptions = !self.assumptions.is_empty();
         if has_assumptions {
-            assert!(!self.assumptions.is_empty());
+            debug_assert!(!self.assumptions.is_empty());
             self.reset_assumptions();
         }
 
@@ -252,7 +252,7 @@ impl Internal {
         if self.lrat || self.frat {
             for src in 1..=old_max_var {
                 let dst = mapper.map_idx(src);
-                assert!(dst <= src);
+                debug_assert!(dst <= src);
                 let tmp = self.val(src);
                 if dst == 0 && tmp == 0 {
                     *self.unit_clauses(2 * src as usize) = 0;
@@ -260,11 +260,11 @@ impl Internal {
                     continue;
                 }
                 if tmp == 0 || src == mapper.first_fixed {
-                    assert!(dst > 0);
+                    debug_assert!(dst > 0);
                     if dst == src {
                         continue;
                     }
-                    assert!(
+                    debug_assert!(
                         *self.unit_clauses(2 * dst as usize) == 0
                             && *self.unit_clauses(2 * dst as usize + 1) == 0
                     );
@@ -284,7 +284,7 @@ impl Internal {
                 }
                 *self.unit_clauses(2 * src as usize) = 0;
                 *self.unit_clauses(2 * src as usize + 1) = 0;
-                assert!(id != 0);
+                debug_assert!(id != 0);
                 let _ = _lit;
             }
             self.unit_clauses_idx.resize(2 * mapper.new_vsize, 0);
@@ -294,13 +294,13 @@ impl Internal {
         // Map literals in clauses.
         for i in 0..self.clauses.len() {
             let c = self.clauses[i];
-            assert!(!unsafe { (*c).garbage() });
+            debug_assert!(!unsafe { (*c).garbage() });
             let size = unsafe { (*c).size } as usize;
             for j in 0..size {
                 let src = unsafe { (*c).lits()[j] };
-                assert!(self.val(src) == 0);
+                debug_assert!(self.val(src) == 0);
                 let dst = mapper.map_lit(src);
-                assert!(dst != 0 || unsafe { (*c).garbage() });
+                debug_assert!(dst != 0 || unsafe { (*c).garbage() });
                 unsafe {
                     (*c).lits_mut()[j] = dst;
                 }
@@ -338,7 +338,7 @@ impl Internal {
                     idx = next;
                     continue;
                 }
-                assert!(self.active(idx));
+                debug_assert!(self.active(idx));
                 if prev != 0 {
                     self.links[prev as usize].next = dst;
                 } else {
@@ -366,10 +366,10 @@ impl Internal {
         self.propagated = self.trail.len();
         self.num_assigned = self.trail.len();
         if mapper.first_fixed != 0 {
-            assert!(self.trail.len() == 1);
+            debug_assert!(self.trail.len() == 1);
             self.var_mut(mapper.first_fixed).trail = 0;
         } else {
-            assert!(self.trail.is_empty());
+            debug_assert!(self.trail.is_empty());
         }
 
         if !self.probes.is_empty() {
@@ -405,7 +405,7 @@ impl Internal {
             if src == dst {
                 continue;
             }
-            assert!(dst < src);
+            debug_assert!(dst < src);
             if src as usize >= self.frozentab.len() {
                 break;
             }
@@ -432,7 +432,7 @@ impl Internal {
                 if src == dst {
                     continue;
                 }
-                assert!(dst < src);
+                debug_assert!(dst < src);
                 self.relevanttab[dst as usize] += self.relevanttab[src as usize];
                 self.relevanttab[src as usize] = 0;
             }
@@ -476,7 +476,7 @@ impl Internal {
 
         // constrain re-add (uses val).
         if is_constraint {
-            assert!(self.level == 0);
+            debug_assert!(self.level == 0);
             for &lit in &saved_constraint {
                 let ilit = mapper.map_lit(lit);
                 crate::LOG!("re adding lit internal {} to constraint", ilit);

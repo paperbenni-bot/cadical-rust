@@ -370,12 +370,12 @@ impl Internal {
             self.stats.up_cb += 1;
             self.stats.up_cb_prop += 1;
             while elit != 0 {
-                assert!(
+                debug_assert!(
                     self.external_observed_elit(elit),
                     "external propagations are only allowed over observed variables."
                 );
                 let ilit = self.internal_lit_of_elit(elit);
-                assert!(ilit != 0);
+                debug_assert!(ilit != 0);
                 let tmp = self.val(ilit);
                 if tmp == 0 {
                     // Not assigned yet: it can be propagated.
@@ -506,7 +506,7 @@ impl Internal {
             if other == ignore {
                 continue;
             }
-            assert!(other != 0);
+            debug_assert!(other != 0);
             let other_level = self.var(other).level;
             let other_value = self.val(other);
             let other_trail = self.var(other).trail;
@@ -536,7 +536,7 @@ impl Internal {
                 lit_trail = other_trail;
             }
         }
-        assert!(lit != 0);
+        debug_assert!(lit != 0);
         lit_position
     }
 
@@ -566,8 +566,8 @@ impl Internal {
     /// clause/original/eclause/lrat state swapped out and restored,
     /// exactly as upstream.)
     pub fn add_external_clause(&mut self, propagated_elit: i32, no_backtrack: bool) {
-        assert!(!self.force_no_backtrack);
-        assert!(!self.from_propagator);
+        debug_assert!(!self.force_no_backtrack);
+        debug_assert!(!self.from_propagator);
         if self.propagator == 0 && self.external_propagator.is_none() {
             // No propagator connected (can only be reached from
             // explanation paths after a disconnect in this port):
@@ -602,7 +602,7 @@ impl Internal {
                 if elit == 0 {
                     break;
                 }
-                assert!(
+                debug_assert!(
                     self.external_observed_elit(elit),
                     "external clause must contain only observed variables."
                 );
@@ -610,7 +610,7 @@ impl Internal {
                     propagated_lit_found = true;
                 }
                 if propagated_elit != 0 {
-                    assert!(
+                    debug_assert!(
                         elit == propagated_elit
                             || self.external_current_val(elit) < 0,
                         "external reason clause must only contain falsified literals"
@@ -618,7 +618,7 @@ impl Internal {
                     let propagated_ilit =
                         self.internal_lit_of_elit(propagated_elit);
                     let other_ilit = self.internal_lit_of_elit(elit);
-                    assert!(
+                    debug_assert!(
                         elit == propagated_elit
                             || self.external_current_val(propagated_elit) < 0
                             || self.level == 0
@@ -632,7 +632,7 @@ impl Internal {
             }
             self.put_external_propagator(Some(propagator));
         }
-        assert!(
+        debug_assert!(
             propagated_elit == 0 || propagated_lit_found,
             "external reason clause must contain the propagated literal."
         );
@@ -643,10 +643,10 @@ impl Internal {
         let tmp_clause = std::mem::take(&mut self.clause);
         let tmp_original = std::mem::take(&mut self.original);
         let tmp_eclause = std::mem::take(&mut self.eclause);
-        assert!(self.lrat_chain.is_empty());
-        assert!(self.clause.is_empty());
-        assert!(self.original.is_empty());
-        assert!(self.eclause.is_empty());
+        debug_assert!(self.lrat_chain.is_empty());
+        debug_assert!(self.clause.is_empty());
+        debug_assert!(self.original.is_empty());
+        debug_assert!(self.eclause.is_empty());
 
         self.force_no_backtrack = no_backtrack;
         self.from_propagator = true;
@@ -662,7 +662,7 @@ impl Internal {
             }
             self.eclause.push(elit);
             let ilit = self.internal_lit_of_elit(elit);
-            assert!(ilit != 0, "external clause over unmapped variable");
+            debug_assert!(ilit != 0, "external clause over unmapped variable");
             // ('External::add' in legacy/src/external.cpp): remember the
             // unit clause of '-elit' in the LRAT chain of the clause we
             // are about to add.  'solver_add_new_original_clause' later
@@ -722,7 +722,7 @@ impl Internal {
             && (self.opts.checkwitness != 0 || self.opts.checkfailed != 0)
             && self.ext_clause_forgettable
         {
-            assert!(!self.original.is_empty() || !self.eclause.is_empty());
+            debug_assert!(!self.original.is_empty() || !self.eclause.is_empty());
             let mut saved: Vec<i32> = vec![1];
             saved.extend(self.eclause.iter().copied());
             self.forgettable_original.insert(id, saved);
@@ -730,10 +730,10 @@ impl Internal {
         crate::solver::solver_add_new_original_clause(self, id);
         self.original.clear();
         self.eclause.clear();
-        assert!(self.lrat_chain.is_empty());
-        assert!(self.clause.is_empty());
-        assert!(self.original.is_empty());
-        assert!(self.eclause.is_empty());
+        debug_assert!(self.lrat_chain.is_empty());
+        debug_assert!(self.clause.is_empty());
+        debug_assert!(self.original.is_empty());
+        debug_assert!(self.eclause.is_empty());
 
         // Copy the old state back.
         self.lrat_chain = tmp_lrat_chain;
@@ -764,8 +764,8 @@ impl Internal {
             if vlevel == 0 {
                 continue;
             }
-            assert!(self.val(other) < 0);
-            assert!(vlevel <= self.level);
+            debug_assert!(self.val(other) < 0);
+            debug_assert!(vlevel <= self.level);
             if self.var(other).reason.is_external() {
                 let r = self.learn_external_reason_clause(-other, 0, true);
                 self.var_mut(other).reason = Reason::from_ptr(r);
@@ -778,8 +778,8 @@ impl Internal {
     }
 
     pub fn explain_external_propagations(&mut self) {
-        assert!(!self.conflict.is_null());
-        assert!(self.clause.is_empty());
+        debug_assert!(!self.conflict.is_null());
+        debug_assert!(self.clause.is_empty());
         let reason = self.conflict;
         let mut seen_lits: Vec<i32> = Vec::new();
         let mut open = 0i32;
@@ -804,7 +804,7 @@ impl Internal {
                 break;
             }
         }
-        assert!(open == 0);
+        debug_assert!(open == 0);
         if self.opts.exteagerrecalc == 0 {
             for &lit in &seen_lits {
                 self.flags_mut(lit).seen = false;
@@ -844,11 +844,11 @@ impl Internal {
             if self.force_no_backtrack {
                 self.did_external_prop = true;
             }
-            assert!(self.level != 0);
-            assert!(new_id != 0);
+            debug_assert!(self.level != 0);
+            debug_assert!(new_id != 0);
             let idx = self.vidx(self.clause[0]);
-            assert!(self.val(self.clause[0]) >= 0);
-            assert!(self.val(self.clause[0]) != 0);
+            debug_assert!(self.val(self.clause[0]) >= 0);
+            debug_assert!(self.val(self.clause[0]) != 0);
             let v = &mut self.vtab[idx as usize];
             v.level = 0;
             v.reason = Reason::UNIT;
@@ -861,30 +861,30 @@ impl Internal {
         }
         if res.is_null() {
             let lit = self.clause[0];
-            assert!(self.val(lit) == 0 || self.var(lit).level != 0);
+            debug_assert!(self.val(lit) == 0 || self.var(lit).level != 0);
             if self.val(lit) != 0 {
                 self.backtrack_without_updating_phases(self.var(lit).level - 1);
             }
             if self.opts.elevate == -1 && self.val(lit) != 0 {
                 self.backtrack_without_updating_phases(0);
             }
-            assert!(self.val(lit) == 0);
+            debug_assert!(self.val(lit) == 0);
             self.assign_original_unit(new_id, lit);
             return;
         }
         if self.level == 0 {
             return;
         }
-        assert!(!res.is_null());
-        assert!(unsafe { (*res).size >= 2 });
+        debug_assert!(!res.is_null());
+        debug_assert!(unsafe { (*res).size >= 2 });
         let pos0 = unsafe { (*res).lits()[0] };
         let pos1 = unsafe { (*res).lits()[1] };
         let l1 = self.var(pos1).level;
         let l0 = self.var(pos0).level;
         if self.force_no_backtrack {
-            assert!(self.from_propagator);
-            assert!(self.val(pos1) < 0);
-            assert!(self.val(pos0) >= 0);
+            debug_assert!(self.from_propagator);
+            debug_assert!(self.val(pos1) < 0);
+            debug_assert!(self.val(pos0) >= 0);
             let idx = self.vidx(pos0) as usize;
             let v = &mut self.vtab[idx];
             if v.level != l1 {
@@ -896,7 +896,7 @@ impl Internal {
             return;
         }
         if self.val(pos0) < 0 {
-            assert!(self.val(pos1) < 0);
+            debug_assert!(self.val(pos1) < 0);
             if self.opts.elevate == -1 {
                 self.backtrack_without_updating_phases(l1);
             }
@@ -911,7 +911,7 @@ impl Internal {
             return;
         }
         if self.val(pos0) == 0 {
-            assert!(self.val(pos1) < 0);
+            debug_assert!(self.val(pos1) < 0);
             if self.opts.elevate == -1 {
                 self.backtrack_without_updating_phases(l1);
             }
@@ -923,10 +923,10 @@ impl Internal {
         if l0 <= l1 {
             return;
         }
-        assert!(self.val(pos0) > 0);
-        assert!(self.val(pos1) < 0);
+        debug_assert!(self.val(pos0) > 0);
+        debug_assert!(self.val(pos1) < 0);
         let highest_idx = self.best_literal_to_watch(pos0, true);
-        assert!(highest_idx != 0);
+        debug_assert!(highest_idx != 0);
         let highest_literal = self.clause[highest_idx];
         let m_trail = self.var(highest_literal).trail;
         let idx = self.vidx(pos0) as usize;
@@ -956,7 +956,7 @@ impl Internal {
         } else {
             self.backtrack_without_updating_phases(l0 - 1);
         }
-        assert!(self.val(pos0) == 0 && self.val(pos1) < 0);
+        debug_assert!(self.val(pos0) == 0 && self.val(pos1) < 0);
         self.search_assign_driving(pos0, res);
     }
 
@@ -977,7 +977,7 @@ impl Internal {
             self.stats.up_cb_check_model += 1;
             self.extended = false;
             self.extend();
-            assert!(notify_model_trail.is_empty());
+            debug_assert!(notify_model_trail.is_empty());
             if trail_changed {
                 self.extended = false;
                 self.extend();
@@ -1107,7 +1107,7 @@ impl Internal {
         if !self.external_prop || self.external_prop_is_lazy || self.private_steps {
             return;
         }
-        assert!(self.notified_level as usize > new_level);
+        debug_assert!(self.notified_level as usize > new_level);
         // 'notified_level' is updated even if the notification is
         // queued, exactly as the solver-side state would advance in
         // C++ right after the (possibly re-entrant) callback returns.
@@ -1143,8 +1143,8 @@ impl Internal {
         if level_before != self.level {
             self.stats.up_cb_decide_force_bt += 1;
             self.propagate();
-            assert!(!self.unsat);
-            assert!(self.conflict.is_null());
+            debug_assert!(!self.unsat);
+            debug_assert!(self.conflict.is_null());
             self.notify_assignments();
             // Forced backtrack below the pseudo decision levels:
             // let 'decide' handle it.
@@ -1159,13 +1159,13 @@ impl Internal {
         if elit == 0 {
             return 0;
         }
-        assert!(
+        debug_assert!(
             self.external_observed_elit(elit),
             "external decisions are only allowed over observed variables."
         );
         let ilit = self.internal_lit_of_elit(elit);
-        assert!(ilit != 0 && self.observed(ilit));
-        assert!(
+        debug_assert!(ilit != 0 && self.observed(ilit));
+        debug_assert!(
             self.fixed(ilit) == 0 && self.val(ilit) == 0,
             "external decisions are only allowed over unassigned variables."
         );
@@ -1234,11 +1234,11 @@ impl Internal {
 
     pub fn learn_external_reason_clause(&mut self, lit: i32, falsified_elit: i32, no_backtrack: bool) -> *mut Clause {
         let clause_tmp = std::mem::take(&mut self.clause);
-        assert!(self.clause.is_empty());
-        assert!(self.original.is_empty());
+        debug_assert!(self.clause.is_empty());
+        debug_assert!(self.original.is_empty());
         self.stats.up_cb_prop_explain += 1;
         let elit = if falsified_elit == 0 {
-            assert!(self.fixed(lit) == 0);
+            debug_assert!(self.fixed(lit) == 0);
             self.externalize(lit)
         } else {
             falsified_elit
@@ -1264,20 +1264,20 @@ impl Internal {
             let clause_tmp = std::mem::take(&mut self.clause);
             self.clause.clear();
             let r = self.learn_external_reason_clause(ilit, 0, true);
-            assert!(self.clause.is_empty());
+            debug_assert!(self.clause.is_empty());
             self.clause = clause_tmp;
             r
         };
-        assert!(self.lrat_chain.is_empty());
+        debug_assert!(self.lrat_chain.is_empty());
         self.lrat_chain = chain_tmp;
         res
     }
 
     pub fn assign_original_unit(&mut self, id: i64, lit: i32) {
-        assert!(!self.unsat);
+        debug_assert!(!self.unsat);
         let idx = self.vidx(lit);
-        assert!(self.val(lit) == 0);
-        assert!(!self.flags(idx).eliminated());
+        debug_assert!(self.val(lit) == 0);
+        debug_assert!(!self.flags(idx).eliminated());
         let v = &mut self.vtab[idx as usize];
         v.level = 0;
         v.trail = self.trail.len() as i32;
@@ -1297,7 +1297,7 @@ impl Internal {
         if self.propagate() {
             return;
         }
-        assert!(!self.conflict.is_null());
+        debug_assert!(!self.conflict.is_null());
         self.learn_empty_clause();
     }
 }

@@ -109,7 +109,7 @@ const SIZE_MASK: u32 = (1u32 << 29) - 1;
 pub(crate) fn decode_size_field(size_field: i32) -> (bool, bool, u32) {
     // In the binary clause case size can be zero but then we have the witness
     // implicit and have set the corresponding bit.
-    assert!(size_field != 0);
+    debug_assert!(size_field != 0);
 
     let encoded = size_field as u32;
     let clause_small = (encoded & CLAUSE_SMALL) != 0;
@@ -137,8 +137,8 @@ pub(crate) fn decode_id(clause_data: &[i32], p: usize, id_long: bool) -> i64 {
 /// Whether an external literal is marked in a boolean map (private copy
 /// of 'External::marked' from 'external.hpp', as in 'restore.rs').
 fn extend_marked(map: &[bool], elit: i32) -> bool {
-    assert!(elit != 0);
-    assert!(elit != i32::MIN);
+    debug_assert!(elit != 0);
+    debug_assert!(elit != i32::MIN);
     let ulit = 2 * (elit.unsigned_abs() as usize - 1) + (elit < 0) as usize;
     ulit < map.len() && map[ulit]
 }
@@ -146,8 +146,8 @@ fn extend_marked(map: &[bool], elit: i32) -> bool {
 /// Mark an external literal in a boolean map (private copy of
 /// 'External::mark' from 'external.hpp', as in 'restore.rs').
 fn extend_mark(map: &mut Vec<bool>, elit: i32) {
-    assert!(elit != 0);
-    assert!(elit != i32::MIN);
+    debug_assert!(elit != 0);
+    debug_assert!(elit != i32::MIN);
     let ulit = 2 * (elit.unsigned_abs() as usize - 1) + (elit < 0) as usize;
     if ulit >= map.len() {
         map.resize(ulit + 1, false);
@@ -201,7 +201,7 @@ pub trait WitnessIterator {
 /// true under the current assignment, i.e. 'ival (lit) == ival (-lit)'.
 /// Unassigned and out-of-range variables count as false.
 fn state_ival(st: &ExtendState, ext_max_var: i32, elit: i32) -> i32 {
-    assert!(elit != i32::MIN);
+    debug_assert!(elit != i32::MIN);
     let eidx = elit.unsigned_abs() as usize;
     let mut val = false;
     if elit != 0 && (eidx as i32) <= ext_max_var && eidx < st.vals.len() {
@@ -235,7 +235,7 @@ impl Internal {
     }
 
     fn extend_state_ref(&self) -> &ExtendState {
-        assert!(self.external != 0);
+        debug_assert!(self.external != 0);
         unsafe { &*(self.external as *const ExtendState) }
     }
 
@@ -281,7 +281,7 @@ impl Internal {
     /// The value of an external literal in the extended assignment
     /// ('External::ival' in 'external.hpp').
     pub fn ext_ival(&self, elit: i32) -> i32 {
-        assert!(elit != i32::MIN);
+        debug_assert!(elit != i32::MIN);
         let eidx = elit.unsigned_abs() as usize;
         let mut val = false;
         if elit != 0 && (eidx as i32) <= self.ext_max_var {
@@ -374,8 +374,8 @@ impl Internal {
         elits: &[i32],
         require_blit: bool,
     ) {
-        assert!(ewit != 0);
-        assert!(!elits.is_empty());
+        debug_assert!(ewit != 0);
+        debug_assert!(!elits.is_empty());
         let size = elits.len();
 
         let compactable = size < (1usize << 29);
@@ -402,9 +402,9 @@ impl Internal {
             other_lits.push(elit);
         }
         if require_blit {
-            assert!(blit != 0);
+            debug_assert!(blit != 0);
         } else {
-            assert!(blit != 0 || size == 1);
+            debug_assert!(blit != 0 || size == 1);
         }
 
         // Finally we update the size fields accordingly.
@@ -457,7 +457,7 @@ impl Internal {
     /// Push a clause on the extension stacks
     /// ('External::push_clause_on_extension (int, Clause *)').
     pub fn push_clause_on_extension(&mut self, iwit: i32, c: *mut Clause) {
-        assert!(iwit != 0);
+        debug_assert!(iwit != 0);
         crate::LOG!(c, "pushing on witness data");
 
         let (id, lits) = unsafe { ((*c).id, (*c).lits().to_vec()) };
@@ -466,7 +466,7 @@ impl Internal {
         self.stats.weakened_lengths += size as i64;
 
         let ewit = self.externalize(iwit);
-        assert!(ewit != 0);
+        debug_assert!(ewit != 0);
         let elits: Vec<i32> = lits.iter().map(|&lit| self.externalize(lit)).collect();
         self.push_single_witness_record(id, ewit, &elits, true);
     }
@@ -476,15 +476,15 @@ impl Internal {
     /// int, const vector<int> &)'). Rust has no overloads, hence the
     /// '_with_id' suffix.
     pub fn push_clause_on_extension_with_id(&mut self, id: i64, iwit: i32, c: &[i32]) {
-        assert!(iwit != 0);
-        assert!(id > 0);
-        assert!(!c.is_empty());
+        debug_assert!(iwit != 0);
+        debug_assert!(id > 0);
+        debug_assert!(!c.is_empty());
 
         self.stats.weakened += 1;
         self.stats.weakened_lengths += c.len() as i64;
 
         let ewit = self.externalize(iwit);
-        assert!(ewit != 0);
+        debug_assert!(ewit != 0);
         let elits: Vec<i32> = c.iter().map(|&lit| self.externalize(lit)).collect();
         self.push_single_witness_record(id, ewit, &elits, true);
     }
@@ -503,7 +503,7 @@ impl Internal {
         self.stats.weakened_lengths += 2;
 
         let ewit = self.externalize(iwit);
-        assert!(ewit != 0);
+        debug_assert!(ewit != 0);
         let blit = self.externalize(other);
 
         let id_long = id > u32::MAX as i64;
@@ -558,7 +558,7 @@ impl Internal {
             .iter()
             .map(|&iwit| {
                 let ewit = self.externalize(iwit);
-                assert!(ewit != 0);
+                debug_assert!(ewit != 0);
                 ewit
             })
             .collect();
@@ -640,11 +640,11 @@ impl Internal {
     ) {
         // First push the witness cube.
         for &elit in ewit_cube {
-            assert!(elit != i32::MIN && elit != 0);
+            debug_assert!(elit != i32::MIN && elit != 0);
             self.extend_ensure_external_var(elit.unsigned_abs() as usize);
         }
         for &elit in clause {
-            assert!(elit != i32::MIN);
+            debug_assert!(elit != i32::MIN);
             self.extend_ensure_external_var(elit.unsigned_abs() as usize);
         }
         for &ewit in ewit_cube {
@@ -695,14 +695,14 @@ impl Internal {
     /// Push an external clause with a single external witness literal
     /// on the extension stacks ('External::push_external_clause_on_extension').
     pub fn push_external_clause_on_extension(&mut self, c: &[i32], w: &[i32], id: i64) {
-        assert!(id != 0);
-        assert!(w.len() == 1);
+        debug_assert!(id != 0);
+        debug_assert!(w.len() == 1);
         let ewit = w[0];
-        assert!(ewit != i32::MIN && ewit != 0);
+        debug_assert!(ewit != i32::MIN && ewit != 0);
 
         self.extend_ensure_external_var(ewit.unsigned_abs() as usize);
         for &elit in c {
-            assert!(elit != i32::MIN);
+            debug_assert!(elit != i32::MIN);
             self.extend_ensure_external_var(elit.unsigned_abs() as usize);
         }
         // Note: the C++ version does not update the weakened statistics
@@ -719,7 +719,7 @@ impl Internal {
         w: &[i32],
         id: i64,
     ) {
-        assert!(id != 0);
+        debug_assert!(id != 0);
         if w.len() == 1 {
             self.push_external_clause_on_extension(c, w, id);
         } else {
@@ -762,7 +762,7 @@ impl Internal {
     /// Push an (internal) clause literal on the flat extension stack
     /// ('External::push_clause_literal_on_extension_stack').
     pub fn push_clause_literal_on_extension_stack(&mut self, ilit: i32) {
-        assert!(ilit != 0);
+        debug_assert!(ilit != 0);
         let elit = self.extend_guarded_externalize(ilit);
         if elit == 0 {
             return;
@@ -786,7 +786,7 @@ impl Internal {
     /// Push an (internal) witness literal on the flat extension stack
     /// ('External::push_witness_literal_on_extension_stack').
     pub fn push_witness_literal_on_extension_stack(&mut self, ilit: i32) {
-        assert!(ilit != 0);
+        debug_assert!(ilit != 0);
         let elit = self.extend_guarded_externalize(ilit);
         if elit == 0 {
             return;
@@ -880,14 +880,14 @@ impl Internal {
             // check for unsatisfied clauses.
             q += 1; // Skip the cube terminator.
             let mut assign_witness = false;
-            assert!(st.clause_data[q] != 0);
+            debug_assert!(st.clause_data[q] != 0);
             while st.clause_data[q] != 0 {
                 stats.clauses_read += 1;
 
                 let (wit_embedded, id_long, other_lits_size) =
                     decode_size_field(st.clause_data[q]);
-                assert!(!wit_embedded);
-                assert!(other_lits_size != 0);
+                debug_assert!(!wit_embedded);
+                debug_assert!(other_lits_size != 0);
 
                 q += if id_long { 3 } else { 2 }; // q points to the first literal.
                 let end_of_lits = q + other_lits_size as usize;
@@ -917,8 +917,8 @@ impl Internal {
                         continue;
                     }
                     crate::LOG!("flipping witness literal {}", ewit);
-                    assert!(ewit != 0);
-                    assert!(ewit != i32::MIN);
+                    debug_assert!(ewit != 0);
+                    debug_assert!(ewit != i32::MIN);
                     let idx = ewit.unsigned_abs() as usize;
                     if idx >= st.vals.len() {
                         st.vals.resize(idx + 1, false);
@@ -948,7 +948,7 @@ impl Internal {
             // Read the clause literals backward up to the separator zero.
             let mut satisfied = false;
             loop {
-                assert!(i != 0);
+                debug_assert!(i != 0);
                 i -= 1;
                 let lit = self.extension[i];
                 if lit == 0 {
@@ -960,13 +960,13 @@ impl Internal {
             }
             // 'i' is at the separator before the clause; skip the ID
             // (low, high) and the separator before it.
-            assert!(i >= 3);
+            debug_assert!(i >= 3);
             i -= 3;
             // Read the witness literals backward up to the record's
             // leading zero, flipping the unsatisfied ones unless the
             // clause is already satisfied.
             loop {
-                assert!(i != 0);
+                debug_assert!(i != 0);
                 i -= 1;
                 let lit = self.extension[i];
                 if lit == 0 {
@@ -977,8 +977,8 @@ impl Internal {
                 }
                 if self.ext_ival(lit) != lit {
                     crate::LOG!("flipping blocking literal {}", lit);
-                    assert!(lit != 0);
-                    assert!(lit != i32::MIN);
+                    debug_assert!(lit != 0);
+                    debug_assert!(lit != i32::MIN);
                     let idx = lit.unsigned_abs() as usize;
                     {
                         let st = self.ensure_extend_state();
@@ -998,7 +998,7 @@ impl Internal {
     /// Extend the current internal assignment to an external assignment
     /// using the extension stacks ('External::extend').
     pub fn extend(&mut self) {
-        assert!(!self.extended);
+        debug_assert!(!self.extended);
         // PROFILE_SCOPE (extend) omitted (profiling not ported).
         self.stats.extensions += 1;
 
@@ -1051,7 +1051,7 @@ impl Internal {
             // !ewit ==> witness cube reference
             if ewit == 0 {
                 // Cube stack reference.
-                assert!(blit == 0);
+                debug_assert!(blit == 0);
                 self.extend_cube_stack(entry.idx as u32, &mut stats);
                 continue;
             }
@@ -1086,7 +1086,7 @@ impl Internal {
             };
 
             if !satisfied {
-                assert!(self.ext_ival(ewit) != ewit);
+                debug_assert!(self.ext_ival(ewit) != ewit);
                 {
                     let st = self.ensure_extend_state();
                     let var = ewit.unsigned_abs() as usize;
@@ -1154,11 +1154,11 @@ impl Internal {
             let (wit_embedded, id_long, other_lits_size) =
                 decode_size_field(st.clause_data[q]);
 
-            assert!(!wit_embedded);
-            assert!(other_lits_size != 0);
+            debug_assert!(!wit_embedded);
+            debug_assert!(other_lits_size != 0);
 
             let id = decode_id(&st.clause_data, q, id_long);
-            assert!(id != 0);
+            debug_assert!(id != 0);
 
             q += if id_long { 3 } else { 2 }; // q points to the first literal of the clause.
             let end_of_lits = q + other_lits_size as usize;
@@ -1185,7 +1185,7 @@ impl Internal {
         while i != 0 {
             clause.clear();
             loop {
-                assert!(i != 0);
+                debug_assert!(i != 0);
                 i -= 1;
                 let lit = self.extension[i];
                 if lit == 0 {
@@ -1196,13 +1196,13 @@ impl Internal {
             // 'i' is at the separator before the clause; the ID is at
             // 'i - 2' (high) and 'i - 1' (low). Decoded unsigned here;
             // the pre-3.1.0 code used signed casts.
-            assert!(i >= 2);
+            debug_assert!(i >= 2);
             let id = (((self.extension[i - 2] as u32) as u64) << 32
                 | (self.extension[i - 1] as u32) as u64) as i64;
             i -= 3; // Skip ID (low, high) and the separator before it; 'i' is at that separator.
             witness.clear();
             loop {
-                assert!(i != 0);
+                debug_assert!(i != 0);
                 i -= 1;
                 let lit = self.extension[i];
                 if lit == 0 {
@@ -1212,7 +1212,7 @@ impl Internal {
             }
             clause.reverse();
             witness.reverse();
-            assert!(id != 0);
+            debug_assert!(id != 0);
             if !it.witness(&clause, &witness, id) {
                 return false;
             }
@@ -1228,27 +1228,27 @@ impl Internal {
         let len = self.extension.len();
         let mut i = 0usize;
         while i < len {
-            assert!(self.extension[i] == 0);
+            debug_assert!(self.extension[i] == 0);
             i += 1;
             witness.clear();
             while i < len && self.extension[i] != 0 {
                 witness.push(self.extension[i]);
                 i += 1;
             }
-            assert!(i < len);
+            debug_assert!(i < len);
             i += 1; // Skip the separator before the ID.
-            assert!(i + 1 < len);
+            debug_assert!(i + 1 < len);
             let id = (((self.extension[i] as u32) as u64) << 32
                 | (self.extension[i + 1] as u32) as u64) as i64;
             i += 2;
-            assert!(i < len && self.extension[i] == 0);
+            debug_assert!(i < len && self.extension[i] == 0);
             i += 1; // Skip the separator before the clause.
             clause.clear();
             while i < len && self.extension[i] != 0 {
                 clause.push(self.extension[i]);
                 i += 1;
             }
-            assert!(id != 0);
+            debug_assert!(id != 0);
             if !it.witness(&clause, &witness, id) {
                 return false;
             }
@@ -1279,7 +1279,7 @@ impl Internal {
                 let idx = entry.idx as usize;
 
                 if ewit == 0 {
-                    assert!(blit == 0);
+                    debug_assert!(blit == 0);
                     // The return value is ignored, as in the C++ version.
                     self.traverse_cube_stack(it, entry.idx as u32);
                     continue;
@@ -1290,7 +1290,7 @@ impl Internal {
                     let (wit_embedded, id_long, other_lits_size) =
                         decode_size_field(st.clause_data[idx]);
                     let id = decode_id(&st.clause_data, idx, id_long);
-                    assert!(id != 0);
+                    debug_assert!(id != 0);
                     let lit_start = idx + if id_long { 3 } else { 2 };
                     let end_of_lits = lit_start + other_lits_size as usize;
 
@@ -1344,7 +1344,7 @@ impl Internal {
                 let idx = entry.idx as usize;
 
                 if ewit == 0 {
-                    assert!(blit == 0);
+                    debug_assert!(blit == 0);
                     // The return value is ignored, as in the C++ version.
                     self.traverse_cube_stack(it, entry.idx as u32);
                     continue;
@@ -1355,7 +1355,7 @@ impl Internal {
                     let (wit_embedded, id_long, other_lits_size) =
                         decode_size_field(st.clause_data[idx]);
                     let id = decode_id(&st.clause_data, idx, id_long);
-                    assert!(id != 0);
+                    debug_assert!(id != 0);
                     let lit_start = idx + if id_long { 3 } else { 2 };
                     let end_of_lits = lit_start + other_lits_size as usize;
 

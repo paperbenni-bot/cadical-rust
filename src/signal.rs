@@ -111,8 +111,8 @@ impl Signal {
     }
 
     pub fn alarm(seconds: i32) {
-        assert!(seconds >= 0);
-        assert!(!ALARM_SET.load(Ordering::SeqCst));
+        debug_assert!(seconds >= 0);
+        debug_assert!(!ALARM_SET.load(Ordering::SeqCst));
         unsafe {
             signal(SIGALRM, catch_signal as *const () as usize);
         }

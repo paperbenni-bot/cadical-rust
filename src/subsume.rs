@@ -153,9 +153,9 @@ impl Internal {
                 }
             }
         }
-        assert!(prev != 0);
+        debug_assert!(prev != 0);
         unsafe {
-            assert!((*subsuming).lits()[0] == 0);
+            debug_assert!((*subsuming).lits()[0] == 0);
             (*subsuming).lits_mut()[0] = prev;
         }
         if failed {
@@ -181,7 +181,7 @@ impl Internal {
         // below only read their headers.
         let subsuming_ref = unsafe { ClauseRef::from_raw(subsuming) };
         let subsumed_ref = unsafe { ClauseRef::from_raw(subsumed) };
-        assert!(subsuming_ref.size() <= subsumed_ref.size());
+        debug_assert!(subsuming_ref.size() <= subsumed_ref.size());
         crate::LOG!(subsumed, "subsumed");
         if subsumed_ref.redundant() {
             self.stats.subsumed_redundant += 1;
@@ -203,9 +203,9 @@ impl Internal {
         self.stats.clauses_now_irr += 1;
         self.stats.clauses_irredundant += 1;
         self.stats.irredundant_literals += subsuming_ref.size() as i64;
-        assert!(self.stats.clauses_now_red > 0);
+        debug_assert!(self.stats.clauses_now_red > 0);
         self.stats.clauses_now_red -= 1;
-        assert!(self.stats.clauses_redundant > 0);
+        debug_assert!(self.stats.clauses_redundant > 0);
         self.stats.clauses_redundant -= 1;
         // ... and keep 'stats.clauses'.
     }
@@ -223,7 +223,7 @@ impl Internal {
             self.mark_garbage_external_forgettable(id);
         }
         self.stats.strengthened += 1;
-        assert!(c_ref.size() > 2);
+        debug_assert!(c_ref.size() > 2);
         crate::LOG!(c, "removing {} in", lit);
         if self.proof != 0 {
             crate::LOG!("strengthening clause with chain");
@@ -236,7 +236,7 @@ impl Internal {
         unsafe {
             let literals = (*c).lits_mut();
             let pos = literals.iter().position(|&l| l == lit);
-            assert!(pos.is_some());
+            debug_assert!(pos.is_some());
             if let Some(pos) = pos {
                 let len = literals.len();
                 literals.copy_within(pos + 1..len, pos);
@@ -270,7 +270,7 @@ impl Internal {
             self.mark_garbage_external_forgettable(id);
         }
         self.stats.strengthened += 1;
-        assert!(c_ref.size() > 2);
+        debug_assert!(c_ref.size() > 2);
         crate::LOG!(c, "removing {} and units in", lit);
         // `old_lits` is iterated in place: the scan only reads it and
         // `fixed()` does not mutate this clause; `kept` (assigned into
@@ -321,7 +321,7 @@ impl Internal {
 
     pub fn try_to_subsume_clause(&mut self, c: *mut Clause, shrunken: &mut Vec<*mut Clause>) -> i32 {
         self.stats.subsume_tried += 1;
-        assert!(self.level == 0);
+        debug_assert!(self.level == 0);
         crate::LOG!(c, "trying to subsume");
 
         self.mark_clause_literals(c); // signed!
@@ -457,7 +457,7 @@ impl Internal {
         if flipped != 0 {
             crate::LOG!(d, "strengthening");
             if self.lrat {
-                assert!(self.lrat_chain.is_empty());
+                debug_assert!(self.lrat_chain.is_empty());
                 let cid = c_ref.id();
                 // SAFETY: 'd' is a live clause owned by the solver.
                 let did = unsafe { ClauseRef::from_raw(d) }.id();
@@ -473,7 +473,7 @@ impl Internal {
             }
             self.strengthen_clause(c, -flipped);
             self.lrat_chain.clear();
-            assert!(self.likely_to_be_kept_clause(c));
+            debug_assert!(self.likely_to_be_kept_clause(c));
             shrunken.push(c);
             return -1;
         }
@@ -565,7 +565,7 @@ impl Internal {
 
         let old_marked_candidate_variables_for_elimination = self.stats.mark_elim;
 
-        assert!(self.level == 0);
+        debug_assert!(self.level == 0);
 
         // Allocate schedule and occurrence lists.
         //
@@ -693,7 +693,7 @@ impl Internal {
             // SAFETY: 'c' is a live scheduled clause owned by the solver;
             // the accesses below only read its header and literals.
             let c_ref = unsafe { ClauseRef::from_raw(c) };
-            assert!(!c_ref.garbage());
+            debug_assert!(!c_ref.garbage());
 
             checked += 1;
 
@@ -905,7 +905,7 @@ impl Internal {
         self.stats.subsume_phases += 1;
 
         if self.external_prop {
-            assert!(self.level == 0);
+            debug_assert!(self.level == 0);
             self.private_steps = true;
         }
 
@@ -922,7 +922,7 @@ impl Internal {
 
         self.transred();
         if self.external_prop {
-            assert!(self.level == 0);
+            debug_assert!(self.level == 0);
             self.private_steps = false;
         }
     }

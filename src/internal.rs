@@ -36,7 +36,7 @@ pub struct Reluctant {
 
 impl Reluctant {
     pub fn enable(&mut self, p: i32, l: i64) {
-        assert!(p > 0);
+        debug_assert!(p > 0);
         self.u = 1;
         self.v = 1;
         self.period = p as u64;
@@ -525,7 +525,7 @@ impl Internal {
         self.mode &= !(m as i32);
     }
     pub fn require_mode(&self, m: Mode) {
-        assert!(self.in_mode(m));
+        debug_assert!(self.in_mode(m));
     }
 
     /// Asynchronous terminating check ('terminated_asynchronously' in
@@ -697,9 +697,9 @@ impl Internal {
     /// not that time critical and also needs to check the decision level of
     /// the variable anyhow ('fixed' in C++).
     pub fn fixed(&self, lit: i32) -> i32 {
-        assert!(-self.max_var <= lit);
-        assert!(lit != 0);
-        assert!(lit <= self.max_var);
+        debug_assert!(-self.max_var <= lit);
+        debug_assert!(lit != 0);
+        debug_assert!(lit <= self.max_var);
         let idx = self.vidx(lit);
         let mut res = self.vals.get(idx) as i32;
         if res != 0 && self.vtab[idx as usize].level != 0 {
@@ -714,7 +714,7 @@ impl Internal {
     /// Watch literal 'lit' in clause with blocking literal 'blit'
     /// ('watch_literal' in C++).
     pub fn watch_literal(&mut self, lit: i32, blit: i32, c: *mut Clause) {
-        assert!(lit != blit);
+        debug_assert!(lit != blit);
         let ws = self.watches(lit);
         ws.push(Watch::new(blit, c));
         crate::LOG!(c, "watch {} blit {} in", lit, blit);
@@ -732,10 +732,10 @@ impl Internal {
 
     // Map back an internal literal to an external one ('externalize' in C++).
     pub fn externalize(&self, lit: i32) -> i32 {
-        assert!(lit != i32::MIN);
+        debug_assert!(lit != i32::MIN);
         let idx = lit.unsigned_abs() as usize;
-        assert!(idx != 0);
-        assert!(idx <= self.max_var as usize);
+        debug_assert!(idx != 0);
+        debug_assert!(idx <= self.max_var as usize);
         let mut res = self.i2e[idx];
         if lit < 0 {
             res = -res;
@@ -746,18 +746,18 @@ impl Internal {
     /// The 'unit_id' of a literal assigned as root-level unit
     /// ('unit_id' in C++).
     pub fn unit_id(&self, lit: i32) -> i64 {
-        assert!(self.lrat || self.frat);
-        assert!(self.val(lit) > 0);
+        debug_assert!(self.lrat || self.frat);
+        debug_assert!(self.val(lit) > 0);
         let uidx = self.vlit(lit);
         let id = self.unit_clauses_idx[uidx];
-        assert!(id != 0);
+        debug_assert!(id != 0);
         id
     }
 
     pub fn unit_clauses(&mut self, uidx: usize) -> &mut i64 {
-        assert!(self.lrat || self.frat);
-        assert!(uidx > 0);
-        assert!(uidx < self.unit_clauses_idx.len());
+        debug_assert!(self.lrat || self.frat);
+        debug_assert!(uidx > 0);
+        debug_assert!(uidx < self.unit_clauses_idx.len());
         &mut self.unit_clauses_idx[uidx]
     }
 
@@ -899,7 +899,7 @@ impl Internal {
     pub fn mark2_lit(&mut self, lit: i32) {
         let idx = self.vidx(lit) as usize;
         self.marks[idx] |= crate::util::bign(lit) as i8;
-        assert!(self.marked2_lit(lit));
+        debug_assert!(self.marked2_lit(lit));
     }
 
     // Marking of individual literals as 'subsumption' or 'ternary'
@@ -966,7 +966,7 @@ impl Internal {
     /// legacy/src/flags.cpp; post-3.1.0 'DECLARED' status).
     pub fn mark_declared(&mut self, lit: i32) {
         let f = self.flags_mut(lit);
-        assert!(f.status == Flags::UNUSED);
+        debug_assert!(f.status == Flags::UNUSED);
         f.status = Flags::DECLARED;
         self.stats.vars_declared += 1;
         self.stats.vars_unused -= 1;
@@ -983,15 +983,15 @@ impl Internal {
     /// legacy/src/flags.cpp).
     pub fn mark_active(&mut self, lit: i32) {
         let f = self.flags_mut(lit);
-        assert!(f.status == Flags::DECLARED);
+        debug_assert!(f.status == Flags::DECLARED);
         f.status = Flags::ACTIVE;
         crate::LOG!("activate {} previously declared", lit.abs());
-        assert!(self.stats.vars_inactive > 0);
+        debug_assert!(self.stats.vars_inactive > 0);
         self.stats.vars_inactive -= 1;
-        assert!(self.stats.vars_declared > 0);
+        debug_assert!(self.stats.vars_declared > 0);
         self.stats.vars_declared -= 1;
         self.stats.vars_active += 1;
-        assert!(self.active(lit));
+        debug_assert!(self.active(lit));
     }
 
     /*--------------------------------------------------------------------*/
@@ -1094,7 +1094,7 @@ impl Internal {
     /// ('Internal::enlarge' in legacy/src/internal.cpp: enlarge all
     /// data structures so that variable 'new_max_var' is valid.)
     pub fn enlarge(&mut self, new_max_var: i32) {
-        assert!(new_max_var >= 0);
+        debug_assert!(new_max_var >= 0);
         let mut new_vsize = if self.vsize > 0 {
             self.vsize
         } else {
@@ -1116,7 +1116,7 @@ impl Internal {
     /// (for backtracking and watches), without activating anything or
     /// changing 'max_var'.)
     pub fn reserve_vars(&mut self, new_min_vsize: i32) {
-        assert!(new_min_vsize >= 0);
+        debug_assert!(new_min_vsize >= 0);
         if (new_min_vsize as usize) < self.vsize {
             return;
         }
@@ -1140,10 +1140,10 @@ impl Internal {
     /// declare 'ilit' (status 'DECLARED') and queue it in 'imports'
     /// for later activation; does not enqueue it anywhere.)
     pub fn declare_variable(&mut self, ilit: i32) {
-        assert!(ilit != 0 && ilit != i32::MIN);
+        debug_assert!(ilit != 0 && ilit != i32::MIN);
         let iidx = ilit.unsigned_abs() as i32;
         self.reserve_vars(iidx);
-        assert!((iidx as usize) < self.vsize);
+        debug_assert!((iidx as usize) < self.vsize);
         if iidx >= self.max_var {
             let gap = (iidx - self.max_var) as i64;
             self.stats.vars_unused += gap;
@@ -1163,21 +1163,21 @@ impl Internal {
     /// freshly activated variable at the beginning ('varprioritizeswap')
     /// or at the end of the VMTF queue.)
     pub fn init_enqueue(&mut self, idx: i32) {
-        assert!(self.flags(idx).active() || self.flags(idx).fixed());
+        debug_assert!(self.flags(idx).active() || self.flags(idx).fixed());
         if self.opts.varprioritizeswap != 0 {
             crate::LOG!("enqueueing {} at the beginning", idx);
             self.links[idx as usize].prev = 0;
             if self.queue.first != 0 {
                 let first = self.queue.first;
-                assert!(self.links[first as usize].prev == 0);
+                debug_assert!(self.links[first as usize].prev == 0);
                 self.links[first as usize].prev = idx;
                 self.btab[idx as usize] = self.btab[first as usize] - 1;
             } else {
-                assert!(self.queue.last == 0);
+                debug_assert!(self.queue.last == 0);
                 self.queue.last = idx;
                 self.btab[idx as usize] = 0;
             }
-            assert!(self.btab[idx as usize] <= self.stats.vars_bumped);
+            debug_assert!(self.btab[idx as usize] <= self.stats.vars_bumped);
             self.links[idx as usize].next = self.queue.first;
             self.queue.first = idx;
             crate::LOG!(
@@ -1194,10 +1194,10 @@ impl Internal {
             self.links[idx as usize].next = 0;
             if self.queue.last != 0 {
                 let last = self.queue.last;
-                assert!(self.links[last as usize].next == 0);
+                debug_assert!(self.links[last as usize].next == 0);
                 self.links[last as usize].next = idx;
             } else {
-                assert!(self.queue.first == 0);
+                debug_assert!(self.queue.first == 0);
                 self.queue.first = idx;
             }
             self.stats.vars_bumped += 1;
@@ -1218,27 +1218,27 @@ impl Internal {
             let mut res = self.queue.first;
             while res != 0 {
                 let f = self.flags(res);
-                assert!(!f.declared() && !f.unused());
+                debug_assert!(!f.declared() && !f.unused());
                 seen[res as usize] = true;
                 let next = self.links[res as usize].next;
                 if next == 0 {
                     break;
                 }
-                assert!(self.links[next as usize].prev == res);
-                assert!(self.btab[next as usize] > self.btab[res as usize]);
+                debug_assert!(self.links[next as usize].prev == res);
+                debug_assert!(self.btab[next as usize] > self.btab[res as usize]);
                 res = next;
             }
             let mut res = self.queue.last;
             while res != self.queue.unassigned {
                 let f = self.flags(res);
-                assert!(!f.declared() && !f.unused());
-                assert!(self.val(res) != 0);
+                debug_assert!(!f.declared() && !f.unused());
+                debug_assert!(self.val(res) != 0);
                 res = self.links[res as usize].prev;
-                assert!(res != 0);
+                debug_assert!(res != 0);
             }
             for v in 1..=self.max_var {
                 if self.active(v) {
-                    assert!(seen[v as usize]);
+                    debug_assert!(seen[v as usize]);
                 }
             }
         }
@@ -1275,7 +1275,7 @@ impl Internal {
         let imports = std::mem::take(&mut self.imports);
         let num_imports = imports.len() as i64;
         for idx in imports {
-            assert!(idx > 0);
+            debug_assert!(idx > 0);
             if self.flags(idx).unused() {
                 // The user asked for it but did not put the literal in
                 // any clause; we still should declare it (for future
@@ -1298,8 +1298,8 @@ impl Internal {
                 crate::LOG!("pushing {} to the scores", idx);
                 self.scores.push_back(idx as u32);
             }
-            assert!(self.scores.contains(idx as u32));
-            assert!(self.flags(idx).active() || self.flags(idx).fixed());
+            debug_assert!(self.scores.contains(idx as u32));
+            debug_assert!(self.flags(idx).active() || self.flags(idx).fixed());
         }
 
         self.stats.vars += num_imports;
@@ -1312,14 +1312,14 @@ impl Internal {
                 }
                 for lit in unsafe { (*c).lits().to_vec() } {
                     let f = self.flags(lit);
-                    assert!(f.active() || f.fixed() || f.eliminated());
+                    debug_assert!(f.active() || f.fixed() || f.eliminated());
                 }
             }
             for v in 1..=self.max_var {
                 let f = self.flags(v);
-                assert!(f.unused() || self.val(v) != 0 || self.scores.contains(v as u32));
+                debug_assert!(f.unused() || self.val(v) != 0 || self.scores.contains(v as u32));
                 if f.unused() {
-                    assert!(!self.scores.contains(v as u32));
+                    debug_assert!(!self.scores.contains(v as u32));
                 }
             }
             self.check_queue();
@@ -1373,7 +1373,7 @@ impl Internal {
         };
         if learner.learning(1) {
             let elit = self.externalize_for_callback(ilit);
-            assert!(elit != 0, "learned unit clause over unmapped literal");
+            debug_assert!(elit != 0, "learned unit clause over unmapped literal");
             crate::LOG!("exporting learned unit clause");
             learner.learn(elit);
             learner.learn(0);
@@ -1397,7 +1397,7 @@ impl Internal {
             crate::LOG!("exporting learned clause of size {}", size);
             for &ilit in clause {
                 let elit = self.externalize_for_callback(ilit);
-                assert!(elit != 0, "learned clause over unmapped literal");
+                debug_assert!(elit != 0, "learned clause over unmapped literal");
                 learner.learn(elit);
             }
             learner.learn(0);
@@ -1432,24 +1432,24 @@ impl Internal {
         }
         {
             let f = self.flags_mut(lit);
-            assert!(f.status == Flags::ACTIVE);
+            debug_assert!(f.status == Flags::ACTIVE);
             f.status = Flags::FIXED;
         }
         crate::LOG!("fixed {}", lit.abs());
         self.stats.vars_all_fixed += 1;
         self.stats.vars_now_fixed += 1;
         self.stats.vars_inactive += 1;
-        assert!(self.stats.vars_active > 0);
+        debug_assert!(self.stats.vars_active > 0);
         self.stats.vars_active -= 1;
-        assert!(!self.active(lit));
-        assert!(self.flags(lit).fixed());
+        debug_assert!(!self.active(lit));
+        debug_assert!(self.flags(lit).fixed());
 
         if self.external_prop && self.private_steps {
             // If pre/inprocessing found a fixed assignment, we want the
             // propagator to know about it.  But at that point it is not
             // guaranteed to be already on the trail, so notification will
             // happen only later.
-            assert!(self.level == 0 || self.in_mode(Mode::Backbone));
+            debug_assert!(self.level == 0 || self.in_mode(Mode::Backbone));
         }
     }
 
@@ -1472,17 +1472,17 @@ impl Internal {
     pub fn mark_substituted(&mut self, lit: i32) {
         {
             let f = self.flags_mut(lit);
-            assert!(f.status == Flags::ACTIVE);
+            debug_assert!(f.status == Flags::ACTIVE);
             f.status = Flags::SUBSTITUTED;
         }
         crate::LOG!("substituted {}", lit.abs());
         self.stats.vars_all_substituted += 1;
         self.stats.vars_now_substituted += 1;
         self.stats.vars_inactive += 1;
-        assert!(self.stats.vars_active > 0);
+        debug_assert!(self.stats.vars_active > 0);
         self.stats.vars_active -= 1;
-        assert!(!self.active(lit));
-        assert!(self.flags(lit).substituted());
+        debug_assert!(!self.active(lit));
+        debug_assert!(self.flags(lit).substituted());
     }
 
     /// Update queue to point to last potentially still unassigned variable.
@@ -1491,8 +1491,8 @@ impl Internal {
     /// inlined here since it occurs in several inner loops
     /// ('update_queue_unassigned' in C++).
     pub fn update_queue_unassigned(&mut self, idx: i32) {
-        assert!(0 < idx);
-        assert!(idx <= self.max_var);
+        debug_assert!(0 < idx);
+        debug_assert!(idx <= self.max_var);
         self.queue.unassigned = idx;
         self.queue.bumped = self.btab[idx as usize];
         crate::LOG!("queue unassigned now {} bumped {}", idx, self.btab[idx as usize]);
@@ -1536,7 +1536,7 @@ impl Internal {
         if self.lrat {
             return;
         }
-        assert!(self.proof != 0);
+        debug_assert!(self.proof != 0);
         self.lrat = true;
     }
 
@@ -1837,8 +1837,8 @@ impl Internal {
 
     /// ('search_limits_hit' in legacy/src/internal.hpp.)
     pub fn search_limits_hit(&mut self) -> bool {
-        assert!(!self.preprocessing);
-        assert!(!self.localsearching);
+        debug_assert!(!self.preprocessing);
+        debug_assert!(!self.localsearching);
 
         if self.lim.conflicts >= 0 && self.stats.conflicts >= self.lim.conflicts {
             crate::LOG!("conflict limit {} reached", self.lim.conflicts);
@@ -2134,7 +2134,7 @@ impl Internal {
             self.init_averages();
         } else if self.opts.stabilize != 0 && self.opts.stabilizeonly != 0 {
             crate::LOG!("keeping always forced stable phase");
-            assert!(self.stable);
+            debug_assert!(self.stable);
         } else if self.stable {
             crate::LOG!("switching back to default non-stable phase");
             self.stable = false;
@@ -2279,7 +2279,7 @@ impl Internal {
         let before_vars = self.stats.vars_active;
         let before_clauses = self.stats.clauses_now_irr;
         self.stats.preprocessings += 1;
-        assert!(!self.preprocessing);
+        debug_assert!(!self.preprocessing);
         self.preprocessing = true;
         crate::PHASE!(
             "preprocessing",
@@ -2302,7 +2302,7 @@ impl Internal {
         }
         let after_vars = self.stats.vars_active;
         let after_clauses = self.stats.clauses_now_irr;
-        assert!(self.preprocessing);
+        debug_assert!(self.preprocessing);
         self.preprocessing = false;
         crate::PHASE!(
             "preprocessing",
@@ -2350,7 +2350,7 @@ impl Internal {
         }
         let before_vars = self.stats.vars_active;
         let before_clauses = self.stats.clauses_now_irr;
-        assert!(!self.preprocessing);
+        debug_assert!(!self.preprocessing);
         self.preprocessing = true;
         *triggered = true;
         self.report('(', 0);
@@ -2376,7 +2376,7 @@ impl Internal {
         }
         let after_vars = self.stats.vars_active;
         let after_clauses = self.stats.clauses_now_irr;
-        assert!(self.preprocessing);
+        debug_assert!(self.preprocessing);
         self.preprocessing = false;
         crate::PHASE!(
             "preprocessing",
@@ -2422,12 +2422,12 @@ impl Internal {
     /// legacy/src/internal.cpp.)
     pub fn try_to_satisfy_formula_by_saved_phases(&mut self) -> i32 {
         crate::LOG!("satisfying formula by saved phases");
-        assert_eq!(self.level, 0);
-        assert!(!self.force_saved_phase);
-        assert_eq!(self.propagated, self.trail.len());
+        debug_assert_eq!(self.level, 0);
+        debug_assert!(!self.force_saved_phase);
+        debug_assert_eq!(self.propagated, self.trail.len());
         self.force_saved_phase = true;
         if self.external_prop {
-            assert_eq!(self.level, 0);
+            debug_assert_eq!(self.level, 0);
             crate::LOG!("external notifications are turned off during preprocessing.");
             self.private_steps = true;
         }
@@ -2441,14 +2441,14 @@ impl Internal {
                 res = 20;
             } else if !self.propagate() {
                 crate::LOG!("saved phases do not satisfy redundant clauses");
-                assert!(self.level > 0);
+                debug_assert!(self.level > 0);
                 self.backtrack(0);
                 self.conflict = std::ptr::null_mut(); // ignore conflict
-                assert_eq!(res, 0);
+                debug_assert_eq!(res, 0);
                 break;
             }
         }
-        assert!(self.force_saved_phase);
+        debug_assert!(self.force_saved_phase);
         self.force_saved_phase = false;
         if self.external_prop {
             self.private_steps = false;
@@ -2466,10 +2466,10 @@ impl Internal {
     /// through the external propagator paths in C++.)
     pub fn produce_failed_assumptions(&mut self) {
         crate::LOG!("producing failed assumptions");
-        assert_eq!(self.level, 0);
-        assert!(!self.assumptions.is_empty());
+        debug_assert_eq!(self.level, 0);
+        debug_assert!(!self.assumptions.is_empty());
         while !self.unsat {
-            assert!(!self.satisfied());
+            debug_assert!(!self.satisfied());
             self.notify_assignments();
             if self.decide() != 0 {
                 break;
@@ -2488,7 +2488,7 @@ impl Internal {
 
     /// ('local_search_round' in legacy/src/internal.cpp.)
     pub fn local_search_round(&mut self, round: i32) -> i32 {
-        assert!(round > 0);
+        debug_assert!(round > 0);
         if self.unsat {
             return 0;
         }
@@ -2499,7 +2499,7 @@ impl Internal {
             return 0;
         }
         self.set_mode(Mode::Walk);
-        assert!(!self.localsearching);
+        debug_assert!(!self.localsearching);
         self.localsearching = true;
 
         // Determine propagation limit quadratically scaled with rounds.
@@ -2517,7 +2517,7 @@ impl Internal {
             self.walk_round(limit, true)
         };
 
-        assert!(self.localsearching);
+        debug_assert!(self.localsearching);
         self.localsearching = false;
         self.reset_mode(Mode::Walk);
         self.report('L', 0);
@@ -2544,8 +2544,8 @@ impl Internal {
         }
 
         let mut res = 0;
-        assert!(self.imports.is_empty());
-        assert_eq!(self.level, 0);
+        debug_assert!(self.imports.is_empty());
+        debug_assert_eq!(self.level, 0);
 
         let mut i = 1;
         while res == 0 && i <= self.lim.localsearch {
@@ -2555,11 +2555,11 @@ impl Internal {
 
         if res == 10 {
             crate::LOG!("local search determined formula to be satisfiable");
-            assert_eq!(self.stats.walk_minimum, 0);
+            debug_assert_eq!(self.stats.walk_minimum, 0);
             res = self.try_to_satisfy_formula_by_saved_phases();
         } else if res == 20 {
             crate::LOG!("local search determined assumptions to be inconsistent");
-            assert!(!self.assumptions.is_empty());
+            debug_assert!(!self.assumptions.is_empty());
         }
 
         res
@@ -2714,7 +2714,7 @@ impl Internal {
             self.stats.ilb_success += (self.level > 0) as i64;
             self.stats.ilb_reuse_levels += self.level as i64;
             if self.level != 0 {
-                assert!(self.control.len() > 1);
+                debug_assert!(self.control.len() > 1);
                 self.stats.ilb_reuse_literals +=
                     self.num_assigned as i64 - self.control[1].trail as i64;
             }
@@ -2811,7 +2811,7 @@ impl Internal {
 
         let mut trailed: Vec<i32> = Vec::new();
         for ilit in ilits {
-            assert!(ilit != 0);
+            debug_assert!(ilit != 0);
             let elit = self.externalize(ilit);
             let eidx = elit.unsigned_abs() as usize;
             let is_extension_var = eidx < self.ervars.len() && self.ervars[eidx];
@@ -2840,7 +2840,7 @@ impl Internal {
 
     /// ('solve' in legacy/src/internal.cpp.)
     pub fn solve(&mut self, preprocess_only: bool) -> i32 {
-        assert!(self.clause.is_empty());
+        debug_assert!(self.clause.is_empty());
         self.stats.searches += 1;
         self.activating_all_new_imported_literals();
         if self.proof != 0 {
@@ -2856,7 +2856,7 @@ impl Internal {
             self.stats.ilb_success += (self.level > 0) as i64;
             self.stats.ilb_reuse_levels += self.level as i64;
             if self.level != 0 {
-                assert!(self.control.len() > 1);
+                debug_assert!(self.control.len() > 1);
                 self.stats.ilb_reuse_literals +=
                     self.num_assigned as i64 - self.control[1].trail as i64;
             }
@@ -2935,8 +2935,8 @@ impl Internal {
         depth: i32,
         min_depth: i32,
     ) -> crate::lookahead::CubesWithStatus {
-        assert!(self.clause.is_empty());
-        assert!(!self.lookingahead);
+        debug_assert!(self.clause.is_empty());
+        debug_assert!(!self.lookingahead);
         self.lookingahead = true;
         if self.proof != 0 {
             let proof = self.proof as *mut crate::proof::Proof;
@@ -2983,8 +2983,8 @@ impl Internal {
 
     /// ('lookahead' in legacy/src/internal.cpp.)
     pub fn lookahead(&mut self, lit: &mut i32) -> i32 {
-        assert!(self.clause.is_empty());
-        assert!(!self.lookingahead);
+        debug_assert!(self.clause.is_empty());
+        debug_assert!(!self.lookingahead);
         self.lookingahead = true;
         if self.proof != 0 {
             let proof = self.proof as *mut crate::proof::Proof;
@@ -3013,16 +3013,16 @@ impl Internal {
             *lit = i32::MIN;
         }
         if *lit == i32::MIN {
-            assert!(self.unsat || self.unsat_constraint);
+            debug_assert!(self.unsat || self.unsat_constraint);
             res = 20;
             *lit = 0;
         } else {
-            assert!(!self.unsat && !self.unsat_constraint);
+            debug_assert!(!self.unsat && !self.unsat_constraint);
         }
         self.finalize(res);
         self.reset_solving();
         self.report_solving(res);
-        assert!(self.lookingahead);
+        debug_assert!(self.lookingahead);
         self.lookingahead = false;
         if self.external_prop {
             self.private_steps = false;
@@ -3043,7 +3043,7 @@ impl Internal {
         let proof = self.proof as *mut crate::proof::Proof;
         if self.frat {
             for evar in 1..=self.ext_max_var {
-                assert!(evar > 0);
+                debug_assert!(evar > 0);
                 let eidx = 2 * evar as usize;
                 let mut sign = 1i32;
                 let mut id = self.ext_units.get(eidx).copied().unwrap_or(0);

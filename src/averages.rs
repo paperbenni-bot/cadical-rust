@@ -54,7 +54,7 @@ impl Internal {
         self.averages.current.trail.fast = EMA::with_alpha(1.0 / self.opts.ematrailfast as f64);
         self.averages.current.trail.slow = EMA::with_alpha(1.0 / self.opts.ematrailslow as f64);
 
-        assert_eq!(self.averages.swapped, 0);
+        debug_assert_eq!(self.averages.swapped, 0);
     }
 
     pub fn swap_averages(&mut self) {

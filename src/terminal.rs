@@ -79,7 +79,7 @@ impl Terminal {
         if !self.use_colors {
             return;
         }
-        assert!(self.connected);
+        debug_assert!(self.connected);
         self.escape();
         let b = if bright { '1' } else { '0' };
         match self.file {

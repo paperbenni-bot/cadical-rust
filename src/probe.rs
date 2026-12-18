@@ -90,7 +90,7 @@ impl Internal {
             return false;
         }
         if self.preprocessing {
-            assert!(self.lim.preprocessing != 0);
+            debug_assert!(self.lim.preprocessing != 0);
         }
         if self.stats.inprobingphases != 0
             && self.last.inprobe.reductions == self.stats.reductions
@@ -159,9 +159,9 @@ impl Internal {
         if !self.lrat || self.opts.probehbr != 0 {
             return;
         }
-        assert!(lit != 0);
-        assert!(self.lrat_chain.is_empty());
-        assert!(self.val(uip) < 0);
+        debug_assert!(lit != 0);
+        debug_assert!(self.lrat_chain.is_empty());
+        debug_assert!(self.val(uip) < 0);
         let li = self.vlit(lit);
         let ui = self.vlit(uip);
         self.lrat_chain = self.probehbr_chains[li][ui].clone();
@@ -175,11 +175,11 @@ impl Internal {
         if !self.lrat || self.opts.probehbr != 0 {
             return;
         }
-        assert!(lit != 0);
-        assert!(!self.lrat_chain.is_empty());
+        debug_assert!(lit != 0);
+        debug_assert!(!self.lrat_chain.is_empty());
         let li = self.vlit(lit);
         let ui = self.vlit(uip);
-        assert!(self.probehbr_chains[li][ui].is_empty());
+        debug_assert!(self.probehbr_chains[li][ui].is_empty());
         self.probehbr_chains[li][ui] = std::mem::take(&mut self.lrat_chain);
     }
 
@@ -191,7 +191,7 @@ impl Internal {
             return;
         }
         crate::LOG!(reason, "probe dominator LRAT for {} from", dom);
-        assert!(!reason.is_null());
+        debug_assert!(!reason.is_null());
         // SAFETY: 'reason' is a live reason clause owned by the solver;
         // only its literals and id are read.
         let reason = unsafe { ClauseRef::from_raw(reason) };
@@ -281,12 +281,12 @@ impl Internal {
     // with LRAT, the chain is remembered in 'probehbr_chains').
     pub fn hyper_binary_resolve(&mut self, reason: *mut Clause) -> i32 {
         self.require_mode(Mode::Probe);
-        assert!(self.level == 1);
+        debug_assert!(self.level == 1);
         // SAFETY: 'reason' is a live reason clause owned by the solver;
         // only its header and literals are read.
         let reason_ref = unsafe { ClauseRef::from_raw(reason) };
         let size = reason_ref.size();
-        assert!(size > 2);
+        debug_assert!(size > 2);
         let lits: Vec<i32> = reason_ref.lits_iter().collect();
         debug_assert!(self.val(lits[0]) == 0);
         for k in 1..size as usize {
@@ -333,7 +333,7 @@ impl Internal {
                 -dom,
                 first
             );
-            assert!(self.clause.is_empty());
+            debug_assert!(self.clause.is_empty());
             self.clause.push(-dom);
             self.clause.push(first);
             self.probe_dominator_lrat(dom, reason);
@@ -425,8 +425,8 @@ impl Internal {
 
     pub fn probe_assign_decision(&mut self, lit: i32) {
         self.require_mode(Mode::Probe);
-        assert!(self.level == 0);
-        assert!(self.propagated == self.trail.len());
+        debug_assert!(self.level == 0);
+        debug_assert!(self.propagated == self.trail.len());
         self.level += 1;
         let trail = self.trail.len() as i32;
         self.control.push(Level::new(lit, trail));
@@ -435,8 +435,8 @@ impl Internal {
 
     pub fn probe_assign_unit(&mut self, lit: i32) {
         self.require_mode(Mode::Probe);
-        assert!(self.level == 0);
-        assert!(self.active(lit));
+        debug_assert!(self.level == 0);
+        debug_assert!(self.active(lit));
         self.probe_assign(lit, 0);
     }
 
@@ -451,8 +451,8 @@ impl Internal {
             return;
         }
         crate::LOG!("building chain for units");
-        assert!(self.lrat_chain.is_empty());
-        assert!(!self.probe_reason.is_null());
+        debug_assert!(self.lrat_chain.is_empty());
+        debug_assert!(!self.probe_reason.is_null());
         let reason = self.probe_reason;
         // SAFETY: 'probe_reason' is a live reason clause owned by the
         // solver; only its literals and id are read.
@@ -684,8 +684,8 @@ impl Internal {
         self.stats.probe_failed_literals += 1;
 
         debug_assert!(!self.unsat);
-        assert!(!self.conflict.is_null());
-        assert!(self.level == 1);
+        debug_assert!(!self.conflict.is_null());
+        debug_assert!(self.level == 1);
         debug_assert!(self.analyzed.is_empty());
         debug_assert!(self.lrat_chain.is_empty());
 
@@ -716,14 +716,14 @@ impl Internal {
         }
 
         crate::LOG!("found probing UIP {}", uip);
-        assert!(uip != 0);
+        debug_assert!(uip != 0);
 
         let mut work: Vec<i32> = Vec::new();
         let mut parent = uip;
         while parent != failed {
             let next = self.get_parent_reason_literal(parent);
             parent = next;
-            assert!(parent != 0);
+            debug_assert!(parent != 0);
             work.push(parent);
         }
 
@@ -770,7 +770,7 @@ impl Internal {
     /*--------------------------------------------------------------------*/
 
     pub fn is_binary_clause(&mut self, c: *mut Clause, a: &mut i32, b: &mut i32) -> bool {
-        assert!(self.level == 0);
+        debug_assert!(self.level == 0);
         // SAFETY: 'c' is a live clause owned by the solver; only its
         // header and literals are read.
         let c = unsafe { ClauseRef::from_raw(c) };
@@ -808,7 +808,7 @@ impl Internal {
     // more often negated, i.e. the stack is sorted by increasing number of
     // negated binary occurrences and taken from the back.
     pub fn generate_probes(&mut self) {
-        assert!(self.probes.is_empty());
+        debug_assert!(self.probes.is_empty());
 
         // First determine all the literals which occur in binary clauses.
         // It is way faster to go over the clauses once, instead of walking
@@ -874,7 +874,7 @@ impl Internal {
     // Follow the ideas in 'generate_probes' but flush non-root probes and
     // reorder the remaining probes.
     pub fn flush_probes(&mut self) {
-        assert!(!self.probes.is_empty());
+        debug_assert!(!self.probes.is_empty());
 
         self.init_noccs();
         self.stats.ticks_probe += 1
@@ -1131,7 +1131,7 @@ impl Internal {
 
         self.stats.inprobingphases += 1;
         if self.external_prop {
-            assert!(self.level == 0);
+            debug_assert!(self.level == 0);
             self.private_steps = true;
         }
         let before = self.stats.vars_active as i32;
@@ -1165,7 +1165,7 @@ impl Internal {
         }
 
         if self.external_prop {
-            assert!(self.level == 0);
+            debug_assert!(self.level == 0);
             self.private_steps = false;
         }
 
@@ -1176,9 +1176,9 @@ impl Internal {
         let after = self.stats.vars_active as i32;
         let after_extended = self.stats.variables_extension;
         let diff_extended = (after_extended - before_extended) as i32;
-        assert!(diff_extended >= 0);
+        debug_assert!(diff_extended >= 0);
         let removed = before - after + diff_extended;
-        assert!(removed >= 0);
+        debug_assert!(removed >= 0);
 
         if removed != 0 {
             self.stats.inprobingsuccess += 1;

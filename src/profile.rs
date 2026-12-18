@@ -31,13 +31,13 @@ impl Profiles {
 }
 
 pub fn start_profiling(profile: &mut Profile, s: f64) {
-    assert!(!profile.active);
+    debug_assert!(!profile.active);
     profile.started = s;
     profile.active = true;
 }
 
 pub fn stop_profiling(profile: &mut Profile, s: f64) {
-    assert!(profile.active);
+    debug_assert!(profile.active);
     profile.value += s - profile.started;
     profile.active = false;
 }

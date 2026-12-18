@@ -259,8 +259,8 @@ impl Clause {
     /// caller keeps ownership of 'size' bookkeeping (as the old
     /// 'Vec' assignment sites did, followed by 'shrink_clause').
     pub fn replace_lits(&mut self, new_lits: &[i32]) {
-        assert!(new_lits.len() <= self.cap.max(0) as usize);
-        assert!(new_lits.len() <= self.size.max(0) as usize);
+        debug_assert!(new_lits.len() <= self.cap.max(0) as usize);
+        debug_assert!(new_lits.len() <= self.size.max(0) as usize);
         self.lits_mut()[..new_lits.len()].copy_from_slice(new_lits);
     }
 
@@ -734,7 +734,7 @@ impl Internal {
         let c = unsafe { ClauseRef::from_raw(c) };
         let (size, redundant) = (c.size(), c.redundant());
         crate::LOG!(c.as_ptr(), "marking added");
-        assert!(self.likely_to_be_kept_clause(c.as_const_ptr()));
+        debug_assert!(self.likely_to_be_kept_clause(c.as_const_ptr()));
         for lit in c.lits_iter() {
             self.mark_added_literal(lit, size, redundant);
         }
@@ -772,7 +772,7 @@ impl Internal {
     /// allocate '++clause_id'.)
     pub fn new_clause_with_id(&mut self, red: bool, glue: i32, new_id: i64) -> *mut Clause {
         let size = self.clause.len() as i32;
-        assert!(size >= 2);
+        debug_assert!(size >= 2);
         let glue = if glue >= size { size - 1 } else { glue };
 
         let id = if new_id != 0 {
@@ -818,8 +818,8 @@ impl Internal {
         // SAFETY: 'subsuming' is a live clause owned by the solver and
         // exclusively accessed here for the header update.
         let subsuming = unsafe { &mut *subsuming };
-        assert!(subsuming.redundant());
-        assert!(!subsuming.garbage());
+        debug_assert!(subsuming.redundant());
+        debug_assert!(!subsuming.garbage());
         crate::LOG!("turning redundant subsuming clause into irredundant clause");
         subsuming.set_redundant(false);
         if self.proof != 0 {
@@ -830,9 +830,9 @@ impl Internal {
         self.stats.clauses_now_irr += 1;
         self.stats.clauses_irredundant += 1;
         self.stats.irredundant_literals += subsuming.size as i64;
-        assert!(self.stats.clauses_now_red > 0);
+        debug_assert!(self.stats.clauses_now_red > 0);
         self.stats.clauses_now_red -= 1;
-        assert!(self.stats.clauses_redundant > 0);
+        debug_assert!(self.stats.clauses_redundant > 0);
         self.stats.clauses_redundant -= 1;
         // ... and keep 'stats.clauses'.
     }
@@ -851,7 +851,7 @@ impl Internal {
             let chain = self.lrat_chain.clone();
             unsafe { (*proof).add_derived_clause_clause(res, &chain) };
         }
-        assert!(self.watching());
+        debug_assert!(self.watching());
         self.watch_clause(res);
         res
     }
@@ -861,15 +861,15 @@ impl Internal {
     /// literals are assigned at the highest decision level
     /// ('new_learned_redundant_clause' in C++).
     pub fn new_learned_redundant_clause(&mut self, glue: i32) -> *mut Clause {
-        assert!(self.clause.len() > 1);
+        debug_assert!(self.clause.len() > 1);
         #[cfg(debug_assertions)]
         {
             let c0 = self.clause[0];
             let c1 = self.clause[1];
             for i in 2..self.clause.len() {
                 let lit = self.clause[i];
-                assert!(self.var(c0).level >= self.var(lit).level);
-                assert!(self.var(c1).level >= self.var(lit).level);
+                debug_assert!(self.var(c0).level >= self.var(lit).level);
+                debug_assert!(self.var(c1).level >= self.var(lit).level);
             }
         }
         if self.external != 0 {
@@ -881,7 +881,7 @@ impl Internal {
             let chain = self.lrat_chain.clone();
             unsafe { (*proof).add_derived_clause_clause(res, &chain) };
         }
-        assert!(self.watching());
+        debug_assert!(self.watching());
         self.watch_clause(res);
         res
     }
@@ -896,7 +896,7 @@ impl Internal {
             let chain = self.lrat_chain.clone();
             unsafe { (*proof).add_derived_clause_clause(res, &chain) };
         }
-        assert!(self.watching());
+        debug_assert!(self.watching());
         self.watch_clause(res);
         res
     }
@@ -916,7 +916,7 @@ impl Internal {
             let chain = self.lrat_chain.clone();
             unsafe { (*proof).add_derived_clause_clause(res, &chain) };
         }
-        assert!(!self.watching());
+        debug_assert!(!self.watching());
         res
     }
 
@@ -930,15 +930,15 @@ impl Internal {
             let proof = self.proof as *mut crate::proof::Proof;
             unsafe { (*proof).add_derived_clause_clause(res, &self.lrat_chain) };
         }
-        assert!(!self.watching());
+        debug_assert!(!self.watching());
         res
     }
 
     /// Promote the glue of a clause, possibly moving it to another tier
     /// ('promote_clause' in C++).
     pub fn promote_clause(&mut self, c: *mut Clause, new_glue: i32) {
-        assert!(unsafe { (*c).redundant() });
-        assert!(new_glue != 0);
+        debug_assert!(unsafe { (*c).redundant() });
+        debug_assert!(new_glue != 0);
         let tier1limit = self.tier1[0];
         let tier2limit = std::cmp::max(tier1limit, self.tier2[0]);
         if !unsafe { (*c).redundant() } {
@@ -969,8 +969,8 @@ impl Internal {
 
     /// Like 'promote_clause' but without resetting 'used' ('promote_clause_glue_only' in C++).
     pub fn promote_clause_glue_only(&mut self, c: *mut Clause, new_glue: i32) {
-        assert!(unsafe { (*c).redundant() });
-        assert!(new_glue != 0);
+        debug_assert!(unsafe { (*c).redundant() });
+        debug_assert!(new_glue != 0);
         if unsafe { (*c).hyper() } {
             return;
         }
@@ -1008,9 +1008,9 @@ impl Internal {
         if self.opts.check != 0 && self.is_external_forgettable(id) {
             self.mark_garbage_external_forgettable(id);
         }
-        assert!(new_size >= 2);
+        debug_assert!(new_size >= 2);
         let old_size = unsafe { (*c).size };
-        assert!(new_size < old_size);
+        debug_assert!(new_size < old_size);
 
         unsafe {
             if (*c).pos >= new_size {
@@ -1031,7 +1031,7 @@ impl Internal {
             self.promote_clause_glue_only(c, std::cmp::min(size - 1, glue));
         } else {
             let delta_size = (old_size - new_size) as i64;
-            assert!(self.stats.irredundant_literals >= delta_size);
+            debug_assert!(self.stats.irredundant_literals >= delta_size);
             self.stats.irredundant_literals -= delta_size;
         }
 
@@ -1048,7 +1048,7 @@ impl Internal {
     /// int)' in C++).
     pub fn mark_removed_clause(&mut self, c: *mut Clause, except: i32) {
         crate::LOG!(c, "marking removed");
-        assert!(!unsafe { (*c).redundant() });
+        debug_assert!(!unsafe { (*c).redundant() });
         let size = unsafe { (*c).size } as usize;
         for i in 0..size {
             let lit = unsafe { (*c).lits()[i] };
@@ -1063,7 +1063,7 @@ impl Internal {
     /// 'subsume' before the next 'reduce'.  Thus we factored out marking
     /// and accounting for garbage clauses ('mark_garbage' in C++).
     pub fn mark_garbage(&mut self, c: *mut Clause) {
-        assert!(!unsafe { (*c).garbage() });
+        debug_assert!(!unsafe { (*c).garbage() });
         let (id, size, redundant) = unsafe { ((*c).id, (*c).size, (*c).redundant()) };
 
         // Delay tracing deletion of binary clauses.  See the discussion in
@@ -1082,17 +1082,17 @@ impl Internal {
             self.mark_garbage_external_forgettable(id);
         }
 
-        assert!(self.stats.clauses_now_total > 0);
+        debug_assert!(self.stats.clauses_now_total > 0);
         self.stats.clauses_now_total -= 1;
 
         let bytes = Clause::bytes(size as usize) as i64;
         if redundant {
-            assert!(self.stats.clauses_now_red > 0);
+            debug_assert!(self.stats.clauses_now_red > 0);
             self.stats.clauses_now_red -= 1;
         } else {
-            assert!(self.stats.clauses_now_irr > 0);
+            debug_assert!(self.stats.clauses_now_irr > 0);
             self.stats.clauses_now_irr -= 1;
-            assert!(self.stats.irredundant_literals >= size as i64);
+            debug_assert!(self.stats.irredundant_literals >= size as i64);
             self.stats.irredundant_literals -= size as i64;
             self.mark_removed_clause(c, 0);
         }
@@ -1133,12 +1133,12 @@ impl Internal {
         let bytes = clause.bytes_instance() as i64;
         self.stats.collected += bytes;
         if clause.garbage() {
-            assert!(self.stats.garbage_bytes >= bytes);
+            debug_assert!(self.stats.garbage_bytes >= bytes);
             self.stats.garbage_bytes -= bytes;
-            assert!(self.stats.garbage_clauses > 0);
+            debug_assert!(self.stats.garbage_clauses > 0);
             self.stats.garbage_clauses -= 1;
             let size = clause.size() as i64;
-            assert!(self.stats.garbage_literals >= size);
+            debug_assert!(self.stats.garbage_literals >= size);
             self.stats.garbage_literals -= size;
 
             // See the discussion in 'propagate' on avoiding to eagerly trace

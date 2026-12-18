@@ -40,7 +40,7 @@ impl Internal {
             }
             res += 1;
             if res > occslim {
-                assert!(fastelimbound < 0 || res == failed);
+                debug_assert!(fastelimbound < 0 || res == failed);
                 break;
             }
         }
@@ -72,13 +72,13 @@ impl Internal {
         eliminator: &mut Eliminator,
         pivot: i32,
     ) -> bool {
-        assert!(eliminator.gates.is_empty());
-        assert!(eliminator.definition_unit == 0);
+        debug_assert!(eliminator.gates.is_empty());
+        debug_assert!(eliminator.definition_unit == 0);
 
         self.stats.eliminate_tried += 1;
 
-        assert!(!self.unsat);
-        assert!(self.active(pivot));
+        debug_assert!(!self.unsat);
+        debug_assert!(self.active(pivot));
 
         // Snapshot-length index loops (re-fetching each element):
         // resolvents never contain the pivot, so resolving pushes
@@ -138,7 +138,7 @@ impl Internal {
             // SAFETY: 'c' is a live clause in an occurrence list; the
             // accesses below only read its header.
             let c_ref = unsafe { ClauseRef::from_raw(c) };
-            assert!(!c_ref.redundant());
+            debug_assert!(!c_ref.redundant());
             if c_ref.garbage() {
                 continue;
             }
@@ -147,7 +147,7 @@ impl Internal {
                 eliminator.ticks += 1;
                 // SAFETY: as for 'c' above.
                 let d_ref = unsafe { ClauseRef::from_raw(d) };
-                assert!(!d_ref.redundant());
+                debug_assert!(!d_ref.redundant());
                 if d_ref.garbage() {
                     continue;
                 }
@@ -201,13 +201,13 @@ impl Internal {
     // Add all resolvents on 'pivot' and connect them.
 
     pub fn elimfast_add_resolvents(&mut self, eliminator: &mut Eliminator, pivot: i32) {
-        assert!(eliminator.gates.is_empty());
-        assert!(eliminator.definition_unit == 0);
+        debug_assert!(eliminator.gates.is_empty());
+        debug_assert!(eliminator.definition_unit == 0);
 
         crate::LOG!("adding all resolvents on {}", pivot);
 
-        assert!(self.val(pivot) == 0);
-        assert!(!self.flags(pivot).eliminated());
+        debug_assert!(self.val(pivot) == 0);
+        debug_assert!(!self.flags(pivot).eliminated());
 
         let ps_len = self.occs(pivot).len();
         let ns_len = self.occs(-pivot).len();
@@ -242,7 +242,7 @@ impl Internal {
                 if !self.resolve_clauses(eliminator, c, pivot, d, false) {
                     continue;
                 }
-                assert!(!self.lrat || !self.lrat_chain.is_empty());
+                debug_assert!(!self.lrat || !self.lrat_chain.is_empty());
                 let r = self.new_resolved_irredundant_clause();
                 self.elim_update_added_clause(eliminator, r);
                 eliminator.enqueue(r);
@@ -281,7 +281,7 @@ impl Internal {
         if !self.active(pivot) {
             return;
         }
-        assert!(!self.frozen(pivot));
+        debug_assert!(!self.frozen(pivot));
 
         // First flush garbage clauses and check limits.
 
@@ -293,13 +293,13 @@ impl Internal {
 
         if neg != 0 && pos > occ_bound {
             crate::LOG!("too many occurrences thus not eliminated {}", pivot);
-            assert!(!eliminator.schedule.contains(pivot.unsigned_abs()));
+            debug_assert!(!eliminator.schedule.contains(pivot.unsigned_abs()));
             return;
         }
 
         if pos != 0 && neg > occ_bound {
             crate::LOG!("too many occurrences thus not eliminated {}", -pivot);
-            assert!(!eliminator.schedule.contains(pivot.unsigned_abs()));
+            debug_assert!(!eliminator.schedule.contains(pivot.unsigned_abs()));
             return;
         }
 
@@ -321,11 +321,11 @@ impl Internal {
             neg
         );
 
-        assert!(!eliminator.schedule.contains(pivot.unsigned_abs()));
-        assert!(pos <= neg);
+        debug_assert!(!eliminator.schedule.contains(pivot.unsigned_abs()));
+        debug_assert!(pos <= neg);
 
         crate::LOG!("trying to eliminate {}", pivot);
-        assert!(!self.flags(pivot).eliminated());
+        debug_assert!(!self.flags(pivot).eliminated());
 
         // Sort occurrence lists, such that shorter clauses come first.
         {
@@ -395,8 +395,8 @@ impl Internal {
     // or the resolution limit was hit.
 
     pub fn elimfast_round(&mut self, completed: &mut bool, deleted_binary_clause: &mut bool) -> i32 {
-        assert!(self.opts.fastelim != 0);
-        assert!(!self.unsat);
+        debug_assert!(self.opts.fastelim != 0);
+        debug_assert!(!self.unsat);
         if self.terminated_asynchronously() {
             return 0;
         }
@@ -405,7 +405,7 @@ impl Internal {
 
         self.stats.eliminate_fast_rounds += 1;
 
-        assert!(self.level == 0);
+        debug_assert!(self.level == 0);
 
         let resolution_limit: i64;
 
@@ -468,7 +468,7 @@ impl Internal {
                 } else if tmp < 0 {
                     falsified = true;
                 } else {
-                    assert!(self.active(lit));
+                    debug_assert!(self.active(lit));
                 }
             }
             if satisfied {
@@ -670,7 +670,7 @@ impl Internal {
         );
 
         if self.external_prop {
-            assert!(self.level == 0);
+            debug_assert!(self.level == 0);
             self.private_steps = true;
         }
 
@@ -717,7 +717,7 @@ impl Internal {
                         "and unsuccessful"
                     }
                 );
-                assert!(!phase_complete);
+                debug_assert!(!phase_complete);
                 break;
             }
 
@@ -733,7 +733,7 @@ impl Internal {
                         "last round unsuccessful anyhow"
                     }
                 );
-                assert!(!phase_complete);
+                debug_assert!(!phase_complete);
                 break;
             }
             round += 1;
@@ -754,7 +754,7 @@ impl Internal {
                 "no new variable elimination candidates"
             );
 
-            assert!(round_complete);
+            debug_assert!(round_complete);
             phase_complete = true;
         }
 
@@ -818,7 +818,7 @@ impl Internal {
         let _ = (eliminated, old_active_variables);
 
         if self.external_prop {
-            assert!(self.level == 0);
+            debug_assert!(self.level == 0);
             self.private_steps = false;
         }
     }

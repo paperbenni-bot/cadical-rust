@@ -66,7 +66,7 @@ impl LratTracer {
     }
 
     fn put_binary_lit(&mut self, lit: i32) {
-        assert!(lit != i32::MIN);
+        debug_assert!(lit != i32::MIN);
         let idx = lit.unsigned_abs();
         let mut x = 2u32 * idx + (lit < 0) as u32;
         loop {

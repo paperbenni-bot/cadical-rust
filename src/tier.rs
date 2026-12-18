@@ -90,10 +90,10 @@ impl Internal {
             }
         }
 
-        assert!(self.tier1[stable] > 0);
+        debug_assert!(self.tier1[stable] > 0);
 
-        assert!(self.tier1[stable] != 0);
-        assert!(self.tier2[stable] != 0);
+        debug_assert!(self.tier1[stable] != 0);
+        debug_assert!(self.tier2[stable] != 0);
 
         if self.tier1[stable] < self.opts.tier1minglue {
             crate::LOG!(
@@ -114,7 +114,7 @@ impl Internal {
         if self.tier1[stable] >= self.tier2[stable] {
             self.tier2[stable] = self.tier1[stable] + 1;
         }
-        assert!(self.tier2[stable] > self.tier1[stable]);
+        debug_assert!(self.tier2[stable] > self.tier1[stable]);
 
         crate::PHASE!(
             "retiered",
@@ -152,13 +152,13 @@ impl Internal {
                 crate::MSG!("tier1 > tier 2 due to the options, giving up");
                 break;
             }
-            assert!(tier1 <= tier2);
+            debug_assert!(tier1 <= tier2);
             let prefix;
             let suffix;
             let span = tier2.saturating_sub(tier1) + 1;
             const MAX_PRINTED: usize = 5;
-            assert!((MAX_PRINTED & 1) == 1);
-            assert!(MAX_PRINTED / 2 > 0);
+            debug_assert!((MAX_PRINTED & 1) == 1);
+            debug_assert!(MAX_PRINTED / 2 > 0);
             if span > MAX_PRINTED {
                 prefix = tier1.saturating_add(MAX_PRINTED / 2).saturating_sub(1);
                 suffix = tier2.saturating_sub(MAX_PRINTED / 2).saturating_add(1);

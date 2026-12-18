@@ -103,25 +103,25 @@ impl Internal {
     // signed upper two bits (6 and 7).
 
     fn condition_getbit(&self, lit: i32, bit: u32) -> bool {
-        assert!(bit < 6);
+        debug_assert!(bit < 6);
         let idx = self.vidx(lit) as usize;
         (self.marks[idx] & (1i8 << bit)) != 0
     }
 
     fn condition_setbit(&mut self, lit: i32, bit: u32) {
-        assert!(bit < 6);
-        assert!(!self.condition_getbit(lit, bit));
+        debug_assert!(bit < 6);
+        debug_assert!(!self.condition_getbit(lit, bit));
         let idx = self.vidx(lit) as usize;
         self.marks[idx] |= 1i8 << bit;
-        assert!(self.condition_getbit(lit, bit));
+        debug_assert!(self.condition_getbit(lit, bit));
     }
 
     fn condition_unsetbit(&mut self, lit: i32, bit: u32) {
-        assert!(bit < 6);
-        assert!(self.condition_getbit(lit, bit));
+        debug_assert!(bit < 6);
+        debug_assert!(self.condition_getbit(lit, bit));
         let idx = self.vidx(lit) as usize;
         self.marks[idx] &= !(1i8 << bit);
-        assert!(!self.condition_getbit(lit, bit));
+        debug_assert!(!self.condition_getbit(lit, bit));
     }
 
     fn condition_marked67(&self, lit: i32) -> i8 {
@@ -138,11 +138,11 @@ impl Internal {
         let mask: i8 = 0x3f;
         let bits = self.marks[idx] & mask;
         self.marks[idx] = (self.marks[idx] & mask) | ((crate::util::sign(lit) as i8) << 6);
-        assert!(self.marked_lit(lit) > 0);
-        assert!(self.marked_lit(-lit) < 0);
-        assert!((self.marks[idx] & mask) == bits);
-        assert!(self.condition_marked67(lit) > 0);
-        assert!(self.condition_marked67(-lit) < 0);
+        debug_assert!(self.marked_lit(lit) > 0);
+        debug_assert!(self.marked_lit(-lit) < 0);
+        debug_assert!((self.marks[idx] & mask) == bits);
+        debug_assert!(self.condition_marked67(lit) > 0);
+        debug_assert!(self.condition_marked67(-lit) < 0);
     }
 
     fn condition_unmark67(&mut self, lit: i32) {
@@ -150,7 +150,7 @@ impl Internal {
         let mask: i8 = 0x3f;
         let bits = self.marks[idx] & mask;
         self.marks[idx] &= mask;
-        assert!((self.marks[idx] & mask) == bits);
+        debug_assert!((self.marks[idx] & mask) == bits);
     }
 
     /// Map an internal literal to an external one, if possible (private
@@ -219,7 +219,7 @@ impl Internal {
             return false;
         }
         if self.preprocessing {
-            assert!(self.lim.preprocessing != 0);
+            debug_assert!(self.lim.preprocessing != 0);
         }
 
         // Triggered in regular 'opts.conditionint' conflict intervals.
@@ -254,13 +254,13 @@ impl Internal {
 
     pub fn condition_unassign(&mut self, lit: i32) {
         crate::LOG!("condition unassign {}", lit);
-        assert!(self.val(lit) > 0);
+        debug_assert!(self.val(lit) > 0);
         self.set_val(lit, 0);
     }
 
     pub fn condition_assign(&mut self, lit: i32) {
         crate::LOG!("condition assign {}", lit);
-        assert!(self.val(lit) == 0);
+        debug_assert!(self.val(lit) == 0);
         self.set_val(lit, 1);
     }
 
@@ -280,15 +280,15 @@ impl Internal {
 
     pub fn mark_as_conditional_literal(&mut self, lit: i32) {
         crate::LOG!("marking {} as conditional literal", lit);
-        assert!(self.val(lit) > 0);
+        debug_assert!(self.val(lit) > 0);
         self.condition_setbit(lit, 0);
-        assert!(self.is_conditional_literal(lit));
-        assert!(!self.is_autarky_literal(lit));
+        debug_assert!(self.is_conditional_literal(lit));
+        debug_assert!(!self.is_autarky_literal(lit));
     }
 
     pub fn unmark_as_conditional_literal(&mut self, lit: i32) {
         crate::LOG!("unmarking {} as conditional literal", lit);
-        assert!(self.is_conditional_literal(lit));
+        debug_assert!(self.is_conditional_literal(lit));
         self.condition_unsetbit(lit, 0);
     }
 
@@ -305,13 +305,13 @@ impl Internal {
     pub fn mark_in_candidate_clause(&mut self, lit: i32) {
         crate::LOG!("marking {} as literal of the candidate clause", lit);
         self.condition_mark67(lit);
-        assert!(self.is_in_candidate_clause(lit));
-        assert!(!self.is_in_candidate_clause(-lit));
+        debug_assert!(self.is_in_candidate_clause(lit));
+        debug_assert!(!self.is_in_candidate_clause(-lit));
     }
 
     pub fn unmark_in_candidate_clause(&mut self, lit: i32) {
         crate::LOG!("unmarking {} as literal of the candidate clause", lit);
-        assert!(self.is_in_candidate_clause(lit));
+        debug_assert!(self.is_in_candidate_clause(lit));
         self.condition_unmark67(lit);
     }
 
@@ -471,9 +471,9 @@ impl Internal {
             // by their least occurring positive literal.
             if negative > 0 && positive > 0 {
                 crate::LOG!(c, "found {} negative literals in candidate", negative);
-                assert!(watch != 0);
-                assert!(self.val(watch) > 0);
-                assert!(self.occs(watch).len() == minsize);
+                debug_assert!(watch != 0);
+                debug_assert!(self.val(watch) > 0);
+                debug_assert!(self.occs(watch).len() == minsize);
                 self.occs(watch).push(c);
                 watched += 1;
                 crate::LOG!(c, "watching {} with {} occurrences in", watch, minsize);
@@ -489,7 +489,7 @@ impl Internal {
                     if tmp == 0 {
                         continue;
                     }
-                    assert!(tmp < 0);
+                    debug_assert!(tmp < 0);
                     if self.var(lit).level == 0 {
                         continue; // Not unassigned yet!
                     }
@@ -508,7 +508,7 @@ impl Internal {
                     );
                 }
                 initial.conditional += new_conditionals;
-                assert!(initial.autarky >= new_conditionals);
+                debug_assert!(initial.autarky >= new_conditionals);
                 initial.autarky -= new_conditionals;
             }
         } // End of loop over all clauses to collect candidates etc.
@@ -540,8 +540,8 @@ impl Internal {
             crate::util::percent(initial.autarky as f64, initial.assigned as f64)
         );
         let _ = watched; // Only used in the PHASE! message above.
-        assert!(initial.conditional == conditional.len());
-        assert!(initial.assigned == initial.conditional + initial.autarky);
+        debug_assert!(initial.conditional == conditional.len());
+        debug_assert!(initial.assigned == initial.conditional + initial.autarky);
 
         self.stats.condition_pre_assign += initial.assigned as i64;
         self.stats.condition_pre_cond += initial.conditional as i64;
@@ -563,7 +563,7 @@ impl Internal {
 
         // Focus on clauses not tried before using the 'conditioned'
         // bit of clauses; reset it if all candidates have been tried.
-        assert!(conditioned + unconditioned == candidates.len());
+        debug_assert!(conditioned + unconditioned == candidates.len());
         if conditioned > 0 && unconditioned > 0 {
             let less_conditioned = LessConditioned;
             candidates.sort_by(|&a, &b| less_conditioned.call(a, b));
@@ -576,7 +576,7 @@ impl Internal {
             );
         } else if conditioned > 0 && unconditioned == 0 {
             for &c in candidates.iter() {
-                assert!(unsafe { ClauseRef::from_raw(c) }.conditioned());
+                debug_assert!(unsafe { ClauseRef::from_raw(c) }.conditioned());
                 unsafe { (*c).set_conditioned(false); } // Reset 'conditioned' bit.
             }
             crate::PHASE!(
@@ -586,7 +586,7 @@ impl Internal {
                 conditioned
             );
         } else {
-            assert!(conditioned == 0);
+            debug_assert!(conditioned == 0);
             crate::PHASE!(
                 "condition",
                 self.stats.conditionings,
@@ -634,8 +634,8 @@ impl Internal {
             }
             untried -= 1;
 
-            assert!(!c_ref.garbage());
-            assert!(!c_ref.redundant());
+            debug_assert!(!c_ref.garbage());
+            debug_assert!(!c_ref.redundant());
 
             crate::LOG!(c, "candidate");
             unsafe { (*c).set_conditioned(true); } // Next time later.
@@ -679,19 +679,19 @@ impl Internal {
             // process in the 'conditional' and 'unassigned' stacks.
             let mut next = ConditionNext::default();
 
-            assert!(unassigned.is_empty());
-            assert!(conditional.len() == initial.conditional);
+            debug_assert!(unassigned.is_empty());
+            debug_assert!(conditional.len() == initial.conditional);
 
             while watched_autarky_literal != 0
                 && self.stats.condition_propagated < limit
                 && next.conditional < conditional.len()
             {
-                assert!(next.unassigned == unassigned.len());
+                debug_assert!(next.unassigned == unassigned.len());
 
                 let conditional_lit = conditional[next.conditional];
                 next.conditional += 1;
                 crate::LOG!("processing next conditional {}", conditional_lit);
-                assert!(self.is_conditional_literal(conditional_lit));
+                debug_assert!(self.is_conditional_literal(conditional_lit));
 
                 if self.is_in_candidate_clause(-conditional_lit) {
                     crate::LOG!("conditional {} negated in candidate clause", conditional_lit);
@@ -704,11 +704,11 @@ impl Internal {
                 );
 
                 self.condition_unassign(conditional_lit);
-                assert!(!self.is_conditional_literal(conditional_lit));
+                debug_assert!(!self.is_conditional_literal(conditional_lit));
                 unassigned.push(conditional_lit);
 
-                assert!(remain.assigned > 0);
-                assert!(remain.conditional > 0);
+                debug_assert!(remain.assigned > 0);
+                debug_assert!(remain.conditional > 0);
                 remain.conditional -= 1;
                 remain.assigned -= 1;
 
@@ -719,7 +719,7 @@ impl Internal {
                     let unassigned_lit = unassigned[next.unassigned];
                     next.unassigned += 1;
                     crate::LOG!("processing next unassigned {}", unassigned_lit);
-                    assert!(self.val(unassigned_lit) == 0);
+                    debug_assert!(self.val(unassigned_lit) == 0);
                     props += 1;
                     self.stats.condition_propagated += 1;
 
@@ -771,7 +771,7 @@ impl Internal {
                             i -= 1; // Drop watch!
                             crate::LOG!(d, "watching {} in", replacement);
 
-                            assert!(replacement != unassigned_lit);
+                            debug_assert!(replacement != unassigned_lit);
                             self.occs(replacement).push(d);
 
                             continue; // ... with next watched clause 'd'.
@@ -801,7 +801,7 @@ impl Internal {
                             conditional.push(-lit);
 
                             remain.conditional += 1;
-                            assert!(remain.autarky > 0);
+                            debug_assert!(remain.autarky > 0);
                             remain.autarky -= 1;
 
                             if -lit != watched_autarky_literal {
@@ -841,8 +841,8 @@ impl Internal {
             crate::LOG!("remaining assignment of size {}", remain.assigned);
             crate::LOG!("remaining conditional part of size {}", remain.conditional);
             crate::LOG!("remaining autarky part of size {}", remain.autarky);
-            assert!(remain.assigned >= remain.conditional);
-            assert!(remain.assigned - remain.conditional == remain.autarky);
+            debug_assert!(remain.assigned >= remain.conditional);
+            debug_assert!(remain.assigned - remain.conditional == remain.autarky);
 
             #[cfg(debug_assertions)]
             {
@@ -856,29 +856,29 @@ impl Internal {
                         check.assigned += 1;
                         if self.is_conditional_literal(lit) {
                             crate::LOG!("remaining conditional {}", lit);
-                            assert!(!self.is_autarky_literal(lit));
+                            debug_assert!(!self.is_autarky_literal(lit));
                             check.conditional += 1;
                         } else {
-                            assert!(self.is_autarky_literal(lit));
+                            debug_assert!(self.is_autarky_literal(lit));
                             crate::LOG!("remaining autarky {}", lit);
                             check.autarky += 1;
                         }
                     } else {
-                        assert!(!self.is_autarky_literal(lit));
-                        assert!(!self.is_conditional_literal(lit));
+                        debug_assert!(!self.is_autarky_literal(lit));
+                        debug_assert!(!self.is_conditional_literal(lit));
                     }
                 }
-                assert!(remain.assigned == check.assigned);
-                assert!(remain.conditional == check.conditional);
-                assert!(remain.autarky == check.autarky);
+                debug_assert!(remain.assigned == check.assigned);
+                debug_assert!(remain.conditional == check.conditional);
+                debug_assert!(remain.autarky == check.autarky);
             }
 
             // Success if an autarky literal is left in the clause and
             // we did not abort the loop too early because the
             // propagation limit was hit.
             if watched_autarky_literal != 0 && self.stats.condition_propagated < limit {
-                assert!(self.is_autarky_literal(watched_autarky_literal));
-                assert!(self.is_in_candidate_clause(watched_autarky_literal));
+                debug_assert!(self.is_autarky_literal(watched_autarky_literal));
+                debug_assert!(self.is_in_candidate_clause(watched_autarky_literal));
 
                 blocked += 1;
                 self.stats.conditioned += 1;
@@ -987,7 +987,7 @@ impl Internal {
             "unassigned {} additionally assigned literals",
             additionally_unassigned
         );
-        assert!(additionally_unassigned == additionally_assigned);
+        debug_assert!(additionally_unassigned == additionally_assigned);
 
         if self.level > initial_level {
             crate::LOG!("reset condition decision level");
@@ -1002,7 +1002,7 @@ impl Internal {
         for i in 0..initial_trail_level {
             let lit = self.trail[i];
             let tmp = self.val(lit);
-            assert!(tmp >= 0);
+            debug_assert!(tmp >= 0);
             if tmp == 0 {
                 self.condition_assign(lit);
             }
@@ -1012,7 +1012,7 @@ impl Internal {
         {
             for i in 0..self.trail.len() {
                 let lit = self.trail[i];
-                assert!(self.marked_lit(lit) == 0);
+                debug_assert!(self.marked_lit(lit) == 0);
             }
         }
 
@@ -1055,7 +1055,7 @@ impl Internal {
         if limit > self.opts.conditionmaxeff as i64 {
             limit = self.opts.conditionmaxeff as i64;
         }
-        assert!(self.stats.clauses_now_irr != 0);
+        debug_assert!(self.stats.clauses_now_irr != 0);
         limit = (limit as f64 * 2.0 * self.stats.vars_active as f64
             / self.stats.clauses_now_irr as f64) as i64;
         limit = std::cmp::max(limit, 2 * self.stats.vars_active);

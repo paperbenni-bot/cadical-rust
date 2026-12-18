@@ -52,9 +52,9 @@ impl Internal {
             return;
         }
 
-        assert!(!self.stable || self.opts.randecstable != 0);
-        assert!(self.stable || self.opts.randecfocused != 0);
-        assert!(self.randomized_deciding == 0);
+        debug_assert!(!self.stable || self.opts.randecstable != 0);
+        debug_assert!(self.stable || self.opts.randecfocused != 0);
+        debug_assert!(self.randomized_deciding == 0);
 
         self.stats.decision_random_phase += 1;
         let count = self.stats.decision_random_phase as u64;
@@ -80,7 +80,7 @@ impl Internal {
     }
 
     pub fn next_random_decision(&mut self) -> i32 {
-        assert!(self.max_var != 0);
+        debug_assert!(self.max_var != 0);
         if self.opts.randec == 0 {
             return 0;
         }
@@ -148,7 +148,7 @@ impl Internal {
             phase = self.phases.saved[idx as usize] as i32;
             crate::LOG!("trying force_saved_phase, i.e., {}", phase);
         }
-        assert!(self.force_saved_phase || phase == 0);
+        debug_assert!(self.force_saved_phase || phase == 0);
         if phase == 0 {
             phase = self.phases.forced[idx as usize] as i32; // swapped with opts.forcephase case!
             crate::LOG!("trying forced phase, i.e., {}", phase);
@@ -222,7 +222,7 @@ impl Internal {
         if self.num_assigned + unused < self.max_var as usize {
             return false;
         }
-        assert!(self.num_assigned + unused == self.max_var as usize);
+        debug_assert!(self.num_assigned + unused == self.max_var as usize);
         if self.propagated < self.trail.len() {
             return false;
         }
@@ -243,7 +243,7 @@ impl Internal {
     // Search for the next decision and assign it to the saved phase.  Requires
     // that not all variables are assigned.
     pub fn decide(&mut self) -> i32 {
-        assert!(!self.satisfied());
+        debug_assert!(!self.satisfied());
         // START (decide): time profiling is not ported yet.
         // During interaction with the user propagator, new variables
         // can be added (for example by 'add_observed_var').
@@ -257,7 +257,7 @@ impl Internal {
         let mut res = 0i32;
         if (self.level as usize) < self.assumptions.len() {
             let lit = self.assumptions[self.level as usize];
-            assert!(self.assumed(lit));
+            debug_assert!(self.assumed(lit));
             let tmp = self.val(lit);
             if tmp < 0 {
                 crate::LOG!("assumption {} falsified", lit);
@@ -301,7 +301,7 @@ impl Internal {
                     break;
                 }
 
-                assert!(tmp == 0);
+                debug_assert!(tmp == 0);
                 crate::LOG!("constraint literal {} unassigned", lit);
 
                 if unassigned_lit == 0 || self.better_decision(lit, unassigned_lit) {
@@ -347,7 +347,7 @@ impl Internal {
                 for &lit in self.constraint.iter() {
                     sum -= lit as i64;
                 }
-                assert!(sum == 0); // Checksum of literal should not change!
+                debug_assert!(sum == 0); // Checksum of literal should not change!
             }
         } else {
             let decision = self.ask_decision();
@@ -365,7 +365,7 @@ impl Internal {
                 let target = self.opts.target > 1 || (self.stable && self.opts.target != 0);
                 decision = self.decide_phase(idx, target);
             }
-            assert!(!self.flags(decision).unused());
+            debug_assert!(!self.flags(decision).unused());
             self.search_assume_decision(decision);
         }
         if res != 0 {

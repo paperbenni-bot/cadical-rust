@@ -14,7 +14,7 @@ impl Internal {
             let lit = self.shrinkable[i];
             crate::LOG!("resetting lit {}", lit);
             let f = self.flags_mut(lit);
-            assert!(f.shrinkable);
+            debug_assert!(f.shrinkable);
             f.shrinkable = false;
         }
     }
@@ -28,7 +28,7 @@ impl Internal {
                 let f = self.flags(lit);
                 let v = self.var(lit);
                 if v.level == blevel {
-                    assert!(!f.poison);
+                    debug_assert!(!f.poison);
                     minireset += 1;
                 } else {
                     kept += 1;
@@ -51,8 +51,8 @@ impl Internal {
             let lit = self.shrinkable[i];
             {
                 let f = self.flags_mut(lit);
-                assert!(f.shrinkable);
-                assert!(!f.poison);
+                debug_assert!(f.shrinkable);
+                debug_assert!(!f.poison);
                 f.shrinkable = false;
             }
             if self.flags(lit).removable {
@@ -65,21 +65,21 @@ impl Internal {
     }
 
     pub fn shrink_literal(&mut self, lit: i32, blevel: i32, max_trail: usize) -> i32 {
-        assert!(self.val(lit) < 0);
+        debug_assert!(self.val(lit) < 0);
 
         let vlevel = self.var(lit).level;
-        assert!(vlevel <= blevel);
+        debug_assert!(vlevel <= blevel);
 
         if vlevel == 0 {
             return 0;
         }
 
         if self.var(lit).reason.is_external() {
-            assert!(self.opts.exteagerreasons == 0);
+            debug_assert!(self.opts.exteagerreasons == 0);
             let r = self.learn_external_reason_clause(-lit, 0, true);
             self.var_mut(lit).reason = Reason::from_ptr(r);
             if r.is_null() {
-                assert!(self.var(lit).level == 0);
+                debug_assert!(self.var(lit).level == 0);
                 return 0;
             }
         }
@@ -87,7 +87,7 @@ impl Internal {
         // 'learn_external_reason_clause' (through
         // 'handle_external_clause') may have made for this literal.
         let vlevel = self.var(lit).level;
-        assert!(!self.var(lit).reason.is_external());
+        debug_assert!(!self.var(lit).reason.is_external());
         if self.flags(lit).shrinkable {
             return 0;
         }
@@ -107,7 +107,7 @@ impl Internal {
         self.flags_mut(lit).poison = false;
         self.shrinkable.push(lit);
         if self.opts.shrinkreap != 0 {
-            assert!(max_trail < self.trail.len());
+            debug_assert!(max_trail < self.trail.len());
             let vtrail = self.var(lit).trail as usize;
             let dist = max_trail.wrapping_sub(vtrail) as u32;
             self.reap.push(dist);
@@ -124,11 +124,11 @@ impl Internal {
         minimized_start: usize,
         uip0: i32,
     ) -> usize {
-        assert!(self.clause[0] == uip0);
+        debug_assert!(self.clause[0] == uip0);
 
         crate::LOG!("UIP on level {}, uip: {} (replacing by {})", blevel, uip, uip0);
-        assert!(rend_block < rbegin_block);
-        assert!(rbegin_block < self.clause.len());
+        debug_assert!(rend_block < rbegin_block);
+        debug_assert!(rbegin_block < self.clause.len());
         let mut block_shrunken = 0usize;
         self.clause[rbegin_block] = -uip;
         let vlevel = self.var(-uip).level;
@@ -153,10 +153,10 @@ impl Internal {
             self.clause[p] = uip0;
             // if (lit == -uip) continue;
             block_shrunken += 1;
-            assert!(self.clause[0] == uip0);
+            debug_assert!(self.clause[0] == uip0);
         }
         self.mark_shrinkable_as_removable(blevel, minimized_start);
-        assert!(self.clause[0] == uip0);
+        debug_assert!(self.clause[0] == uip0);
         block_shrunken
     }
 
@@ -168,18 +168,18 @@ impl Internal {
         uip0: i32,
     ) {
         // STOP (shrink) / START (minimize): time profiling is not ported yet.
-        assert!(rend_block < rbegin_block);
+        debug_assert!(rend_block < rbegin_block);
         crate::LOG!("no UIP found, now minimizing");
         for p in (rend_block + 1..=rbegin_block).rev() {
-            assert!(p != 0);
+            debug_assert!(p != 0);
             let lit = self.clause[p];
             if self.opts.minimize != 0 && self.minimize_literal(-lit, 0) {
-                assert!(!self.flags(lit).keep);
+                debug_assert!(!self.flags(lit).keep);
                 *block_minimized += 1;
                 self.clause[p] = uip0;
             } else {
                 self.flags_mut(lit).keep = true;
-                assert!(self.flags(lit).keep);
+                debug_assert!(self.flags(lit).keep);
             }
         }
         // STOP (minimize) / START (shrink): time profiling is not ported yet.
@@ -192,27 +192,27 @@ impl Internal {
         blevel: i32,
         max_trail: usize,
     ) {
-        assert!(rend_block < rbegin_block);
+        debug_assert!(rend_block < rbegin_block);
         for p in (rend_block + 1..=rbegin_block).rev() {
-            assert!(p != 0);
-            assert!(!self.flags(self.clause[p]).keep);
+            debug_assert!(p != 0);
+            debug_assert!(!self.flags(self.clause[p]).keep);
             let lit = self.clause[p];
             crate::LOG!("pushing lit {} of blevel {}", lit, self.var(lit).level);
             let tmp = self.shrink_literal(lit, blevel, max_trail);
-            assert!(tmp > 0);
+            debug_assert!(tmp > 0);
         }
     }
 
     pub fn shrink_next(&mut self, _blevel: i32, open: &mut usize, max_trail: &mut usize) -> i32 {
         if self.opts.shrinkreap != 0 {
-            assert!(!self.reap.empty());
+            debug_assert!(!self.reap.empty());
             let dist = self.reap.pop();
             *open -= 1;
-            assert!(dist as usize <= *max_trail);
+            debug_assert!(dist as usize <= *max_trail);
             let pos = *max_trail - dist as usize;
-            assert!(pos < self.trail.len());
+            debug_assert!(pos < self.trail.len());
             let uip = self.trail[pos];
-            assert!(self.val(uip) > 0);
+            debug_assert!(self.val(uip) > 0);
             crate::LOG!("trying to shrink literal {} at trail[{}]", uip, pos);
             uip
         } else {
@@ -240,9 +240,9 @@ impl Internal {
         crate::LOG!("shrinking along the reason of lit {}", uip);
         let mut open = 0usize;
 
-        assert!(self.flags(uip).shrinkable);
-        assert!(self.var(uip).level == blevel);
-        assert!(!self.var(uip).reason.is_unit());
+        debug_assert!(self.flags(uip).shrinkable);
+        debug_assert!(self.var(uip).level == blevel);
+        debug_assert!(!self.var(uip).reason.is_unit());
 
         if self.opts.minimizeticks != 0 {
             if self.stable {
@@ -275,7 +275,7 @@ impl Internal {
                     if lit == uip {
                         continue;
                     }
-                    assert!(self.val(lit) < 0);
+                    debug_assert!(self.val(lit) < 0);
                     let tmp = self.shrink_literal(lit, blevel, max_trail);
                     if tmp < 0 {
                         *failed_ptr = true;
@@ -302,12 +302,12 @@ impl Internal {
         uip0: i32,
         max_trail: usize,
     ) -> usize {
-        assert!(self.shrinkable.is_empty());
-        assert!(blevel <= self.level);
-        assert!(*open < self.clause.len());
-        assert!(rbegin_block < self.clause.len()); // rbegin_lits >= clause.rbegin ()
-        assert!(rend_block < rbegin_block); // rbegin_lits < rend_block (reverse order)
-        assert!(self.opts.shrink != 0);
+        debug_assert!(self.shrinkable.is_empty());
+        debug_assert!(blevel <= self.level);
+        debug_assert!(*open < self.clause.len());
+        debug_assert!(rbegin_block < self.clause.len()); // rbegin_lits >= clause.rbegin ()
+        debug_assert!(rend_block < rbegin_block); // rbegin_lits < rend_block (reverse order)
+        debug_assert!(self.opts.shrink != 0);
 
         crate::LOG!("trying to shrink {} literals on level {}", open, blevel);
         if self.opts.shrinkreap != 0 {
@@ -325,11 +325,11 @@ impl Internal {
         // The C++ 'if (!failed)' wrapper is always entered here ('failed'
         // is 'false' until the loop below may set it).
         self.push_literals_of_block(rbegin_block, rend_block, blevel, max_trail);
-        assert!(self.opts.shrinkreap == 0 || self.reap.size() == *open);
+        debug_assert!(self.opts.shrinkreap == 0 || self.reap.size() == *open);
 
-        assert!(*open > 0);
+        debug_assert!(*open > 0);
         while !failed {
-            assert!(self.opts.shrinkreap == 0 || self.reap.size() == *open);
+            debug_assert!(self.opts.shrinkreap == 0 || self.reap.size() == *open);
             uip = self.shrink_next(blevel, open, &mut max_trail);
             if *open == 0 {
                 break;
@@ -341,7 +341,7 @@ impl Internal {
                 &mut failed,
                 max_trail2,
             );
-            assert!(*open >= 1);
+            debug_assert!(*open >= 1);
         }
 
         if !failed {
@@ -391,7 +391,7 @@ impl Internal {
     ) -> usize {
         crate::LOG!("shrinking block");
         // 'rbegin_block < clause.rend () - 1': the block top is not 'clause[0]'.
-        assert!(rbegin_block > 0);
+        debug_assert!(rbegin_block > 0);
         let mut open: usize = 0;
         let mut max_trail: usize;
 
@@ -407,7 +407,7 @@ impl Internal {
 
             let mut j = rbegin_block;
             loop {
-                assert!(j > 0); // rend_block < clause.rend () - 1
+                debug_assert!(j > 0); // rend_block < clause.rend () - 1
                 j -= 1;
                 let lit = self.clause[j];
                 let idx = self.vidx(lit) as usize;
@@ -428,10 +428,10 @@ impl Internal {
             }
             rend_block = j;
         }
-        assert!(open > 0);
-        assert!(open < self.clause.len());
-        assert!(rbegin_block < self.clause.len());
-        assert!(rend_block < self.clause.len());
+        debug_assert!(open > 0);
+        debug_assert!(open < self.clause.len());
+        debug_assert!(rbegin_block < self.clause.len());
+        debug_assert!(rend_block < self.clause.len());
 
         let mut block_shrunken = 0usize;
         let mut block_minimized = 0usize;
@@ -465,7 +465,7 @@ impl Internal {
     }
 
     pub fn shrink_and_minimize_clause(&mut self) {
-        assert!(self.opts.minimize != 0 || self.opts.shrink > 0);
+        debug_assert!(self.opts.minimize != 0 || self.opts.shrink > 0);
         crate::LOG!(self.clause, "shrink first UIP clause");
 
         // START (shrink): time profiling is not ported yet.
@@ -516,7 +516,7 @@ impl Internal {
 
         // for direct LRAT we remember how the clause used to look
         let mut old_clause_lrat: Vec<i32> = Vec::new();
-        assert!(self.minimize_chain.is_empty());
+        debug_assert!(self.minimize_chain.is_empty());
         if self.lrat {
             old_clause_lrat = self.clause.clone();
         }
@@ -540,30 +540,30 @@ impl Internal {
         {
             let mut i = 1usize;
             for j in 1..self.clause.len() {
-                assert!(i <= j);
+                debug_assert!(i <= j);
                 self.clause[i] = self.clause[j];
                 if self.lrat {
-                    assert!(j < old_clause_lrat.len());
-                    assert!(self.mini_chain.is_empty());
+                    debug_assert!(j < old_clause_lrat.len());
+                    debug_assert!(self.mini_chain.is_empty());
                     if self.clause[j] != old_clause_lrat[j] {
                         self.calculate_minimize_chain(-old_clause_lrat[j], &mut stack);
                         let mini_chain = std::mem::take(&mut self.mini_chain);
                         for p in mini_chain {
                             self.minimize_chain.push(p);
                         }
-                        assert!(self.mini_chain.is_empty());
+                        debug_assert!(self.mini_chain.is_empty());
                     }
                 }
                 if self.clause[j] == uip0 {
                     continue;
                 }
-                assert!(self.flags(self.clause[i]).keep);
+                debug_assert!(self.flags(self.clause[i]).keep);
                 i += 1;
                 crate::LOG!("keeping literal {}", self.clause[j]);
             }
             self.clause.truncate(i);
         }
-        assert!(
+        debug_assert!(
             old_size == self.clause.len() + total_shrunken + total_minimized,
             "old_size {} != clause {} + shrunken {} + minimized {}",
             old_size,

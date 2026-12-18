@@ -87,7 +87,7 @@ impl Internal {
             }
             j += 1;
             let tmp = self.fixed(lit);
-            assert!(tmp <= 0);
+            debug_assert!(tmp <= 0);
             if tmp >= 0 {
                 continue;
             }
@@ -139,15 +139,15 @@ impl Internal {
     /// marking clauses to be flushed ('protect_reasons' in C++).
     pub fn protect_reasons(&mut self) {
         crate::LOG!("protecting reason clauses of all assigned variables on trail");
-        assert!(!self.protected_reasons);
+        debug_assert!(!self.protected_reasons);
         for i in 0..self.trail.len() {
             let lit = self.trail[i];
             if !self.active(lit) {
                 continue;
             }
-            assert!(self.val(lit) != 0);
+            debug_assert!(self.val(lit) != 0);
             let v = self.var(lit);
-            assert!(v.level > 0);
+            debug_assert!(v.level > 0);
             if v.reason.is_unit() || v.reason.is_decision() || v.reason.is_external() {
                 continue;
             }
@@ -156,7 +156,7 @@ impl Internal {
             // SAFETY: 'reason' is a live reason clause exclusively
             // accessed here.
             let reason = unsafe { &mut *reason };
-            assert!(!reason.reason());
+            debug_assert!(!reason.reason());
             reason.set_reason(true);
         }
         crate::LOG!("protected reason clauses referenced on trail");
@@ -167,15 +167,15 @@ impl Internal {
     /// assigned literals on the trail ('unprotect_reasons' in C++).
     pub fn unprotect_reasons(&mut self) {
         crate::LOG!("unprotecting reasons clauses of all assigned variables on trail");
-        assert!(self.protected_reasons);
+        debug_assert!(self.protected_reasons);
         for i in 0..self.trail.len() {
             let lit = self.trail[i];
             if !self.active(lit) {
                 continue;
             }
-            assert!(self.val(lit) != 0);
+            debug_assert!(self.val(lit) != 0);
             let v = self.var(lit);
-            assert!(v.level > 0);
+            debug_assert!(v.level > 0);
             if v.reason.is_unit() || v.reason.is_decision() || v.reason.is_external() {
                 continue;
             }
@@ -184,7 +184,7 @@ impl Internal {
             // SAFETY: 'reason' is a live reason clause exclusively
             // accessed here.
             let reason = unsafe { &mut *reason };
-            assert!(reason.reason());
+            debug_assert!(reason.reason());
             reason.set_reason(false);
         }
         crate::LOG!("unprotected reason clauses referenced on trail");
@@ -226,7 +226,7 @@ impl Internal {
     /// hidden in 'Clause.collect', which for the root level context of
     /// preprocessing is actually redundant ('flush_watches' in C++).
     pub fn flush_watches(&mut self, lit: i32, saved: &mut Watches) {
-        assert!(saved.is_empty());
+        debug_assert!(saved.is_empty());
         let idx = self.vlit(lit);
         let ws = &mut self.wtab[idx];
         let mut j = 0usize;
@@ -300,8 +300,8 @@ impl Internal {
             crate::LOG!(c, "updating assigned {} reason", lit);
             // SAFETY: 'c' is a live reason clause.
             let clause = unsafe { ClauseRef::from_raw(c) };
-            assert!(clause.reason());
-            assert!(clause.moved());
+            debug_assert!(clause.reason());
+            debug_assert!(clause.moved());
             let d = clause.copy();
             self.var_mut(lit).reason = Reason::from_clause(d.as_ptr());
         }
@@ -357,7 +357,7 @@ impl Internal {
         // SAFETY: 'c' is a live clause (arena copies keep it alive until
         // the end of the collection).
         let clause = unsafe { ClauseRef::from_raw(c) };
-        assert!(!clause.moved());
+        debug_assert!(!clause.moved());
         // Physical arena slot: the header plus the live literals
         // inline, 8-byte aligned.  This is deliberately *not*
         // 'Clause::bytes(size)' (the C++ accounting measure, 32 bytes
@@ -516,7 +516,7 @@ impl Internal {
             // seems faster than the MiniSAT version and thus we keep
             // 'opts.arenatype == 3'.
 
-            assert!(self.opts.arenatype == 3);
+            debug_assert!(self.opts.arenatype == 3);
 
             for sign in [-1i32, 1i32] {
                 let mut idx = self.queue.last;
@@ -553,7 +553,7 @@ impl Internal {
             if clause.collect() {
                 self.delete_clause(c);
             } else {
-                assert!(clause.moved());
+                debug_assert!(clause.moved());
                 let copy = clause.copy();
                 self.clauses[j] = copy.as_ptr();
                 j += 1;
@@ -616,10 +616,10 @@ impl Internal {
                 }
                 total += 1;
             }
-            assert!(self.stats.clauses_now_irr == irredundant);
-            assert!(self.stats.clauses_now_red == redundant);
-            assert!(self.stats.clauses_now_total == total);
-            assert!(self.stats.irredundant_literals == irrlits);
+            debug_assert!(self.stats.clauses_now_irr == irredundant);
+            debug_assert!(self.stats.clauses_now_red == redundant);
+            debug_assert!(self.stats.clauses_now_total == total);
+            debug_assert!(self.stats.irredundant_literals == irrlits);
         }
     }
 
@@ -638,7 +638,7 @@ impl Internal {
         let mut saved: Watches = Vec::new();
         for v in 1..=self.max_var {
             for lit in [-v, v] {
-                assert!(saved.is_empty());
+                debug_assert!(saved.is_empty());
                 let idx = self.vlit(lit);
                 let mut ws = std::mem::take(&mut self.wtab[idx]);
                 let mut j = 0usize;
@@ -655,7 +655,7 @@ impl Internal {
                     let clause = unsafe { ClauseRef::from_raw(c) };
                     if clause.reason() && clause.garbage() {
                         // COVER (true);
-                        assert!(clause.size() == 2);
+                        debug_assert!(clause.size() == 2);
                         let first = clause.lit(0);
                         backtrack_level = std::cmp::min(backtrack_level, self.var(first).level);
                         crate::LOG!("need to backtrack to before level {}", backtrack_level);

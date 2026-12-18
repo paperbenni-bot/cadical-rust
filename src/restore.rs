@@ -154,13 +154,13 @@ impl Internal {
 
     pub fn restore_clause(&mut self, clause: &[i32], id: i64) {
         crate::LOG!(clause, "restoring external clause[{}]", id);
-        assert!(self.eclause.is_empty());
-        assert!(id != 0);
+        debug_assert!(self.eclause.is_empty());
+        debug_assert!(id != 0);
         for &elit in clause {
             self.eclause.push(elit);
             if self.proof != 0 && self.lrat {
                 let eidx = (elit > 0) as usize + 2 * elit.unsigned_abs() as usize;
-                assert!(eidx < self.ext_units.len());
+                debug_assert!(eidx < self.ext_units.len());
                 let unit_id = self.ext_units[eidx];
                 let a = elit.unsigned_abs() as usize;
                 let added = if a < self.ext_flags.len() {
@@ -238,7 +238,7 @@ impl Internal {
             let idx = entry.idx as usize;
             if entry.ewit == 0 {
                 // Witness cube stack.
-                assert!(entry.blit == 0);
+                debug_assert!(entry.blit == 0);
                 let mut q = idx;
                 let mut cube: Vec<i32> = Vec::new();
                 while clause_data[q] != 0 {
@@ -303,7 +303,7 @@ impl Internal {
     }
 
     pub fn restore_clauses(&mut self) -> i32 {
-        assert!(self.opts.restoreall != 0 || !self.tainted.is_empty());
+        debug_assert!(self.opts.restoreall != 0 || !self.tainted.is_empty());
 
         // START (restore) omitted (profiling not ported).
         self.stats.restorations += 1;
@@ -329,7 +329,7 @@ impl Internal {
         while p < initial_len {
             clauses_weakened += 1;
 
-            assert!(self.extension[p] == 0);
+            debug_assert!(self.extension[p] == 0);
             let saved = q;
             self.extension[q] = self.extension[p];
             q += 1;
@@ -338,7 +338,7 @@ impl Internal {
             // Copy witness part and find a tainted witness literal.
             let mut tlit: i32 = 0;
             loop {
-                assert!(p < initial_len);
+                debug_assert!(p < initial_len);
                 let elit = self.extension[p];
                 self.extension[q] = elit;
                 q += 1;
@@ -352,7 +352,7 @@ impl Internal {
             }
 
             // id
-            assert!(p + 1 < initial_len);
+            debug_assert!(p + 1 < initial_len);
             let id = ((self.extension[p] as i64) << 32) + (self.extension[p + 1] as i64);
             self.extension[q] = self.extension[p];
             q += 1;
@@ -360,8 +360,8 @@ impl Internal {
             self.extension[q] = self.extension[p];
             q += 1;
             p += 1;
-            assert!(id != 0);
-            assert!(p < initial_len && self.extension[p] == 0);
+            debug_assert!(id != 0);
+            debug_assert!(p < initial_len && self.extension[p] == 0);
             self.extension[q] = self.extension[p];
             q += 1;
             p += 1;
@@ -379,7 +379,7 @@ impl Internal {
                 }
                 end_of_clause += 1;
             }
-            assert!(id != 0);
+            debug_assert!(id != 0);
 
             // Upstream removed the 'restoreflush' option (default 0):
             // satisfied clauses are not flushed here.
@@ -436,32 +436,32 @@ impl Internal {
         while p != 0 {
             // skip clause literals backward until zero
             loop {
-                assert!(p != 0);
+                debug_assert!(p != 0);
                 p -= 1;
                 if self.extension[p] == 0 {
                     break;
                 }
             }
-            assert!(p != 0);
+            debug_assert!(p != 0);
             p -= 1;
-            assert!(p != 0);
+            debug_assert!(p != 0);
             // assert *p || *(p-1)
-            assert!(self.extension[p] != 0 || (p > 0 && self.extension[p - 1] != 0));
+            debug_assert!(self.extension[p] != 0 || (p > 0 && self.extension[p - 1] != 0));
             p -= 1;
-            assert!(p != 0);
-            assert!(self.extension[p] == 0);
+            debug_assert!(p != 0);
+            debug_assert!(self.extension[p] == 0);
             p -= 1;
-            assert!(p != 0);
+            debug_assert!(p != 0);
             // witness literals backward
             loop {
-                assert!(p != 0);
+                debug_assert!(p != 0);
                 p -= 1;
                 let elit = self.extension[p];
                 if elit == 0 {
                     break;
                 }
                 mark_ext(&mut self.witness, elit);
-                assert!(p != 0);
+                debug_assert!(p != 0);
             }
         }
 

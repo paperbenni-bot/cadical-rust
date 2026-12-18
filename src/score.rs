@@ -151,7 +151,7 @@ impl Internal {
         if self.opts.shufflescores == 0 {
             return;
         }
-        assert_eq!(self.level, 0);
+        debug_assert_eq!(self.level, 0);
         self.stats.scores_shuffled += 1;
         crate::LOG!("shuffling scores");
         let mut shuffle: Vec<i32> = Vec::new();

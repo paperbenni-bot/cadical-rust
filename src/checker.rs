@@ -104,8 +104,8 @@ pub struct Checker {
 const NUM_NONCES: usize = 4;
 
 fn l2u(lit: i32) -> usize {
-    assert!(lit != 0);
-    assert!(lit != i32::MIN);
+    debug_assert!(lit != 0);
+    debug_assert!(lit != i32::MIN);
     let mut res = 2 * (lit.unsigned_abs() - 1);
     if lit < 0 {
         res += 1;
@@ -114,7 +114,7 @@ fn l2u(lit: i32) -> usize {
 }
 
 fn reduce_hash(hash: u64, size: u64) -> u64 {
-    assert!(size > 0);
+    debug_assert!(size > 0);
     let mut shift = 32u32;
     let mut res = hash;
     while (1u64 << shift) > size {
@@ -122,7 +122,7 @@ fn reduce_hash(hash: u64, size: u64) -> u64 {
         shift >>= 1;
     }
     res &= size - 1;
-    assert!(res < size);
+    debug_assert!(res < size);
     res
 }
 
@@ -252,7 +252,7 @@ impl Checker {
             if nonce & 1 == 0 {
                 nonce += 1;
             }
-            assert!(nonce != 0 && nonce & 1 == 1);
+            debug_assert!(nonce != 0 && nonce & 1 == 1);
             *n = nonce;
         }
         Checker {
@@ -291,15 +291,15 @@ impl Checker {
     /*------------------------------------------------------------------*/
 
     fn val(&self, lit: i32) -> i8 {
-        assert!(lit != 0);
-        assert!(lit != i32::MIN);
-        assert!(lit.unsigned_abs() as i64 <= self.size_vars);
+        debug_assert!(lit != 0);
+        debug_assert!(lit != i32::MIN);
+        debug_assert!(lit.unsigned_abs() as i64 <= self.size_vars);
         // Upstream asserts 'abs (lit) < size_vars'; literals are only
         // imported after 'enlarge_vars', so '<=' with the symmetric
         // slot check below is the reachable range here.
         let idx = (lit as i64 + self.size_vars) as usize;
         let res = self.vals[idx];
-        assert!(res == -self.vals[(-lit as i64 + self.size_vars) as usize]);
+        debug_assert!(res == -self.vals[(-lit as i64 + self.size_vars) as usize]);
         res
     }
 
@@ -308,8 +308,8 @@ impl Checker {
     }
 
     fn enlarge_vars(&mut self, idx: i64) {
-        assert!(0 < idx);
-        assert!(idx <= i32::MAX as i64);
+        debug_assert!(0 < idx);
+        debug_assert!(idx <= i32::MAX as i64);
 
         let mut new_size_vars: i64 = if self.size_vars != 0 {
             2 * self.size_vars
@@ -338,12 +338,12 @@ impl Checker {
         self.watchers.resize((2 * new_size_vars) as usize, Vec::new());
         self.marks.resize((2 * new_size_vars) as usize, 0);
 
-        assert!(idx < new_size_vars);
+        debug_assert!(idx < new_size_vars);
     }
 
     fn import_literal(&mut self, lit: i32) {
-        assert!(lit != 0);
-        assert!(lit != i32::MIN);
+        debug_assert!(lit != 0);
+        debug_assert!(lit != i32::MIN);
         let idx = lit.unsigned_abs() as i64;
         if idx >= self.size_vars {
             self.enlarge_vars(idx);
@@ -438,7 +438,7 @@ impl Checker {
     }
 
     fn enlarge_clauses(&mut self) {
-        assert!(self.num_clauses == self.size_clauses);
+        debug_assert!(self.num_clauses == self.size_clauses);
         let new_size_clauses: u64 = if self.size_clauses != 0 {
             2 * self.size_clauses
         } else {
@@ -466,8 +466,8 @@ impl Checker {
 
     fn new_clause(&mut self) -> i32 {
         let size = self.simplified.len();
-        assert!(size > 1);
-        assert!(size <= u32::MAX as usize);
+        debug_assert!(size > 1);
+        debug_assert!(size <= u32::MAX as usize);
 
         let mut literals = self.simplified.clone();
         self.arena.push(CheckerClause {
@@ -493,8 +493,8 @@ impl Checker {
                 }
             }
         }
-        assert!(self.val(literals[0]) == 0);
-        assert!(self.val(literals[1]) == 0);
+        debug_assert!(self.val(literals[0]) == 0);
+        debug_assert!(self.val(literals[1]) == 0);
 
         let (l0, l1) = (literals[0], literals[1]);
         self.arena[c as usize].literals = literals;
@@ -518,11 +518,11 @@ impl Checker {
     fn free_clause(&mut self, c: i32) {
         let ci = c as usize;
         if self.arena[ci].size != 0 {
-            assert!(self.arena[ci].size > 1);
-            assert!(self.num_clauses > 0);
+            debug_assert!(self.arena[ci].size > 1);
+            debug_assert!(self.num_clauses > 0);
             self.num_clauses -= 1;
         } else {
-            assert!(self.num_garbage > 0);
+            debug_assert!(self.num_garbage > 0);
             self.num_garbage -= 1;
         }
         self.arena[ci].next = -1;
@@ -567,7 +567,7 @@ impl Checker {
                     self.arena[c as usize].next = self.garbage;
                     self.garbage = c;
                     self.num_garbage += 1;
-                    assert!(self.num_clauses > 0);
+                    debug_assert!(self.num_clauses > 0);
                     self.num_clauses -= 1;
                 } else {
                     prev = c;
@@ -604,14 +604,14 @@ impl Checker {
             self.free_clause(c);
             c = next;
         }
-        assert!(self.num_garbage == 0);
+        debug_assert!(self.num_garbage == 0);
         self.garbage = -1;
     }
 
     /*------------------------------------------------------------------*/
 
     fn assign(&mut self, lit: i32) {
-        assert!(self.val(lit) == 0);
+        debug_assert!(self.val(lit) == 0);
         let i1 = self.val_idx(lit);
         let i2 = self.val_idx(-lit);
         self.vals[i1] = 1;
@@ -624,23 +624,23 @@ impl Checker {
         if tmp > 0 {
             return;
         }
-        assert!(tmp == 0);
+        debug_assert!(tmp == 0);
         self.stats.assumptions += 1;
         self.assign(lit);
     }
 
     fn backtrack(&mut self, previously_propagated: usize) {
-        assert!(previously_propagated <= self.trail.len());
+        debug_assert!(previously_propagated <= self.trail.len());
         while self.trail.len() > previously_propagated {
             let lit = self.trail.pop().unwrap();
-            assert!(self.val(lit) > 0);
-            assert!(self.val(-lit) < 0);
+            debug_assert!(self.val(lit) > 0);
+            debug_assert!(self.val(-lit) < 0);
             let i1 = self.val_idx(lit);
             let i2 = self.val_idx(-lit);
             self.vals[i1] = 0;
             self.vals[i2] = 0;
         }
-        assert!(self.trail.len() == previously_propagated);
+        debug_assert!(self.trail.len() == previously_propagated);
         self.next_to_propagate = previously_propagated;
     }
 
@@ -650,8 +650,8 @@ impl Checker {
             let lit = self.trail[self.next_to_propagate];
             self.next_to_propagate += 1;
             self.stats.propagations += 1;
-            assert!(self.val(lit) > 0);
-            assert!((lit.unsigned_abs() as i64) < self.size_vars);
+            debug_assert!(self.val(lit) > 0);
+            debug_assert!((lit.unsigned_abs() as i64) < self.size_vars);
             let ws_idx = l2u(-lit);
             let mut j = 0usize;
             let mut i = 0usize;
@@ -661,7 +661,7 @@ impl Checker {
                 j += 1;
                 i += 1;
                 let blit = w.blit;
-                assert!(blit != -lit);
+                debug_assert!(blit != -lit);
                 let blit_val = self.val(blit);
                 if blit_val > 0 {
                     continue;
@@ -676,17 +676,17 @@ impl Checker {
                         self.assign(w.blit);
                     }
                 } else {
-                    assert!(size > 2);
+                    debug_assert!(size > 2);
                     let c = w.clause as usize;
                     if self.arena[c].size == 0 {
                         j -= 1;
                         continue;
                     } // skip garbage clauses
-                    assert!(size == self.arena[c].size);
+                    debug_assert!(size == self.arena[c].size);
                     let other = self.arena[c].literals[0]
                         ^ self.arena[c].literals[1]
                         ^ (-lit);
-                    assert!(other != -lit);
+                    debug_assert!(other != -lit);
                     let other_val = self.val(other);
                     if other_val > 0 {
                         self.watchers[ws_idx][j - 1].blit = other;
@@ -820,7 +820,7 @@ impl Checker {
             if tmp < 0 {
                 continue;
             }
-            assert!(tmp == 0);
+            debug_assert!(tmp == 0);
             if unit != 0 {
                 unit = i32::MIN;
                 break;
@@ -914,11 +914,11 @@ impl Checker {
             match self.find() {
                 Some((bucket, d, prev)) => {
                     let di = d as usize;
-                    assert!(self.arena[di].size > 1);
+                    debug_assert!(self.arena[di].size > 1);
                     // Remove from hash table, mark as garbage, connect
                     // to garbage list.
                     self.num_garbage += 1;
-                    assert!(self.num_clauses > 0);
+                    debug_assert!(self.num_clauses > 0);
                     self.num_clauses -= 1;
                     let next = self.arena[di].next;
                     if prev < 0 {
@@ -1071,7 +1071,7 @@ impl Checker {
     /// (freed with the other tracers in 'Solver::drop'); this
     /// checker only borrows it for flushing in 'sync_carrier'.
     pub fn connect_carrier(&mut self, proof: *mut crate::proof::Proof) {
-        assert!(self.carrier == 0);
+        debug_assert!(self.carrier == 0);
         let path = checker_carrier_path("drat");
         let _ = std::fs::remove_file(&path);
         let output = crate::tracer::ProofOutput::new_path(&path)

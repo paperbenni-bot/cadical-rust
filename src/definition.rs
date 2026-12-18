@@ -54,7 +54,7 @@ struct DefinitionExtractor {
 /// variable index minus one, shifted left by one, with the sign in the
 /// least significant bit.
 fn lit2citten(lit: i32) -> u32 {
-    assert!(lit != 0);
+    debug_assert!(lit != 0);
     let idx = lit.unsigned_abs() - 1;
     (lit < 0) as u32 + 2u32 * idx
 }
@@ -80,13 +80,13 @@ fn citten(internal: &Internal) -> *mut kit::Kitten {
 /// 'traverse_definition_core' / 'traverse_one_sided_core_lemma_with_lrat'.
 fn clause_for_id(extractor: &DefinitionExtractor, id: u32) -> (*mut Clause, u32) {
     let size_clauses0 = extractor.clauses[0].len();
-    assert!(size_clauses0 <= u32::MAX as usize);
-    assert!((id as usize) < size_clauses0 + extractor.clauses[1].len());
+    debug_assert!(size_clauses0 <= u32::MAX as usize);
+    debug_assert!((id as usize) < size_clauses0 + extractor.clauses[1].len());
     if (id as usize) < size_clauses0 {
         (extractor.clauses[0][id as usize], 1)
     } else {
         let tmp = id as usize - size_clauses0;
-        assert!(tmp < extractor.clauses[1].len());
+        debug_assert!(tmp < extractor.clauses[1].len());
         (extractor.clauses[1][tmp], 2)
     }
 }
@@ -96,7 +96,7 @@ fn clause_for_id(extractor: &DefinitionExtractor, id: u32) -> (*mut Clause, u32)
 extern "C" fn traverse_definition_core(state: *mut c_void, id: c_uint) {
     let extractor = unsafe { &mut *(state as *mut DefinitionExtractor) };
     let eliminator = extractor.eliminator;
-    assert!(!eliminator.is_null());
+    debug_assert!(!eliminator.is_null());
 
     let (clause, sign) = clause_for_id(extractor, id);
     unsafe {
@@ -122,7 +122,7 @@ extern "C" fn traverse_one_sided_core_lemma(
     }
     let extractor = unsafe { &mut *(state as *mut DefinitionExtractor) };
     let internal = extractor.internal;
-    assert!(!internal.is_null());
+    debug_assert!(!internal.is_null());
     let unit = extractor.unit;
 
     if size != 0 {
@@ -137,7 +137,7 @@ extern "C" fn traverse_one_sided_core_lemma(
             pc.literals.push(citten2lit(unsafe { *lits.add(i) }));
         }
         extractor.proof_clauses.push(pc.clone());
-        assert!(unsafe { (*internal).proof != 0 });
+        debug_assert!(unsafe { (*internal).proof != 0 });
         let proof = unsafe { (*internal).proof } as *mut Proof;
         unsafe {
             (*proof).add_derived_clause_literals(pc.id, true, &pc.literals, &pc.chain);
@@ -147,7 +147,7 @@ extern "C" fn traverse_one_sided_core_lemma(
             (*internal).assign_unit(unit);
         }
         let proof_clauses = extractor.proof_clauses.clone();
-        assert!(unsafe { (*internal).proof != 0 });
+        debug_assert!(unsafe { (*internal).proof != 0 });
         let proof = unsafe { (*internal).proof } as *mut Proof;
         for pc in proof_clauses.iter() {
             unsafe {
@@ -174,13 +174,13 @@ extern "C" fn traverse_one_sided_core_lemma_with_lrat(
 ) {
     let extractor = unsafe { &mut *(state as *mut DefinitionExtractor) };
     let internal = extractor.internal;
-    assert!(!internal.is_null());
+    debug_assert!(!internal.is_null());
     let unit = extractor.unit;
 
     if !learned {
         // remember clauses for mapping to 'citten' internal ids
-        assert!(size != 0);
-        assert_eq!(chain_size, 0);
+        debug_assert!(size != 0);
+        debug_assert_eq!(chain_size, 0);
         let mut pc = DefinitionProofClause::default();
         pc.cid = cid;
         pc.learned = false;
@@ -190,7 +190,7 @@ extern "C" fn traverse_one_sided_core_lemma_with_lrat(
         extractor.proof_clauses.push(pc);
     } else {
         // actually add to proof
-        assert!(chain_size != 0);
+        debug_assert!(chain_size != 0);
         if size != 0 {
             let mut pc = DefinitionProofClause::default();
             unsafe {
@@ -215,18 +215,18 @@ extern "C" fn traverse_one_sided_core_lemma_with_lrat(
                         break;
                     }
                 }
-                assert!(found != 0);
+                debug_assert!(found != 0);
                 pc.chain.push(found);
             }
             extractor.proof_clauses.push(pc.clone());
-            assert!(unsafe { (*internal).proof != 0 });
+            debug_assert!(unsafe { (*internal).proof != 0 });
             let proof = unsafe { (*internal).proof } as *mut Proof;
             unsafe {
                 (*proof).add_derived_clause_literals(pc.id, true, &pc.literals, &pc.chain);
             }
         } else {
             // learn unit and finish proof
-            assert!(unsafe { (*internal).lrat_chain.is_empty() });
+            debug_assert!(unsafe { (*internal).lrat_chain.is_empty() });
             for i in (0..chain_size).rev() {
                 let needed = unsafe { *chain.add(i) };
                 let mut found: i64 = 0;
@@ -236,7 +236,7 @@ extern "C" fn traverse_one_sided_core_lemma_with_lrat(
                         break;
                     }
                 }
-                assert!(found != 0);
+                debug_assert!(found != 0);
                 unsafe {
                     (*internal).lrat_chain.push(found);
                 }
@@ -244,9 +244,9 @@ extern "C" fn traverse_one_sided_core_lemma_with_lrat(
             unsafe {
                 (*internal).assign_unit(unit);
             }
-            assert!(unsafe { (*internal).lrat_chain.is_empty() });
+            debug_assert!(unsafe { (*internal).lrat_chain.is_empty() });
             let proof_clauses = extractor.proof_clauses.clone();
-            assert!(unsafe { (*internal).proof != 0 });
+            debug_assert!(unsafe { (*internal).proof != 0 });
             let proof = unsafe { (*internal).proof } as *mut Proof;
             for pc in proof_clauses.iter() {
                 if pc.learned {
@@ -283,9 +283,9 @@ impl Internal {
         if !eliminator.gates.is_empty() {
             return;
         }
-        assert_eq!(self.val(lit), 0);
-        assert_eq!(self.level, 0);
-        assert!(self.cittent != 0);
+        debug_assert_eq!(self.val(lit), 0);
+        debug_assert_eq!(self.level, 0);
+        debug_assert!(self.cittent != 0);
         let citten = citten(self);
 
         let not_lit = -lit;
@@ -361,7 +361,7 @@ impl Internal {
                     kit::kitten_set_ticks_limit(citten, 10u64.wrapping_mul(limit));
                 }
                 let tmp = unsafe { kit::kitten_solve(citten) };
-                assert!(tmp == 0 || tmp == 20);
+                debug_assert!(tmp == 0 || tmp == 20);
                 if tmp == 0 {
                     crate::LOG!("aborting core extraction");
                     abort = true;
@@ -375,7 +375,7 @@ impl Internal {
                     reduced,
                     exported
                 );
-                assert!(reduced <= previous);
+                debug_assert!(reduced <= previous);
             }
             let _ = reduced;
 
@@ -387,7 +387,7 @@ impl Internal {
                 unsafe {
                     kit::kitten_traverse_core_ids(citten, state, traverse_definition_core);
                 }
-                assert!(eliminator.definition_unit != 0);
+                debug_assert!(eliminator.definition_unit != 0);
                 let mut unit = 0;
                 if eliminator.definition_unit == 2 {
                     unit = not_lit;

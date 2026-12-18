@@ -7,8 +7,8 @@ use crate::occs;
 
 impl Internal {
     pub fn elim_backward_clause(&mut self, eliminator: &mut Eliminator, c: *mut Clause) {
-        assert!(self.opts.elimbackward != 0);
-        assert!(!unsafe { (*c).redundant() });
+        debug_assert!(self.opts.elimbackward != 0);
+        debug_assert!(!unsafe { (*c).redundant() });
         if unsafe { (*c).garbage() } {
             return;
         }
@@ -16,7 +16,7 @@ impl Internal {
         let mut size: usize = 0;
         let mut best: i32 = 0;
         let mut satisfied: bool = false;
-        assert!(self.mini_chain.is_empty());
+        debug_assert!(self.mini_chain.is_empty());
         let c_lits: Vec<i32> = unsafe { (*c).lits().to_vec() };
         for &lit in &c_lits {
             let tmp = self.val(lit);
@@ -41,7 +41,7 @@ impl Internal {
         } else if len > self.opts.elimocclim as usize {
             // skip
         } else {
-            assert!(len != 0);
+            debug_assert!(len != 0);
             let occs_best: Vec<*mut Clause> = self.occs(best).clone();
             'outer: for &d in &occs_best {
                 if d == c {
@@ -94,9 +94,9 @@ impl Internal {
                         self.stats.eliminate_subsumed_bw += 1;
                     } else {
                         let mut unit: i32 = 0;
-                        assert!(self.minimize_chain.is_empty());
-                        assert!(self.analyzed.is_empty());
-                        assert!(self.lrat_chain.is_empty());
+                        debug_assert!(self.minimize_chain.is_empty());
+                        debug_assert!(self.analyzed.is_empty());
+                        debug_assert!(self.lrat_chain.is_empty());
                         eliminator.ticks += 1;
                         let mut satisfied2: bool = false;
                         for &lit in &d_lits {
@@ -106,7 +106,7 @@ impl Internal {
                                     continue;
                                 }
                                 let f_seen = self.flags(lit).seen;
-                                assert!(!f_seen);
+                                debug_assert!(!f_seen);
                                 if f_seen {
                                     continue;
                                 }
@@ -131,7 +131,7 @@ impl Internal {
                         if self.lrat && !satisfied2 {
                             for &lit in &c_lits {
                                 let tmp = self.val(lit);
-                                assert!(tmp <= 0);
+                                debug_assert!(tmp <= 0);
                                 if tmp >= 0 {
                                     continue;
                                 }
@@ -166,11 +166,11 @@ impl Internal {
                             self.clear_analyzed_literals();
                         }
                         if satisfied2 {
-                            assert!(self.lrat_chain.is_empty());
+                            debug_assert!(self.lrat_chain.is_empty());
                             self.mark_garbage(d);
                             self.elim_update_removed_clause(eliminator, d, 0);
                         } else if unit != 0 && unit != i32::MIN {
-                            assert!(unit != 0);
+                            debug_assert!(unit != 0);
                             self.assign_unit(unit);
                             self.elim_propagate(eliminator, unit);
                             self.lrat_chain.clear();
@@ -180,7 +180,7 @@ impl Internal {
                             occs::remove_occs(self.occs(negated), d);
                             self.elim_update_removed_lit(eliminator, negated);
                             self.stats.eliminate_strength_bw += 1;
-                            assert!(negated != best);
+                            debug_assert!(negated != best);
                             eliminator.enqueue(d);
                         }
                         self.lrat_chain.clear();
@@ -194,7 +194,7 @@ impl Internal {
 
     pub fn elim_backward_clauses(&mut self, eliminator: &mut Eliminator) {
         if self.opts.elimbackward == 0 {
-            assert!(eliminator.backward.is_empty());
+            debug_assert!(eliminator.backward.is_empty());
             return;
         }
         while !self.unsat {

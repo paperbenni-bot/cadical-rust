@@ -172,9 +172,9 @@ impl DratTracer {
     }
 
     fn put_binary_lit(&mut self, lit: i32) {
-        assert!(lit != i32::MIN);
+        debug_assert!(lit != i32::MIN);
         let idx = lit.unsigned_abs();
-        assert!(idx < (1u32 << 31));
+        debug_assert!(idx < (1u32 << 31));
         let mut x = 2u32 * idx + (lit < 0) as u32;
         loop {
             if x & !0x7fu32 == 0 {

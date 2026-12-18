@@ -202,7 +202,7 @@ fn occs_size(internal: *mut Internal, u: u32) -> usize {
 /// Convert an unsigned literal back into a signed literal ('u2i' in
 /// legacy/src/internal.hpp).
 fn u2i(u: u32) -> i32 {
-    assert! (u > 1);
+    debug_assert! (u > 1);
     let mut res = (u / 2) as i32;
     if u & 1 != 0 {
         res = -res;
@@ -221,7 +221,7 @@ impl Internal {
     /// Check whether a literal has a certain fact set ('getfact' in
     /// legacy/src/internal.hpp).
     pub fn getfact(&self, lit: i32, fact: i32) -> bool {
-        assert! (fact == 1 || fact == 2 || fact == 4);
+        debug_assert! (fact == 1 || fact == 2 || fact == 4);
         let res = self.marks[self.vidx(lit) as usize] as u8;
         let res = if lit < 0 { res >> 3 } else { res & 7 };
         (res as i32) & fact != 0
@@ -229,8 +229,8 @@ impl Internal {
 
     /// Set a fact for a literal ('markfact' in legacy/src/internal.hpp).
     pub fn markfact(&mut self, lit: i32, fact: i32) {
-        assert! (fact == 1 || fact == 2 || fact == 4);
-        assert! (!self.getfact (lit, fact));
+        debug_assert! (fact == 1 || fact == 2 || fact == 4);
+        debug_assert! (!self.getfact (lit, fact));
         let before = self.getfact (-lit, fact);
         let idx = self.vidx(lit) as usize;
         let mut res = self.marks[idx] as u8;
@@ -240,14 +240,14 @@ impl Internal {
             res |= fact as u8;
         }
         self.marks[idx] = res as i8;
-        assert! (self.getfact (lit, fact));
-        assert_eq! (self.getfact (-lit, fact), before);
+        debug_assert! (self.getfact (lit, fact));
+        debug_assert_eq! (self.getfact (-lit, fact), before);
     }
 
     /// Reset a fact of a literal ('unmarkfact' in legacy/src/internal.hpp).
     pub fn unmarkfact(&mut self, lit: i32, fact: i32) {
-        assert! (fact == 1 || fact == 2 || fact == 4);
-        assert! (self.getfact (lit, fact));
+        debug_assert! (fact == 1 || fact == 2 || fact == 4);
+        debug_assert! (self.getfact (lit, fact));
         let idx = self.vidx(lit) as usize;
         let mut res = self.marks[idx] as u8;
         if lit < 0 {
@@ -256,7 +256,7 @@ impl Internal {
             res &= !(fact as u8);
         }
         self.marks[idx] = res as i8;
-        assert! (!self.getfact (lit, fact));
+        debug_assert! (!self.getfact (lit, fact));
     }
 
     /*------------------------------------------------------------------------*/
@@ -285,8 +285,8 @@ impl Internal {
                 }
             }
         }
-        assert! (!self.watching ());
-        assert! (self.occurring ());
+        debug_assert! (!self.watching ());
+        debug_assert! (self.occurring ());
         for lit in unsafe { ClauseRef::from_raw(res) }.lits_iter().collect::<Vec<_>>() {
             self.occs (lit).push (res);
         }
@@ -324,7 +324,7 @@ impl Internal {
 
     pub fn factor_mode(&mut self) {
         self.reset_watches ();
-        assert! (!self.watching ());
+        debug_assert! (!self.watching ());
         self.init_occs ();
         if self.opts.factorxor != 0 && self.opts.factorsize > 2 {
             self.ensure_factor_noccs ();
@@ -470,18 +470,18 @@ impl Internal {
     // legacy/src/factor.cpp).
 
     fn new_quotient(&mut self, factoring: &mut Factoring, factor: i32) -> *mut Quotient {
-        assert! (!self.getfact (factor, FACTORS));
+        debug_assert! (!self.getfact (factor, FACTORS));
         self.markfact (factor, FACTORS);
         let mut quotient = Box::new (Quotient::new (factor));
         let last = factoring.quotients_last;
         if !last.is_null () {
-            assert! (!factoring.quotients_first.is_null ());
-            assert! (unsafe { (*last).next }.is_null ());
+            debug_assert! (!factoring.quotients_first.is_null ());
+            debug_assert! (unsafe { (*last).next }.is_null ());
             quotient.id = unsafe { (*last).id } + 1;
             quotient.prev = last;
             unsafe { (*last).next = &mut *quotient };
         } else {
-            assert! (factoring.quotients_first.is_null ());
+            debug_assert! (factoring.quotients_first.is_null ());
             quotient.id = 0;
             quotient.prev = std::ptr::null_mut ();
             factoring.quotients_first = &mut *quotient;
@@ -501,7 +501,7 @@ impl Internal {
     pub fn release_quotients(&mut self, factoring: &mut Factoring) {
         for quotient in factoring.quotients.drain (..) {
             let factor = quotient.factor;
-            assert! (self.getfact (factor, FACTORS));
+            debug_assert! (self.getfact (factor, FACTORS));
             self.unmarkfact (factor, FACTORS);
         }
         if !factoring.quotients_xorites.is_null () {
@@ -520,7 +520,7 @@ impl Internal {
     // legacy/src/factor.cpp).
 
     pub fn first_factor(&mut self, factoring: &mut Factoring, factor: i32) -> usize {
-        assert! (factoring.quotients_first.is_null ());
+        debug_assert! (factoring.quotients_first.is_null ());
         let quotient = self.new_quotient (factoring, factor);
         let occs = self.occs (factor).clone ();
         let mut ticks = 0;
@@ -541,7 +541,7 @@ impl Internal {
 
     pub fn clear_nounted(&mut self, nounted: &mut Vec<i32>) {
         for &lit in nounted.iter () {
-            assert! (self.getfact (lit, NOUNTED));
+            debug_assert! (self.getfact (lit, NOUNTED));
             self.unmarkfact (lit, NOUNTED);
         }
         nounted.clear ();
@@ -554,7 +554,7 @@ impl Internal {
 
     pub fn clear_flauses(&mut self, flauses: &mut Vec<*mut Clause>) {
         for &c in flauses.iter () {
-            assert! (unsafe { ClauseRef::from_raw(c) }.swept());
+            debug_assert! (unsafe { ClauseRef::from_raw(c) }.swept());
             unsafe { (*c).set_swept(false) };
         }
         flauses.clear ();
@@ -734,11 +734,11 @@ impl Internal {
                     if self.getfact (lit, NOUNTED) {
                         continue;
                     }
-                    assert! (other == 0);
+                    debug_assert! (other == 0);
                     other = lit;
                 }
-                assert! (other != 0);
-                assert! (pairs.len () > 2 * idx && pairs[2 * idx] == 0);
+                debug_assert! (other != 0);
+                debug_assert! (pairs.len () > 2 * idx && pairs[2 * idx] == 0);
                 pairs[2 * idx] = other;
                 for &lit in d_literals.iter () {
                     self.unmarkfact (lit, NOUNTED);
@@ -816,7 +816,7 @@ impl Internal {
             };
             if unsafe { ClauseRef::from_raw(c) }.swept() || unsafe { ClauseRef::from_raw(d) }.swept() {
                 crate::LOG!("factor decrement matches due to duplicate clause");
-                assert! (matches > 0);
+                debug_assert! (matches > 0);
                 matches -= 1;
                 continue;
             }
@@ -837,13 +837,13 @@ impl Internal {
             (*res).third = best_third;
         }
         for &c in unsafe { (*res).qlauses.iter () } {
-            assert! (unsafe { ClauseRef::from_raw(c) }.swept());
+            debug_assert! (unsafe { ClauseRef::from_raw(c) }.swept());
             unsafe { (*c).set_swept(false) };
         }
-        assert_eq! (unsafe { (*res).qlauses.len () }, 2 * matches);
+        debug_assert_eq! (unsafe { (*res).qlauses.len () }, 2 * matches);
         *reduction_ptr = matches as i32 - 4;
-        assert! (factoring.quotients_xorites.is_null ());
-        assert! (factoring.xorites_box.is_none ());
+        debug_assert! (factoring.quotients_xorites.is_null ());
+        debug_assert! (factoring.xorites_box.is_none ());
         factoring.xorites_box = Some (res_box);
         factoring.quotients_xorites = res;
         res
@@ -922,15 +922,15 @@ impl Internal {
 
     pub fn next_factor(&mut self, factoring: &mut Factoring, next_count_ptr: *mut u32) -> i32 {
         let last_quotient = factoring.quotients_last;
-        assert! (!last_quotient.is_null ());
+        debug_assert! (!last_quotient.is_null ());
         let last_clauses = unsafe { (*last_quotient).qlauses.clone () };
         let initial = factoring.initial;
-        assert! (factoring.counted.is_empty ());
-        assert! (factoring.flauses.is_empty ());
+        debug_assert! (factoring.counted.is_empty ());
+        debug_assert! (factoring.flauses.is_empty ());
         let mut ticks =
             1 + self.cache_lines_of (last_clauses.len (), std::mem::size_of::<*mut Clause> ());
         for &c in last_clauses.iter () {
-            assert! (!unsafe { ClauseRef::from_raw(c) }.swept());
+            debug_assert! (!unsafe { ClauseRef::from_raw(c) }.swept());
             let mut min_lit = 0;
             let mut factors = 0;
             let mut min_size = 0;
@@ -942,7 +942,7 @@ impl Internal {
                         break;
                     }
                 } else {
-                    assert! (!self.getfact (other, QUOTIENT));
+                    debug_assert! (!self.getfact (other, QUOTIENT));
                     self.markfact (other, QUOTIENT);
                     let other_size = self.occs (other).len ();
                     if min_lit == 0 || other_size < min_size {
@@ -951,11 +951,11 @@ impl Internal {
                     }
                 }
             }
-            assert! (factors > 0);
+            debug_assert! (factors > 0);
             if factors == 1 {
-                assert! (min_lit != 0);
+                debug_assert! (min_lit != 0);
                 let c_size = unsafe { ClauseRef::from_raw(c) }.size();
-                assert! (factoring.nounted.is_empty ());
+                debug_assert! (factoring.nounted.is_empty ());
                 let occs_min_lit = self.occs (min_lit).clone ();
                 ticks += 1
                     + self.cache_lines_of (occs_min_lit.len (), std::mem::size_of::<*mut Clause> ());
@@ -986,15 +986,15 @@ impl Internal {
                         }
                         next = other;
                     }
-                    assert! (next != 0);
+                    debug_assert! (next != 0);
                     if next.abs () > initial.abs () {
                         continue;
                     }
                     if !self.active (next) {
                         continue;
                     }
-                    assert! (!self.getfact (next, FACTORS));
-                    assert! (!self.getfact (next, NOUNTED));
+                    debug_assert! (!self.getfact (next, FACTORS));
+                    debug_assert! (!self.getfact (next, NOUNTED));
                     self.markfact (next, NOUNTED);
                     factoring.nounted.push (next);
                     unsafe { (*d).set_swept(true) };
@@ -1033,10 +1033,10 @@ impl Internal {
                     continue;
                 }
                 if lit_count == next_count {
-                    assert! (lit_count > 0);
+                    debug_assert! (lit_count > 0);
                     ties += 1;
                 } else {
-                    assert! (lit_count > next_count);
+                    debug_assert! (lit_count > next_count);
                     next_count = lit_count;
                     next = lit;
                     ties = 1;
@@ -1058,7 +1058,7 @@ impl Internal {
                         continue;
                     }
                     let lit_score = self.tied_next_factor_score (lit);
-                    assert! (lit_score >= 0.0);
+                    debug_assert! (lit_score >= 0.0);
                     crate::LOG!("score {} of next factor candidate {}", lit_score, lit);
                     if lit_score <= next_score {
                         continue;
@@ -1066,11 +1066,11 @@ impl Internal {
                     next_score = lit_score;
                     next = lit;
                 }
-                assert! (next_score >= 0.0);
-                assert! (next != 0);
+                debug_assert! (next_score >= 0.0);
+                debug_assert! (next != 0);
                 crate::LOG!("best score {} of next factor {}", next_score, next);
             } else {
-                assert! (ties == 1);
+                debug_assert! (ties == 1);
                 crate::LOG!("single next factor {} with count {}", next, next_count);
             }
         }
@@ -1078,7 +1078,7 @@ impl Internal {
             factoring.count[self.vlit (lit)] = 0;
         }
         factoring.counted.clear ();
-        assert! (next == 0 || next_count > 1);
+        debug_assert! (next == 0 || next_count > 1);
         unsafe { *next_count_ptr = next_count };
         next
     }
@@ -1095,14 +1095,14 @@ impl Internal {
     ) {
         let last_quotient = factoring.quotients_last;
         let next_quotient = self.new_quotient (factoring, next);
-        assert! (!last_quotient.is_null ());
+        debug_assert! (!last_quotient.is_null ());
         let last_clauses = unsafe { (*last_quotient).qlauses.clone () };
-        assert! (factoring.flauses.is_empty ());
+        debug_assert! (factoring.flauses.is_empty ());
         let mut ticks =
             1 + self.cache_lines_of (last_clauses.len (), std::mem::size_of::<*mut Clause> ());
         let mut i = 0;
         for &c in last_clauses.iter () {
-            assert! (!unsafe { ClauseRef::from_raw(c) }.swept());
+            debug_assert! (!unsafe { ClauseRef::from_raw(c) }.swept());
             let mut min_lit = 0;
             let mut factors = 0;
             let mut min_size = 0;
@@ -1114,7 +1114,7 @@ impl Internal {
                         break;
                     }
                 } else {
-                    assert! (!self.getfact (other, QUOTIENT));
+                    debug_assert! (!self.getfact (other, QUOTIENT));
                     self.markfact (other, QUOTIENT);
                     let other_size = self.occs (other).len ();
                     if min_lit == 0 || other_size < min_size {
@@ -1123,9 +1123,9 @@ impl Internal {
                     }
                 }
             }
-            assert! (factors > 0);
+            debug_assert! (factors > 0);
             if factors == 1 {
-                assert! (min_lit != 0);
+                debug_assert! (min_lit != 0);
                 let c_size = unsafe { ClauseRef::from_raw(c) }.size();
                 let occs_min_lit = self.occs (min_lit).clone ();
                 ticks += 1
@@ -1171,7 +1171,7 @@ impl Internal {
         self.clear_flauses (&mut flauses);
         factoring.flauses = flauses;
         self.stats.ticks_factor += ticks;
-        assert! ((expected_next_count as usize)
+        debug_assert! ((expected_next_count as usize)
             <= unsafe { (*next_quotient).qlauses.len () });
     }
 
@@ -1181,7 +1181,7 @@ impl Internal {
     // initialized in internal ('resize_factoring' in legacy/src/factor.cpp).
 
     pub fn resize_factoring(&mut self, factoring: &mut Factoring, lit: i32) {
-        assert! (lit > 0);
+        debug_assert! (lit > 0);
         let new_lit_size = 2 * (lit as usize + 1);
         crate::util::enlarge_zero (&mut factoring.count, new_lit_size);
     }
@@ -1194,19 +1194,19 @@ impl Internal {
     pub fn flush_unmatched_clauses(&mut self, q: *mut Quotient) {
         unsafe {
             let prev = (*q).prev;
-            assert! (!prev.is_null ());
+            debug_assert! (!prev.is_null ());
             // The two quotients are distinct, so we can borrow them at the
             // same time.
             let quotient: &mut Quotient = &mut *q;
             let prev_quotient: &mut Quotient = &mut *prev;
             let n = quotient.qlauses.len ();
-            assert_eq! (n, quotient.matches.len ());
+            debug_assert_eq! (n, quotient.matches.len ());
             let prev_is_first = prev_quotient.id == 0;
             let mut i = 0;
             while i < quotient.matches.len () {
                 let j = quotient.matches[i];
                 quotient.matches[i] = i;
-                assert! (i <= j);
+                debug_assert! (i <= j);
                 if !prev_is_first {
                     let matches = prev_quotient.matches[j];
                     prev_quotient.matches[i] = matches;
@@ -1237,7 +1237,7 @@ impl Internal {
 
     pub fn add_self_subsuming_factor(&mut self, q: *mut Quotient, p: *mut Quotient) {
         let (factor, not_factor) = unsafe { ((*q).factor, (*p).factor) };
-        assert_eq! (-factor, not_factor);
+        debug_assert_eq! (-factor, not_factor);
         crate::LOG!("adding self subsuming factor because blocked clause is a tautology");
         let qclauses = unsafe { (*q).qlauses.clone () };
         let pclauses = unsafe { (*p).qlauses.clone () };
@@ -1266,7 +1266,7 @@ impl Internal {
                     }
                 }
                 self.lrat_chain.push (unsafe { ClauseRef::from_raw(c) }.id());
-                assert_eq! (self.lrat_chain.len (), 2);
+                debug_assert_eq! (self.lrat_chain.len (), 2);
             }
             if self.clause.len () > 1 {
                 self.new_factor_clause (0);
@@ -1305,7 +1305,7 @@ impl Internal {
         while !p.is_null () {
             let factor = unsafe { (*p).factor };
             if self.flags (factor).seen {
-                assert! (self.analyzed.contains (&-factor));
+                debug_assert! (self.analyzed.contains (&-factor));
                 found = true;
                 x = p;
                 let mut r = q;
@@ -1322,7 +1322,7 @@ impl Internal {
             self.flags_mut (factor).seen = true;
             p = unsafe { (*p).prev };
         }
-        assert! (!found || (!x.is_null () && !y.is_null ()));
+        debug_assert! (!found || (!x.is_null () && !y.is_null ()));
         self.clear_analyzed_literals ();
         if found {
             self.add_self_subsuming_factor (x, y);
@@ -1362,14 +1362,14 @@ impl Internal {
         self.clause_id += 1;
         let new_id = self.clause_id;
         unsafe { (*q).bid = new_id };
-        assert! (self.clause.is_empty ());
+        debug_assert! (self.clause.is_empty ());
         self.clause.push (not_fresh);
         let mut p = q;
         while !p.is_null () {
             self.clause.push (-unsafe { (*p).factor });
             p = unsafe { (*p).prev };
         }
-        assert! (!self.lrat || !self.mini_chain.is_empty ());
+        debug_assert! (!self.lrat || !self.mini_chain.is_empty ());
         let proof = self.proof as *mut crate::proof::Proof;
         let witness = self.externalize (not_fresh);
         let clause = self.clause.clone ();
@@ -1390,10 +1390,10 @@ impl Internal {
     pub fn add_factored_quotient(&mut self, q: *mut Quotient, not_fresh: i32) {
         crate::LOG!("adding factored quotient[{}] clauses", unsafe { (*q).id });
         let factor = unsafe { (*q).factor };
-        assert! (self.lrat_chain.is_empty ());
+        debug_assert! (self.lrat_chain.is_empty ());
         let qlauses = unsafe { (*q).qlauses.clone () };
         for (idx, &c) in qlauses.iter ().enumerate () {
-            assert! (self.clause.is_empty ());
+            debug_assert! (self.clause.is_empty ());
             for other in unsafe { ClauseRef::from_raw(c) }.lits_iter().collect::<Vec<_>>() {
                 if other == factor {
                     continue;
@@ -1401,9 +1401,9 @@ impl Internal {
                 self.clause.push (other);
             }
             if self.lrat {
-                assert! (self.proof != 0);
+                debug_assert! (self.proof != 0);
                 let bid = unsafe { (*q).bid };
-                assert! (bid != 0);
+                debug_assert! (bid != 0);
                 let mut idxtoo = idx;
                 let mut p = q;
                 while !p.is_null () {
@@ -1467,8 +1467,8 @@ impl Internal {
             second,
             third
         );
-        assert! (self.clause.is_empty ());
-        assert! (self.lrat_chain.is_empty ());
+        debug_assert! (self.clause.is_empty ());
+        debug_assert! (self.lrat_chain.is_empty ());
         {
             self.clause.push (fresh);
             self.clause.push (factor);
@@ -1523,7 +1523,7 @@ impl Internal {
             let d = qlauses[2 * idx + 1];
             // resolve tells us whether we matched on second or third.
             let resolve = qmatches[idx];
-            assert! (resolve <= 1);
+            debug_assert! (resolve <= 1);
             self.clause_id += 1;
             let first_tmp_id = self.clause_id;
             self.clause_id += 1;
@@ -1591,10 +1591,10 @@ impl Internal {
                 if lit == factor {
                     continue;
                 } else if lit == -second {
-                    assert! (resolve == 0);
+                    debug_assert! (resolve == 0);
                     continue;
                 } else if lit == second {
-                    assert! (resolve == 1);
+                    debug_assert! (resolve == 1);
                     continue;
                 }
                 self.clause.push (lit);
@@ -1754,7 +1754,7 @@ impl Internal {
             self.update_factored (factoring, p);
             p = unsafe { (*p).prev };
         }
-        assert! (fresh > 0);
+        debug_assert! (fresh > 0);
         self.resize_factoring (factoring, fresh);
         true
     }
@@ -1794,7 +1794,7 @@ impl Internal {
         self.add_factor_xorite (q, fresh);
         self.delete_unfactored (q);
         self.update_factored (factoring, q);
-        assert! (fresh > 0);
+        debug_assert! (fresh > 0);
         self.resize_factoring (factoring, fresh);
         true
     }
@@ -1931,7 +1931,7 @@ impl Internal {
                         if next == 0 {
                             break;
                         }
-                        assert! (next_count > 1);
+                        debug_assert! (next_count > 1);
                         if next_count < 2 {
                             break;
                         }
@@ -2112,7 +2112,7 @@ impl Internal {
         if self.opts.factorxor != 0 && self.opts.factorsize > 2 {
             self.ensure_factor_noccs ();
         }
-        assert! (self.vlit (new_internal) != 0);
+        debug_assert! (self.vlit (new_internal) != 0);
         new_internal
     }
 
@@ -2194,7 +2194,7 @@ impl Internal {
             );
             return false;
         }
-        assert_eq! (self.level, 0);
+        debug_assert_eq! (self.level, 0);
         let mut limit = match self.factor_effort_limit () {
             Some (limit) => limit,
             None => return false,

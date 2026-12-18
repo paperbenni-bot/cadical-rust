@@ -10,7 +10,7 @@ impl Internal {
     // specialization for 'probe' nor 'vivify' and thus it is shared.
 
     fn unassign(&mut self, lit: i32) {
-        assert!(self.val(lit) > 0);
+        debug_assert!(self.val(lit) > 0);
         self.set_val(lit, 0);
 
         let idx = self.vidx(lit);
@@ -103,7 +103,7 @@ impl Internal {
     // by reassigning them (but you have to repropagate afterwards).  For
     // inprocessing use 'backtrack_without_updating_phases' instead.
     pub fn backtrack(&mut self, new_level: i32) {
-        assert!(new_level <= self.level);
+        debug_assert!(new_level <= self.level);
         if new_level == self.level {
             return;
         }
@@ -118,14 +118,14 @@ impl Internal {
     // did out-of-order assignment.  Use 'backtrack' to also save the phases;
     // this one is mostly for inprocessing.
     pub fn backtrack_without_updating_phases(&mut self, new_level: i32) {
-        assert!(new_level <= self.level);
+        debug_assert!(new_level <= self.level);
         if new_level == self.level {
             return;
         }
 
         self.stats.backtracked += 1;
 
-        assert_eq!(self.num_assigned, self.trail.len());
+        debug_assert_eq!(self.num_assigned, self.trail.len());
 
         let assigned = self.control[(new_level + 1) as usize].trail as usize;
 
@@ -170,7 +170,7 @@ impl Internal {
                 //       did_external_prop);
                 if lit_level == 0 {
                     crate::LOG!("reassign {} @ 0 unit clause {}", lit, lit);
-                    assert!(!self.lrat || self.unit_id(lit) != 0);
+                    debug_assert!(!self.lrat || self.unit_id(lit) != 0);
                 } else {
                     crate::LOG!(
                         self.var(lit).reason.as_ptr(),
@@ -218,17 +218,17 @@ impl Internal {
 
         self.propergated = 0; // Always go back to root-level.
 
-        assert!(self.notified <= assigned + reassigned as usize);
+        debug_assert!(self.notified <= assigned + reassigned as usize);
 
         self.control.resize((new_level + 1) as usize, Level::default());
         // Upstream post-3.1.0: 'earliest_changed_val' (pre-rename name here).
         if self.changed_val != 0 {
-            assert!(self.opts.ilb != 0);
+            debug_assert!(self.opts.ilb != 0);
             if self.val(self.changed_val) == 0 {
                 self.changed_val = 0;
             }
         }
-        assert_eq!(self.num_assigned, self.trail.len());
+        debug_assert_eq!(self.num_assigned, self.trail.len());
         self.notify_backtrack(new_level as usize);
         if reassigned != 0 {
             self.notify_assignments();

@@ -36,8 +36,8 @@ impl Internal {
             return;
         }
         crate::LOG!("backbone building chain for units");
-        assert!(self.lrat_chain.is_empty());
-        assert!(!reason.is_null());
+        debug_assert!(self.lrat_chain.is_empty());
+        debug_assert!(!reason.is_null());
         // SAFETY: 'reason' is a live clause owned by the solver; only its
         // header and literals are read here.
         let reason = unsafe { ClauseRef::from_raw(reason) };
@@ -45,7 +45,7 @@ impl Internal {
             if lit == reason_lit {
                 continue;
             }
-            assert!(self.val(reason_lit) != 0);
+            debug_assert!(self.val(reason_lit) != 0);
             if self.val(reason_lit) == 0 {
                 continue;
             }
@@ -59,7 +59,7 @@ impl Internal {
 
     pub fn backbone_propagate(&mut self, ticks: &mut i64) -> bool {
         self.require_mode(Mode::Backbone);
-        assert!(!self.unsat);
+        debug_assert!(!self.unsat);
         // START (propagate): profiling not ported yet.
         self.propagated2 = self.propagated;
         let before = self.propagated2 as i64;
@@ -144,7 +144,7 @@ impl Internal {
                         }
                         if v < 0 {
                             k = 2;
-                            assert!((clause_ref.pos() as usize) <= size);
+                            debug_assert!((clause_ref.pos() as usize) <= size);
                             while k < middle {
                                 r = unsafe { *lits.add(k) };
                                 v = self.val(r);
@@ -156,8 +156,8 @@ impl Internal {
                             }
                         }
                         clause_ref.set_pos(k as i32);
-                        assert!(2 <= k);
-                        assert!(k <= size);
+                        debug_assert!(2 <= k);
+                        debug_assert!(k <= size);
                         if v > 0 {
                             ws[j - 1].blit = r;
                         } else if v == 0 {
@@ -172,7 +172,7 @@ impl Internal {
                             j -= 1;
                         } else if u == 0 {
                             *ticks += 1;
-                            assert!(v < 0);
+                            debug_assert!(v < 0);
                             self.build_chain_for_units(other, clause, false);
                             self.backbone_assign_any(other, Reason::from_ptr(clause));
                             self.lrat_chain.clear();
@@ -181,8 +181,8 @@ impl Internal {
                                 crate::LOG!("ignoring conflict due to clause to vivify");
                                 continue;
                             }
-                            assert!(u < 0);
-                            assert!(v < 0);
+                            debug_assert!(u < 0);
+                            debug_assert!(v < 0);
                             self.conflict = clause;
                             break;
                         }
@@ -213,7 +213,7 @@ impl Internal {
 
     pub fn backbone_propagate2(&mut self, ticks: &mut i64) {
         self.require_mode(Mode::Backbone);
-        assert!(self.propagated2 <= self.trail.len());
+        debug_assert!(self.propagated2 <= self.trail.len());
         let before = self.propagated2 as i64;
         while self.propagated2 != self.trail.len() {
             let lit = -self.trail[self.propagated2];
@@ -236,7 +236,7 @@ impl Internal {
                     self.conflict = w.clause;
                     break;
                 } else {
-                    assert!(self.lrat_chain.is_empty());
+                    debug_assert!(self.lrat_chain.is_empty());
                     self.backbone_lrat_for_units(w.blit, w.clause);
                     self.backbone_assign(w.blit, Reason::from_ptr(w.clause));
                     self.lrat_chain.clear();
@@ -281,7 +281,7 @@ impl Internal {
                 }
             }
         }
-        assert!(candidates.len() <= 2 * self.max_var.max(0) as usize);
+        debug_assert!(candidates.len() <= 2 * self.max_var.max(0) as usize);
         crate::VERBOSE!(3, "backbone schedule {} candidates {} rescheduled {}%",
             candidates.len(),
             crate::util::percent(candidates.len() as f64, 2.0 * self.max_var as f64),
@@ -289,11 +289,11 @@ impl Internal {
     }
 
     pub fn backbone_analyze(&mut self, _c: *mut Clause, ticks: &mut i64) -> i32 {
-        assert!(!self.conflict.is_null());
+        debug_assert!(!self.conflict.is_null());
         // SAFETY: 'conflict' is a live clause owned by the solver; only
         // its header and literals are read here.
         let conflict_ref = unsafe { ClauseRef::from_raw(self.conflict) };
-        assert!(conflict_ref.size() == 2);
+        debug_assert!(conflict_ref.size() == 2);
         let conflict = self.conflict;
         let (lit0, lit1) = (conflict_ref.lit(0), conflict_ref.lit(1));
         self.analyzed.push(lit0.abs());
@@ -307,15 +307,15 @@ impl Internal {
         self.conflict = std::ptr::null_mut();
         let mut t_idx = self.trail.len();
         loop {
-            assert!(t_idx > 0);
+            debug_assert!(t_idx > 0);
             t_idx -= 1;
             let lit = self.trail[t_idx];
             if !self.flags(lit).seen {
                 continue;
             }
             let reason = self.var(lit).reason;
-            assert!(!reason.is_unit());
-            assert!(!reason.is_decision());
+            debug_assert!(!reason.is_unit());
+            debug_assert!(!reason.is_decision());
             *ticks += 1;
             // SAFETY: 'reason' is a live reason clause of an assigned
             // literal; only its header and first two literals are read.
@@ -350,31 +350,31 @@ impl Internal {
         crate::LOG!("assigning {} to level 0", lit);
         self.require_mode(Mode::Backbone);
         let idx = self.vidx(lit);
-        assert!(self.val(idx) == 0);
+        debug_assert!(self.val(idx) == 0);
         let trail_size = self.trail.len() as i32;
         {
             let v = self.var_mut(idx);
             v.level = 0;
             v.trail = trail_size;
         }
-        assert!((self.num_assigned as i64) < self.max_var as i64);
+        debug_assert!((self.num_assigned as i64) < self.max_var as i64);
         self.num_assigned += 1;
         self.var_mut(idx).reason = Reason::UNIT;
         self.learn_unit_clause(lit);
         self.lrat_chain.clear();
         let tmp = crate::util::sign(lit) as i8;
         self.set_val(idx, tmp);
-        assert!(self.val(lit) > 0);
-        assert!(self.val(-lit) < 0);
+        debug_assert!(self.val(lit) > 0);
+        debug_assert!(self.val(-lit) < 0);
         self.trail.push(lit);
     }
 
     pub fn backbone_assign_any(&mut self, lit: i32, reason: Reason) {
         self.require_mode(Mode::Backbone);
         let idx = self.vidx(lit);
-        assert!(self.val(idx) == 0);
-        assert!(!self.flags(idx).eliminated() || reason.is_unit());
-        assert!(reason.is_decision() || reason.is_unit() || unsafe { ClauseRef::from_raw(reason.as_ptr()) }.size() >= 2);
+        debug_assert!(self.val(idx) == 0);
+        debug_assert!(!self.flags(idx).eliminated() || reason.is_unit());
+        debug_assert!(reason.is_decision() || reason.is_unit() || unsafe { ClauseRef::from_raw(reason.as_ptr()) }.size() >= 2);
         let level = self.level;
         let trail_size = self.trail.len() as i32;
         {
@@ -382,7 +382,7 @@ impl Internal {
             v.level = level;
             v.trail = trail_size;
         }
-        assert!((self.num_assigned as i64) < self.max_var as i64);
+        debug_assert!((self.num_assigned as i64) < self.max_var as i64);
         self.num_assigned += 1;
         self.var_mut(idx).reason = if self.level != 0 { reason } else { Reason::UNIT };
         if self.level == 0 {
@@ -390,8 +390,8 @@ impl Internal {
         }
         let tmp = crate::util::sign(lit) as i8;
         self.set_val(idx, tmp);
-        assert!(self.val(lit) > 0);
-        assert!(self.val(-lit) < 0);
+        debug_assert!(self.val(lit) > 0);
+        debug_assert!(self.val(-lit) < 0);
         self.trail.push(lit);
         crate::LOG!(reason.as_ptr(), "backbone assign {}", lit);
     }
@@ -399,9 +399,9 @@ impl Internal {
     pub fn backbone_assign(&mut self, lit: i32, reason: Reason) {
         self.require_mode(Mode::Backbone);
         let idx = self.vidx(lit);
-        assert!(self.val(idx) == 0);
-        assert!(!self.flags(idx).eliminated() || reason.is_unit());
-        assert!(reason.is_decision() || reason.is_unit() || unsafe { ClauseRef::from_raw(reason.as_ptr()) }.size() == 2);
+        debug_assert!(self.val(idx) == 0);
+        debug_assert!(!self.flags(idx).eliminated() || reason.is_unit());
+        debug_assert!(reason.is_decision() || reason.is_unit() || unsafe { ClauseRef::from_raw(reason.as_ptr()) }.size() == 2);
         let level = self.level;
         let trail_size = self.trail.len() as i32;
         {
@@ -409,7 +409,7 @@ impl Internal {
             v.level = level;
             v.trail = trail_size;
         }
-        assert!((self.num_assigned as i64) < self.max_var as i64);
+        debug_assert!((self.num_assigned as i64) < self.max_var as i64);
         self.num_assigned += 1;
         self.var_mut(idx).reason = if self.level != 0 { reason } else { Reason::UNIT };
         if self.level == 0 {
@@ -417,22 +417,22 @@ impl Internal {
         }
         let tmp = crate::util::sign(lit) as i8;
         self.set_val(idx, tmp);
-        assert!(self.val(lit) > 0);
-        assert!(self.val(-lit) < 0);
+        debug_assert!(self.val(lit) > 0);
+        debug_assert!(self.val(-lit) < 0);
         self.trail.push(lit);
         crate::LOG!(reason.as_ptr(), "backbone assign {}", lit);
     }
 
     pub fn backbone_decision(&mut self, lit: i32) {
         self.require_mode(Mode::Backbone);
-        assert!(self.propagated2 == self.trail.len());
+        debug_assert!(self.propagated2 == self.trail.len());
         self.new_trail_level(lit);
         self.notify_decision();
         self.backbone_assign(lit, Reason::DECISION);
     }
 
     pub fn compute_backbone_round(&mut self, candidates: &mut Vec<i32>, units: &mut Vec<i32>, ticks_limit: i64, ticks: &mut i64, mut inconsistent: u32) -> u32 {
-        assert!(self.conflict.is_null());
+        debug_assert!(self.conflict.is_null());
         let end = candidates.len();
         let mut p: usize = 0;
         let mut q: usize = 0;
@@ -440,9 +440,9 @@ impl Internal {
         self.stats.backbone_rounds += 1;
         *ticks += 1 + self.cache_lines_of(candidates.len(), std::mem::size_of::<*mut i32>());
         while p != end {
-            assert!(p < end);
-            assert!(q <= p);
-            assert!(self.conflict.is_null());
+            debug_assert!(p < end);
+            debug_assert!(q <= p);
+            debug_assert!(self.conflict.is_null());
             let probe = candidates[p];
             candidates[q] = probe;
             self.stats.backbone_probes += 1;
@@ -479,7 +479,7 @@ impl Internal {
             self.backtrack_without_updating_phases(self.level - 1);
             self.backbone_unit_assign(uip);
             self.stats.learned_units += 1;
-            assert!(self.conflict.is_null());
+            debug_assert!(self.conflict.is_null());
             if self.external != 0 {
                 // TODO: external->export_learned_unit_clause(uip) if
                 // external->learner; not ported (opaque usize).
@@ -497,7 +497,7 @@ impl Internal {
             q += 1;
             p += 1;
         }
-        assert!(q <= end);
+        debug_assert!(q <= end);
         candidates.truncate(q);
         if inconsistent == 0 {
             let end = candidates.len();
@@ -521,7 +521,7 @@ impl Internal {
                 if v < 0 {
                     continue;
                 }
-                assert!(v == 0);
+                debug_assert!(v == 0);
             }
             candidates.truncate(q);
         }
@@ -560,7 +560,7 @@ impl Internal {
                 prioritized += 1;
             }
         }
-        assert!(prioritized <= remain);
+        debug_assert!(prioritized <= remain);
         if remain == 0 {
             #[cfg(debug_assertions)]
             {
@@ -569,8 +569,8 @@ impl Internal {
                     if !f.active() {
                         continue;
                     }
-                    assert!(!f.backbone0);
-                    assert!(!f.backbone1);
+                    debug_assert!(!f.backbone0);
+                    debug_assert!(!f.backbone1);
                 }
             }
             return;
@@ -584,10 +584,10 @@ impl Internal {
                 }
                 remain += 1; // preserved from C++ (unused afterwards)
                 if v < 0 {
-                    assert!(!self.flags(v).backbone1);
+                    debug_assert!(!self.flags(v).backbone1);
                     self.flags_mut(v).backbone1 = true;
                 } else {
-                    assert!(!self.flags(v).backbone0);
+                    debug_assert!(!self.flags(v).backbone0);
                     self.flags_mut(v).backbone0 = true;
                 }
             }
@@ -624,11 +624,11 @@ impl Internal {
         }
         let mut ticks: i64 = 0;
         self.backbone_propagate2(&mut ticks);
-        assert!(self.conflict.is_null());
+        debug_assert!(self.conflict.is_null());
         let mut candidates: Vec<i32> = Vec::new();
         let mut units: Vec<i32> = Vec::new();
         let inconsistent: u32 = 0;
-        assert!(self.conflict.is_null());
+        debug_assert!(self.conflict.is_null());
         self.stats.backbone_phases += 1;
         self.schedule_backbone_cands(&mut candidates);
         let max_rounds = self.opts.backbonemaxrounds.max(0) as usize;
@@ -716,9 +716,9 @@ impl Internal {
                 self.wtab[widx] = partitioned;
             }
         }
-        assert!(self.propagated2 <= self.trail.len());
+        debug_assert!(self.propagated2 <= self.trail.len());
         self.private_steps = true;
-        assert!(self.watching());
+        debug_assert!(self.watching());
         // MODE_SCOPE_SIMPLIFY (BACKBONE): pause Search, enter
         // Backbone and Simplify; restore saved bits afterwards.
         let saved_mode = self.mode;
@@ -726,7 +726,7 @@ impl Internal {
         self.set_mode(Mode::Backbone);
         self.set_mode(Mode::Simplify);
         let failed = self.compute_backbone();
-        assert_eq!(self.level, 0);
+        debug_assert_eq!(self.level, 0);
         self.private_steps = false;
         self.report('k', if failed == 0 { 1 } else { 0 });
         self.mode = saved_mode;

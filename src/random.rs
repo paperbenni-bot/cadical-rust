@@ -39,7 +39,7 @@ impl Random {
     pub fn next(&mut self) -> u64 {
         self.state = self.state.wrapping_mul(6364136223846793005);
         self.state = self.state.wrapping_add(1442695040888963407);
-        assert!(self.state != 0);
+        debug_assert!(self.state != 0);
         self.state
     }
 

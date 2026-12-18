@@ -9,7 +9,7 @@ pub struct Range<'a> {
 
 impl<'a> Range<'a> {
     pub fn new(n: &'a i32) -> Self {
-        assert!(*n >= 0);
+        debug_assert!(*n >= 0);
         Range { n }
     }
 
@@ -37,7 +37,7 @@ pub struct Sange<'a> {
 
 impl<'a> Sange<'a> {
     pub fn new(n: &'a i32) -> Self {
-        assert!(*n >= 0);
+        debug_assert!(*n >= 0);
         Sange { n }
     }
 }

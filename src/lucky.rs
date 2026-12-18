@@ -67,7 +67,7 @@ impl Internal {
         if self.level > 0 {
             self.backtrack_without_updating_phases(0);
         }
-        assert_eq!(self.propagated, self.trail.len());
+        debug_assert_eq!(self.propagated, self.trail.len());
         if !self.conflict.is_null() {
             self.conflict = std::ptr::null_mut();
         }
@@ -75,17 +75,17 @@ impl Internal {
     }
 
     pub fn lucky_search_assign(&mut self, lit: i32, reason_in: Reason) {
-        assert!(self.searching_lucky_phases);
+        debug_assert!(self.searching_lucky_phases);
         if self.level != 0 {
             self.require_mode(Mode::Search);
         }
-        assert!(!self.flags(lit).unused());
+        debug_assert!(!self.flags(lit).unused());
 
         let idx = self.vidx(lit);
         let mut reason = reason_in;
-        assert!(!reason.is_external());
-        assert!(self.val(idx) == 0);
-        assert!(
+        debug_assert!(!reason.is_external());
+        debug_assert!(self.val(idx) == 0);
+        debug_assert!(
             !self.flags(idx).eliminated() || reason.is_decision() || reason.is_external()
         );
         debug_assert!(
@@ -117,17 +117,17 @@ impl Internal {
             v.trail = trail_size;
             v.reason = reason;
         }
-        assert!((self.num_assigned as i64) < self.max_var as i64);
-        assert_eq!(self.num_assigned, self.trail.len());
+        debug_assert!((self.num_assigned as i64) < self.max_var as i64);
+        debug_assert_eq!(self.num_assigned, self.trail.len());
         self.num_assigned += 1;
         if lit_level == 0 {
             self.learn_unit_clause(lit); // increases 'stats.fixed'
         }
-        assert!(lit_level != 0);
+        debug_assert!(lit_level != 0);
         let tmp = crate::util::sign(lit) as i8;
         self.set_val(idx, tmp);
-        assert!(self.val(lit) > 0); // Just a bit paranoid but useful.
-        assert!(self.val(-lit) < 0); // Ditto.
+        debug_assert!(self.val(lit) > 0); // Just a bit paranoid but useful.
+        debug_assert!(self.val(-lit) < 0); // Ditto.
         self.trail.push(lit);
         if crate::logging::LOGGING {
             if lit_level == 0 {
@@ -145,7 +145,7 @@ impl Internal {
 
     pub fn lucky_assume_decision(&mut self, lit: i32) {
         self.require_mode(Mode::Search);
-        assert_eq!(self.propagated, self.trail.len());
+        debug_assert_eq!(self.propagated, self.trail.len());
         self.new_trail_level(lit);
         crate::LOG!("lucky decide {}", lit);
         self.lucky_search_assign(lit, Reason::DECISION);
@@ -163,7 +163,7 @@ impl Internal {
             return -1;
         }
         crate::LOG!("checking that all clauses contain a negative literal");
-        assert_eq!(self.level, 0);
+        debug_assert_eq!(self.level, 0);
         self.stats.lucky_constant_zero += 1;
         let res = self.lucky_decide_assumptions();
         if res != 0 {
@@ -228,7 +228,7 @@ impl Internal {
             if self.flags(idx).unused() {
                 continue;
             }
-            assert!(self.level > 0);
+            debug_assert!(self.level > 0);
             crate::LOG!("propagation failed including redundant clauses");
             return self.unlucky(0);
         }
@@ -246,7 +246,7 @@ impl Internal {
             return -1;
         }
         crate::LOG!("checking that all clauses contain a positive literal");
-        assert_eq!(self.level, 0);
+        debug_assert_eq!(self.level, 0);
         self.stats.lucky_constant_one += 1; // ++stats.lucky_constant_one
         let res = self.lucky_decide_assumptions();
         if res != 0 {
@@ -308,7 +308,7 @@ impl Internal {
             if self.propagate() {
                 continue;
             }
-            assert!(self.level > 0);
+            debug_assert!(self.level > 0);
             crate::LOG!("propagation failed including redundant clauses");
             return self.unlucky(0);
         }
@@ -335,7 +335,7 @@ impl Internal {
             return true;
         } else {
             self.analyze();
-            assert_eq!(self.level, 0);
+            debug_assert_eq!(self.level, 0);
             no_conflict = self.propagate();
             if !no_conflict {
                 self.analyze();
@@ -354,8 +354,8 @@ impl Internal {
             "checking forward variable index {} assignment",
             if pol == 1 { "true" } else { "false" }
         );
-        assert!(!self.unsat);
-        assert_eq!(self.level, 0);
+        debug_assert!(!self.unsat);
+        debug_assert_eq!(self.level, 0);
         if pol == 1 {
             self.stats.lucky_forward_one += 1;
         } else {
@@ -393,7 +393,7 @@ impl Internal {
             "forward assuming variables {} satisfies formula",
             if pol == 1 { "true" } else { "false" }
         );
-        assert!(self.satisfied());
+        debug_assert!(self.satisfied());
         10
     }
 
@@ -414,8 +414,8 @@ impl Internal {
             return -1;
         }
         crate::LOG!("checking decreasing variable index false assignment");
-        assert!(!self.unsat);
-        assert_eq!(self.level, 0);
+        debug_assert!(!self.unsat);
+        debug_assert_eq!(self.level, 0);
         self.stats.lucky_backward_zero += 1;
         let res = self.lucky_decide_assumptions();
         if res != 0 {
@@ -444,7 +444,7 @@ impl Internal {
             }
         }
         crate::VERBOSE!(1, "backward assuming variables false satisfies formula");
-        assert!(self.satisfied());
+        debug_assert!(self.satisfied());
         10
     }
 
@@ -453,8 +453,8 @@ impl Internal {
             return -1;
         }
         crate::LOG!("checking decreasing variable index true assignment");
-        assert!(!self.unsat);
-        assert_eq!(self.level, 0);
+        debug_assert!(!self.unsat);
+        debug_assert_eq!(self.level, 0);
         self.stats.lucky_backward_one += 1; // stats.lucky_backward_one++
         let res = self.lucky_decide_assumptions();
         if res != 0 {
@@ -483,7 +483,7 @@ impl Internal {
             }
         }
         crate::VERBOSE!(1, "backward assuming variables true satisfies formula");
-        assert!(self.satisfied());
+        debug_assert!(self.satisfied());
         10
     }
 
@@ -500,7 +500,7 @@ impl Internal {
             return -1;
         }
         crate::LOG!("checking that all clauses are positive horn satisfiable");
-        assert_eq!(self.level, 0);
+        debug_assert_eq!(self.level, 0);
         let res = self.lucky_decide_assumptions();
         if res != 0 {
             return res;
@@ -541,7 +541,7 @@ impl Internal {
                 crate::LOG!(c, "no positive unassigned literal in");
                 return self.unlucky(0);
             }
-            assert!(positive_literal > 0);
+            debug_assert!(positive_literal > 0);
             crate::LOG!(c, "found positive literal {} in", positive_literal);
             self.search_assume_decision(positive_literal);
             if self.propagate() {
@@ -571,8 +571,8 @@ impl Internal {
             return self.unlucky(0);
         }
         crate::VERBOSE!(1, "clauses are positive horn satisfied");
-        assert!(self.conflict.is_null());
-        assert!(self.satisfied());
+        debug_assert!(self.conflict.is_null());
+        debug_assert!(self.satisfied());
         // The pre-3.1.0 'stats.lucky.horn.positive' counter was removed
         // upstream (no flattened replacement field).
         10
@@ -581,8 +581,8 @@ impl Internal {
     /*------------------------------------------------------------------------*/
 
     pub fn lucky_decide_assumptions(&mut self) -> i32 {
-        assert_eq!(self.level, 0);
-        assert!(self.constraint.is_empty());
+        debug_assert_eq!(self.level, 0);
+        debug_assert!(self.constraint.is_empty());
         while (self.level as usize) < self.assumptions.len() {
             let res = self.decide();
             if res == 20 {
@@ -600,10 +600,10 @@ impl Internal {
             crate::LOG!(_conflict, "setting assumption lead to conflict");
             self.analyze(); // analyze_wrapper
             self.backtrack_without_updating_phases(0);
-            assert!(self.conflict.is_null());
+            debug_assert!(self.conflict.is_null());
             let mut res = 0;
             while res == 0 {
-                assert!((self.level as usize) <= self.assumptions.len());
+                debug_assert!((self.level as usize) <= self.assumptions.len());
                 if self.unsat {
                     res = 20;
                 } else if !self.propagate() {
@@ -612,7 +612,7 @@ impl Internal {
                     res = self.decide(); // decide_wrapper
                 }
             }
-            assert_eq!(res, 20);
+            debug_assert_eq!(res, 20);
             return 20;
         }
         0
@@ -622,7 +622,7 @@ impl Internal {
         if self.lucky_terminated_asynchronously(1) {
             return -1;
         }
-        assert_eq!(self.level, 0);
+        debug_assert_eq!(self.level, 0);
         crate::LOG!("checking that all clauses are negative horn satisfiable");
         let res = self.lucky_decide_assumptions();
         if res != 0 {
@@ -667,7 +667,7 @@ impl Internal {
                 crate::LOG!(c, "no negative unassigned literal in");
                 return self.unlucky(0);
             }
-            assert!(negative_literal < 0);
+            debug_assert!(negative_literal < 0);
             crate::LOG!(c, "found negative literal {} in", negative_literal);
             self.search_assume_decision(negative_literal);
             if self.propagate() {
@@ -697,8 +697,8 @@ impl Internal {
             return self.unlucky(0);
         }
         crate::VERBOSE!(1, "clauses are negative horn satisfied");
-        assert!(self.conflict.is_null());
-        assert!(self.satisfied());
+        debug_assert!(self.conflict.is_null());
+        debug_assert!(self.satisfied());
         // The pre-3.1.0 'stats.lucky.horn.negative' counter was
         // removed upstream (no flattened replacement field).
         10
@@ -714,8 +714,8 @@ impl Internal {
             "checking random variable order {} assignment",
             if pol == 1 { "true" } else { "false" }
         );
-        assert!(!self.unsat);
-        assert_eq!(self.level, 0);
+        debug_assert!(!self.unsat);
+        debug_assert_eq!(self.level, 0);
         self.stats.lucky_random += 1;
         let lucky_random = self.stats.lucky_random;
 
@@ -774,7 +774,7 @@ impl Internal {
             "random {} assignment satisfies formula",
             if pol == 1 { "true" } else { "false" }
         );
-        assert!(self.satisfied());
+        debug_assert!(self.satisfied());
         10
     }
 
@@ -799,7 +799,7 @@ impl Internal {
     }
 
     fn lucky_phases_impl(&mut self, update_limit: bool) -> i32 {
-        assert_eq!(self.level, 0);
+        debug_assert_eq!(self.level, 0);
         self.require_mode(Mode::Search);
         if self.opts.lucky == 0 {
             return 0;
@@ -826,7 +826,7 @@ impl Internal {
 
         // PROFILE_SCOPE2 (search, lucky): not ported yet.
         crate::LOG!("starting lucky");
-        assert!(!self.searching_lucky_phases);
+        debug_assert!(!self.searching_lucky_phases);
         self.searching_lucky_phases = true;
         self.stats.lucky_tried += 1;
         let mut units: i64 = 0;
@@ -875,20 +875,20 @@ impl Internal {
             schedule.push(LuckyAttempt::RandomFalse);
             schedule.push(LuckyAttempt::RandomTrue);
         }
-        assert_eq!(schedule.len(), 6);
+        debug_assert_eq!(schedule.len(), 6);
 
         // Vestigial in C++ ('res' is still 0 here).
         if res < 0 {
-            assert!(self.termination_forced);
+            debug_assert!(self.termination_forced);
             res = 0;
         }
         if res == 10 {
             self.stats.lucky += 1;
         }
         self.report('l', if res == 0 { 1 } else { 0 });
-        assert!(self.searching_lucky_phases);
+        debug_assert!(self.searching_lucky_phases);
 
-        assert!(res != 0 || self.level == 0);
+        debug_assert!(res != 0 || self.level == 0);
         if res != 20 {
             if !self.propagate() {
                 crate::LOG!("propagating units after elimination results in empty clause");
@@ -921,16 +921,16 @@ impl Internal {
                     }
                 }
                 if res < 0 {
-                    assert!(self.termination_forced);
+                    debug_assert!(self.termination_forced);
                     res = 0;
                 }
                 if res == 10 {
                     self.stats.lucky += 1;
                 }
-                assert!(self.searching_lucky_phases);
+                debug_assert!(self.searching_lucky_phases);
 
-                assert!(res != 0 || self.level == 0);
-                assert!(res != 0 || self.propagated == self.trail.len());
+                debug_assert!(res != 0 || self.level == 0);
+                debug_assert!(res != 0 || self.propagated == self.trail.len());
 
                 units = active_before - self.stats.vars_active;
                 self.stats.lucky_units += units;

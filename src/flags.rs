@@ -104,16 +104,16 @@ impl Internal {
     pub fn mark_eliminated(&mut self, lit: i32) {
         {
             let f = self.flags_mut(lit);
-            assert!(f.active());
+            debug_assert!(f.active());
             f.status = Flags::ELIMINATED;
         }
         crate::LOG!("eliminated {}", lit.abs());
         self.stats.vars_all_elim += 1;
         self.stats.vars_now_eliminated += 1;
         self.stats.vars_inactive += 1;
-        assert!(self.stats.vars_active > 0);
+        debug_assert!(self.stats.vars_active > 0);
         self.stats.vars_active -= 1;
-        assert!(!self.active(lit));
-        assert!(self.flags(lit).eliminated());
+        debug_assert!(!self.active(lit));
+        debug_assert!(self.flags(lit).eliminated());
     }
 }

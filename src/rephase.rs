@@ -147,7 +147,7 @@ impl Internal {
     pub fn rephase(&mut self) {
         self.stats.rephased += 1;
         self.last.stabilize.rephased += 1;
-        assert!(self.last.stabilize.rephased <= self.stats.rephased);
+        debug_assert!(self.last.stabilize.rephased <= self.stats.rephased);
         crate::PHASE!(
             "rephase",
             self.stats.rephased,
@@ -286,7 +286,7 @@ impl Internal {
                 }
             }
         } else {
-            assert!(!self.stable && self.opts.walk != 0 && self.opts.walknonstable != 0);
+            debug_assert!(!self.stable && self.opts.walk != 0 && self.opts.walknonstable != 0);
             // flipping,(random,best,walk,flipping,best,walk)^\omega
             if count == 0 {
                 // Upstream (legacy/src/rephase.cpp:343-344) calls
@@ -304,7 +304,7 @@ impl Internal {
                 }
             }
         }
-        assert!(typ != '\0');
+        debug_assert!(typ != '\0');
 
         // clear after walk such that random walk can still access the target
         // by using the saved phases
@@ -340,7 +340,7 @@ impl Internal {
         self.rephased = typ as i8;
 
         if !self.marked_failed || self.unsat_constraint {
-            assert!(self.opts.warmup != 0);
+            debug_assert!(self.opts.warmup != 0);
             return;
         }
         if self.stable {

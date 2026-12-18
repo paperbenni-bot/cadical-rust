@@ -241,7 +241,7 @@ impl Proof {
     }
 
     pub fn add_original_clause(&mut self, id: i64, r: bool, c: &[i32]) {
-        assert!(self.clause.is_empty());
+        debug_assert!(self.clause.is_empty());
         for &lit in c {
             self.add_literal(lit);
         }
@@ -251,7 +251,7 @@ impl Proof {
     }
 
     pub fn add_external_original_clause(&mut self, id: i64, r: bool, c: &[i32], restore: bool) {
-        assert!(self.clause.is_empty());
+        debug_assert!(self.clause.is_empty());
         for &lit in c {
             self.clause.push(lit);
         }
@@ -261,7 +261,7 @@ impl Proof {
     }
 
     pub fn delete_external_original_clause(&mut self, id: i64, r: bool, c: &[i32]) {
-        assert!(self.clause.is_empty());
+        debug_assert!(self.clause.is_empty());
         for &lit in c {
             self.clause.push(lit);
         }
@@ -271,8 +271,8 @@ impl Proof {
     }
 
     pub fn add_derived_empty_clause(&mut self, id: i64, chain: &[i64]) {
-        assert!(self.clause.is_empty());
-        assert!(self.proof_chain.is_empty());
+        debug_assert!(self.clause.is_empty());
+        debug_assert!(self.proof_chain.is_empty());
         for &cid in chain {
             self.proof_chain.push(cid);
         }
@@ -282,8 +282,8 @@ impl Proof {
     }
 
     pub fn add_derived_unit_clause(&mut self, id: i64, unit: i32, chain: &[i64]) {
-        assert!(self.proof_chain.is_empty());
-        assert!(self.clause.is_empty());
+        debug_assert!(self.proof_chain.is_empty());
+        debug_assert!(self.clause.is_empty());
         self.add_literal(unit);
         for &cid in chain {
             self.proof_chain.push(cid);
@@ -294,8 +294,8 @@ impl Proof {
     }
 
     pub fn add_derived_clause_clause(&mut self, c: *mut Clause, chain: &[i64]) {
-        assert!(self.clause.is_empty());
-        assert!(self.proof_chain.is_empty());
+        debug_assert!(self.clause.is_empty());
+        debug_assert!(self.proof_chain.is_empty());
         // SAFETY: 'c' is a live clause.
         let clause = unsafe { ClauseRef::from_raw(c) };
         for lit in clause.lits_iter() {
@@ -310,8 +310,8 @@ impl Proof {
     }
 
     pub fn add_derived_clause_literals(&mut self, id: i64, r: bool, c: &[i32], chain: &[i64]) {
-        assert!(self.clause.is_empty());
-        assert!(self.proof_chain.is_empty());
+        debug_assert!(self.clause.is_empty());
+        debug_assert!(self.proof_chain.is_empty());
         for &lit in c {
             self.add_literal(lit);
         }
@@ -324,8 +324,8 @@ impl Proof {
     }
 
     pub fn add_derived_rat_clause_clause(&mut self, c: *mut Clause, w: i32, chain: &[i64]) {
-        assert!(self.clause.is_empty());
-        assert!(self.proof_chain.is_empty());
+        debug_assert!(self.clause.is_empty());
+        debug_assert!(self.proof_chain.is_empty());
         // SAFETY: 'c' is a live clause.
         let clause = unsafe { ClauseRef::from_raw(c) };
         for lit in clause.lits_iter() {
@@ -341,8 +341,8 @@ impl Proof {
     }
 
     pub fn add_derived_rat_clause_literals(&mut self, id: i64, r: bool, w: i32, c: &[i32], chain: &[i64]) {
-        assert!(self.clause.is_empty());
-        assert!(self.proof_chain.is_empty());
+        debug_assert!(self.clause.is_empty());
+        debug_assert!(self.proof_chain.is_empty());
         for &lit in c {
             self.add_literal(lit);
         }
@@ -356,8 +356,8 @@ impl Proof {
     }
 
     pub fn add_assumption_clause_literals(&mut self, id: i64, c: &[i32], chain: &[i64]) {
-        assert!(self.clause.is_empty());
-        assert!(self.proof_chain.is_empty());
+        debug_assert!(self.clause.is_empty());
+        debug_assert!(self.proof_chain.is_empty());
         for &lit in c {
             self.clause.push(lit);
         }
@@ -369,8 +369,8 @@ impl Proof {
     }
 
     pub fn add_assumption_clause_unit(&mut self, id: i64, lit: i32, chain: &[i64]) {
-        assert!(self.clause.is_empty());
-        assert!(self.proof_chain.is_empty());
+        debug_assert!(self.clause.is_empty());
+        debug_assert!(self.proof_chain.is_empty());
         self.clause.push(lit);
         for &cid in chain {
             self.proof_chain.push(cid);
@@ -380,15 +380,15 @@ impl Proof {
     }
 
     pub fn add_assumption(&mut self, a: i32) {
-        assert!(self.clause.is_empty());
-        assert!(self.proof_chain.is_empty());
+        debug_assert!(self.clause.is_empty());
+        debug_assert!(self.proof_chain.is_empty());
         self.clause.push(a);
         self.notify_add_assumption();
     }
 
     pub fn add_constraint(&mut self, c: &[i32]) {
-        assert!(self.clause.is_empty());
-        assert!(self.proof_chain.is_empty());
+        debug_assert!(self.clause.is_empty());
+        debug_assert!(self.proof_chain.is_empty());
         for &lit in c {
             self.clause.push(lit);
         }
@@ -400,7 +400,7 @@ impl Proof {
     }
 
     pub fn delete_clause(&mut self, id: i64, r: bool, c: &[i32]) {
-        assert!(self.clause.is_empty());
+        debug_assert!(self.clause.is_empty());
         for &lit in c {
             self.add_literal(lit);
         }
@@ -422,7 +422,7 @@ impl Proof {
     }
 
     pub fn weaken_minus(&mut self, id: i64, c: &[i32]) {
-        assert!(self.clause.is_empty());
+        debug_assert!(self.clause.is_empty());
         for &lit in c {
             self.add_literal(lit);
         }
@@ -431,7 +431,7 @@ impl Proof {
     }
 
     pub fn weaken_minus_clause(&mut self, c: *mut Clause) {
-        assert!(self.clause.is_empty());
+        debug_assert!(self.clause.is_empty());
         // SAFETY: 'c' is a live clause.
         let clause = unsafe { ClauseRef::from_raw(c) };
         for lit in clause.lits_iter() {
@@ -452,7 +452,7 @@ impl Proof {
     }
 
     pub fn delete_unit_clause(&mut self, id: i64, lit: i32) {
-        assert!(self.clause.is_empty());
+        debug_assert!(self.clause.is_empty());
         self.add_literal(lit);
         self.clause_id = id;
         self.redundant = false;
@@ -460,21 +460,21 @@ impl Proof {
     }
 
     pub fn finalize_unit(&mut self, id: i64, lit: i32) {
-        assert!(self.clause.is_empty());
+        debug_assert!(self.clause.is_empty());
         self.add_literal(lit);
         self.clause_id = id;
         self.notify_finalize_clause();
     }
 
     pub fn finalize_external_unit(&mut self, id: i64, lit: i32) {
-        assert!(self.clause.is_empty());
+        debug_assert!(self.clause.is_empty());
         self.clause.push(lit);
         self.clause_id = id;
         self.notify_finalize_clause();
     }
 
     pub fn finalize_clause(&mut self, id: i64, c: &[i32]) {
-        assert!(self.clause.is_empty());
+        debug_assert!(self.clause.is_empty());
         for &lit in c {
             self.add_literal(lit);
         }
@@ -483,7 +483,7 @@ impl Proof {
     }
 
     pub fn finalize_clause_ptr(&mut self, c: *mut Clause) {
-        assert!(self.clause.is_empty());
+        debug_assert!(self.clause.is_empty());
         // SAFETY: 'c' is a live clause.
         let clause = unsafe { ClauseRef::from_raw(c) };
         for lit in clause.lits_iter() {
@@ -527,7 +527,7 @@ impl Proof {
     }
 
     pub fn flush_clause(&mut self, c: *mut Clause) {
-        assert!(self.clause.is_empty());
+        debug_assert!(self.clause.is_empty());
         let mut new_id = 0i64;
         // SAFETY: 'c' is a live clause.
         let clause = unsafe { ClauseRef::from_raw(c) };
@@ -565,7 +565,7 @@ impl Proof {
     }
 
     pub fn strengthen_clause(&mut self, c: *mut Clause, remove: i32, chain: &[i64]) {
-        assert!(self.clause.is_empty());
+        debug_assert!(self.clause.is_empty());
         // SAFETY: 'c' is a live clause.
         let clause = unsafe { ClauseRef::from_raw(c) };
         for internal_lit in clause.lits_iter() {
@@ -599,7 +599,7 @@ impl Proof {
     }
 
     pub fn otfs_strengthen_clause(&mut self, c: *mut Clause, old: &[i32], chain: &[i64]) {
-        assert!(self.clause.is_empty());
+        debug_assert!(self.clause.is_empty());
         // SAFETY: 'c' is a live clause.
         let clause = unsafe { ClauseRef::from_raw(c) };
         for lit in clause.lits_iter() {

@@ -137,9 +137,9 @@ impl Eliminator {
             return std::ptr::null_mut();
         }
         let res = self.backward.remove(0);
-        assert!(!res.is_null());
+        debug_assert!(!res.is_null());
         unsafe {
-            assert!((*res).enqueued());
+            debug_assert!((*res).enqueued());
             (*res).set_enqueued(false);
         }
         crate::LOG!(res, "backward dequeue");
@@ -218,8 +218,8 @@ impl Internal {
     // for the comparator closure).
 
     pub fn compute_elim_score(&mut self, lit: u32) -> f64 {
-        assert!(1 <= lit);
-        assert!(lit <= self.max_var as u32);
+        debug_assert!(1 <= lit);
+        debug_assert!(lit <= self.max_var as u32);
         let pos = self.noccs_of(lit as i32) as f64;
         // Upstream bug emulation (see 'elim_score' above).
         let neg = pos;
@@ -253,7 +253,7 @@ impl Internal {
             return false;
         }
         if self.preprocessing {
-            assert!(self.lim.preprocessing != 0);
+            debug_assert!(self.lim.preprocessing != 0);
         }
 
         // Respect (increasing) conflict limit.
@@ -282,7 +282,7 @@ impl Internal {
         // SAFETY: 'c' is a live clause owned by the solver; the accesses
         // below only read its header and literals.
         let c_ref = unsafe { ClauseRef::from_raw(c) };
-        assert!(!c_ref.redundant());
+        debug_assert!(!c_ref.redundant());
         eliminator.ticks += 1;
         // Iterate the live literals directly: pushing to `occs(lit)`
         // reallocates that occurrence Vec, never this clause's literals.
@@ -310,7 +310,7 @@ impl Internal {
             return;
         }
         let score = self.noccs(lit);
-        assert!(*score > 0);
+        debug_assert!(*score > 0);
         *score -= 1;
         let idx = lit.unsigned_abs();
         if eliminator.schedule.contains(idx) {
@@ -330,13 +330,13 @@ impl Internal {
         // SAFETY: 'c' is a live clause owned by the solver; the accesses
         // below only read its header and literals.
         let c_ref = unsafe { ClauseRef::from_raw(c) };
-        assert!(!c_ref.redundant());
+        debug_assert!(!c_ref.redundant());
         eliminator.ticks += 1;
         for lit in c_ref.lits_iter() {
             if lit == except {
                 continue;
             }
-            assert!(lit != -except);
+            debug_assert!(lit != -except);
             self.elim_update_removed_lit(eliminator, lit);
         }
     }
@@ -348,7 +348,7 @@ impl Internal {
     // ('elim_propagate' in C++).
 
     pub fn elim_propagate(&mut self, eliminator: &mut Eliminator, root: i32) {
-        assert!(self.val(root) > 0);
+        debug_assert!(self.val(root) > 0);
         let mut work: Vec<i32> = Vec::new();
         let mut i = 0usize;
         work.push(root);
@@ -356,7 +356,7 @@ impl Internal {
             let lit = work[i];
             i += 1;
             crate::LOG!("elimination propagation of {}", lit);
-            assert!(self.val(lit) > 0);
+            debug_assert!(self.val(lit) > 0);
             // Snapshot-length index loops over the occurrence lists:
             // the bodies only mark garbage / update noccs / assign
             // units (`assign_unit` pushes no occurrence list) and
@@ -448,7 +448,7 @@ impl Internal {
         crate::LOG!(c, "pivot {} on-the-fly self-subsuming resolution", pivot);
         self.stats.eliminate_otf_str += 1;
         self.stats.strengthened += 1;
-        assert!(self.clause.is_empty());
+        debug_assert!(self.clause.is_empty());
         eliminator.ticks += 1;
         // SAFETY: 'c' is a live clause owned by the solver; only its
         // literals are read (the caller marks it garbage afterwards).
@@ -457,7 +457,7 @@ impl Internal {
                 continue;
             }
             let tmp = self.val(lit);
-            assert!(tmp <= 0);
+            debug_assert!(tmp <= 0);
             if tmp < 0 {
                 continue;
             }
@@ -488,8 +488,8 @@ impl Internal {
         d_in: *mut Clause,
         propagate_eagerly: bool,
     ) -> bool {
-        assert!(!unsafe { ClauseRef::from_raw(c_in) }.redundant());
-        assert!(!unsafe { ClauseRef::from_raw(d_in) }.redundant());
+        debug_assert!(!unsafe { ClauseRef::from_raw(c_in) }.redundant());
+        debug_assert!(!unsafe { ClauseRef::from_raw(d_in) }.redundant());
         eliminator.ticks += 2; // access of the 2 clauses
 
         self.stats.eliminate_resolved += 1;
@@ -514,8 +514,8 @@ impl Internal {
             std::mem::swap(&mut c_ref, &mut d_ref);
         }
 
-        assert!(self.level == 0);
-        assert!(self.clause.is_empty());
+        debug_assert!(self.level == 0);
+        debug_assert!(self.clause.is_empty());
 
         let mut satisfied: i32 = 0;
         let mut tautological: i32 = 0;
@@ -532,7 +532,7 @@ impl Internal {
                 s += 1;
                 continue;
             }
-            assert!(lit != -pivot);
+            debug_assert!(lit != -pivot);
             let tmp = self.val(lit);
             if tmp > 0 {
                 satisfied = lit;
@@ -574,7 +574,7 @@ impl Internal {
                 t += 1;
                 continue;
             }
-            assert!(lit != pivot);
+            debug_assert!(lit != pivot);
             let tmp = self.val(lit);
             if tmp > 0 {
                 satisfied = lit;
@@ -655,13 +655,13 @@ impl Internal {
         }
 
         crate::LOG!("resolvent");
-        assert!(!self.lrat || !self.lrat_chain.is_empty());
+        debug_assert!(!self.lrat || !self.lrat_chain.is_empty());
 
         // Double self-subsuming resolution: the resolvent subsumes both
         // antecedents.
         if s > size && t > size {
-            assert!(s == size + 1);
-            assert!(t == size + 1);
+            debug_assert!(s == size + 1);
+            debug_assert!(t == size + 1);
             self.clause.clear();
             self.elim_on_the_fly_self_subsumption(eliminator, c, pivot);
             crate::LOG!(
@@ -678,7 +678,7 @@ impl Internal {
 
         // Single self-subsuming resolution on 'c'.
         if s > size {
-            assert!(s == size + 1);
+            debug_assert!(s == size + 1);
             self.clause.clear();
             self.elim_on_the_fly_self_subsumption(eliminator, c, pivot);
             return false;
@@ -686,7 +686,7 @@ impl Internal {
 
         // Single self-subsuming resolution on 'd'.
         if t > size {
-            assert!(t == size + 1);
+            debug_assert!(t == size + 1);
             self.clause.clear();
             self.elim_on_the_fly_self_subsumption(eliminator, d, -pivot);
             return false;
@@ -717,8 +717,8 @@ impl Internal {
 
         self.stats.eliminate_tried += 1;
 
-        assert!(!self.unsat);
-        assert!(self.active(pivot));
+        debug_assert!(!self.unsat);
+        debug_assert!(self.active(pivot));
 
         // Snapshot-length index loops over the occurrence lists,
         // re-fetching each element per iteration: resolving may push
@@ -759,7 +759,7 @@ impl Internal {
             // SAFETY: 'c' is a live clause in an occurrence list; the
             // accesses below only read its header.
             let c_ref = unsafe { ClauseRef::from_raw(c) };
-            assert!(!c_ref.redundant());
+            debug_assert!(!c_ref.redundant());
             if c_ref.garbage() {
                 continue;
             }
@@ -777,7 +777,7 @@ impl Internal {
                 eliminator.ticks += 1;
                 // SAFETY: as for 'c' above.
                 let d_ref = unsafe { ClauseRef::from_raw(d) };
-                assert!(!d_ref.redundant());
+                debug_assert!(!d_ref.redundant());
                 if d_ref.garbage() {
                     continue;
                 }
@@ -855,8 +855,8 @@ impl Internal {
 
         crate::LOG!("adding all resolvents on {}", pivot);
 
-        assert!(self.val(pivot) == 0);
-        assert!(!self.flags(pivot).eliminated());
+        debug_assert!(self.val(pivot) == 0);
+        debug_assert!(!self.flags(pivot).eliminated());
 
         // Snapshot-length index loops (re-fetching each element):
         // resolvents never contain the pivot, so adding them pushes
@@ -896,7 +896,7 @@ impl Internal {
                 if !self.resolve_clauses(eliminator, c, pivot, d, false) {
                     continue;
                 }
-                assert!(!self.lrat || !self.lrat_chain.is_empty());
+                debug_assert!(!self.lrat || !self.lrat_chain.is_empty());
                 let r = self.new_resolved_irredundant_clause();
                 self.elim_update_added_clause(eliminator, r);
                 eliminator.enqueue(r);
@@ -922,7 +922,7 @@ impl Internal {
         pivot: i32,
         deleted_binary_clause: &mut bool,
     ) {
-        assert!(!self.unsat);
+        debug_assert!(!self.unsat);
 
         crate::LOG!("marking irredundant clauses with {} as garbage", pivot);
 
@@ -946,7 +946,7 @@ impl Internal {
             if c_ref.garbage() {
                 continue;
             }
-            assert!(!c_ref.redundant());
+            debug_assert!(!c_ref.redundant());
             if substitute == 0 || c_ref.gate() {
                 if self.proof != 0 {
                     let proof = self.proof as *mut crate::proof::Proof;
@@ -979,7 +979,7 @@ impl Internal {
             if d_ref.garbage() {
                 continue;
             }
-            assert!(!d_ref.redundant());
+            debug_assert!(!d_ref.redundant());
             if substitute == 0 || d_ref.gate() {
                 if self.proof != 0 {
                     let proof = self.proof as *mut crate::proof::Proof;
@@ -999,7 +999,7 @@ impl Internal {
         crate::occs::erase_occs(self.occs(-pivot));
 
         if substitute != 0 {
-            assert!(pushed <= substitute);
+            debug_assert!(pushed <= substitute);
         }
     }
 
@@ -1018,7 +1018,7 @@ impl Internal {
         if !self.active(pivot) {
             return;
         }
-        assert!(!self.frozen(pivot));
+        debug_assert!(!self.frozen(pivot));
 
         // First flush garbage clauses.
         let mut pos = self.flush_occs(pivot) as i64;
@@ -1034,17 +1034,17 @@ impl Internal {
             pos,
             neg
         );
-        assert!(!eliminator.schedule.contains(pivot.unsigned_abs()));
-        assert!(pos <= neg);
+        debug_assert!(!eliminator.schedule.contains(pivot.unsigned_abs()));
+        debug_assert!(pos <= neg);
 
         if pos != 0 && neg > self.opts.elimocclim as i64 {
             crate::LOG!("too many occurrences thus not eliminated {}", pivot);
-            assert!(!eliminator.schedule.contains(pivot.unsigned_abs()));
+            debug_assert!(!eliminator.schedule.contains(pivot.unsigned_abs()));
             return;
         }
 
         crate::LOG!("trying to eliminate {}", pivot);
-        assert!(!self.flags(pivot).eliminated());
+        debug_assert!(!self.flags(pivot).eliminated());
 
         // Sort occurrence lists, such that shorter clauses come first.
         {
@@ -1123,15 +1123,15 @@ impl Internal {
         completed: &mut bool,
         deleted_binary_clause: &mut bool,
     ) -> i32 {
-        assert!(self.opts.elim != 0);
-        assert!(!self.unsat);
+        debug_assert!(self.opts.elim != 0);
+        debug_assert!(!self.unsat);
 
         // START_SIMPLIFIER (elim, ELIM);
         self.stats.eliminations += 1;
 
         let marked_before = self.last.elim.marked;
         self.last.elim.marked = self.stats.mark_elim;
-        assert!(self.level == 0);
+        debug_assert!(self.level == 0);
 
         let resolution_limit: i64;
         if self.opts.elimlimited != 0 {
@@ -1188,7 +1188,7 @@ impl Internal {
                 } else if tmp < 0 {
                     falsified = true;
                 } else {
-                    assert!(self.active(lit));
+                    debug_assert!(self.active(lit));
                 }
             }
             if satisfied {
@@ -1209,7 +1209,7 @@ impl Internal {
         self.init_occs();
 
         let mut eliminator = Eliminator::new(&mut *self as *mut Internal);
-        assert!(eliminator.schedule.empty());
+        debug_assert!(eliminator.schedule.empty());
 
         // Now find elimination candidates which occurred in clauses
         // removed since the last time we ran bounded variable elimination.
@@ -1411,7 +1411,7 @@ impl Internal {
         if self.opts.elimdef == 0 {
             return;
         }
-        assert!(self.cittent == 0);
+        debug_assert!(self.cittent == 0);
         self.cittent = unsafe { crate::kitten::kitten_init() as usize };
     }
 
@@ -1448,7 +1448,7 @@ impl Internal {
         );
 
         if self.external_prop {
-            assert!(self.level == 0);
+            debug_assert!(self.level == 0);
             self.private_steps = true;
         }
 
@@ -1490,7 +1490,7 @@ impl Internal {
                         "and unsuccessful"
                     }
                 );
-                assert!(!phase_complete);
+                debug_assert!(!phase_complete);
                 break;
             }
 
@@ -1509,7 +1509,7 @@ impl Internal {
                         "last round unsuccessful anyhow"
                     }
                 );
-                assert!(!phase_complete);
+                debug_assert!(!phase_complete);
                 break;
             }
 
@@ -1531,7 +1531,7 @@ impl Internal {
                 "no new variable elimination candidates"
             );
 
-            assert!(round_complete);
+            debug_assert!(round_complete);
             phase_complete = true;
         }
 
@@ -1592,7 +1592,7 @@ impl Internal {
         let _ = (eliminated, old_active_variables);
 
         if self.external_prop {
-            assert!(self.level == 0);
+            debug_assert!(self.level == 0);
             self.private_steps = false;
         }
 

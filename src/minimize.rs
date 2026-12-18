@@ -17,7 +17,7 @@ impl Internal {
     // also aborting if the earliest seen literal was assigned afterwards.
     pub fn minimize_literal(&mut self, lit: i32, depth: i32) -> bool {
         crate::LOG!("attempt to minimize lit {} at depth {}", lit, depth);
-        assert!(self.val(lit) > 0);
+        debug_assert!(self.val(lit) > 0);
         if self.var(lit).level == 0 || self.flags(lit).removable || self.flags(lit).keep {
             return true;
         }
@@ -40,7 +40,7 @@ impl Internal {
             return false;
         }
         let mut res = true;
-        assert!(!self.var(lit).reason.is_unit());
+        debug_assert!(!self.var(lit).reason.is_unit());
         if self.opts.minimizeticks != 0 {
             if self.stable {
                 self.stats.ticks_search_stable += 1;
@@ -51,16 +51,16 @@ impl Internal {
         }
         let mut reason = self.var(lit).reason;
         if reason.is_external() {
-            assert!(self.opts.exteagerreasons == 0);
+            debug_assert!(self.opts.exteagerreasons == 0);
             let r = self.learn_external_reason_clause(lit, 0, true);
             self.var_mut(lit).reason = Reason::from_ptr(r);
             if r.is_null() {
-                assert!(self.var(lit).level == 0);
+                debug_assert!(self.var(lit).level == 0);
                 return true;
             }
             reason = Reason::from_ptr(r);
         }
-        assert!(!reason.is_external());
+        debug_assert!(!reason.is_external());
         // Snapshot ptr+len instead of cloning: the recursive call
         // only sets removable/poison flags and pushes to 'minimized';
         // a nested literal's reason is a different clause (a clause
@@ -109,7 +109,7 @@ impl Internal {
         let mut pairs = std::mem::take(&mut self.sort_pairs);
         pairs.clear();
         for &lit in &self.clause {
-            assert!(self.val(lit) != 0);
+            debug_assert!(self.val(lit) != 0);
             let trail = self.var(lit).trail;
             pairs.push((trail as u64, lit));
         }
@@ -130,8 +130,8 @@ impl Internal {
         }
         self.minimize_sort_clause();
 
-        assert!(self.minimized.is_empty());
-        assert!(self.minimize_chain.is_empty());
+        debug_assert!(self.minimized.is_empty());
+        debug_assert!(self.minimize_chain.is_empty());
         let end = self.clause.len();
         let mut j = 0usize;
         let mut stack: Vec<i32> = Vec::new();
@@ -139,13 +139,13 @@ impl Internal {
             let lit = self.clause[i];
             if self.minimize_literal(-lit, 0) {
                 if self.lrat {
-                    assert!(self.mini_chain.is_empty());
+                    debug_assert!(self.mini_chain.is_empty());
                     self.calculate_minimize_chain(-lit, &mut stack);
                     let mini_chain = std::mem::take(&mut self.mini_chain);
                     for p in mini_chain {
                         self.minimize_chain.push(p);
                     }
-                    assert!(self.mini_chain.is_empty());
+                    debug_assert!(self.mini_chain.is_empty());
                 }
                 self.stats.minimized += 1;
             } else {
@@ -174,12 +174,12 @@ impl Internal {
     // minimize version. Unlike the minimize version, we have to keep literals
     // on the stack in order to push its reason later.
     pub fn calculate_minimize_chain(&mut self, lit: i32, stack: &mut Vec<i32>) {
-        assert!(stack.is_empty());
+        debug_assert!(stack.is_empty());
         stack.push(self.vidx(lit));
 
         while !stack.is_empty() {
             let idx = *stack.last().unwrap();
-            assert!(idx != 0);
+            debug_assert!(idx != 0);
             stack.pop();
             if idx < 0 {
                 if let Some(reason) = self.var(idx).reason.clause() {
@@ -188,7 +188,7 @@ impl Internal {
                 }
                 continue;
             }
-            assert!(idx != 0);
+            debug_assert!(idx != 0);
             if self.flags(idx).keep || self.flags(idx).added || self.flags(idx).poison {
                 continue;
             }
@@ -205,7 +205,7 @@ impl Internal {
             }
             self.flags_mut(idx).added = true;
             let reason = self.var(idx).reason;
-            assert!(!reason.is_unit() && self.flags(idx).removable);
+            debug_assert!(!reason.is_unit() && self.flags(idx).removable);
             let Some(reason_clause) = reason.clause() else {
                 // Decision pseudo reason: empty upstream, nothing to walk.
                 continue;
@@ -233,7 +233,7 @@ impl Internal {
                 stack.push(self.vidx(other));
             }
         }
-        assert!(stack.is_empty());
+        debug_assert!(stack.is_empty());
     }
 
     pub fn clear_minimized_literals(&mut self) {
@@ -251,7 +251,7 @@ impl Internal {
         }
         for i in 0..self.clause.len() {
             let lit = self.clause[i];
-            assert!(!self.flags(lit).shrinkable);
+            debug_assert!(!self.flags(lit).shrinkable);
             let f = self.flags_mut(lit);
             f.keep = false;
             f.shrinkable = false;

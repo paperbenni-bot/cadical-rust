@@ -51,10 +51,10 @@ impl Reap {
         for bucket in self.buckets.iter_mut() {
             bucket.clear();
         }
-        assert!(self.num_elements == 0);
-        assert!(self.last_deleted == 0);
+        debug_assert!(self.num_elements == 0);
+        debug_assert!(self.last_deleted == 0);
         self.min_bucket = 32;
-        assert!(self.max_bucket == 0);
+        debug_assert!(self.max_bucket == 0);
     }
 
     pub fn release(&mut self) {
@@ -76,7 +76,7 @@ impl Reap {
     }
 
     pub fn push(&mut self, e: u32) {
-        assert!(self.last_deleted <= e);
+        debug_assert!(self.last_deleted <= e);
         let diff = e ^ self.last_deleted;
         let bucket = (32 - leading_zeroes_of_unsigned(diff)) as usize;
         self.buckets[bucket].push(e);
@@ -86,12 +86,12 @@ impl Reap {
         if (self.max_bucket as usize) < bucket {
             self.max_bucket = bucket as u32;
         }
-        assert!(self.num_elements != usize::MAX);
+        debug_assert!(self.num_elements != usize::MAX);
         self.num_elements += 1;
     }
 
     pub fn clear(&mut self) {
-        assert!(self.max_bucket <= 32);
+        debug_assert!(self.max_bucket <= 32);
         for bucket in self.buckets.iter_mut() {
             bucket.clear();
         }
@@ -102,12 +102,12 @@ impl Reap {
     }
 
     pub fn pop(&mut self) -> u32 {
-        assert!(self.num_elements > 0);
+        debug_assert!(self.num_elements > 0);
         let mut i = self.min_bucket as usize;
         let res;
         loop {
-            assert!(i < 33);
-            assert!(i <= self.max_bucket as usize);
+            debug_assert!(i < 33);
+            debug_assert!(i <= self.max_bucket as usize);
             if self.buckets[i].is_empty() {
                 i += 1;
                 self.min_bucket = i as u32;
@@ -130,7 +130,7 @@ impl Reap {
                     }
                     let diff = other ^ r;
                     let j = (32 - leading_zeroes_of_unsigned(diff)) as usize;
-                    assert!(j < i);
+                    debug_assert!(j < i);
                     self.buckets[j].push(other);
                     if (self.min_bucket as usize) > j {
                         self.min_bucket = j as u32;
@@ -141,7 +141,7 @@ impl Reap {
                 if self.max_bucket as usize == i {
                     #[cfg(debug_assertions)]
                     for j in (i + 1)..33 {
-                        assert!(self.buckets[j].is_empty());
+                        debug_assert!(self.buckets[j].is_empty());
                     }
                     // 's.empty ()' always holds here.
                     self.max_bucket = (i - 1) as u32;
@@ -149,8 +149,8 @@ impl Reap {
                 r
             } else {
                 let r = self.last_deleted;
-                assert!(!self.buckets[0].is_empty());
-                assert!(self.buckets[0][0] == r);
+                debug_assert!(!self.buckets[0].is_empty());
+                debug_assert!(self.buckets[0][0] == r);
                 self.buckets[0].pop();
                 r
             };
@@ -160,7 +160,7 @@ impl Reap {
         if self.min_bucket as usize == i {
             #[cfg(debug_assertions)]
             for j in 0..i {
-                assert!(self.buckets[j].is_empty());
+                debug_assert!(self.buckets[j].is_empty());
             }
             if self.buckets[i].is_empty() {
                 self.min_bucket = std::cmp::min(i + 1, 32) as u32;
@@ -168,7 +168,7 @@ impl Reap {
         }
 
         self.num_elements -= 1;
-        assert!(self.last_deleted <= res);
+        debug_assert!(self.last_deleted <= res);
         self.last_deleted = res;
 
         res
