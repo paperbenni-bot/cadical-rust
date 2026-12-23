@@ -1,12 +1,6 @@
 import DefaultTheme from 'vitepress/theme'
-import { defineAsyncComponent } from 'vue'
 
-export default {
-  extends: DefaultTheme,
-  enhanceApp({ app }) {
-    app.component(
-      'BenchChart',
-      defineAsyncComponent(() => import('./BenchChart.vue')),
-    )
-  },
-}
+// The benchmark bar chart moved to the unified page on
+// paperbenni-bot.github.io (see /cadical); this site keeps the
+// default theme.
+export default DefaultTheme

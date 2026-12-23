@@ -19,23 +19,16 @@ export default defineConfig({
     'PORT_PROGRESS.md',
     'bench/**/*.md',
   ],
-  // ECharts is used by the benchmark bar chart (see theme/BenchChart.vue);
-  // bundle it for SSR instead of externalizing (VitePress build requirement).
-  vite: {
-    ssr: {
-      noExternal: ['echarts', 'zrender'],
-    },
-    optimizeDeps: {
-      include: ['echarts', 'zrender'],
-    },
-  },
   themeConfig: {
     nav: [
       { text: 'Home', link: '/' },
       { text: 'Architecture', link: '/architecture' },
       { text: 'Porting insights', link: '/insights' },
       { text: 'Building & usage', link: '/building' },
-      { text: 'Benchmarks', link: '/benchmarks' },
+      {
+        text: 'Benchmarks',
+        link: 'https://paperbenni-bot.github.io/cadical#benchmarks',
+      },
       { text: 'GitHub', link: 'https://github.com/paperbenni-bot/cadical-rust' },
       { text: 'Upstream CaDiCaL', link: 'https://github.com/arminbiere/cadical' },
     ],
